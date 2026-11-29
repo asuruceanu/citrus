@@ -88,7 +88,7 @@ TIP: Projects that do not use the Maven extension can add `org.citrusframework:c
 |`true`
 
 |`citrus.test.distribution.maxPartitionSize` / `CITRUS_DIST_MAX_PARTITION_SIZE`
-|Explicit maximum work units grouped into one `LPT` partition. Leave unset to let the coordinator size partitions adaptively, starting from its configured default size.
+|Explicit maximum work units grouped into one partition. Leave unset to let the coordinator size partitions adaptively, starting from its configured default size. See <<tools-test-distribution-partition-policies>>.
 |unset
 
 |`citrus.test.distribution.minRemoteDurationMs` / `CITRUS_DIST_MIN_REMOTE_DURATION_MS`
@@ -171,6 +171,51 @@ The coordinator (`citrus-test-distribution-coordinator`) runs an embedded Vert.x
 |Require every new worker registration to include a pool ID and valid key. Enable this after migrating unpooled workers.
 |`false`
 |===
+
+[[tools-test-distribution-partition-policies]]
+=== Partition policies
+
+The Maven host submits each module's Surefire run and Failsafe run separately. The coordinator splits every
+submission into one or more partitions according to its partition policy. Each partition runs on one worker slot.
+Set the policy with `citrus.test.distribution.partitionPolicy` on the command line, in the module's `<properties>`,
+or with the environment variable `CITRUS_DIST_PARTITION_POLICY`. See <<tools-test-distribution-external-resources-settings>> for the precedence.
+
+[cols="1,3,2",options="header"]
+|===
+|Policy |How work is split |Use it when
+
+|`LPT` (default)
+|Adaptive longest-processing-time-first packing. A phase without history runs in one partition so its elapsed time
+can be measured. Later runs split it across as many eligible workers as the measured time justifies, after allowing
+for the cost of each extra fork and the needs of sibling shards in the same run group. The longest classes are placed
+first, each on the lightest partition. Free workers can take pending batches while the first batches run.
+|Most builds, including several shards or pull requests that share one worker pool.
+
+|`AVAILABLE_WORKERS`
+|Balances the work units over the distinct matching workers that are available when the work is submitted. It
+ignores the whole-phase history that LPT uses to decide whether splitting pays off.
+|A single build on an otherwise idle pool where every phase should spread out at once.
+
+|`SINGLE` (deprecated)
+|Accepted as an alias of `LPT` and logs a warning. Before adaptive LPT became the default, `SINGLE` ran each
+submission in one partition. LPT keeps a phase in one partition until history shows that splitting it finishes sooner.
+|Replace it with `LPT` or remove the setting.
+|===
+
+Rules shared by both policies:
+
+* An explicit `citrus.test.distribution.maxPartitionSize` turns off adaptive sizing. Work units are packed into
+partitions of at most that size.
+* A submission that declares workspace `outputs` runs in one partition, so a single worker owns the produced files,
+unless the build specifies a maximum partition size.
+* Partitions that need the worker's JUnit isolation lock are not placed on another slot of a worker that is already
+running an isolated partition.
+
+Compatibility with mixed versions:
+
+* `AVAILABLE_WORKERS` requires a coordinator of the same version as the Maven host. An older coordinator rejects the
+submission because it does not know the value.
+* A coordinator of this version reads `SINGLE` from an older Maven host as `LPT`.
 
 Adaptive sizing applies to LPT submissions that do not declare workspace outputs and leave `maxPartitionSize` unset.
 For a matching set of work units previously run in one partition, LPT uses the median of up to three recent successful
@@ -790,9 +835,9 @@ marker `?` is not allowed here.
 inputs or outputs implies a forked JVM.
 |`false`
 |`citrus.test.distribution.partitionPolicy`
-|LPT chooses one or more partitions for each Surefire or Failsafe submission. Unit tests and integration tests
-submit separately. LPT keeps a phase declaring workspace outputs in one partition so a single worker owns the
-files unless the build specifies a maximum partition size. Select `AVAILABLE_WORKERS` to spread work over the matching workers available at submission.
+|`LPT` chooses one or more partitions for each Surefire or Failsafe submission. Select `AVAILABLE_WORKERS` to spread
+work over the matching workers available at submission. `SINGLE` is a deprecated alias of `LPT`. See
+<<tools-test-distribution-partition-policies>>.
 |`LPT`
 |`citrus.test.distribution.skip`
 |`true` keeps the module's tests local, exactly as without Test Distribution. Set it to `false` on the command
