@@ -21,7 +21,7 @@
   <bean class="org.citrusframework.report.MessageTracingTestListener"/>
 
   <citrus-websocket:server id="echoHttpServer"
-                           port="12080"
+                           port="0"
                            auto-start="true"
                            root-parent-context="true">
     <citrus-websocket:endpoints>
@@ -30,7 +30,7 @@
   </citrus-websocket:server>
 
   <citrus-websocket:server id="echoHttpServer2"
-                           port="13080"
+                           port="0"
                            auto-start="true"
                            root-parent-context="true">
     <citrus-websocket:endpoints>
@@ -41,7 +41,7 @@
   <citrus-websocket:endpoint id="webSocketEndpoint1" path="/websocket1"/>
   <citrus-websocket:endpoint id="webSocketEndpoint2" path="/websocket2"/>
 
-  <citrus-websocket:client id="webSocketClient1" url="ws://localhost:12080/websocket1"/>
-  <citrus-websocket:client id="webSocketClient2" url="ws://localhost:13080/websocket2"/>
+  <citrus-websocket:client id="webSocketClient1" url="ws://localhost:#{echoHttpServer.port}/websocket1"/>
+  <citrus-websocket:client id="webSocketClient2" url="ws://localhost:#{echoHttpServer2.port}/websocket2"/>
 
 </beans>
