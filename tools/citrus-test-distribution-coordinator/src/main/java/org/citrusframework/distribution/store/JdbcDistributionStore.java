@@ -81,6 +81,10 @@ public class JdbcDistributionStore implements DistributionStore {
 
     private static final Logger LOG = LoggerFactory.getLogger(JdbcDistributionStore.class);
 
+    /** SQLState of a unique violation on both PostgreSQL and HSQLDB. */
+    private static final String UNIQUE_VIOLATION = "23505";
+    /** Both drivers name the violated index in the message: PostgreSQL quotes it, HSQLDB upper-cases it. */
+    private static final String DELIVERY_INDEX = "idx_dist_events_delivery";
     private static final TypeReference<Map<String, String>> STRING_MAP_TYPE = new TypeReference<>() {};
     private static final TypeReference<List<WorkUnitSpec>> WORK_UNITS_TYPE = new TypeReference<>() {};
     private static final TypeReference<List<String>> STRING_LIST_TYPE = new TypeReference<>() {};
@@ -1700,6 +1704,7 @@ public class JdbcDistributionStore implements DistributionStore {
 
     @Override
     public List<Long> appendTestEvents(String deliveryId, List<TestEventWrite> events) {
+        boolean insertingEvents = false;
         try (Connection conn = dataSource.getConnection()) {
             conn.setAutoCommit(false);
             try (var history = conn.prepareStatement("INSERT INTO dist_events (session_id, event_json, delivery_id, partition_id) VALUES (?, ?, ?, ?)",
@@ -1718,7 +1723,9 @@ public class JdbcDistributionStore implements DistributionStore {
                         results.addBatch();
                     }
                 }
+                insertingEvents = true;
                 history.executeBatch();
+                insertingEvents = false;
                 List<Long> sequences = new ArrayList<>();
                 try (var keys = history.getGeneratedKeys()) {
                     while (keys.next()) {
@@ -1738,8 +1745,43 @@ public class JdbcDistributionStore implements DistributionStore {
                 throw failure;
             }
         } catch (SQLException e) {
+            // Only the event inserts carry the delivery id, so only their failure can be a duplicate delivery.
+            if (insertingEvents && deliveryId != null && violatesDeliveryIndex(e)) {
+                throw new DuplicateDeliveryException(deliveryId, e);
+            }
             throw new IllegalStateException("Failed to persist test event batch", e);
         }
+    }
+
+    /**
+     * True when {@code failure}, or an exception chained to it, is a unique violation of the delivery index. A batch
+     * failure can carry the driver's error on a chained exception rather than on itself, so both the
+     * {@link SQLException#getNextException() next exception} chain and the causes are searched.
+     */
+    static boolean violatesDeliveryIndex(SQLException failure) {
+        var pending = new java.util.ArrayDeque<Throwable>();
+        var seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<Throwable, Boolean>());
+        pending.add(failure);
+        while (!pending.isEmpty()) {
+            Throwable current = pending.poll();
+            if (!seen.add(current)) {
+                continue;
+            }
+            if (current instanceof SQLException sql) {
+                String message = sql.getMessage();
+                if (UNIQUE_VIOLATION.equals(sql.getSQLState()) && message != null
+                        && message.toLowerCase(java.util.Locale.ROOT).contains(DELIVERY_INDEX)) {
+                    return true;
+                }
+                if (sql.getNextException() != null) {
+                    pending.add(sql.getNextException());
+                }
+            }
+            if (current.getCause() != null) {
+                pending.add(current.getCause());
+            }
+        }
+        return false;
     }
 
     @Override

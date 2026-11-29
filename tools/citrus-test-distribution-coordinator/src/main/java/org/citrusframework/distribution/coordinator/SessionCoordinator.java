@@ -30,6 +30,7 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 import org.citrusframework.distribution.TestExecutionIdentity;
@@ -80,6 +81,7 @@ import org.citrusframework.distribution.scheduler.CapabilityMatcher;
 import org.citrusframework.distribution.scheduler.LptPartitionScheduler;
 import org.citrusframework.distribution.store.DistributionStore.RecoverableWork;
 import org.citrusframework.distribution.store.DistributionStore;
+import org.citrusframework.distribution.store.DuplicateDeliveryException;
 import org.citrusframework.distribution.store.StoredRegistrationKey;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -90,6 +92,8 @@ import org.slf4j.LoggerFactory;
 public final class SessionCoordinator {
 
     private static final Logger LOG = LoggerFactory.getLogger(SessionCoordinator.class);
+    /** How long finishing a session waits for test result batches that are being written. */
+    private static final long PENDING_RESULTS_WAIT_MS = 30_000L;
     /** Sessions deleted per database transaction when a shard group is removed. */
     private static final int DELETE_CHUNK_SESSIONS = 8;
 
@@ -523,10 +527,7 @@ public final class SessionCoordinator {
     }
 
     public synchronized BuildSessionRecord abortSession(String sessionId, String reason) {
-        SessionRuntime session = getOrRehydrateSession(sessionId);
-        if (session == null) {
-            throw new IllegalArgumentException("Unknown sessionId: " + sessionId);
-        }
+        SessionRuntime session = sessionToFinish(sessionId);
         if (session.record.status() != SessionStatus.RUNNING) {
             return session.record;
         }
@@ -630,10 +631,7 @@ public final class SessionCoordinator {
     }
 
     public synchronized BuildSessionRecord completeSession(String sessionId, CompleteSessionRequest request) {
-        SessionRuntime session = getOrRehydrateSession(sessionId);
-        if (session == null) {
-            throw new IllegalArgumentException("Unknown sessionId: " + sessionId);
-        }
+        SessionRuntime session = sessionToFinish(sessionId);
         if (session.record.status() != SessionStatus.RUNNING) {
             return session.record;
         }
@@ -1260,24 +1258,51 @@ public final class SessionCoordinator {
         return true;
     }
 
-    public synchronized void handleWorkerMessage(String connectionId, WorkerWsMessage message) {
+    public void handleWorkerMessage(String connectionId, WorkerWsMessage message) {
+        if (WorkerWsMessage.TEST_EVENT.equals(message.type()) || WorkerWsMessage.TEST_EVENTS.equals(message.type())) {
+            handleTestEvents(connectionId, message);
+            return;
+        }
+        synchronized (this) {
+            Arrival arrival = arrive(connectionId);
+            if (arrival == null) {
+                return;
+            }
+            processWorkerMessage(arrival.conn(), message);
+            dispatchIfEligibleAgain(arrival);
+        }
+    }
+
+    /** How a worker stood just before its message arrived. */
+    private record Arrival(WorkerConnection conn, boolean wasSilent, boolean wasCancelling) {
+    }
+
+    /**
+     * Records a message's arrival on {@code connectionId}. Call under this monitor. Returns {@code null} when the
+     * message must be dropped: the connection is gone, or it was terminated for an expired warning.
+     */
+    private Arrival arrive(String connectionId) {
         WorkerConnection conn = workers.get(connectionId);
         if (conn == null) {
-            return;
+            return null;
         }
         long receivedAt = now();
         if (expireWarning(conn, receivedAt)) {
-            return;
+            return null;
         }
         boolean wasSilent = conn.lastHeartbeatAt < receivedAt - config.leaseTimeoutMs();
         boolean wasCancelling = conn.cancelledPartitionId != null;
         conn.lastHeartbeatAt = receivedAt;
+        return new Arrival(conn, wasSilent, wasCancelling);
+    }
 
-        processWorkerMessage(conn, message);
-
-        // Dispatch only after the message is fully handled, so a message that makes the worker eligible again (back
-        // within the liveness window, or confirming a cancellation) is never itself taken as part of new work.
-        if (wasSilent || (wasCancelling && conn.cancelledPartitionId == null)) {
+    /**
+     * Dispatch only after the message is fully handled, so a message that makes the worker eligible again (back
+     * within the liveness window, or confirming a cancellation) is never itself taken as part of new work. Call under
+     * this monitor.
+     */
+    private void dispatchIfEligibleAgain(Arrival arrival) {
+        if (arrival.wasSilent() || (arrival.wasCancelling() && arrival.conn().cancelledPartitionId == null)) {
             dispatchPendingPartitions();
         }
     }
@@ -1344,34 +1369,93 @@ public final class SessionCoordinator {
                     }
                 }
             }
-            case WorkerWsMessage.TEST_EVENT, WorkerWsMessage.TEST_EVENTS -> handleTestEvents(conn, message);
             case WorkerWsMessage.PARTITION_COMPLETED -> handleCompletion(conn, message.payload());
             default -> LOG.debug("Ignoring unknown worker message type {}", message.type());
         }
     }
 
-    private void handleTestEvents(WorkerConnection conn, WorkerWsMessage message) {
-        Map<String, Object> payload = message.payload();
-        String deliveryId = stringField(payload, WorkerWsMessage.DELIVERY_ID);
-        if (deliveryId != null) {
-            if (!validDeliveryId(deliveryId)) {
+    /**
+     * Records a worker's test events in three phases, so the event and result transaction, the coordinator's most
+     * frequent write, commits without holding this monitor:
+     * <ol>
+     *   <li>under this monitor: the arrival, validation, and building the rows; a batch carrying results counts
+     *       towards {@link SessionRuntime#pendingResultBatches}, which session completion waits for;</li>
+     *   <li>without this monitor: the commit. A racing delivery of the same batch on another connection fails on
+     *       the unique delivery index and is acknowledged;</li>
+     *   <li>under this monitor: the in-memory effects, the in-flight tests only while the attempt is still live.</li>
+     * </ol>
+     * Messages of one connection are handled one at a time, so a later message of the same worker never overtakes
+     * these phases.
+     */
+    private void handleTestEvents(String connectionId, WorkerWsMessage message) {
+        String deliveryId = stringField(message.payload(), WorkerWsMessage.DELIVERY_ID);
+        // Only short-circuits a redelivery; the unique delivery index is what rejects a racing one.
+        boolean delivered = deliveryId != null && validDeliveryId(deliveryId) && store.hasDelivery(deliveryId);
+        Arrival arrival;
+        TestEventBatch batch;
+        synchronized (this) {
+            arrival = arrive(connectionId);
+            if (arrival == null) {
                 return;
             }
-            if (store.hasDelivery(deliveryId)) {
-                acknowledgeResult(conn, deliveryId);
+            batch = prepareTestEvents(arrival.conn(), message, deliveryId, delivered);
+            if (batch == null) {
+                dispatchIfEligibleAgain(arrival);
                 return;
+            }
+        }
+        try {
+            eventHub.publishTestEvents(deliveryId, batch.writes());
+        } catch (RuntimeException | Error failure) {
+            synchronized (this) {
+                settle(batch);
+                if (failure instanceof DuplicateDeliveryException) {
+                    acknowledgeResult(arrival.conn(), deliveryId);
+                    dispatchIfEligibleAgain(arrival);
+                    return;
+                }
+            }
+            // Unacknowledged, so the worker resends the batch.
+            throw failure;
+        }
+        synchronized (this) {
+            applyTestEvents(arrival.conn(), batch);
+            dispatchIfEligibleAgain(arrival);
+        }
+    }
+
+    /**
+     * The rows of one test-event message, and what applying them needs once they committed. {@code runtime} is the
+     * partition that was live for the message when it was prepared, or {@code null}.
+     */
+    private record TestEventBatch(String deliveryId, List<WorkerTestEventPayload> events, List<String> keys,
+                                  List<DistributionStore.TestEventWrite> writes, PartitionRuntime runtime,
+                                  String partitionId, int attempt, SessionRuntime session, boolean countsResults) {
+    }
+
+    /** Phase 1 of {@link #handleTestEvents}. Call under this monitor. Returns {@code null} when nothing is written. */
+    private TestEventBatch prepareTestEvents(WorkerConnection conn, WorkerWsMessage message, String deliveryId,
+                                             boolean delivered) {
+        Map<String, Object> payload = message.payload();
+        if (deliveryId != null) {
+            if (!validDeliveryId(deliveryId)) {
+                return null;
+            }
+            if (delivered) {
+                acknowledgeResult(conn, deliveryId);
+                return null;
             }
         }
         List<WorkerTestEventPayload> events;
         if (WorkerWsMessage.TEST_EVENTS.equals(message.type())) {
             if (deliveryId == null) {
-                return;
+                return null;
             }
             if (!(payload.get("events") instanceof List<?> entries)
                     || entries.isEmpty() || entries.size() > WorkerWsMessage.MAX_BATCH_EVENTS) {
                 rejectTestEvents(conn, deliveryId, "empty, malformed or larger than "
                         + WorkerWsMessage.MAX_BATCH_EVENTS + " events");
-                return;
+                return null;
             }
             events = entries.stream().map(entry -> DistributionJson.convert(entry, WorkerTestEventPayload.class)).toList();
         } else {
@@ -1384,7 +1468,7 @@ public final class SessionCoordinator {
             if (deliveryId != null) {
                 rejectTestEvents(conn, deliveryId, "events without a status or for more than one partition attempt");
             }
-            return;
+            return null;
         }
         PartitionRuntime runtime = partitions.get(evt.partitionId());
         boolean live = acceptsAttempt(runtime, conn, evt.attempt());
@@ -1397,7 +1481,7 @@ public final class SessionCoordinator {
                     .findFirst().orElse(null);
         }
         if (record == null) {
-            return;
+            return null;
         }
         if (live) {
             runtime.lastProgressAt = now();
@@ -1431,35 +1515,104 @@ public final class SessionCoordinator {
                     conn.workerId, now(), data);
             writes.add(new DistributionStore.TestEventWrite(entry, result));
         }
-        eventHub.publishTestEvents(deliveryId, writes);
+        boolean countsResults = session != null && writes.stream().anyMatch(write -> write.result() != null);
+        if (countsResults) {
+            session.pendingResultBatches++;
+        }
+        return new TestEventBatch(deliveryId, events, keys, writes, live ? runtime : null, evt.partitionId(),
+                evt.attempt(), session, countsResults);
+    }
+
+    /** Phase 3 of {@link #handleTestEvents}, once the batch committed. Call under this monitor. */
+    private void applyTestEvents(WorkerConnection conn, TestEventBatch batch) {
+        PartitionRuntime runtime = batch.runtime();
+        // The attempt may have been requeued, cancelled or aborted while the batch was being written.
+        boolean live = runtime != null && partitions.get(batch.partitionId()) == runtime
+                && acceptsAttempt(runtime, conn, batch.attempt());
+        SessionRuntime session = batch.session();
         boolean summaryChanged = false;
-        for (int i = 0; i < events.size(); i++) {
-            var event = events.get(i);
-            String key = keys.get(i);
-            if (live) {
-                if (event.status() == TestOutcomeStatus.STARTED) {
-                    runtime.inFlightTestKeys.add(key);
-                    conn.activeTests.putLast(key, testDisplay(event));
-                } else {
-                    runtime.inFlightTestKeys.remove(key);
-                    conn.activeTests.remove(key);
+        try {
+            for (int i = 0; i < batch.events().size(); i++) {
+                var event = batch.events().get(i);
+                String key = batch.keys().get(i);
+                if (live) {
+                    if (event.status() == TestOutcomeStatus.STARTED) {
+                        runtime.inFlightTestKeys.add(key);
+                        conn.activeTests.putLast(key, testDisplay(event));
+                    } else {
+                        runtime.inFlightTestKeys.remove(key);
+                        conn.activeTests.remove(key);
+                    }
+                }
+                var result = batch.writes().get(i).result();
+                if (result != null && session != null) {
+                    session.recordExecution(result);
+                    summaryChanged = true;
                 }
             }
-            var result = writes.get(i).result();
-            if (result != null && session != null) {
-                session.recordExecution(result);
-                summaryChanged = true;
-            }
+        } finally {
+            settle(batch);
         }
-        if (summaryChanged) {
+        // A session that finished meanwhile (its completion stopped waiting) must not get a running summary again.
+        if (summaryChanged && sessions.get(session.record.sessionId()) == session) {
             refreshRunningSessionSummary(session);
         }
         if (live) {
             persistWorker(conn);
         }
-        if (deliveryId != null) {
-            acknowledgeResult(conn, deliveryId);
+        if (batch.deliveryId() != null) {
+            acknowledgeResult(conn, batch.deliveryId());
         }
+    }
+
+    /** Ends a batch's count towards its session's pending results. Call under this monitor. */
+    private void settle(TestEventBatch batch) {
+        if (batch.countsResults()) {
+            batch.session().pendingResultBatches--;
+            notifyAll();
+        }
+    }
+
+    /**
+     * Waits, releasing this monitor, until every test result batch counted for {@code session} has committed and
+     * been applied, so the finished summary counts every result committed before completion. Call under this monitor.
+     */
+    private void awaitPendingResultBatches(SessionRuntime session) {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(PENDING_RESULTS_WAIT_MS);
+        while (session.pendingResultBatches > 0) {
+            long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+            if (remainingMs <= 0) {
+                LOG.warn("Finishing session {} while {} test result batch(es) are still being written; their results "
+                        + "are stored but not counted in its summary", session.record.sessionId(),
+                        session.pendingResultBatches);
+                return;
+            }
+            try {
+                wait(remainingMs);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                LOG.warn("Interrupted while session {} waited for {} test result batch(es); finishing without them",
+                        session.record.sessionId(), session.pendingResultBatches);
+                return;
+            }
+        }
+    }
+
+    /**
+     * The session to finish: unknown sessions fail, and a running one first waits for its pending result batches.
+     * The wait releases this monitor, so the session is looked up again afterwards: another call may have finished
+     * it meanwhile. Call under this monitor.
+     */
+    private SessionRuntime sessionToFinish(String sessionId) {
+        SessionRuntime session = getOrRehydrateSession(sessionId);
+        if (session != null && session.record.status() == SessionStatus.RUNNING && session.pendingResultBatches > 0) {
+            awaitPendingResultBatches(session);
+            session = getOrRehydrateSession(sessionId);
+        }
+        if (session == null) {
+            throw new IllegalArgumentException("Unknown sessionId: " + sessionId);
+        }
+        return session;
     }
 
     /**
@@ -2206,6 +2359,8 @@ public final class SessionCoordinator {
         private int failed;
         private int skipped;
         private long serialDurationMs;
+        /** Test-event batches with results that are being written or not yet applied; guarded by the coordinator. */
+        private int pendingResultBatches;
 
         private SessionRuntime(BuildSessionRecord record, int maxPartitionSize, int maxRetries,
                                int requestedMaxPartitionSize, String historyScope) {

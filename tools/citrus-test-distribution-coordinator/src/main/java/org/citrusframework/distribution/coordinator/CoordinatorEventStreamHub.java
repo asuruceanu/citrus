@@ -97,6 +97,12 @@ public final class CoordinatorEventStreamHub {
         return event;
     }
 
+    /**
+     * Commits a worker's test-event batch and broadcasts it. Called without the coordinator's monitor, and must never
+     * take it: the lock order is coordinator, then hub. Throws
+     * {@link org.citrusframework.distribution.store.DuplicateDeliveryException} when another delivery of the same
+     * batch committed first; then nothing is stored or broadcast.
+     */
     synchronized void publishTestEvents(String deliveryId, List<DistributionStore.TestEventWrite> writes) {
         List<Long> sequences = store.appendTestEvents(deliveryId, writes);
         for (int i = 0; i < writes.size(); i++) {

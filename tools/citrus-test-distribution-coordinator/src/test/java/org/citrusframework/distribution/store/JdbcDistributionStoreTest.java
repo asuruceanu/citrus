@@ -20,6 +20,7 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -270,6 +271,32 @@ class JdbcDistributionStoreTest {
 
             assertThat(replayed).extracting(CoordinatorEvent::timestamp).containsExactly(1L, 2L);
             assertThat(replayed).extracting(CoordinatorEvent::partitionId).containsOnly("p-1");
+        }
+    }
+
+    @Test
+    void shouldThrowDuplicateDeliveryForAReusedDeliveryId() {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:duplicate_delivery", "SA", "")) {
+            store.initialize();
+            var first = new DistributionStore.TestEventWrite(new CoordinatorEvent(0, "test.event", "s", "p", "w", 1, Map.of()),
+                    new TestExecutionRecord("first", "s", "p", "w", "key", "Test", "one",
+                            TestOutcomeStatus.PASSED, 1, 1, false, null, null, List.of(), 1, "one"));
+            var second = new DistributionStore.TestEventWrite(new CoordinatorEvent(0, "test.event", "s", "p", "w", 2, Map.of()),
+                    new TestExecutionRecord("second", "s", "p", "w", "key", "Test", "two",
+                            TestOutcomeStatus.PASSED, 1, 1, false, null, null, List.of(), 2, "two"));
+            store.appendTestEvents("delivery", List.of(first));
+
+            assertThatThrownBy(() -> store.appendTestEvents("delivery", List.of(second, first)))
+                    .isInstanceOf(DuplicateDeliveryException.class);
+            List<CoordinatorEvent> events = new ArrayList<>();
+            store.replayEvents("s", 0, 0, events::add);
+            assertThat(events).hasSize(1);
+            assertThat(store.listTestExecutions("s")).extracting(TestExecutionRecord::id).containsExactly("first");
+
+            // A clash on another key is an ordinary failure, not a duplicate delivery.
+            assertThatThrownBy(() -> store.appendTestEvents("other-delivery", List.of(first)))
+                    .isInstanceOf(IllegalStateException.class)
+                    .isNotInstanceOf(DuplicateDeliveryException.class);
         }
     }
 

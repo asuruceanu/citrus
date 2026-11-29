@@ -19,7 +19,14 @@ package org.citrusframework.distribution.coordinator;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.BrokenBarrierException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.IntStream;
 
@@ -2461,6 +2468,183 @@ class SessionCoordinatorTest {
             assertThat(gated.listWorkers())
                     .extracting(WorkerRecord::workerId, WorkerRecord::state)
                     .containsExactlyInAnyOrder(tuple("first", WorkerState.OFFLINE), tuple("second", WorkerState.IDLE));
+        }
+    }
+
+    /**
+     * Holds {@link #appendTestEvents} after it committed while {@link #blockAppends()} is in effect, and makes two
+     * delivery pre-checks meet while {@link #raceDeliveryChecks()} is in effect.
+     */
+    private static final class GatedEventStore extends JdbcDistributionStore {
+        private volatile CountDownLatch appendEntered = new CountDownLatch(0);
+        private volatile CountDownLatch appendRelease = new CountDownLatch(0);
+        private volatile CyclicBarrier deliveryRace;
+        private final AtomicInteger racedDeliveryChecks = new AtomicInteger();
+
+        GatedEventStore() {
+            super("jdbc:hsqldb:mem:gated_events_" + System.nanoTime(), "SA", "");
+        }
+
+        void blockAppends() {
+            appendEntered = new CountDownLatch(1);
+            appendRelease = new CountDownLatch(1);
+        }
+
+        boolean awaitAppendCommitted() throws InterruptedException {
+            return appendEntered.await(10, TimeUnit.SECONDS);
+        }
+
+        void releaseAppends() {
+            appendRelease.countDown();
+        }
+
+        void raceDeliveryChecks() {
+            deliveryRace = new CyclicBarrier(2);
+        }
+
+        int racedDeliveryChecks() {
+            return racedDeliveryChecks.get();
+        }
+
+        @Override
+        public List<Long> appendTestEvents(String deliveryId, List<TestEventWrite> events) {
+            List<Long> sequences = super.appendTestEvents(deliveryId, events);
+            appendEntered.countDown();
+            try {
+                if (!appendRelease.await(30, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("Test event append gate was never released");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
+            return sequences;
+        }
+
+        @Override
+        public boolean hasDelivery(String deliveryId) {
+            boolean delivered = super.hasDelivery(deliveryId);
+            CyclicBarrier race = deliveryRace;
+            if (race != null) {
+                try {
+                    race.await(2, TimeUnit.SECONDS);
+                    racedDeliveryChecks.incrementAndGet();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                } catch (BrokenBarrierException | TimeoutException e) {
+                    // The other check never arrived while this one was pending; carry on unraced.
+                }
+            }
+            return delivered;
+        }
+    }
+
+    private GatedEventStore useGatedEventStore() {
+        var gated = new GatedEventStore();
+        gated.initialize();
+        store = gated;
+        hub = new CoordinatorEventStreamHub(store);
+        useControlledClock(false);
+        return gated;
+    }
+
+    private static Map<String, Object> passedBatch(PartitionAssignPayload assignment, String deliveryId,
+                                                   String... testNames) {
+        var events = java.util.Arrays.stream(testNames).map(name -> new WorkerTestEventPayload(
+                assignment.partitionId(), assignment.sessionId(), assignment.attempt(), "key", "pkg.Test", name,
+                TestOutcomeStatus.PASSED, 5L, null, null, List.of())).toList();
+        return Map.of("events", events, WorkerWsMessage.DELIVERY_ID, deliveryId);
+    }
+
+    @Test
+    void shouldCountResultsCommittedBeforeCompletion() throws Exception {
+        try (var gated = useGatedEventStore()) {
+            String session = newSession(1);
+            submit(session, "work", List.of(), List.of(), false, unit("pkg.Test"));
+            Worker worker = register("connection", "worker-a", Map.of());
+            var batch = passedBatch(worker.lastAssignment(),
+                    "0000000000000000001-00000000-0000-0000-0000-000000000001", "one", "two");
+
+            gated.blockAppends();
+            try {
+                var sending = CompletableFuture.runAsync(() -> worker.send(WorkerWsMessage.TEST_EVENTS, batch));
+                assertThat(gated.awaitAppendCommitted()).as("the batch committed").isTrue();
+                var completing = CompletableFuture.supplyAsync(() ->
+                        coordinator.completeSession(session, new CompleteSessionRequest(0, 0, 0, 0L)));
+                Thread.sleep(200);
+                gated.releaseAppends();
+
+                sending.get(10, TimeUnit.SECONDS);
+                var finished = completing.get(10, TimeUnit.SECONDS);
+                assertThat(finished.passedTests()).isEqualTo(2);
+                assertThat(finished.totalTests()).isEqualTo(2);
+            } finally {
+                gated.releaseAppends();
+            }
+        }
+    }
+
+    @Test
+    void shouldAckADuplicateDeliveryRacingOnTwoConnections() throws Exception {
+        try (var gated = useGatedEventStore()) {
+            String session = newSession(1);
+            submit(session, "work", List.of(), List.of(), false, unit("pkg.Test"));
+            Worker first = register("first-connection", "worker-a", Map.of());
+            Worker second = register("second-connection", "worker-a", Map.of());
+            var batch = passedBatch(first.lastAssignment(),
+                    "0000000000000000001-00000000-0000-0000-0000-000000000002", "one", "two");
+
+            gated.raceDeliveryChecks();
+            var start = new CountDownLatch(1);
+            var deliveries = java.util.stream.Stream.of(first, second).map(worker -> CompletableFuture.runAsync(() -> {
+                try {
+                    if (!start.await(10, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("Never started");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(e);
+                }
+                worker.send(WorkerWsMessage.TEST_EVENTS, batch);
+            })).toList();
+            start.countDown();
+            for (var delivery : deliveries) {
+                delivery.get(10, TimeUnit.SECONDS);
+            }
+
+            assertThat(gated.racedDeliveryChecks()).as("both deliveries passed the pre-check together").isEqualTo(2);
+            assertThat(first.messagesOfType(WorkerWsMessage.RESULT_ACK)).hasSize(1);
+            assertThat(second.messagesOfType(WorkerWsMessage.RESULT_ACK)).hasSize(1);
+            assertThat(gated.listTestExecutions(session)).extracting(TestExecutionRecord::testName)
+                    .containsExactlyInAnyOrder("one", "two");
+            var summary = coordinator.getSessionDetail(session).orElseThrow().session();
+            assertThat(summary.passedTests()).isEqualTo(2);
+        }
+    }
+
+    @Test
+    void shouldHandleOtherWorkersWhileATestBatchIsBeingWritten() throws Exception {
+        try (var gated = useGatedEventStore()) {
+            String session = newSession(1);
+            submit(session, "work", List.of(), List.of(), false, unit("pkg.Test"));
+            Worker writing = register("writing", "worker-a", Map.of());
+            Worker other = register("other", "worker-b", Map.of());
+            var batch = passedBatch(writing.lastAssignment(),
+                    "0000000000000000001-00000000-0000-0000-0000-000000000003", "one");
+
+            gated.blockAppends();
+            try {
+                var sending = CompletableFuture.runAsync(() -> writing.send(WorkerWsMessage.TEST_EVENTS, batch));
+                assertThat(gated.awaitAppendCommitted()).as("the batch committed").isTrue();
+
+                CompletableFuture.runAsync(() -> other.heartbeat(null)).get(1, TimeUnit.SECONDS);
+
+                gated.releaseAppends();
+                sending.get(10, TimeUnit.SECONDS);
+                assertThat(writing.messagesOfType(WorkerWsMessage.RESULT_ACK)).hasSize(1);
+            } finally {
+                gated.releaseAppends();
+            }
         }
     }
 
