@@ -570,6 +570,29 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     @Override
+    public boolean updateRunningSessionSummary(String sessionId, SessionSummary summary) {
+        // The status guard keeps a late summary write from reopening a session that finished meanwhile.
+        String sql = "UPDATE dist_sessions SET total_tests=?, passed_tests=?, failed_tests=?, skipped_tests=?, " +
+                "total_blobs=?, cached_blobs=?, serial_duration_ms=?, wall_duration_ms=? " +
+                "WHERE session_id=? AND status='RUNNING'";
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setInt(1, summary.totalTests());
+            ps.setInt(2, summary.passedTests());
+            ps.setInt(3, summary.failedTests());
+            ps.setInt(4, summary.skippedTests());
+            ps.setInt(5, summary.totalBlobs());
+            ps.setInt(6, summary.cachedBlobs());
+            ps.setLong(7, summary.serialDurationMs());
+            ps.setLong(8, summary.wallDurationMs());
+            ps.setString(9, sessionId);
+            return ps.executeUpdate() == 1;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to update the running summary of session " + sessionId, e);
+        }
+    }
+
+    @Override
     public long finishSession(CoordinatorEvent event, SessionStatus status, SessionSummary summary,
                               String failureReason) {
         try (Connection conn = dataSource.getConnection()) {

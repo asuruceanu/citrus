@@ -107,11 +107,59 @@ public final class SessionCoordinator {
     private final Set<String> deletingSessions = new HashSet<>();
     private long assignmentSequence;
 
+    /** A worker row to write, and whether to announce it with {@code worker.updated} afterwards. */
+    private record WorkerUpdate(WorkerRecord row, boolean publish) {}
+
+    /*
+     * Worker status and running summaries are UI telemetry written off the coordinator lock. The write functions use
+     * only the store and the event hub, never this coordinator's monitor, so flushing them under that monitor is safe.
+     */
+    private final LatestValueWriter<WorkerUpdate> workerWriter;
+    private final LatestValueWriter<SessionSummary> summaryWriter;
+    /**
+     * The newest worker row submitted for each worker (guarded by this). It is what the store would hold if writes
+     * were synchronous, so readers overlay it on the stored rows and never see a row older than the coordinator's.
+     */
+    private final Map<String, WorkerRecord> latestWorkerRows = new HashMap<>();
+    /** The newest running summary submitted for each running session. Removed when the session finishes. */
+    private final Map<String, SessionSummary> latestRunningSummaries = new ConcurrentHashMap<>();
+
     public SessionCoordinator(DistributionCoordinatorConfig config, DistributionStore store, CoordinatorEventStreamHub eventHub) {
         this.config = config;
         this.store = store;
         this.eventHub = eventHub;
         this.pools = new AgentPoolRegistry(store);
+        this.workerWriter = new LatestValueWriter<>("coordinator-worker-writer", this::writeWorker,
+                (older, newer) -> new WorkerUpdate(newer.row(), older.publish() || newer.publish()));
+        this.summaryWriter = new LatestValueWriter<>("coordinator-summary-writer", this::writeRunningSummary);
+    }
+
+    /** Runs on the writer thread. Must not take this coordinator's monitor. */
+    private void writeWorker(String workerId, WorkerUpdate update) {
+        WorkerRecord row = update.row();
+        store.upsertWorker(row);
+        if (update.publish()) {
+            eventHub.publish("worker.updated", null, row.activePartitionId(), workerId, Map.of("state", row.state().name()));
+        }
+    }
+
+    /** Runs on the writer thread. Must not take this coordinator's monitor. */
+    private void writeRunningSummary(String sessionId, SessionSummary summary) {
+        if (!store.updateRunningSessionSummary(sessionId, summary)) {
+            LOG.debug("Skipped the running summary of session {}: it is no longer running", sessionId);
+        }
+    }
+
+    /** Writes the pending worker rows and running summaries, then stops the writers. Call before closing the store. */
+    public void close() {
+        workerWriter.close();
+        summaryWriter.close();
+    }
+
+    /** Lets tests check stored worker rows and running summaries right after a message. */
+    void flushWritesForTest() {
+        workerWriter.flush();
+        summaryWriter.flush();
     }
 
     synchronized void restorePendingWork() {
@@ -543,7 +591,7 @@ public final class SessionCoordinator {
             for (WorkerConnection wc : workers.values()) {
                 liveWorkerIds.add(wc.workerId);
             }
-            for (WorkerRecord wr : store.listWorkers()) {
+            for (WorkerRecord wr : currentWorkerRows(store.listWorkers())) {
                 if (wr.state() == WorkerState.BUSY
                         && wr.activePartitionId() != null
                         && abortedPartitionIds.contains(wr.activePartitionId())
@@ -554,6 +602,7 @@ public final class SessionCoordinator {
         }
 
         SessionSummary summary = computeSessionSummary(session, null, now);
+        discardRunningSummary(sessionId);
         eventHub.finishSession("session.aborted", sessionId, now, SessionStatus.ABORTED, summary, abortReason, Map.of(
                 "status", SessionStatus.ABORTED.name(),
                 "reason", abortReason,
@@ -612,6 +661,7 @@ public final class SessionCoordinator {
         String failureReason = finalStatus == SessionStatus.FAILED
                 ? describeFailure(request, summary, unrecoveredPartitionFailure)
                 : null;
+        discardRunningSummary(sessionId);
         eventHub.finishSession("session.completed", sessionId, finishedAt, finalStatus, summary, failureReason, Map.of(
                 "status", finalStatus.name(),
                 "totalTests", summary.totalTests(),
@@ -676,7 +726,7 @@ public final class SessionCoordinator {
     }
 
     public Optional<SessionDetailResponse> getSessionDetail(String sessionId) {
-        return store.findSession(sessionId).map(session -> {
+        return store.findSession(sessionId).map(this::withLatestRunningSummary).map(session -> {
             List<WorkspaceChange> changes = store.findWorkspaceChanges(sessionId);
             return new SessionDetailResponse(session, changes.stream().map(WorkspaceChange::path).toList(),
                     store.listPartitions(sessionId), store.listTestExecutions(sessionId), changes);
@@ -684,11 +734,28 @@ public final class SessionCoordinator {
     }
 
     public List<BuildSessionRecord> listSessions(int limit) {
-        return store.listSessions(limit);
+        return listSessions(limit, false);
     }
 
     public List<BuildSessionRecord> listSessions(int limit, boolean completeGroups) {
-        return store.listSessions(limit, completeGroups);
+        return store.listSessions(limit, completeGroups).stream().map(this::withLatestRunningSummary).toList();
+    }
+
+    /**
+     * Overlays the newest running summary not yet written. The overlay is read after the row, and a summary is
+     * recorded before it is submitted, so it is never older than the stored one.
+     */
+    private BuildSessionRecord withLatestRunningSummary(BuildSessionRecord session) {
+        SessionSummary summary = session.status() == SessionStatus.RUNNING
+                ? latestRunningSummaries.get(session.sessionId()) : null;
+        if (summary == null) {
+            return session;
+        }
+        return new BuildSessionRecord(session.sessionId(), session.projectName(), session.gitBranch(),
+                session.gitCommit(), session.status(), session.startedAt(), session.finishedAt(), summary.totalTests(),
+                summary.passedTests(), summary.failedTests(), summary.skippedTests(), summary.totalBlobs(),
+                summary.cachedBlobs(), summary.serialDurationMs(), summary.wallDurationMs(), session.failureReason(),
+                session.modules(), session.runGroup(), session.executionCounts());
     }
 
     enum Deletion { DELETED, MISSING, ACTIVE, CHANGED }
@@ -777,10 +844,13 @@ public final class SessionCoordinator {
         if (connectionsByWorker.containsKey(workerId)) {
             return Deletion.ACTIVE;
         }
+        // Submissions happen only under this monitor, so after the flush no status write can recreate the row.
+        workerWriter.flush();
         if (!store.deleteOfflineWorker(workerId)) {
             return store.listWorkers().stream().anyMatch(worker -> workerId.equals(worker.workerId()))
                     ? Deletion.ACTIVE : Deletion.MISSING;
         }
+        latestWorkerRows.remove(workerId);
         eventHub.publish("worker.deleted", null, null, workerId, Map.of());
         return Deletion.DELETED;
     }
@@ -789,7 +859,7 @@ public final class SessionCoordinator {
         // Store read happens outside the coordinator monitor; only the in-memory merge holds it.
         List<WorkerRecord> stored = store.listWorkers();
         synchronized (this) {
-            return stored.stream().map(worker -> {
+            return currentWorkerRows(stored).stream().map(worker -> {
                 var connections = connectionsByWorker.get(worker.workerId());
                 if (connections == null) {
                     return worker;
@@ -799,6 +869,20 @@ public final class SessionCoordinator {
                 return worker.withSlots(slots, active);
             }).toList();
         }
+    }
+
+    /**
+     * Overlays the newest submitted worker rows on stored rows, adding workers not written yet. Call under this
+     * monitor, after reading {@code stored}: every row the store returned was submitted no later than the row in
+     * {@link #latestWorkerRows}, so the overlay is never older than the store.
+     */
+    private List<WorkerRecord> currentWorkerRows(List<WorkerRecord> stored) {
+        Map<String, WorkerRecord> rows = new LinkedHashMap<>();
+        stored.forEach(row -> rows.put(row.workerId(), row));
+        rows.putAll(latestWorkerRows);
+        List<WorkerRecord> merged = new ArrayList<>(rows.values());
+        merged.sort(Comparator.comparingLong(WorkerRecord::registeredAt));
+        return merged;
     }
 
     public List<TestHistorySummary> listTestHistory(int limit) {
@@ -942,7 +1026,7 @@ public final class SessionCoordinator {
         }
         for (WorkerConnection conn : affected) {
             if (!expireWarning(conn, now)) {
-                tryPersistWorker(conn);
+                persistWorker(conn);
             }
         }
         poolUpdated(poolId);
@@ -958,7 +1042,7 @@ public final class SessionCoordinator {
         var affected = workersInPool(poolId);
         affected.forEach(conn -> conn.warn(WorkerWarningCode.POOL_DELETED, "Agent pool was deleted",
                 now, config.poolDriftGraceMs()));
-        affected.forEach(this::tryPersistWorker);
+        affected.forEach(this::persistWorker);
         eventHub.publish("pool.deleted", null, null, null, Map.of("poolId", poolId));
         return true;
     }
@@ -1009,7 +1093,7 @@ public final class SessionCoordinator {
         var affected = workersInPool(poolId).stream().filter(conn -> conn.key.metadata().keyId().equals(keyId)).toList();
         affected.forEach(conn -> conn.warn(WorkerWarningCode.KEY_REVOKED, "Registration key was revoked",
                 key.revokedAt(), config.keyRevocationGraceMs()));
-        affected.forEach(this::tryPersistWorker);
+        affected.forEach(this::persistWorker);
         poolUpdated(poolId);
         return Optional.of(key);
     }
@@ -1204,7 +1288,7 @@ public final class SessionCoordinator {
                         pr.lastProgressAt = now();
                     }
                 }
-                tryPersistWorker(conn);
+                persistWorker(conn);
             }
             case WorkerWsMessage.WORKER_DRAINING -> {
                 conn.state = WorkerState.DRAINING;
@@ -1444,7 +1528,7 @@ public final class SessionCoordinator {
         conn.warnings.clear();
         String inFlightPartitionId = conn.activePartitionId;
         conn.activePartitionId = null;
-        tryPersistWorker(conn);
+        persistWorker(conn);
 
         if (remaining.isEmpty()) {
             eventHub.publish("worker.offline", null, inFlightPartitionId, conn.workerId, Map.of());
@@ -1617,7 +1701,7 @@ public final class SessionCoordinator {
             matchingWorker.lastAssignedAt = ++assignmentSequence;
             matchingWorker.activePartitionId = pr.record.partitionId();
             pr.activeConnectionId = matchingWorker.connectionId;
-            tryPersistWorker(matchingWorker);
+            persistWorker(matchingWorker);
 
             PartitionAssignPayload assignPayload = new PartitionAssignPayload(
                     pr.record.partitionId(),
@@ -1904,15 +1988,6 @@ public final class SessionCoordinator {
         return connections.getLast();
     }
 
-    /** A worker status projection must not interrupt an assignment or a committed pool transition. */
-    private void tryPersistWorker(WorkerConnection conn) {
-        try {
-            persistWorker(conn);
-        } catch (RuntimeException e) {
-            LOG.warn("Could not persist status for worker {}", conn.workerId, e);
-        }
-    }
-
     private void persistWorker(WorkerConnection conn) {
         if (conn.activePartitionId == null) {
             conn.activeTests.clear();
@@ -1932,27 +2007,23 @@ public final class SessionCoordinator {
         var connections = connectionsByWorker.get(conn.workerId);
         WorkerConnection displayed = connections == null ? conn : displayedWorker(connections);
         WorkerRecord visible = displayed == conn ? row : displayed.lastPersisted;
-        store.upsertWorker(visible);
         conn.lastPersisted = row;
-        if (conn.updatePending || stateChanged || !Objects.equals(old.poolDisplayName(), row.poolDisplayName())
-                || !old.warnings().equals(row.warnings()) || !Objects.equals(old.cacheStats(), row.cacheStats())) {
-            try {
-                eventHub.publish("worker.updated", null, visible.activePartitionId(), visible.workerId(),
-                        Map.of("state", visible.state().name()));
-                conn.updatePending = false;
-            } catch (RuntimeException e) {
-                // The row already committed. Retry the notification with the latest visible status on the next heartbeat.
-                conn.updatePending = true;
-                LOG.warn("Could not publish status update for worker {}", conn.workerId, e);
-            }
-        }
+        boolean publish = stateChanged || !Objects.equals(old.poolDisplayName(), row.poolDisplayName())
+                || !old.warnings().equals(row.warnings()) || !Objects.equals(old.cacheStats(), row.cacheStats());
+        // The writer retries a failed upsert or announcement with the newest row.
+        submitWorkerRow(visible, publish);
     }
 
     private void resetPersistedWorker(WorkerRecord worker, WorkerState state) {
-        store.upsertWorker(new WorkerRecord(worker.workerId(), worker.host(), worker.version(), worker.poolId(),
+        submitWorkerRow(new WorkerRecord(worker.workerId(), worker.host(), worker.version(), worker.poolId(),
                 worker.poolDisplayName(), worker.capabilities(), state, null, null, now(), worker.lastHeartbeatAt(),
-                worker.registeredAt(), worker.cacheStats(), List.of()));
-        eventHub.publish("worker.updated", null, null, worker.workerId(), Map.of("state", state.name()));
+                worker.registeredAt(), worker.cacheStats(), List.of()), true);
+    }
+
+    /** Call under this monitor: {@link #deleteWorker} relies on submissions never racing its flush. */
+    private void submitWorkerRow(WorkerRecord row, boolean publish) {
+        latestWorkerRows.put(row.workerId(), row);
+        workerWriter.submit(row.workerId(), new WorkerUpdate(row, publish));
     }
 
     private void refreshRunningSessionSummary(SessionRuntime session) {
@@ -1963,7 +2034,15 @@ public final class SessionCoordinator {
         SessionSummary summary = new SessionSummary(
                 Math.max(session.submittedUnitCount, executedTests), session.passed, session.failed, session.skipped,
                 session.cachedBlobs + session.uploadedBlobs, session.cachedBlobs, session.serialDurationMs, 0L);
-        store.updateSessionStatus(session.record.sessionId(), SessionStatus.RUNNING, 0L, summary);
+        // Recorded before it is submitted, so readers that overlay it never see an older stored summary.
+        latestRunningSummaries.put(session.record.sessionId(), summary);
+        summaryWriter.submit(session.record.sessionId(), summary);
+    }
+
+    /** A finishing session's own status write carries the final summary; a late running summary must not follow. */
+    private void discardRunningSummary(String sessionId) {
+        summaryWriter.discard(sessionId);
+        latestRunningSummaries.remove(sessionId);
     }
 
     private static SessionSummary computeSessionSummary(SessionRuntime session, CompleteSessionRequest request, long finishedAt) {
@@ -2255,7 +2334,6 @@ public final class SessionCoordinator {
         private long lastHeartbeatAt;
         private long stateUpdatedAt;
         private WorkerRecord lastPersisted;
-        private boolean updatePending;
         private WorkerState state = WorkerState.IDLE;
         /** Sequence number of this worker's latest assignment (0 = never), for least-recently-used dispatch. */
         private long lastAssignedAt;

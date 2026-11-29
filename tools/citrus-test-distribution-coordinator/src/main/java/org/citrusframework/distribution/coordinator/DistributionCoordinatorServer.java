@@ -33,6 +33,7 @@ public final class DistributionCoordinatorServer implements AutoCloseable {
     private final DistributionCoordinatorConfig config;
     private Vertx vertx;
     private DistributionStore store;
+    private SessionCoordinator coordinator;
     private DistributionCoordinatorVerticle verticle;
 
     private final UnaryOperator<DistributionStore> storeDecorator;
@@ -70,7 +71,7 @@ public final class DistributionCoordinatorServer implements AutoCloseable {
         jdbcStore.initialize();
         store = storeDecorator.apply(jdbcStore);
         CoordinatorEventStreamHub eventHub = new CoordinatorEventStreamHub(store);
-        SessionCoordinator coordinator = new SessionCoordinator(config, store, eventHub);
+        coordinator = new SessionCoordinator(config, store, eventHub);
         coordinator.restorePendingWork();
 
         vertx = Vertx.vertx();
@@ -110,6 +111,16 @@ public final class DistributionCoordinatorServer implements AutoCloseable {
                 // Ignored on shutdown
             } finally {
                 vertx = null;
+            }
+        }
+        if (coordinator != null) {
+            try {
+                // Drains the pending worker rows and running summaries while the store is still open.
+                coordinator.close();
+            } catch (Exception ignored) {
+                // Ignored on shutdown
+            } finally {
+                coordinator = null;
             }
         }
         if (store != null) {

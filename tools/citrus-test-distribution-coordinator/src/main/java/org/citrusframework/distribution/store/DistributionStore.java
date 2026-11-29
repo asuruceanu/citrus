@@ -83,6 +83,9 @@ public interface DistributionStore extends AutoCloseable {
 
     long finishSession(CoordinatorEvent event, SessionStatus status, SessionSummary summary, String failureReason);
 
+    /** Updates the running summary only while the session is RUNNING. Returns whether a row changed. */
+    boolean updateRunningSessionSummary(String sessionId, SessionSummary summary);
+
     Optional<BuildSessionRecord> findSession(String sessionId);
 
     default List<BuildSessionRecord> listSessions(int limit) {

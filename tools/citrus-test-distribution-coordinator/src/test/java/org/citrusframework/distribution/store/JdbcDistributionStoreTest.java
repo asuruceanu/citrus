@@ -188,6 +188,34 @@ class JdbcDistributionStoreTest {
         }
     }
 
+    @Test
+    void shouldNotReopenAFinishedSession() {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:running_summary_" + UUID.randomUUID(), "SA", "")) {
+            store.initialize();
+            store.saveSession(new BuildSessionRecord("running", "shared", "main", "abc", SessionStatus.RUNNING,
+                    1, 0, 4, 0, 0, 0, 0, 0, 0, 0), 0, "key:project");
+            passedSession(store, "finished", 1);
+            var summary = new SessionSummary(7, 5, 1, 1, 3, 2, 900L, 0L);
+
+            assertThat(store.updateRunningSessionSummary("running", summary)).isTrue();
+            assertThat(store.findSession("running").orElseThrow()).satisfies(session -> {
+                assertThat(session.status()).isEqualTo(SessionStatus.RUNNING);
+                assertThat(session.totalTests()).isEqualTo(7);
+                assertThat(session.passedTests()).isEqualTo(5);
+                assertThat(session.failedTests()).isEqualTo(1);
+                assertThat(session.skippedTests()).isEqualTo(1);
+                assertThat(session.totalBlobs()).isEqualTo(3);
+                assertThat(session.cachedBlobs()).isEqualTo(2);
+                assertThat(session.serialDurationMs()).isEqualTo(900L);
+            });
+
+            var before = store.findSession("finished").orElseThrow();
+            assertThat(store.updateRunningSessionSummary("finished", summary)).isFalse();
+            assertThat(store.findSession("finished").orElseThrow()).isEqualTo(before);
+            assertThat(store.updateRunningSessionSummary("missing", summary)).isFalse();
+        }
+    }
+
     private static WorkUnitSpec unit(String key, long estimate) {
         return new WorkUnitSpec(key, key, null, null, Map.of(), estimate);
     }

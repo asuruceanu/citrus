@@ -1286,6 +1286,7 @@ class SessionCoordinatorTest {
                 PartitionPolicy.LPT,
                 "target"));
 
+        coordinator.flushWritesForTest();
         BuildSessionRecord liveAfterSubmit = store.findSession(sessionId).orElseThrow();
         assertThat(liveAfterSubmit.status()).isEqualTo(SessionStatus.RUNNING);
         assertThat(liveAfterSubmit.totalBlobs()).isEqualTo(4);
@@ -1302,6 +1303,7 @@ class SessionCoordinatorTest {
                 assign1.partitionId(), sessionId, 1, "pkg.B", "pkg.B", "testFlaky",
                 TestOutcomeStatus.STARTED, 0L, null, null, List.of()), Map.class));
 
+        coordinator.flushWritesForTest();
         BuildSessionRecord liveAfterFirstPass = store.findSession(sessionId).orElseThrow();
         assertThat(liveAfterFirstPass.passedTests()).isEqualTo(1);
         assertThat(liveAfterFirstPass.totalTests()).isEqualTo(2);
@@ -1530,6 +1532,7 @@ class SessionCoordinatorTest {
                         "pkg.LocalOnlyIT", "shouldRunLocally", TestOutcomeStatus.PASSED,
                         75L, null, null, List.of("localHttpServer")))));
         assertThat(savedLocal).isEqualTo(1);
+        coordinator.flushWritesForTest();
         assertThat(store.findSession(sessionId).orElseThrow().passedTests()).isEqualTo(1);
 
         BuildSessionRecord aborted = coordinator.abortSession(sessionId, "Cancelled by user");
@@ -1620,6 +1623,7 @@ class SessionCoordinatorTest {
 
         coordinator.abortSession("sess-cache-abort", "Aborted from UI");
 
+        coordinator.flushWritesForTest();
         assertThat(store.listWorkers()).singleElement().satisfies(w -> {
             assertThat(w.state()).isEqualTo(WorkerState.IDLE);
             assertThat(w.cacheStats()).isEqualTo(stats);
@@ -1631,6 +1635,7 @@ class SessionCoordinatorTest {
     }
 
     private WorkerCacheStats storedStats(String workerId) {
+        coordinator.flushWritesForTest();
         return store.listWorkers().stream()
                 .filter(w -> w.workerId().equals(workerId))
                 .findFirst().orElseThrow().cacheStats();
@@ -1657,6 +1662,7 @@ class SessionCoordinatorTest {
 
         BuildSessionRecord aborted = coordinator.abortSession("sess-rehydrated-abort", "Aborted from UI");
         assertThat(aborted.status()).isEqualTo(SessionStatus.ABORTED);
+        coordinator.flushWritesForTest();
 
         List<PartitionRecord> parts = store.listPartitions("sess-rehydrated-abort");
         assertThat(parts).hasSize(2);
@@ -1730,7 +1736,9 @@ class SessionCoordinatorTest {
         return worker;
     }
 
+    /** The stored row once the coordinator's background status writes have landed. */
     private WorkerRecord row(String id) {
+        coordinator.flushWritesForTest();
         return store.listWorkers().stream().filter(w -> id.equals(w.workerId())).findFirst().orElseThrow();
     }
 
@@ -2126,8 +2134,8 @@ class SessionCoordinatorTest {
     }
 
     private static final class FailingWorkerProjectionStore extends JdbcDistributionStore {
-        private boolean failWorkerRow;
-        private boolean failWorkerEvent;
+        private volatile boolean failWorkerRow;
+        private volatile boolean failWorkerEvent;
 
         FailingWorkerProjectionStore() {
             super("jdbc:hsqldb:mem:worker_projection_" + System.nanoTime(), "SA", "");
@@ -2226,17 +2234,20 @@ class SessionCoordinatorTest {
     }
 
     @Test
-    void dispatchesCommittedAssignmentAndRetriesItsWorkerUpdateOnHeartbeat() {
+    void dispatchesCommittedAssignmentAndRetriesItsWorkerUpdateInTheBackground() {
         try (var failing = new FailingWorkerProjectionStore()) {
             var clock = useProjectionStore(failing);
             var worker = join("worker", null, null, JDK);
             var session = newSession(0);
+            coordinator.flushWritesForTest();
             failing.failWorkerEvent = true;
             demand(session, "only-attempt", JDK);
             var assignment = worker.lastAssignment();
             assertThat(partition(session).state()).isEqualTo(PartitionState.ASSIGNED);
             long assignedAt = row("worker").stateUpdatedAt();
-            assertThat(lastEvent(null, "worker.updated").data()).containsEntry("state", "IDLE");
+            // The status writer retried the failed announcement without waiting for a heartbeat.
+            assertThat(failing.failWorkerEvent).isFalse();
+            assertThat(lastEvent(null, "worker.updated").data()).containsEntry("state", "BUSY");
             clock.incrementAndGet();
             worker.heartbeat(assignment.partitionId());
             assertThat(row("worker").stateUpdatedAt()).isEqualTo(assignedAt);
@@ -2266,12 +2277,12 @@ class SessionCoordinatorTest {
     }
 
     @Test
-    void keepsCommittedResultInSummaryWhenWorkerStatusWriteFailsBeforeAcknowledgement() {
+    void acknowledgesResultAndRetriesTheWorkerStatusWhenItsWriteFails() {
         assertRecoveryAfter(FailedWrite.WORKER_STATUS);
     }
 
     @Test
-    void heartbeatShowsRemainingTestAfterSummaryWriteFailureAndJournalReplay() {
+    void acknowledgesResultAndRetriesTheRunningSummaryWhenItsWriteFails() {
         assertRecoveryAfter(FailedWrite.SESSION_SUMMARY);
     }
 
@@ -2279,7 +2290,7 @@ class SessionCoordinatorTest {
 
     private void assertRecoveryAfter(FailedWrite failure) {
         class FailingStore extends JdbcDistributionStore {
-            FailedWrite failNext;
+            volatile FailedWrite failNext;
 
             FailingStore() {
                 super("jdbc:hsqldb:mem:status_failure_" + System.nanoTime(), "SA", "");
@@ -2292,10 +2303,9 @@ class SessionCoordinatorTest {
             }
 
             @Override
-            public void updateSessionStatus(String sessionId, SessionStatus status, long finishedAt,
-                                            SessionSummary summary, String failureReason) {
+            public boolean updateRunningSessionSummary(String sessionId, SessionSummary summary) {
                 failOnce(FailedWrite.SESSION_SUMMARY);
-                super.updateSessionStatus(sessionId, status, finishedAt, summary, failureReason);
+                return super.updateRunningSessionSummary(sessionId, summary);
             }
 
             private void failOnce(FailedWrite write) {
@@ -2316,6 +2326,7 @@ class SessionCoordinatorTest {
             var assignment = worker.lastAssignment();
             startTest(worker, assignment, "Test", "remaining");
             startTest(worker, assignment, "Test", "one");
+            coordinator.flushWritesForTest();
             assertThat(failing.listWorkers().getFirst().activeTestDisplay()).isEqualTo("Test > one");
             var failed = new WorkerTestEventPayload(assignment.partitionId(), session, assignment.attempt(), "key",
                     "Test", "one", TestOutcomeStatus.FAILED, 22L, "assertion failed", null, List.of());
@@ -2324,26 +2335,115 @@ class SessionCoordinatorTest {
             String delivery = "0000000000000000001-00000000-0000-0000-0000-000000000001";
             payload.put(WorkerWsMessage.DELIVERY_ID, delivery);
             failing.failNext = failure;
-            assertThatThrownBy(() -> worker.send(WorkerWsMessage.TEST_EVENT, payload))
-                    .isInstanceOf(IllegalStateException.class).hasMessage("Simulated write failure: " + failure);
+            // The status and summary writes are not part of recording the result, so their failure delays only them.
+            worker.send(WorkerWsMessage.TEST_EVENT, payload);
             assertThat(failing.hasDelivery(delivery)).isTrue();
-            assertThat(worker.messagesOfType(WorkerWsMessage.RESULT_ACK)).isEmpty();
+            assertThat(worker.messagesOfType(WorkerWsMessage.RESULT_ACK)).hasSize(1);
+            assertThat(coordinator.listWorkers().getFirst().activeTestDisplay()).isEqualTo("Test > remaining");
+            assertThat(coordinator.getSessionDetail(session).orElseThrow().session().failedTests()).isOne();
+
+            coordinator.flushWritesForTest();
+            assertThat(failing.failNext).as("the simulated failure happened").isNull();
+            assertThat(failing.listWorkers().getFirst().activeTestDisplay()).isEqualTo("Test > remaining");
+            assertThat(failing.findSession(session).orElseThrow().failedTests()).isOne();
 
             worker.send(WorkerWsMessage.TEST_EVENT, payload);
-            assertThat(worker.messagesOfType(WorkerWsMessage.RESULT_ACK)).hasSize(1);
+            assertThat(worker.messagesOfType(WorkerWsMessage.RESULT_ACK)).hasSize(2);
             assertThat(failing.listTestExecutions(session)).hasSize(1);
-            var events = new java.util.ArrayList<CoordinatorEvent>();
-            failing.replayEvents(null, 0L, 100, events::add);
-            long beforeHeartbeat = events.getLast().sequence();
-            worker.heartbeat(assignment.partitionId());
-            events.clear();
-            failing.replayEvents(null, beforeHeartbeat, 100, events::add);
-            assertThat(events).extracting(CoordinatorEvent::type).contains("worker.updated");
-            assertThat(failing.listWorkers().getFirst().activeTestDisplay()).isEqualTo("Test > remaining");
             worker.complete(assignment, assignment.attempt(), List.of());
             var summary = coordinator.completeSession(session, new CompleteSessionRequest(0, 0, 0, 0L));
             assertThat(summary.failedTests()).isOne();
             assertThat(summary.status()).isEqualTo(SessionStatus.FAILED);
+        }
+    }
+
+    /** Blocks worker row writes while {@link #block()} is in effect. */
+    private static final class GatedWorkerStore extends JdbcDistributionStore {
+        private volatile java.util.concurrent.CountDownLatch gate = new java.util.concurrent.CountDownLatch(0);
+
+        GatedWorkerStore() {
+            super("jdbc:hsqldb:mem:gated_workers_" + System.nanoTime(), "SA", "");
+        }
+
+        void block() {
+            gate = new java.util.concurrent.CountDownLatch(1);
+        }
+
+        void release() {
+            gate.countDown();
+        }
+
+        @Override
+        public void upsertWorker(WorkerRecord worker) {
+            try {
+                if (!gate.await(30, java.util.concurrent.TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("Worker write gate was never released");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
+            super.upsertWorker(worker);
+        }
+    }
+
+    private GatedWorkerStore useGatedStore() {
+        var gated = new GatedWorkerStore();
+        gated.initialize();
+        store = gated;
+        hub = new CoordinatorEventStreamHub(store);
+        useControlledClock(false);
+        return gated;
+    }
+
+    @Test
+    void shouldNotResurrectADeletedWorker() throws Exception {
+        try (var gated = useGatedStore()) {
+            join("worker", null, null, JDK);
+            coordinator.handleWorkerDisconnect("worker");
+            coordinator.flushWritesForTest();
+            assertThat(row("worker").state()).isEqualTo(WorkerState.OFFLINE);
+
+            gated.block();
+            join("worker", null, null, JDK);
+            coordinator.handleWorkerDisconnect("worker");
+            var deletion = java.util.concurrent.CompletableFuture.supplyAsync(() -> coordinator.deleteWorker("worker"));
+            try {
+                gated.release();
+                assertThat(deletion.get(30, java.util.concurrent.TimeUnit.SECONDS))
+                        .isEqualTo(SessionCoordinator.Deletion.DELETED);
+            } finally {
+                gated.release();
+            }
+            coordinator.flushWritesForTest();
+            assertThat(coordinator.listWorkers()).isEmpty();
+            assertThat(gated.listWorkers()).isEmpty();
+        }
+    }
+
+    @Test
+    void shouldListTheLatestWorkerStateBeforeItIsWritten() {
+        try (var gated = useGatedStore()) {
+            join("first", null, null, JDK);
+            coordinator.flushWritesForTest();
+
+            gated.block();
+            try {
+                coordinator.handleWorkerDisconnect("first");
+                join("second", null, null, JDK);
+
+                assertThat(gated.listWorkers()).singleElement()
+                        .satisfies(worker -> assertThat(worker.state()).isEqualTo(WorkerState.IDLE));
+                assertThat(coordinator.listWorkers())
+                        .extracting(WorkerRecord::workerId, WorkerRecord::state)
+                        .containsExactly(tuple("first", WorkerState.OFFLINE), tuple("second", WorkerState.IDLE));
+            } finally {
+                gated.release();
+            }
+            coordinator.flushWritesForTest();
+            assertThat(gated.listWorkers())
+                    .extracting(WorkerRecord::workerId, WorkerRecord::state)
+                    .containsExactlyInAnyOrder(tuple("first", WorkerState.OFFLINE), tuple("second", WorkerState.IDLE));
         }
     }
 
