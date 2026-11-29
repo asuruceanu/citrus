@@ -798,6 +798,119 @@ class DistributionCoordinatorServerTest {
         }
     }
 
+    @Test
+    void logBlobUploadDownloadDelete() throws Exception {
+        Path cacheDir = tempDir.resolve("log-cache");
+        byte[] log = randomBytes(300 * 1024);
+        String sha256 = ClasspathPackager.sha256Hex(log);
+
+        try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(blobConfig(cacheDir, "logs"))) {
+            server.start();
+            String sessionId = createSession(server);
+            String url = server.baseUrl() + "/api/v1/sessions/" + sessionId + "/test-log-blobs/" + sha256;
+
+            HttpResponse<String> upload = logRequest(url, "PUT", HttpRequest.BodyPublishers.ofByteArray(log));
+            assertThat(upload.statusCode()).as(upload.body()).isEqualTo(201);
+            assertThat(DistributionJson.fromJson(upload.body(), Map.class))
+                    .containsEntry("sha256", sha256)
+                    .containsEntry("sizeBytes", log.length);
+            assertThat(cacheDir.resolve("test-logs").resolve(sessionId).resolve(sha256 + ".gz")).exists();
+            assertThat(new BlobCacheDirectory(cacheDir).contains(sha256)).as("kept apart from the blob cache").isFalse();
+            assertThat(postJson(server.baseUrl() + "/api/v1/cache/missing", new MissingDigestsRequest(List.of(sha256))).body())
+                    .contains(sha256);
+
+            HttpResponse<byte[]> downloaded = httpClient.send(HttpRequest.newBuilder(URI.create(url)).GET().build(),
+                    HttpResponse.BodyHandlers.ofByteArray());
+            assertThat(downloaded.statusCode()).isEqualTo(200);
+            assertThat(downloaded.headers().firstValue("Content-Type")).contains("application/octet-stream");
+            assertThat(downloaded.body()).isEqualTo(log);
+
+            assertThat(logRequest(url, "DELETE", HttpRequest.BodyPublishers.noBody()).statusCode()).isEqualTo(204);
+            assertThat(logRequest(url, "GET", HttpRequest.BodyPublishers.noBody()).statusCode()).isEqualTo(404);
+            assertThat(logRequest(url, "DELETE", HttpRequest.BodyPublishers.noBody()).statusCode())
+                    .as("deleting a blob that is already gone").isEqualTo(204);
+
+            String otherSha = "d".repeat(64);
+            HttpResponse<String> mismatch = logRequest(server.baseUrl() + "/api/v1/sessions/" + sessionId
+                    + "/test-log-blobs/" + otherSha, "PUT", HttpRequest.BodyPublishers.ofByteArray(log));
+            assertThat(mismatch.statusCode()).isEqualTo(400);
+            assertThat(logRequest(server.baseUrl() + "/api/v1/sessions/" + sessionId + "/test-log-blobs/not-a-digest",
+                    "GET", HttpRequest.BodyPublishers.noBody()).statusCode()).isEqualTo(400);
+            assertThat(logRequest(server.baseUrl() + "/api/v1/sessions/sess-unknown/test-log-blobs/" + sha256,
+                    "PUT", HttpRequest.BodyPublishers.ofByteArray(log)).statusCode())
+                    .as("no logs are stored for an unknown session").isEqualTo(404);
+            assertThat(cacheDir.resolve("test-logs").resolve("sess-unknown")).doesNotExist();
+            assertThat(logTempFiles(cacheDir)).isEmpty();
+        }
+    }
+
+    @Test
+    void logBlobsDeletedWhenSessionCompletes() throws Exception {
+        Path cacheDir = tempDir.resolve("log-cleanup-cache");
+        // Left by an earlier run for a session the store does not know: removed on startup.
+        Path ghost = java.nio.file.Files.createDirectories(cacheDir.resolve("test-logs").resolve("sess-ghost"));
+        java.nio.file.Files.writeString(ghost.resolve("e".repeat(64) + ".gz"), "old");
+        byte[] log = randomBytes(64 * 1024);
+        String sha256 = ClasspathPackager.sha256Hex(log);
+
+        try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(blobConfig(cacheDir, "log_cleanup"))) {
+            server.start();
+            assertThat(ghost).doesNotExist();
+
+            String completed = createSession(server);
+            String aborted = createSession(server);
+            for (String sessionId : List.of(completed, aborted)) {
+                HttpResponse<String> upload = logRequest(server.baseUrl() + "/api/v1/sessions/" + sessionId
+                        + "/test-log-blobs/" + sha256, "PUT", HttpRequest.BodyPublishers.ofByteArray(log));
+                assertThat(upload.statusCode()).as(upload.body()).isEqualTo(201);
+            }
+
+            assertThat(postJson(server.baseUrl() + "/api/v1/sessions/" + completed + "/complete",
+                    new CompleteSessionRequest(0, 0, 0, 0L)).statusCode()).isEqualTo(200);
+            assertThat(postJson(server.baseUrl() + "/api/v1/sessions/" + aborted + "/abort",
+                    Map.of("reason", "stop")).statusCode()).isEqualTo(200);
+
+            for (String sessionId : List.of(completed, aborted)) {
+                Path sessionDir = cacheDir.resolve("test-logs").resolve(sessionId);
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                while (java.nio.file.Files.exists(sessionDir) && System.nanoTime() < deadline) {
+                    Thread.sleep(10);
+                }
+                assertThat(sessionDir).doesNotExist();
+                assertThat(logRequest(server.baseUrl() + "/api/v1/sessions/" + sessionId + "/test-log-blobs/" + sha256,
+                        "PUT", HttpRequest.BodyPublishers.ofByteArray(log)).statusCode())
+                        .as("no logs are stored for a finished session").isEqualTo(404);
+                assertThat(sessionDir).doesNotExist();
+            }
+        }
+    }
+
+    private String createSession(DistributionCoordinatorServer server) throws Exception {
+        HttpResponse<String> created = postJson(server.baseUrl() + "/api/v1/sessions",
+                new CreateSessionRequest("citrus", "main", "abc", List.of(), 1, 0));
+        assertThat(created.statusCode()).as(created.body()).isEqualTo(201);
+        return DistributionJson.fromJson(created.body(), BuildSessionResponse.class).sessionId();
+    }
+
+    private HttpResponse<String> logRequest(String url, String method, HttpRequest.BodyPublisher body) throws Exception {
+        return httpClient.send(HttpRequest.newBuilder(URI.create(url))
+                        .version(HttpClient.Version.HTTP_1_1)
+                        .timeout(Duration.ofSeconds(30))
+                        .method(method, body)
+                        .build(),
+                HttpResponse.BodyHandlers.ofString());
+    }
+
+    private static List<Path> logTempFiles(Path cacheDir) throws java.io.IOException {
+        Path root = cacheDir.resolve("test-logs");
+        if (!java.nio.file.Files.isDirectory(root)) {
+            return List.of();
+        }
+        try (Stream<Path> files = java.nio.file.Files.walk(root)) {
+            return files.filter(p -> p.getFileName().toString().endsWith(".tmp")).toList();
+        }
+    }
+
     private DistributionCoordinatorConfig blobConfig(Path cacheDir, String name) {
         return DistributionCoordinatorConfig.builder()
                 .port(0)

@@ -54,6 +54,7 @@ import org.citrusframework.distribution.model.SessionSummary;
 import org.citrusframework.distribution.model.SubmitWorkRequest;
 import org.citrusframework.distribution.model.TestExecutionRecord;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
+import org.citrusframework.distribution.model.TestOutputState;
 import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.model.WorkerCacheStats;
 import org.citrusframework.distribution.model.WorkerHeartbeatPayload;
@@ -766,6 +767,46 @@ class SessionCoordinatorTest {
                 .as("lets the launcher close each class test set once all its units reported")
                 .containsEntry("workUnits", List.of("a.A"));
         assertThat(DistributionJson.toJson(completed.data().get("outputArtifacts"))).contains("target/docs", "e".repeat(64));
+        assertThat(completed.data()).doesNotContainKeys("testLogs", "outputCapture");
+    }
+
+    @Test
+    void partitionCompletedEventCarriesTestLogs() {
+        String sessionId = newSession(1);
+        Worker worker = register("conn-1", "worker-1", Map.of());
+        submit(sessionId, "sub-1", List.of(), List.of(), false, unit("a.A"));
+        PartitionAssignPayload assign = worker.lastAssignment();
+
+        ArtifactRef logs = new ArtifactRef("test-logs.ndjson.gz", "f".repeat(64), ArtifactKind.REGULAR_FILE, 42L);
+        worker.send(WorkerWsMessage.PARTITION_COMPLETED, DistributionJson.convert(new PartitionCompletedPayload(
+                assign.partitionId(), assign.sessionId(), assign.attempt(), true, null, List.of(), null,
+                logs, TestOutputState.CAPTURED), Map.class));
+
+        CoordinatorEvent completed = lastEvent(sessionId, "partition.completed");
+        assertThat(completed.data()).containsEntry("outputCapture", "CAPTURED").containsKey("testLogs");
+        assertThat(DistributionJson.convert(completed.data().get("testLogs"), ArtifactRef.class)).isEqualTo(logs);
+    }
+
+    @Test
+    void sessionFinishedListenerRunsAfterCompleteAbortAndDelete() {
+        List<String> finished = new CopyOnWriteArrayList<>();
+        coordinator.setSessionFinishedListener(finished::add);
+        String completedSession = newSession(1);
+        String abortedSession = newSession(1);
+        String runningSession = newSession(1);
+
+        coordinator.completeSession(completedSession, new CompleteSessionRequest(0, 0, 0, 0L));
+        coordinator.abortSession(abortedSession, "stop");
+        assertThat(finished).containsExactly(completedSession, abortedSession);
+
+        assertThat(coordinator.isSessionRunning(runningSession)).isTrue();
+        assertThat(coordinator.isSessionRunning(completedSession)).isFalse();
+        assertThat(coordinator.isSessionRunning("sess-unknown")).isFalse();
+
+        finished.clear();
+        assertThat(coordinator.deleteSession(completedSession)).isEqualTo(SessionCoordinator.Deletion.DELETED);
+        assertThat(coordinator.deleteSession(runningSession)).isEqualTo(SessionCoordinator.Deletion.ACTIVE);
+        assertThat(finished).containsExactly(completedSession);
     }
 
     @Test

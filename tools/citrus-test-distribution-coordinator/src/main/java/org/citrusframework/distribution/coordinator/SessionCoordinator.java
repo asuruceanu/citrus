@@ -110,6 +110,8 @@ public final class SessionCoordinator {
     /** Finished sessions whose rows are being deleted outside the coordinator lock. */
     private final Set<String> deletingSessions = new HashSet<>();
     private long assignmentSequence;
+    /** Told the id of each session that completed, aborted or was deleted; see {@link #setSessionFinishedListener}. */
+    private volatile Consumer<String> sessionFinishedListener = sessionId -> { };
 
     /** A worker row to write, and whether to announce it with {@code worker.updated} afterwards. */
     private record WorkerUpdate(WorkerRecord row, boolean publish) {}
@@ -162,6 +164,28 @@ public final class SessionCoordinator {
     /** Worker rows submitted but not yet written; for tests that check the overlay does not grow with churn. */
     int unwrittenWorkerRowCount() {
         return latestWorkerRows.size();
+    }
+
+    /**
+     * Sets the callback told the id of every session that completed or aborted (after the commit) or was deleted
+     * (after its rows were deleted). It may be called under this coordinator's monitor, so it must only hand the work
+     * off, never do IO itself or take other locks.
+     */
+    void setSessionFinishedListener(Consumer<String> listener) {
+        this.sessionFinishedListener = listener != null ? listener : sessionId -> { };
+    }
+
+    private void notifySessionFinished(String sessionId) {
+        try {
+            sessionFinishedListener.accept(sessionId);
+        } catch (RuntimeException e) {
+            LOG.warn("Session finished listener failed for session {}", sessionId, e);
+        }
+    }
+
+    /** Whether the store holds {@code sessionId} as running. Reads the store without this coordinator's monitor. */
+    boolean isSessionRunning(String sessionId) {
+        return store.findSession(sessionId).map(session -> session.status() == SessionStatus.RUNNING).orElse(false);
     }
 
     /** Writes the pending worker rows and running summaries, then stops the writers. Call before closing the store. */
@@ -650,6 +674,7 @@ public final class SessionCoordinator {
         // Dropped before the lookup below: a retried abort then finds the session finished in the store.
         discardSessionRuntime(sessionId);
         BuildSessionRecord updated = store.findSession(sessionId).orElse(session.record);
+        notifySessionFinished(sessionId);
         dispatchPendingPartitions();
         return updated;
     }
@@ -706,6 +731,7 @@ public final class SessionCoordinator {
         ));
         BuildSessionRecord updated = store.findSession(sessionId).orElse(session.record);
         discardSessionRuntime(sessionId);
+        notifySessionFinished(sessionId);
         return updated;
     }
 
@@ -870,6 +896,7 @@ public final class SessionCoordinator {
                 sessionIds.forEach(deletingSessions::remove);
             }
         }
+        sessionIds.forEach(this::notifySessionFinished);
         eventHub.publish("session.deleted", null, null, null, eventData);
         return Deletion.DELETED;
     }
@@ -1799,6 +1826,12 @@ public final class SessionCoordinator {
             }
             if (!done.outputArtifacts().isEmpty()) {
                 data.put("outputArtifacts", done.outputArtifacts());
+            }
+            if (done.testLogs() != null) {
+                data.put("testLogs", done.testLogs());
+            }
+            if (done.outputCapture() != null) {
+                data.put("outputCapture", done.outputCapture().name());
             }
             try {
                 eventHub.publish("partition.completed", finished.sessionId(), finished.partitionId(), conn.workerId,
