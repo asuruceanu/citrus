@@ -1099,6 +1099,303 @@ tbody tr.clickable-row:hover {
   max-height: 300px;
 }
 
+.failure-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Per-test logs (Logs tab of a failed test). The log box is dark in both themes, like .stacktrace-box. */
+.log-indicator {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  vertical-align: middle;
+  width: 22px;
+  height: 22px;
+  margin-left: 4px;
+  padding: 0;
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.log-indicator:hover {
+  border-color: var(--citrus-orange);
+  color: var(--text-primary);
+}
+
+.log-indicator:focus-visible,
+.log-body:focus-visible,
+.modal-tabs .subtab-btn:focus-visible {
+  outline: 2px solid var(--citrus-orange);
+  outline-offset: 2px;
+}
+
+.modal-panel.test-detail-panel {
+  max-width: 1040px;
+}
+
+.modal-tabs {
+  flex: none;
+  margin-bottom: 0;
+  padding: 0 14px;
+}
+
+/* The Logs tab fills the window height: the log box shrinks so the toolbar and footer stay visible. */
+.modal-body.test-log-panel {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.test-log {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+
+.test-log > * {
+  flex: none;
+}
+
+.log-trimmed {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 0;
+  font-weight: 500;
+}
+
+.log-trimmed code {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.log-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.log-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 18rem;
+  min-width: 0;
+}
+
+.log-search .search-input {
+  flex: 1 1 10rem;
+  min-width: 0;
+  height: 30px;
+}
+
+.log-search .btn {
+  min-width: 30px;
+  justify-content: center;
+}
+
+.log-search .btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.log-match-count {
+  min-width: 4.5rem;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.log-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.log-wrap-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin-right: 4px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.log-wrap-toggle input { margin: 0; accent-color: var(--citrus-orange); }
+
+.log-body {
+  margin: 0;
+  padding: 10px 0;
+  background: var(--bg-code);
+  color: var(--text-code);
+  border-radius: 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.55;
+  overflow: auto;
+  flex: 1 1 auto;
+  max-height: 62vh;
+  min-height: 140px;
+}
+
+.test-log > .log-body {
+  flex: 1 1 auto;
+}
+
+.log-line {
+  display: flex;
+  width: max-content;
+  min-width: 100%;
+}
+
+.log-body.wrap .log-line {
+  width: auto;
+}
+
+.log-ln {
+  position: sticky;
+  left: 0;
+  flex: none;
+  width: var(--log-ln-width, 5ch);
+  padding: 0 10px 0 0;
+  margin-right: 10px;
+  border-right: 3px solid transparent;
+  background: var(--bg-code);
+  color: #94a3b8;
+  text-align: right;
+  user-select: none;
+}
+
+.log-text {
+  flex: 1 0 auto;
+  padding-right: 18px;
+  white-space: pre;
+}
+
+.log-body.wrap .log-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Standard error: thin rose bar at the left edge (on the sticky line number column, so it stays visible). */
+.log-err .log-ln {
+  box-shadow: inset 3px 0 0 #f87171;
+}
+
+/* Lines that mention ERROR / Exception / Caused by, or WARN: a marker on the line number edge. */
+.log-error {
+  background: rgba(248, 113, 113, 0.1);
+}
+
+.log-error .log-ln {
+  border-right-color: #f87171;
+  color: #fecaca;
+}
+
+.log-warn {
+  background: rgba(251, 191, 36, 0.08);
+}
+
+.log-warn .log-ln {
+  border-right-color: #fbbf24;
+  color: #fde68a;
+}
+
+.log-gap {
+  padding: 4px 18px;
+  color: #cbd5e1;
+  font-style: italic;
+  text-align: center;
+  border-block: 1px dashed rgba(148, 163, 184, 0.4);
+  margin: 4px 0;
+}
+
+.log-match {
+  background: rgba(247, 173, 25, 0.38);
+  color: #f8fafc;
+  border-radius: 2px;
+}
+
+.log-match.current {
+  background: var(--citrus-amber);
+  color: #0f172a;
+  outline: 1px solid #fde68a;
+}
+
+.log-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.log-state {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 28px 16px;
+  color: var(--text-secondary);
+  text-align: center;
+}
+
+.log-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 18px;
+  border-radius: 10px;
+  background: var(--bg-subtle);
+}
+
+.log-skeleton span {
+  display: block;
+  height: 10px;
+  border-radius: 5px;
+  background: var(--border-strong);
+  animation: log-skeleton-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes log-skeleton-pulse {
+  50% { opacity: 0.45; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .log-skeleton span { animation: none; }
+}
+
+@media (forced-colors: active) {
+  .log-err .log-ln { border-left: 3px solid CanvasText; box-shadow: none; }
+  .log-match.current { outline: 2px solid Highlight; }
+}
+
+@media (max-width: 640px) {
+  .log-actions { margin-left: 0; }
+  .log-footer { flex-wrap: wrap; }
+}
+
 /* Modal / Drawer */
 .modal-backdrop {
   position: fixed;

@@ -129,4 +129,52 @@ class DistributionUiResourcesTest {
                     .contains("fields[built[i++] - 1]");
         }
     }
+
+    @Test
+    void shouldShowSavedOutputOfFailedTests() throws IOException {
+        ClassLoader cl = Thread.currentThread().getContextClassLoader();
+
+        try (InputStream styles = cl.getResourceAsStream("META-INF/resources/dist-ui/styles.css");
+             InputStream app = cl.getResourceAsStream("META-INF/resources/dist-ui/app.js")) {
+
+            assertThat(styles).isNotNull();
+            assertThat(app).isNotNull();
+
+            String appText = new String(app.readAllBytes(), StandardCharsets.UTF_8);
+            assertThat(appText)
+                    // Endpoints: summaries for the log icons, one log per test when its Logs tab opens.
+                    .contains("/test-logs`", "/test-logs/${encodeURIComponent(t.id)}")
+                    .contains("function loadTestLogSummaries(", "row?.state === 'CAPTURED'", "function ensureTestLog(")
+                    // Shareable link: #session/<id>/<tab>/<executionId>[/logs]
+                    .contains("function testExecutionRoute()", "link.tab === 'logs' ? '/logs' : ''", "parts[4] === 'logs'")
+                    .contains("function resolveLinkedTestExecution()", "function detailRouteOf(hash)")
+                    // Failure and Logs tabs for failed tests only, with keyboard support.
+                    .contains("const failed = t.status === 'FAILED';", "role=\"tablist\"", "role=\"tab\"", "role=${failed ? 'tabpanel' : undefined}")
+                    .contains("aria-selected=${String(selected)}", "ArrowRight:", "ArrowLeft:")
+                    .contains("openTestExecution(f, 'logs')", ">View logs</button>", "openTestExecution(t, 'logs')")
+                    // Log view: filter, search, wrap, copy, download, jump to top.
+                    .contains("['ALL', 'All'], ['OUT', 'Output'], ['ERR', 'Errors']")
+                    .contains("stepLogMatch(e.shiftKey ? -1 : 1)", "`${current + 1} of ${total}`")
+                    .contains("STORAGE_LOG_WRAP_KEY", "copyDashboardText(logPlainText(entry)", "URL.createObjectURL(new Blob(")
+                    .contains(">Jump to top</button>", "tabindex=\"0\"", "aria-label=${label}", "Output of ${shortClass(t.className)}#${t.testName}")
+                    .contains("Trimmed: showing", "More of it (up to 1 MiB) is in", ">Copy name</button>", "not kept ···")
+                    .contains("function stripAnsi(text)", "/ERROR|Exception|Caused by/", "/WARN/")
+                    // Calm lines instead of an empty log box.
+                    .contains("This test printed no output.")
+                    .contains("Output was not saved for this test because many tests in its batch failed.",
+                            "Its output is in the Surefire report ${log.reportFile}.")
+                    .contains("Output capture is not available for tests run inside the worker (forkMode=AUTO). Batches that run in their own process are captured.")
+                    .contains("Output capture is turned off for this build.")
+                    .contains("No output was saved for this test.")
+                    .contains("Could not load the log.", ">Try again</button>", "class=\"log-skeleton\"")
+                    // Log text is rendered as text nodes, never as markup.
+                    .doesNotContain("innerHTML");
+
+            String stylesText = new String(styles.readAllBytes(), StandardCharsets.UTF_8);
+            assertThat(stylesText)
+                    .contains(".log-body {", ".log-body.wrap .log-text", ".log-err .log-ln", ".log-error .log-ln", ".log-warn .log-ln")
+                    .contains(".log-gap", ".log-match.current", ".log-skeleton", ".log-indicator", ".modal-tabs")
+                    .contains("@media (prefers-reduced-motion: reduce)");
+        }
+    }
 }
