@@ -17,9 +17,17 @@
 package org.citrusframework.distribution.coordinator;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.BrokenBarrierException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.IntStream;
 
@@ -55,6 +63,7 @@ import org.citrusframework.distribution.model.WorkerWsMessage;
 import org.citrusframework.distribution.model.WorkspaceFileSet;
 import org.citrusframework.distribution.store.DistributionStore;
 import org.citrusframework.distribution.store.JdbcDistributionStore;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -75,6 +84,25 @@ class SessionCoordinatorTest {
     private JdbcDistributionStore store;
     private CoordinatorEventStreamHub hub;
     private SessionCoordinator coordinator;
+    /** Every coordinator a test creates, closed afterwards so their writer threads do not outlive the test. */
+    private final List<SessionCoordinator> createdCoordinators = new ArrayList<>();
+
+    private SessionCoordinator newCoordinator(DistributionCoordinatorConfig config, DistributionStore store,
+                                              CoordinatorEventStreamHub eventHub) {
+        SessionCoordinator created = new SessionCoordinator(config, store, eventHub);
+        synchronized (createdCoordinators) {
+            createdCoordinators.add(created);
+        }
+        return created;
+    }
+
+    @AfterEach
+    void closeCoordinators() {
+        synchronized (createdCoordinators) {
+            createdCoordinators.forEach(SessionCoordinator::close);
+            createdCoordinators.clear();
+        }
+    }
 
     @BeforeEach
     void setUp() {
@@ -86,7 +114,7 @@ class SessionCoordinatorTest {
         store = new JdbcDistributionStore("jdbc:hsqldb:mem:coordinator_" + System.nanoTime(), "SA", "");
         store.initialize();
         hub = new CoordinatorEventStreamHub(store);
-        coordinator = new SessionCoordinator(config, store, hub);
+        coordinator = newCoordinator(config, store, hub);
     }
 
     @Test
@@ -219,7 +247,7 @@ class SessionCoordinatorTest {
         var units = IntStream.range(0, 4).mapToObj(i -> new WorkUnitSpec("L" + i, "L" + i, null, null, Map.of(), 10_000L)).toList();
         try (var running = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
             running.initialize();
-            coordinator = new SessionCoordinator(config, running, new CoordinatorEventStreamHub(running));
+            coordinator = newCoordinator(config, running, new CoordinatorEventStreamHub(running));
             running.saveSession(new BuildSessionRecord("history", "lending", "main", "abc", SessionStatus.PASSED,
                     1, 40_001, 4, 4, 0, 0, 0, 0, 40_000, 40_000), 0, "name:lending");
             running.savePartition(new PartitionRecord("previous", "history", "w", PartitionState.COMPLETED, 1,
@@ -252,7 +280,7 @@ class SessionCoordinatorTest {
 
         try (var restarted = new JdbcDistributionStore(loan.jdbcUrl(), "SA", "")) {
             restarted.initialize();
-            coordinator = new SessionCoordinator(loan.config(), restarted, new CoordinatorEventStreamHub(restarted));
+            coordinator = newCoordinator(loan.config(), restarted, new CoordinatorEventStreamHub(restarted));
             coordinator.restorePendingWork();
             Worker first = register("first-connection", "first", Map.of());
             assertThat(first.lastAssignment().partitionId()).isNotEqualTo(loan.extraPartitionId());
@@ -271,7 +299,7 @@ class SessionCoordinatorTest {
 
         try (var restarted = new JdbcDistributionStore(loan.jdbcUrl(), "SA", "")) {
             restarted.initialize();
-            coordinator = new SessionCoordinator(loan.config(), restarted, new CoordinatorEventStreamHub(restarted));
+            coordinator = newCoordinator(loan.config(), restarted, new CoordinatorEventStreamHub(restarted));
             coordinator.restorePendingWork();
             assertThat(restarted.listLendingPreferences(loan.sessionId())).singleElement()
                     .extracting(DistributionStore.LendingPreference::partitionId).isEqualTo(loan.extraPartitionId());
@@ -296,7 +324,7 @@ class SessionCoordinatorTest {
 
     @Test
     void loanDoesNotTakeAWorkerThatWasIdleAtSubmission() {
-        coordinator = new SessionCoordinator(DistributionCoordinatorConfig.builder().cacheDir(tempDir.resolve("loan-cache"))
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder().cacheDir(tempDir.resolve("loan-cache"))
                 .minPartitionDurationMs(5_000).build(), store, hub);
         var units = IntStream.range(0, 6).mapToObj(i -> new WorkUnitSpec("I" + i, "I" + i, null, null, Map.of(), 10_000L)).toList();
         store.saveSession(new BuildSessionRecord("history", "loan", "main", "abc", SessionStatus.PASSED,
@@ -363,7 +391,7 @@ class SessionCoordinatorTest {
             }
         };
         observing.initialize();
-        owner.set(new SessionCoordinator(DistributionCoordinatorConfig.builder().cacheDir(tempDir.resolve("unlocked"))
+        owner.set(newCoordinator(DistributionCoordinatorConfig.builder().cacheDir(tempDir.resolve("unlocked"))
                         .minPartitionDurationMs(5_000).build(),
                 observing, new CoordinatorEventStreamHub(observing)));
         String session = owner.get().createSession(new CreateSessionRequest("unlocked", "main", "abc", List.of(), 0, 0)).sessionId();
@@ -412,7 +440,7 @@ class SessionCoordinatorTest {
         String sessionId;
         try (JdbcDistributionStore before = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
             before.initialize();
-            SessionCoordinator running = new SessionCoordinator(
+            SessionCoordinator running = newCoordinator(
                     DistributionCoordinatorConfig.builder().defaultMaxPartitionSize(10).build(),
                     before, new CoordinatorEventStreamHub(before));
             sessionId = running.createSession(
@@ -421,7 +449,7 @@ class SessionCoordinatorTest {
 
         try (JdbcDistributionStore after = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
             after.initialize();
-            SessionCoordinator restarted = new SessionCoordinator(
+            SessionCoordinator restarted = newCoordinator(
                     DistributionCoordinatorConfig.builder().defaultMaxPartitionSize(4).minPartitionDurationMs(5_000L).build(),
                     after, new CoordinatorEventStreamHub(after));
             List<WorkUnitSpec> units = IntStream.range(0, 6).mapToObj(i -> unit("pkg.RestartTest" + i)).toList();
@@ -446,7 +474,7 @@ class SessionCoordinatorTest {
                 Map.of("test.setting", "durable"), List.of(unit("pkg.First"), unit("pkg.Second")), 0, 0);
         try (var running = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
             running.initialize();
-            coordinator = new SessionCoordinator(config, running, new CoordinatorEventStreamHub(running));
+            coordinator = newCoordinator(config, running, new CoordinatorEventStreamHub(running));
             sessionId = coordinator.createSession(new CreateSessionRequest("citrus", "main", "abc", List.of(), 1, 2))
                     .sessionId();
             var initial = coordinator.submitWork(sessionId, request);
@@ -460,7 +488,7 @@ class SessionCoordinatorTest {
         }
         try (var persisted = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
             persisted.initialize();
-            coordinator = new SessionCoordinator(config, persisted, new CoordinatorEventStreamHub(persisted));
+            coordinator = newCoordinator(config, persisted, new CoordinatorEventStreamHub(persisted));
             coordinator.restorePendingWork();
             assertThat(coordinator.submitWork(sessionId, request).partitionIds()).hasSize(2);
             Worker recovered = register("new-connection", "worker-a", Map.of());
@@ -581,7 +609,7 @@ class SessionCoordinatorTest {
         var delivery = new ReportLocalTestsRequest("local-host", List.of(event),
                 "0000000000000000001-00000000-0000-0000-0000-000000000002");
         assertThat(coordinator.reportLocalTests(sessionId, delivery)).isEqualTo(1);
-        coordinator = new SessionCoordinator(DistributionCoordinatorConfig.builder().build(), store, new CoordinatorEventStreamHub(store));
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder().build(), store, new CoordinatorEventStreamHub(store));
         assertThat(coordinator.reportLocalTests(sessionId, delivery)).isZero();
         assertThat(store.listTestExecutions(sessionId)).hasSize(1);
         assertThat(coordinator.completeSession(sessionId, new CompleteSessionRequest(0, 0, 0, 0L)).passedTests())
@@ -618,7 +646,7 @@ class SessionCoordinatorTest {
 
     @Test
     void shouldCapWavesByDistinctEligibleOnlineWorkersIncludingBusyWorkers() {
-        coordinator = new SessionCoordinator(DistributionCoordinatorConfig.builder()
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder()
                 .defaultMaxPartitionSize(2)
                 .minPartitionDurationMs(0L)
                 .maxWavesPerWorker(2)
@@ -1286,6 +1314,7 @@ class SessionCoordinatorTest {
                 PartitionPolicy.LPT,
                 "target"));
 
+        coordinator.flushWritesForTest();
         BuildSessionRecord liveAfterSubmit = store.findSession(sessionId).orElseThrow();
         assertThat(liveAfterSubmit.status()).isEqualTo(SessionStatus.RUNNING);
         assertThat(liveAfterSubmit.totalBlobs()).isEqualTo(4);
@@ -1302,6 +1331,7 @@ class SessionCoordinatorTest {
                 assign1.partitionId(), sessionId, 1, "pkg.B", "pkg.B", "testFlaky",
                 TestOutcomeStatus.STARTED, 0L, null, null, List.of()), Map.class));
 
+        coordinator.flushWritesForTest();
         BuildSessionRecord liveAfterFirstPass = store.findSession(sessionId).orElseThrow();
         assertThat(liveAfterFirstPass.passedTests()).isEqualTo(1);
         assertThat(liveAfterFirstPass.totalTests()).isEqualTo(2);
@@ -1453,7 +1483,7 @@ class SessionCoordinatorTest {
             }
         };
         slowStore.initialize();
-        var slow = new SessionCoordinator(DistributionCoordinatorConfig.builder()
+        var slow = newCoordinator(DistributionCoordinatorConfig.builder()
                 .cacheDir(tempDir.resolve("slow-cache")).clock(fixtureClock::get).leaseTimeoutMs(LEASE_MS).build(),
                 slowStore, new CoordinatorEventStreamHub(slowStore));
         String group = "sample / main #43";
@@ -1530,6 +1560,7 @@ class SessionCoordinatorTest {
                         "pkg.LocalOnlyIT", "shouldRunLocally", TestOutcomeStatus.PASSED,
                         75L, null, null, List.of("localHttpServer")))));
         assertThat(savedLocal).isEqualTo(1);
+        coordinator.flushWritesForTest();
         assertThat(store.findSession(sessionId).orElseThrow().passedTests()).isEqualTo(1);
 
         BuildSessionRecord aborted = coordinator.abortSession(sessionId, "Cancelled by user");
@@ -1620,6 +1651,7 @@ class SessionCoordinatorTest {
 
         coordinator.abortSession("sess-cache-abort", "Aborted from UI");
 
+        coordinator.flushWritesForTest();
         assertThat(store.listWorkers()).singleElement().satisfies(w -> {
             assertThat(w.state()).isEqualTo(WorkerState.IDLE);
             assertThat(w.cacheStats()).isEqualTo(stats);
@@ -1631,6 +1663,7 @@ class SessionCoordinatorTest {
     }
 
     private WorkerCacheStats storedStats(String workerId) {
+        coordinator.flushWritesForTest();
         return store.listWorkers().stream()
                 .filter(w -> w.workerId().equals(workerId))
                 .findFirst().orElseThrow().cacheStats();
@@ -1657,6 +1690,7 @@ class SessionCoordinatorTest {
 
         BuildSessionRecord aborted = coordinator.abortSession("sess-rehydrated-abort", "Aborted from UI");
         assertThat(aborted.status()).isEqualTo(SessionStatus.ABORTED);
+        coordinator.flushWritesForTest();
 
         List<PartitionRecord> parts = store.listPartitions("sess-rehydrated-abort");
         assertThat(parts).hasSize(2);
@@ -1696,7 +1730,7 @@ class SessionCoordinatorTest {
                         "local", sessionId, 1, "pkg.LostIT#testRecover", "pkg.LostIT", "testRecover",
                         TestOutcomeStatus.PASSED, 90L, null, null, List.of()))));
 
-        SessionCoordinator rehydrated = new SessionCoordinator(
+        SessionCoordinator rehydrated = newCoordinator(
                 DistributionCoordinatorConfig.builder().cacheDir(tempDir.resolve("cache-rehydrated")).leaseTimeoutMs(LEASE_MS).build(),
                 store,
                 new CoordinatorEventStreamHub(store));
@@ -1718,7 +1752,7 @@ class SessionCoordinatorTest {
 
     private AtomicLong useControlledClock(boolean requirePool, long leaseMs) {
         AtomicLong clock = new AtomicLong(10_000_000L);
-        coordinator = new SessionCoordinator(DistributionCoordinatorConfig.builder().clock(clock::get)
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder().clock(clock::get)
                 .requireAgentPool(requirePool).leaseTimeoutMs(leaseMs).build(), store, hub);
         return clock;
     }
@@ -1730,7 +1764,9 @@ class SessionCoordinatorTest {
         return worker;
     }
 
+    /** The stored row once the coordinator's background status writes have landed. */
     private WorkerRecord row(String id) {
+        coordinator.flushWritesForTest();
         return store.listWorkers().stream().filter(w -> id.equals(w.workerId())).findFirst().orElseThrow();
     }
 
@@ -1788,7 +1824,7 @@ class SessionCoordinatorTest {
         }) {
             failing.initialize();
             var config = DistributionCoordinatorConfig.builder().requireAgentPool(true).build();
-            var rejecting = new SessionCoordinator(config, failing, new CoordinatorEventStreamHub(failing));
+            var rejecting = newCoordinator(config, failing, new CoordinatorEventStreamHub(failing));
             var worker = new Worker("rejected");
             assertThatThrownBy(() -> rejecting.registerWorker(worker.connectionId,
                     new WorkerRegisterPayload("worker", "host", JDK),
@@ -1956,7 +1992,7 @@ class SessionCoordinatorTest {
         replay.put(WorkerWsMessage.DELIVERY_ID, "0000000000000000001-00000000-0000-0000-0000-000000000001");
         worker.send(WorkerWsMessage.TEST_EVENT, replay);
         assertThat(row("worker").activeTestDisplay()).isNull();
-        coordinator = new SessionCoordinator(DistributionCoordinatorConfig.builder().clock(now::get).build(), store, hub);
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder().clock(now::get).build(), store, hub);
         coordinator.restorePendingWork();
         var offline = row("worker");
         assertThat(offline.state()).isEqualTo(WorkerState.OFFLINE);
@@ -2015,7 +2051,7 @@ class SessionCoordinatorTest {
     @Test
     void adaptiveSizingUsesPoolCapabilitiesAndIncludesBusyWorkers() {
         var now = new AtomicLong(500L);
-        coordinator = new SessionCoordinator(DistributionCoordinatorConfig.builder().clock(now::get)
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder().clock(now::get)
                 .defaultMaxPartitionSize(2).minPartitionDurationMs(0).maxWavesPerWorker(2).build(), store, hub);
         var java = coordinator.createAgentPool("Java", JDK, true, null);
         var containers = coordinator.createAgentPool("Containers", DOCKER, true, null);
@@ -2126,8 +2162,8 @@ class SessionCoordinatorTest {
     }
 
     private static final class FailingWorkerProjectionStore extends JdbcDistributionStore {
-        private boolean failWorkerRow;
-        private boolean failWorkerEvent;
+        private volatile boolean failWorkerRow;
+        private volatile boolean failWorkerEvent;
 
         FailingWorkerProjectionStore() {
             super("jdbc:hsqldb:mem:worker_projection_" + System.nanoTime(), "SA", "");
@@ -2226,17 +2262,20 @@ class SessionCoordinatorTest {
     }
 
     @Test
-    void dispatchesCommittedAssignmentAndRetriesItsWorkerUpdateOnHeartbeat() {
+    void dispatchesCommittedAssignmentAndRetriesItsWorkerUpdateInTheBackground() {
         try (var failing = new FailingWorkerProjectionStore()) {
             var clock = useProjectionStore(failing);
             var worker = join("worker", null, null, JDK);
             var session = newSession(0);
+            coordinator.flushWritesForTest();
             failing.failWorkerEvent = true;
             demand(session, "only-attempt", JDK);
             var assignment = worker.lastAssignment();
             assertThat(partition(session).state()).isEqualTo(PartitionState.ASSIGNED);
             long assignedAt = row("worker").stateUpdatedAt();
-            assertThat(lastEvent(null, "worker.updated").data()).containsEntry("state", "IDLE");
+            // The status writer retried the failed announcement without waiting for a heartbeat.
+            assertThat(failing.failWorkerEvent).isFalse();
+            assertThat(lastEvent(null, "worker.updated").data()).containsEntry("state", "BUSY");
             clock.incrementAndGet();
             worker.heartbeat(assignment.partitionId());
             assertThat(row("worker").stateUpdatedAt()).isEqualTo(assignedAt);
@@ -2266,12 +2305,12 @@ class SessionCoordinatorTest {
     }
 
     @Test
-    void keepsCommittedResultInSummaryWhenWorkerStatusWriteFailsBeforeAcknowledgement() {
+    void acknowledgesResultAndRetriesTheWorkerStatusWhenItsWriteFails() {
         assertRecoveryAfter(FailedWrite.WORKER_STATUS);
     }
 
     @Test
-    void heartbeatShowsRemainingTestAfterSummaryWriteFailureAndJournalReplay() {
+    void acknowledgesResultAndRetriesTheRunningSummaryWhenItsWriteFails() {
         assertRecoveryAfter(FailedWrite.SESSION_SUMMARY);
     }
 
@@ -2279,7 +2318,7 @@ class SessionCoordinatorTest {
 
     private void assertRecoveryAfter(FailedWrite failure) {
         class FailingStore extends JdbcDistributionStore {
-            FailedWrite failNext;
+            volatile FailedWrite failNext;
 
             FailingStore() {
                 super("jdbc:hsqldb:mem:status_failure_" + System.nanoTime(), "SA", "");
@@ -2292,10 +2331,9 @@ class SessionCoordinatorTest {
             }
 
             @Override
-            public void updateSessionStatus(String sessionId, SessionStatus status, long finishedAt,
-                                            SessionSummary summary, String failureReason) {
+            public boolean updateRunningSessionSummary(String sessionId, SessionSummary summary) {
                 failOnce(FailedWrite.SESSION_SUMMARY);
-                super.updateSessionStatus(sessionId, status, finishedAt, summary, failureReason);
+                return super.updateRunningSessionSummary(sessionId, summary);
             }
 
             private void failOnce(FailedWrite write) {
@@ -2309,13 +2347,14 @@ class SessionCoordinatorTest {
         try (var failing = new FailingStore()) {
             failing.initialize();
             var config = DistributionCoordinatorConfig.builder().leaseTimeoutMs(60_000L).build();
-            coordinator = new SessionCoordinator(config, failing, new CoordinatorEventStreamHub(failing));
+            coordinator = newCoordinator(config, failing, new CoordinatorEventStreamHub(failing));
             var worker = join("worker", null, null, JDK);
             String session = newSession(1);
             demand(session, "partition", JDK);
             var assignment = worker.lastAssignment();
             startTest(worker, assignment, "Test", "remaining");
             startTest(worker, assignment, "Test", "one");
+            coordinator.flushWritesForTest();
             assertThat(failing.listWorkers().getFirst().activeTestDisplay()).isEqualTo("Test > one");
             var failed = new WorkerTestEventPayload(assignment.partitionId(), session, assignment.attempt(), "key",
                     "Test", "one", TestOutcomeStatus.FAILED, 22L, "assertion failed", null, List.of());
@@ -2324,26 +2363,309 @@ class SessionCoordinatorTest {
             String delivery = "0000000000000000001-00000000-0000-0000-0000-000000000001";
             payload.put(WorkerWsMessage.DELIVERY_ID, delivery);
             failing.failNext = failure;
-            assertThatThrownBy(() -> worker.send(WorkerWsMessage.TEST_EVENT, payload))
-                    .isInstanceOf(IllegalStateException.class).hasMessage("Simulated write failure: " + failure);
+            // The status and summary writes are not part of recording the result, so their failure delays only them.
+            worker.send(WorkerWsMessage.TEST_EVENT, payload);
             assertThat(failing.hasDelivery(delivery)).isTrue();
-            assertThat(worker.messagesOfType(WorkerWsMessage.RESULT_ACK)).isEmpty();
+            assertThat(worker.messagesOfType(WorkerWsMessage.RESULT_ACK)).hasSize(1);
+            assertThat(coordinator.listWorkers().getFirst().activeTestDisplay()).isEqualTo("Test > remaining");
+            assertThat(coordinator.getSessionDetail(session).orElseThrow().session().failedTests()).isOne();
+
+            coordinator.flushWritesForTest();
+            assertThat(failing.failNext).as("the simulated failure happened").isNull();
+            assertThat(failing.listWorkers().getFirst().activeTestDisplay()).isEqualTo("Test > remaining");
+            assertThat(failing.findSession(session).orElseThrow().failedTests()).isOne();
 
             worker.send(WorkerWsMessage.TEST_EVENT, payload);
-            assertThat(worker.messagesOfType(WorkerWsMessage.RESULT_ACK)).hasSize(1);
+            assertThat(worker.messagesOfType(WorkerWsMessage.RESULT_ACK)).hasSize(2);
             assertThat(failing.listTestExecutions(session)).hasSize(1);
-            var events = new java.util.ArrayList<CoordinatorEvent>();
-            failing.replayEvents(null, 0L, 100, events::add);
-            long beforeHeartbeat = events.getLast().sequence();
-            worker.heartbeat(assignment.partitionId());
-            events.clear();
-            failing.replayEvents(null, beforeHeartbeat, 100, events::add);
-            assertThat(events).extracting(CoordinatorEvent::type).contains("worker.updated");
-            assertThat(failing.listWorkers().getFirst().activeTestDisplay()).isEqualTo("Test > remaining");
             worker.complete(assignment, assignment.attempt(), List.of());
             var summary = coordinator.completeSession(session, new CompleteSessionRequest(0, 0, 0, 0L));
             assertThat(summary.failedTests()).isOne();
             assertThat(summary.status()).isEqualTo(SessionStatus.FAILED);
+        }
+    }
+
+    /** Blocks worker row writes while {@link #block()} is in effect. */
+    private static final class GatedWorkerStore extends JdbcDistributionStore {
+        private volatile java.util.concurrent.CountDownLatch gate = new java.util.concurrent.CountDownLatch(0);
+
+        GatedWorkerStore() {
+            super("jdbc:hsqldb:mem:gated_workers_" + System.nanoTime(), "SA", "");
+        }
+
+        void block() {
+            gate = new java.util.concurrent.CountDownLatch(1);
+        }
+
+        void release() {
+            gate.countDown();
+        }
+
+        @Override
+        public void upsertWorker(WorkerRecord worker) {
+            try {
+                if (!gate.await(30, java.util.concurrent.TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("Worker write gate was never released");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
+            super.upsertWorker(worker);
+        }
+    }
+
+    private GatedWorkerStore useGatedStore() {
+        var gated = new GatedWorkerStore();
+        gated.initialize();
+        store = gated;
+        hub = new CoordinatorEventStreamHub(store);
+        useControlledClock(false);
+        return gated;
+    }
+
+    @Test
+    void shouldNotResurrectADeletedWorker() throws Exception {
+        try (var gated = useGatedStore()) {
+            join("worker", null, null, JDK);
+            coordinator.handleWorkerDisconnect("worker");
+            coordinator.flushWritesForTest();
+            assertThat(row("worker").state()).isEqualTo(WorkerState.OFFLINE);
+
+            gated.block();
+            join("worker", null, null, JDK);
+            coordinator.handleWorkerDisconnect("worker");
+            var deletion = java.util.concurrent.CompletableFuture.supplyAsync(() -> coordinator.deleteWorker("worker"));
+            try {
+                gated.release();
+                assertThat(deletion.get(30, java.util.concurrent.TimeUnit.SECONDS))
+                        .isEqualTo(SessionCoordinator.Deletion.DELETED);
+            } finally {
+                gated.release();
+            }
+            coordinator.flushWritesForTest();
+            assertThat(coordinator.listWorkers()).isEmpty();
+            assertThat(gated.listWorkers()).isEmpty();
+        }
+    }
+
+    @Test
+    void shouldForgetWrittenWorkerRowsSoEphemeralWorkersDoNotAccumulate() {
+        useControlledClock(false);
+        for (int i = 0; i < 20; i++) {
+            join("ephemeral-" + i, null, null, JDK);
+            coordinator.handleWorkerDisconnect("ephemeral-" + i);
+        }
+        join("still-connected", null, null, JDK);
+        coordinator.flushWritesForTest();
+
+        // Every submitted row is in the store now, so nothing is kept in memory; live workers still show.
+        assertThat(coordinator.unwrittenWorkerRowCount()).isZero();
+        assertThat(coordinator.listWorkers()).hasSize(21)
+                .filteredOn(worker -> worker.state() != WorkerState.OFFLINE)
+                .extracting(WorkerRecord::workerId).containsExactly("still-connected");
+    }
+
+    @Test
+    void shouldListTheLatestWorkerStateBeforeItIsWritten() {
+        try (var gated = useGatedStore()) {
+            join("first", null, null, JDK);
+            coordinator.flushWritesForTest();
+
+            gated.block();
+            try {
+                coordinator.handleWorkerDisconnect("first");
+                join("second", null, null, JDK);
+
+                assertThat(gated.listWorkers()).singleElement()
+                        .satisfies(worker -> assertThat(worker.state()).isEqualTo(WorkerState.IDLE));
+                assertThat(coordinator.listWorkers())
+                        .extracting(WorkerRecord::workerId, WorkerRecord::state)
+                        .containsExactly(tuple("first", WorkerState.OFFLINE), tuple("second", WorkerState.IDLE));
+            } finally {
+                gated.release();
+            }
+            coordinator.flushWritesForTest();
+            assertThat(gated.listWorkers())
+                    .extracting(WorkerRecord::workerId, WorkerRecord::state)
+                    .containsExactlyInAnyOrder(tuple("first", WorkerState.OFFLINE), tuple("second", WorkerState.IDLE));
+        }
+    }
+
+    /**
+     * Holds {@link #appendTestEvents} after it committed while {@link #blockAppends()} is in effect, and makes two
+     * delivery pre-checks meet while {@link #raceDeliveryChecks()} is in effect.
+     */
+    private static final class GatedEventStore extends JdbcDistributionStore {
+        private volatile CountDownLatch appendEntered = new CountDownLatch(0);
+        private volatile CountDownLatch appendRelease = new CountDownLatch(0);
+        private volatile CyclicBarrier deliveryRace;
+        private final AtomicInteger racedDeliveryChecks = new AtomicInteger();
+
+        GatedEventStore() {
+            super("jdbc:hsqldb:mem:gated_events_" + System.nanoTime(), "SA", "");
+        }
+
+        void blockAppends() {
+            appendEntered = new CountDownLatch(1);
+            appendRelease = new CountDownLatch(1);
+        }
+
+        boolean awaitAppendCommitted() throws InterruptedException {
+            return appendEntered.await(10, TimeUnit.SECONDS);
+        }
+
+        void releaseAppends() {
+            appendRelease.countDown();
+        }
+
+        void raceDeliveryChecks() {
+            deliveryRace = new CyclicBarrier(2);
+        }
+
+        int racedDeliveryChecks() {
+            return racedDeliveryChecks.get();
+        }
+
+        @Override
+        public List<Long> appendTestEvents(String deliveryId, List<TestEventWrite> events) {
+            List<Long> sequences = super.appendTestEvents(deliveryId, events);
+            appendEntered.countDown();
+            try {
+                if (!appendRelease.await(30, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("Test event append gate was never released");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
+            return sequences;
+        }
+
+        @Override
+        public boolean hasDelivery(String deliveryId) {
+            boolean delivered = super.hasDelivery(deliveryId);
+            CyclicBarrier race = deliveryRace;
+            if (race != null) {
+                try {
+                    race.await(2, TimeUnit.SECONDS);
+                    racedDeliveryChecks.incrementAndGet();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                } catch (BrokenBarrierException | TimeoutException e) {
+                    // The other check never arrived while this one was pending; carry on unraced.
+                }
+            }
+            return delivered;
+        }
+    }
+
+    private GatedEventStore useGatedEventStore() {
+        var gated = new GatedEventStore();
+        gated.initialize();
+        store = gated;
+        hub = new CoordinatorEventStreamHub(store);
+        useControlledClock(false);
+        return gated;
+    }
+
+    private static Map<String, Object> passedBatch(PartitionAssignPayload assignment, String deliveryId,
+                                                   String... testNames) {
+        var events = java.util.Arrays.stream(testNames).map(name -> new WorkerTestEventPayload(
+                assignment.partitionId(), assignment.sessionId(), assignment.attempt(), "key", "pkg.Test", name,
+                TestOutcomeStatus.PASSED, 5L, null, null, List.of())).toList();
+        return Map.of("events", events, WorkerWsMessage.DELIVERY_ID, deliveryId);
+    }
+
+    @Test
+    void shouldCountResultsCommittedBeforeCompletion() throws Exception {
+        try (var gated = useGatedEventStore()) {
+            String session = newSession(1);
+            submit(session, "work", List.of(), List.of(), false, unit("pkg.Test"));
+            Worker worker = register("connection", "worker-a", Map.of());
+            var batch = passedBatch(worker.lastAssignment(),
+                    "0000000000000000001-00000000-0000-0000-0000-000000000001", "one", "two");
+
+            gated.blockAppends();
+            try {
+                var sending = CompletableFuture.runAsync(() -> worker.send(WorkerWsMessage.TEST_EVENTS, batch));
+                assertThat(gated.awaitAppendCommitted()).as("the batch committed").isTrue();
+                var completing = CompletableFuture.supplyAsync(() ->
+                        coordinator.completeSession(session, new CompleteSessionRequest(0, 0, 0, 0L)));
+                Thread.sleep(200);
+                gated.releaseAppends();
+
+                sending.get(10, TimeUnit.SECONDS);
+                var finished = completing.get(10, TimeUnit.SECONDS);
+                assertThat(finished.passedTests()).isEqualTo(2);
+                assertThat(finished.totalTests()).isEqualTo(2);
+            } finally {
+                gated.releaseAppends();
+            }
+        }
+    }
+
+    @Test
+    void shouldAckADuplicateDeliveryRacingOnTwoConnections() throws Exception {
+        try (var gated = useGatedEventStore()) {
+            String session = newSession(1);
+            submit(session, "work", List.of(), List.of(), false, unit("pkg.Test"));
+            Worker first = register("first-connection", "worker-a", Map.of());
+            Worker second = register("second-connection", "worker-a", Map.of());
+            var batch = passedBatch(first.lastAssignment(),
+                    "0000000000000000001-00000000-0000-0000-0000-000000000002", "one", "two");
+
+            gated.raceDeliveryChecks();
+            var start = new CountDownLatch(1);
+            var deliveries = java.util.stream.Stream.of(first, second).map(worker -> CompletableFuture.runAsync(() -> {
+                try {
+                    if (!start.await(10, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("Never started");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(e);
+                }
+                worker.send(WorkerWsMessage.TEST_EVENTS, batch);
+            })).toList();
+            start.countDown();
+            for (var delivery : deliveries) {
+                delivery.get(10, TimeUnit.SECONDS);
+            }
+
+            assertThat(gated.racedDeliveryChecks()).as("both deliveries passed the pre-check together").isEqualTo(2);
+            assertThat(first.messagesOfType(WorkerWsMessage.RESULT_ACK)).hasSize(1);
+            assertThat(second.messagesOfType(WorkerWsMessage.RESULT_ACK)).hasSize(1);
+            assertThat(gated.listTestExecutions(session)).extracting(TestExecutionRecord::testName)
+                    .containsExactlyInAnyOrder("one", "two");
+            var summary = coordinator.getSessionDetail(session).orElseThrow().session();
+            assertThat(summary.passedTests()).isEqualTo(2);
+        }
+    }
+
+    @Test
+    void shouldHandleOtherWorkersWhileATestBatchIsBeingWritten() throws Exception {
+        try (var gated = useGatedEventStore()) {
+            String session = newSession(1);
+            submit(session, "work", List.of(), List.of(), false, unit("pkg.Test"));
+            Worker writing = register("writing", "worker-a", Map.of());
+            Worker other = register("other", "worker-b", Map.of());
+            var batch = passedBatch(writing.lastAssignment(),
+                    "0000000000000000001-00000000-0000-0000-0000-000000000003", "one");
+
+            gated.blockAppends();
+            try {
+                var sending = CompletableFuture.runAsync(() -> writing.send(WorkerWsMessage.TEST_EVENTS, batch));
+                assertThat(gated.awaitAppendCommitted()).as("the batch committed").isTrue();
+
+                CompletableFuture.runAsync(() -> other.heartbeat(null)).get(1, TimeUnit.SECONDS);
+
+                gated.releaseAppends();
+                sending.get(10, TimeUnit.SECONDS);
+                assertThat(writing.messagesOfType(WorkerWsMessage.RESULT_ACK)).hasSize(1);
+            } finally {
+                gated.releaseAppends();
+            }
         }
     }
 

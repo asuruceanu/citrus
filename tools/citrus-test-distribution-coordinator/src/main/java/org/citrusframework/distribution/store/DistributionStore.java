@@ -83,6 +83,20 @@ public interface DistributionStore extends AutoCloseable {
 
     long finishSession(CoordinatorEvent event, SessionStatus status, SessionSummary summary, String failureReason);
 
+    /**
+     * Updates the running summary only while the session is RUNNING. Returns whether a row changed.
+     * This default is not atomic (it reads the status, then updates), so a session finishing in between can be
+     * reopened. {@code JdbcDistributionStore} overrides it with a single conditional UPDATE.
+     */
+    default boolean updateRunningSessionSummary(String sessionId, SessionSummary summary) {
+        var session = findSession(sessionId);
+        if (session.isPresent() && session.get().status() == SessionStatus.RUNNING) {
+            updateSessionStatus(sessionId, SessionStatus.RUNNING, 0L, summary);
+            return true;
+        }
+        return false;
+    }
+
     Optional<BuildSessionRecord> findSession(String sessionId);
 
     default List<BuildSessionRecord> listSessions(int limit) {

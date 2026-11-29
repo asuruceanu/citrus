@@ -18,14 +18,15 @@ package org.citrusframework.distribution.store;
 
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import org.citrusframework.distribution.model.BuildSessionRecord;
 import org.citrusframework.distribution.model.CoordinatorEvent;
@@ -36,14 +37,14 @@ import org.citrusframework.distribution.model.SessionSummary;
 import org.citrusframework.distribution.model.SubmitWorkRequest;
 import org.citrusframework.distribution.model.SubmitWorkResponse;
 import org.citrusframework.distribution.model.TestExecutionRecord;
+import org.citrusframework.distribution.model.TestHistorySummary;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
 import org.citrusframework.distribution.model.WorkUnitSpec;
-import org.junit.jupiter.api.AfterAll;
+import org.citrusframework.distribution.model.WorkerRecord;
+import org.citrusframework.distribution.model.WorkerState;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.testcontainers.DockerClientFactory;
-import org.testcontainers.postgresql.PostgreSQLContainer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -51,73 +52,40 @@ import static org.assertj.core.api.Assertions.tuple;
 
 /**
  * Runs the PostgreSQL-specific SQL of {@link JdbcDistributionStore} against a real PostgreSQL server: the partial
- * history index, the LATERAL scoped history query, multi-row batch inserts with generated keys, the lending
+ * history index, the LATERAL scoped history query and its batched first page, multi-row batch inserts with generated keys, the lending
  * preference table, the adaptive LPT wall-time query and the distinct session-list counts.
  * Each test gets its own database. Skipped when no Docker environment is available.
  */
 class JdbcDistributionStorePostgresIT {
 
     private static final String SCOPE = "key:project";
-    private static final AtomicInteger DATABASES = new AtomicInteger();
-
-    private static PostgreSQLContainer postgres;
 
     @BeforeAll
     static void startPostgres() {
-        Assumptions.assumeTrue(isDockerAvailable(),
+        Assumptions.assumeTrue(PostgresTestDatabase.start(),
                 "Skipping test execution as no proper Docker environment is available on host system!");
-        postgres = new PostgreSQLContainer("postgres:16-alpine");
-        postgres.start();
-    }
-
-    @AfterAll
-    static void stopPostgres() {
-        if (postgres != null) {
-            postgres.stop();
-        }
-    }
-
-    private static boolean isDockerAvailable() {
-        try {
-            return DockerClientFactory.instance().isDockerAvailable();
-        } catch (RuntimeException e) {
-            return false;
-        }
-    }
-
-    /** Creates an empty database and returns its JDBC URL. */
-    private static String newDatabase() {
-        String name = "dist_" + DATABASES.incrementAndGet();
-        try (Connection conn = DriverManager.getConnection(postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
-             Statement stmt = conn.createStatement()) {
-            stmt.execute("CREATE DATABASE " + name);
-        } catch (SQLException e) {
-            throw new IllegalStateException("Failed to create database " + name, e);
-        }
-        return "jdbc:postgresql://" + postgres.getHost() + ":" + postgres.getMappedPort(PostgreSQLContainer.POSTGRESQL_PORT)
-                + "/" + name;
     }
 
     private static JdbcDistributionStore open(String url) {
-        var store = new JdbcDistributionStore(url, postgres.getUsername(), postgres.getPassword());
+        var store = new JdbcDistributionStore(url, PostgresTestDatabase.username(), PostgresTestDatabase.password());
         store.initialize();
         return store;
     }
 
     @Test
     void initializesTheSchemaTwiceAndCreatesThePartialHistoryIndex() throws SQLException {
-        String url = newDatabase();
+        String url = PostgresTestDatabase.newDatabaseUrl();
         try (var store = open(url)) {
             store.initialize();
         }
-        try (Connection conn = DriverManager.getConnection(url, postgres.getUsername(), postgres.getPassword());
+        try (Connection conn = DriverManager.getConnection(url, PostgresTestDatabase.username(), PostgresTestDatabase.password());
              Statement stmt = conn.createStatement();
              ResultSet rs = stmt.executeQuery(
                      "SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_dist_history_recent'")) {
             assertThat(rs.next()).isTrue();
             assertThat(rs.getString(1)).contains("work_unit_key", "session_id", "COALESCE(recorded_at", "WHERE");
         }
-        try (Connection conn = DriverManager.getConnection(url, postgres.getUsername(), postgres.getPassword());
+        try (Connection conn = DriverManager.getConnection(url, PostgresTestDatabase.username(), PostgresTestDatabase.password());
              Statement stmt = conn.createStatement();
              ResultSet rs = stmt.executeQuery("""
                      SELECT data_type FROM information_schema.columns
@@ -134,7 +102,7 @@ class JdbcDistributionStorePostgresIT {
     @Test
     void keepsScopedTimingHistorySeparateWithTheLateralQuery() {
         String key = "pkg.SharedTest";
-        try (var store = open(newDatabase())) {
+        try (var store = open(PostgresTestDatabase.newDatabaseUrl())) {
             store.saveSession(new BuildSessionRecord("first", "shared", "main", "abc123", SessionStatus.PASSED,
                     1, 2, 1, 1, 0, 0, 0, 0, 8, 8), 0, "key:example.first:shared");
             store.saveSession(new BuildSessionRecord("second", "shared", "main", "def456", SessionStatus.PASSED,
@@ -158,7 +126,7 @@ class JdbcDistributionStorePostgresIT {
     @Test
     void sumsTheLatestScopedAttemptPerSessionWithTheLateralQuery() {
         String key = "pkg.MultiMethodTest";
-        try (var store = open(newDatabase())) {
+        try (var store = open(PostgresTestDatabase.newDatabaseUrl())) {
             for (String session : List.of("sess-1", "sess-2")) {
                 store.saveSession(new BuildSessionRecord(session, "demo", "main", "abc", SessionStatus.PASSED,
                         1, 2, 0, 0, 0, 0, 0, 0, 0, 0), 0, SCOPE);
@@ -182,8 +150,175 @@ class JdbcDistributionStorePostgresIT {
     }
 
     @Test
+    void batchedHistoryMatchesPerKeyLookup() throws SQLException {
+        String url = PostgresTestDatabase.newDatabaseUrl();
+        try (var store = open(url)) {
+            var random = new Random(42);
+            List<String> sessions = new ArrayList<>();
+            List<Object[]> sessionRows = new ArrayList<>();
+            for (int s = 0; s < 60; s++) {
+                String session = "hist-" + s;
+                sessions.add(session);
+                // Every tenth session belongs to another scope and must not count.
+                sessionRows.add(new Object[] {session, s % 10 == 9 ? "key:other" : SCOPE});
+            }
+            // Blank legacy session ids: every row is its own candidate.
+            for (String blank : List.of("", " ")) {
+                sessions.add(blank);
+                sessionRows.add(new Object[] {blank, SCOPE});
+            }
+            List<Object[]> rows = new ArrayList<>();
+            List<String> allKeys = new ArrayList<>();
+            int keysBeyondOnePage = 0;
+            for (int k = 0; k < 1_200; k++) {
+                String key = "pkg.HistoryTest" + k;
+                allKeys.add(key);
+                List<String> chosen = new ArrayList<>(sessions);
+                java.util.Collections.shuffle(chosen, random);
+                int candidates = 0;
+                for (String session : chosen.subList(0, random.nextInt(41))) {
+                    boolean blank = session.isBlank();
+                    int rowsInSession = blank ? 1 + random.nextInt(4) : 1 + random.nextInt(3);
+                    if (!session.startsWith("hist-") || Integer.parseInt(session.substring(5)) % 10 != 9) {
+                        candidates += blank ? rowsInSession : 1;
+                    }
+                    for (int r = 0; r < rowsInSession; r++) {
+                        int attempt = 1 + random.nextInt(3);
+                        boolean local = random.nextInt(4) == 0;
+                        int roll = random.nextInt(10);
+                        String status = roll < 6 ? "PASSED" : roll < 8 ? "FAILED" : "SKIPPED";
+                        String test = "t" + random.nextInt(3);
+                        // Narrow timestamp ranges produce recorded-at ties across sessions and rows. Every fifth
+                        // key ties so often that a full first page usually ends on the selection's last timestamp.
+                        Long recordedAt = random.nextInt(50) == 0 ? null : (long) random.nextInt(k % 5 == 0 ? 3 : 120);
+                        rows.add(new Object[] {UUID.randomUUID().toString(), session, local ? "local" : "part", key,
+                                key, test, status, (long) random.nextInt(2_000) - 50, attempt, recordedAt,
+                                local ? key + "#" + test : null});
+                    }
+                }
+                if (candidates > 32) {
+                    keysBeyondOnePage++;
+                }
+            }
+            // Tie keys: 45 candidates share one upper bound. The first 32 in candidate order select an earlier
+            // retry, so the later candidates win, and only a page after the batched first page can find them.
+            for (int t = 0; t < 45; t++) {
+                sessionRows.add(new Object[] {"tie-%02d".formatted(t), SCOPE});
+            }
+            for (int k = 0; k < 3; k++) {
+                String key = "pkg.TieTest" + k;
+                allKeys.add(key);
+                for (int t = 0; t < 45; t++) {
+                    String session = "tie-%02d".formatted(t);
+                    rows.add(new Object[] {UUID.randomUUID().toString(), session, "part", key, key, "t", "PASSED",
+                            9_000L, 1, 5L, null});
+                    if (t < 32) {
+                        rows.add(new Object[] {UUID.randomUUID().toString(), session, "part", key, key, "t", "PASSED",
+                                1_000L + t, 2, 4L, null});
+                    } else {
+                        rows.set(rows.size() - 1, new Object[] {UUID.randomUUID().toString(), session, "part", key,
+                                key, "t", "PASSED", 1_000L + t, 1, 5L, null});
+                    }
+                }
+            }
+            insertHistory(url, sessionRows, rows);
+            // An upper bound: rows that are SKIPPED outside local runs are no candidates.
+            System.out.printf("History differential seed: %d keys, %d rows, up to %d keys beyond one page%n",
+                    allKeys.size(), rows.size(), keysBeyondOnePage);
+            assertThat(keysBeyondOnePage).as("keys that need a continuation page").isPositive();
+
+            var keys = new ArrayList<>(allKeys);
+            keys.add(allKeys.get(0));
+            keys.add("never-ran");
+            for (int limit : new int[] {1, 10, 40}) {
+                assertThat(store.findHistoricalDurationsMs(keys, limit, SCOPE))
+                        .as("recent limit %d", limit)
+                        .isEqualTo(store.findHistoricalDurationsMsPerKey(keys, limit, SCOPE))
+                        .doesNotContainKey("never-ran");
+            }
+            // tie-32 .. tie-41: 1_032 .. 1_041 ms.
+            assertThat(store.findHistoricalDurationsMs(keys, 10, SCOPE)).containsEntry("pkg.TieTest0", 1_037L);
+            assertThat(store.findHistoricalDurationsMs(keys, 10, "key:other"))
+                    .isEqualTo(store.findHistoricalDurationsMsPerKey(keys, 10, "key:other"));
+        }
+    }
+
+    @Test
+    void shouldLookUpHistoryForManyKeysQuickly() throws SQLException {
+        String url = PostgresTestDatabase.newDatabaseUrl();
+        List<String> keys = new ArrayList<>();
+        for (int k = 0; k < 2_000; k++) {
+            keys.add("pkg.ManyKeysTest" + k);
+        }
+        try (var store = open(url)) {
+            List<Object[]> sessionRows = new ArrayList<>();
+            List<Object[]> rows = new ArrayList<>();
+            for (int s = 0; s < 20; s++) {
+                sessionRows.add(new Object[] {"many-" + s, SCOPE});
+                for (String key : keys) {
+                    rows.add(new Object[] {UUID.randomUUID().toString(), "many-" + s, "part", key, key, "test",
+                            "PASSED", 100L + s, 1, 1_000L + s, null});
+                }
+            }
+            insertHistory(url, sessionRows, rows);
+
+            long started = System.nanoTime();
+            Map<String, Long> durations = org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(
+                    java.time.Duration.ofSeconds(5), () -> store.findHistoricalDurationsMs(keys, 10, SCOPE));
+            long batchedMs = (System.nanoTime() - started) / 1_000_000;
+            started = System.nanoTime();
+            Map<String, Long> perKey = store.findHistoricalDurationsMsPerKey(keys, 10, SCOPE);
+            long perKeyMs = (System.nanoTime() - started) / 1_000_000;
+            System.out.printf("PostgreSQL history lookup for %d keys: batched %d ms, per key %d ms%n",
+                    keys.size(), batchedMs, perKeyMs);
+
+            assertThat(durations).hasSize(2_000).isEqualTo(perKey);
+        }
+    }
+
+    /**
+     * Inserts sessions ({@code session_id, history_scope}) and results ({@code id, session_id, partition_id,
+     * work_unit_key, class_name, test_name, status, duration_ms, attempt, recorded_at, unique_id}) in JDBC batches.
+     */
+    private static void insertHistory(String url, List<Object[]> sessions, List<Object[]> results) throws SQLException {
+        try (Connection conn = DriverManager.getConnection(url, PostgresTestDatabase.username(), PostgresTestDatabase.password())) {
+            conn.setAutoCommit(false);
+            try (PreparedStatement ps = conn.prepareStatement("""
+                    INSERT INTO dist_sessions (session_id, project_name, status, started_at, finished_at, history_scope)
+                    VALUES (?, 'shared', 'PASSED', 1, 2, ?)
+                    """)) {
+                for (Object[] session : sessions) {
+                    ps.setString(1, (String) session[0]);
+                    ps.setString(2, (String) session[1]);
+                    ps.addBatch();
+                }
+                ps.executeBatch();
+            }
+            try (PreparedStatement ps = conn.prepareStatement("""
+                    INSERT INTO dist_test_executions (id, session_id, partition_id, worker_id, work_unit_key, class_name,
+                        test_name, status, duration_ms, attempt, flaky, recorded_at, unique_id)
+                    VALUES (?, ?, ?, 'worker', ?, ?, ?, ?, ?, ?, FALSE, ?, ?)
+                    """)) {
+                int pending = 0;
+                for (Object[] row : results) {
+                    for (int i = 0; i < row.length; i++) {
+                        ps.setObject(i + 1, row[i]);
+                    }
+                    ps.addBatch();
+                    if (++pending == 1_000) {
+                        ps.executeBatch();
+                        pending = 0;
+                    }
+                }
+                ps.executeBatch();
+            }
+            conn.commit();
+        }
+    }
+
+    @Test
     void appendsRewrittenEventBatchesWithGeneratedSequencesInOrder() {
-        try (var store = open(newDatabase())) {
+        try (var store = open(PostgresTestDatabase.newDatabaseUrl())) {
             List<DistributionStore.TestEventWrite> writes = new ArrayList<>();
             for (int i = 0; i < 5; i++) {
                 var event = new CoordinatorEvent(0, "test.event", "s", "p", "w", i, Map.of("index", i));
@@ -207,8 +342,50 @@ class JdbcDistributionStorePostgresIT {
     }
 
     @Test
+    void shouldStorePartitionIdOnEvents() {
+        try (var store = open(PostgresTestDatabase.newDatabaseUrl())) {
+            store.appendEvent(new CoordinatorEvent(0, "test.event", "s", "p-1", "w", 1, Map.of()));
+            store.appendEvent(new CoordinatorEvent(0, "test.event", "s", "p-10", "w", 2, Map.of()));
+            store.appendTestEvents(null, List.of(new DistributionStore.TestEventWrite(
+                    new CoordinatorEvent(0, "test.event", "s", "p-1", "w", 3, Map.of()), null)));
+            store.appendEvent(new CoordinatorEvent(0, "session.updated", "s", null, null, 4, Map.of()));
+
+            List<CoordinatorEvent> replayed = new ArrayList<>();
+            store.replayPartitionEvents("s", "p-1", replayed::add);
+
+            assertThat(replayed).extracting(CoordinatorEvent::partitionId).containsExactly("p-1", "p-1");
+            assertThat(replayed).extracting(CoordinatorEvent::timestamp).containsExactly(1L, 3L);
+        }
+    }
+
+    @Test
+    void shouldThrowDuplicateDeliveryForAReusedDeliveryId() {
+        try (var store = open(PostgresTestDatabase.newDatabaseUrl())) {
+            var first = new DistributionStore.TestEventWrite(new CoordinatorEvent(0, "test.event", "s", "p", "w", 1, Map.of()),
+                    new TestExecutionRecord("first", "s", "p", "w", "key", "Test", "one",
+                            TestOutcomeStatus.PASSED, 1, 1, false, null, null, List.of(), 1, "one"));
+            var second = new DistributionStore.TestEventWrite(new CoordinatorEvent(0, "test.event", "s", "p", "w", 2, Map.of()),
+                    new TestExecutionRecord("second", "s", "p", "w", "key", "Test", "two",
+                            TestOutcomeStatus.PASSED, 1, 1, false, null, null, List.of(), 2, "two"));
+            store.appendTestEvents("delivery", List.of(first));
+
+            assertThatThrownBy(() -> store.appendTestEvents("delivery", List.of(second, first)))
+                    .isInstanceOf(DuplicateDeliveryException.class);
+            List<CoordinatorEvent> events = new ArrayList<>();
+            store.replayEvents("s", 0, 0, events::add);
+            assertThat(events).hasSize(1);
+            assertThat(store.listTestExecutions("s")).extracting(TestExecutionRecord::id).containsExactly("first");
+
+            // A clash on another key is an ordinary failure, not a duplicate delivery.
+            assertThatThrownBy(() -> store.appendTestEvents("other-delivery", List.of(first)))
+                    .isInstanceOf(IllegalStateException.class)
+                    .isNotInstanceOf(DuplicateDeliveryException.class);
+        }
+    }
+
+    @Test
     void rollsBackTheWholeRewrittenBatchWhenAResultInsertFails() {
-        try (var store = open(newDatabase())) {
+        try (var store = open(PostgresTestDatabase.newDatabaseUrl())) {
             var event = new CoordinatorEvent(0, "test.event", "s", "p", "w", 1, Map.of());
             var result = new TestExecutionRecord("id", "s", "p", "w", "key", "Test", "one",
                     TestOutcomeStatus.PASSED, 1, 1, false, null, null, List.of(), 1, "one");
@@ -225,7 +402,7 @@ class JdbcDistributionStorePostgresIT {
 
     @Test
     void persistsLendingPreferencesAcrossRestartAndDeletesThemWithTheSession() {
-        String url = newDatabase();
+        String url = PostgresTestDatabase.newDatabaseUrl();
         var request = new SubmitWorkRequest("sub", "core", List.of(), Map.of(),
                 List.of(unit("A", 1L), unit("B", 1L), unit("C", 1L)), 0, 0);
         var response = new SubmitWorkResponse("sub", 3, List.of("initial", "extra-1", "extra-2"), 0, 0);
@@ -263,7 +440,7 @@ class JdbcDistributionStorePostgresIT {
 
     @Test
     void estimatesPartitionWallTimeFromExactAndPerClassHistory() {
-        try (var store = open(newDatabase())) {
+        try (var store = open(PostgresTestDatabase.newDatabaseUrl())) {
             passedSession(store, "s1", 1_000);
             var previous = List.of(unit("A", 3_000L), unit("B", 1_000L), unit("C", 1_000L), unit("D", 1_000L));
             completedPartition(store, "p1", "s1", previous, 1_000, 61_000);
@@ -287,7 +464,7 @@ class JdbcDistributionStorePostgresIT {
 
     @Test
     void estimatesPartitionWallTimeAfterFailuresSplitsAndWithoutModuleOrWorkingDirectory() {
-        try (var store = open(newDatabase())) {
+        try (var store = open(PostgresTestDatabase.newDatabaseUrl())) {
             store.saveSession(new BuildSessionRecord("failed", "shared", "main", "abc", SessionStatus.FAILED,
                     1, 2, 2, 1, 1, 0, 0, 0, 10, 10), 0, SCOPE);
             var failedUnits = List.of(unit("F1", 1_000L), unit("F2", 1_000L));
@@ -323,7 +500,7 @@ class JdbcDistributionStorePostgresIT {
 
     @Test
     void countsDistinctTestsPerLocationWhenListingCompleteGroups() {
-        try (var store = open(newDatabase())) {
+        try (var store = open(PostgresTestDatabase.newDatabaseUrl())) {
             for (int i = 1; i <= 3; i++) {
                 store.saveSession(new BuildSessionRecord("s" + i, "demo", "main", "abc", SessionStatus.RUNNING,
                         i, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, List.of(), i == 2 ? null : "group"));
@@ -346,6 +523,131 @@ class JdbcDistributionStorePostgresIT {
         }
     }
 
+    @Test
+    void upsertBuilderRunsOnPostgres() throws SQLException {
+        var keys = List.of(UpsertStatement.Column.of("id", "VARCHAR(64)"));
+        var values = List.of(UpsertStatement.Column.of("host", "VARCHAR(255)"),
+                UpsertStatement.Column.keepIfNull("n", "INT"));
+        String sql = UpsertStatement.sql(UpsertStatement.Dialect.of(PostgresTestDatabase.newDatabaseUrl()), "t", keys, values);
+        try (Connection conn = DriverManager.getConnection(PostgresTestDatabase.newDatabaseUrl(),
+                PostgresTestDatabase.username(), PostgresTestDatabase.password())) {
+            try (Statement stmt = conn.createStatement()) {
+                stmt.execute("CREATE TABLE t (id VARCHAR(64) PRIMARY KEY, host VARCHAR(255), n INT)");
+            }
+            upsert(conn, sql, "a", "h1", 1);
+            upsert(conn, sql, "a", "h2", 2);
+            assertThat(readRow(conn)).containsExactly("h2", "2");
+            upsert(conn, sql, "a", "h3", null);
+            assertThat(readRow(conn)).containsExactly("h3", "2");
+            upsert(conn, sql, "a", null, 3);
+            assertThat(readRow(conn)).containsExactly(null, "3");
+        }
+    }
+
+    @Test
+    void shouldKeepSessionSettingsButOverwriteOtherColumnsWithNull() {
+        try (var store = open(PostgresTestDatabase.newDatabaseUrl())) {
+            store.saveSession(new BuildSessionRecord("s", "shared", "main", "abc", SessionStatus.FAILED,
+                    1, 2, 1, 0, 1, 0, 0, 0, 5, 5, "boom", List.of(), "g"), 5, "git:x", 2);
+            store.saveSession(new BuildSessionRecord("s", "shared", "main", "abc", SessionStatus.RUNNING,
+                    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, List.of(), null));
+            assertThat(store.findRequestedMaxPartitionSize("s")).hasValue(5);
+            assertThat(store.findSessionHistoryScope("s")).hasValue("git:x");
+            assertThat(store.findSessionMaxRetries("s")).hasValue(2);
+            var session = store.findSession("s").orElseThrow();
+            assertThat(session.runGroup()).isEqualTo("g");
+            assertThat(session.failureReason()).isNull();
+            assertThat(session.status()).isEqualTo(SessionStatus.RUNNING);
+        }
+    }
+
+    @Test
+    void shouldUpsertTheSameNewWorkerConcurrently() throws Exception {
+        try (var store = open(PostgresTestDatabase.newDatabaseUrl())) {
+            int threads = 8;
+            var ready = new java.util.concurrent.CountDownLatch(1);
+            var executor = java.util.concurrent.Executors.newFixedThreadPool(threads);
+            try {
+                var futures = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+                for (int t = 0; t < threads; t++) {
+                    futures.add(executor.submit(() -> {
+                        ready.await();
+                        for (int i = 0; i < 50; i++) {
+                            store.upsertWorker(new WorkerRecord("same-worker", "host", Map.of(), WorkerState.IDLE,
+                                    null, i, i));
+                        }
+                        return null;
+                    }));
+                }
+                ready.countDown();
+                for (var future : futures) {
+                    future.get(60, java.util.concurrent.TimeUnit.SECONDS);
+                }
+            } finally {
+                executor.shutdownNow();
+            }
+            assertThat(store.listWorkers()).extracting(WorkerRecord::workerId).containsExactly("same-worker");
+        }
+    }
+
+    @Test
+    void shouldSaveDistinctPartitionsAndResultsConcurrently() throws Exception {
+        try (var store = open(PostgresTestDatabase.newDatabaseUrl())) {
+            passedSession(store, "concurrent", 1L);
+            int threads = 8;
+            var ready = new java.util.concurrent.CountDownLatch(1);
+            var executor = java.util.concurrent.Executors.newFixedThreadPool(threads);
+            try {
+                var futures = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+                for (int t = 0; t < threads; t++) {
+                    int thread = t;
+                    futures.add(executor.submit(() -> {
+                        ready.await();
+                        for (int i = 0; i < 100; i++) {
+                            String id = "t" + thread + "-" + i;
+                            for (int attempt = 1; attempt <= 2; attempt++) {
+                                store.savePartition(new PartitionRecord(id, "concurrent", "w", PartitionState.COMPLETED,
+                                        attempt, 1000, 1, 2, Map.of(), List.of(unit(id, 1)), "core", true, "target",
+                                        List.of(), List.of(), List.of(), null));
+                            }
+                            store.saveTestExecution(new TestExecutionRecord("e-" + id, "concurrent", id, "w", id,
+                                    "a.T", "t()", TestOutcomeStatus.PASSED, 1, 1, false, null, null, List.of(), 1, id));
+                        }
+                        return null;
+                    }));
+                }
+                ready.countDown();
+                for (var future : futures) {
+                    future.get(120, java.util.concurrent.TimeUnit.SECONDS);
+                }
+            } finally {
+                executor.shutdownNow();
+            }
+            assertThat(store.listPartitions("concurrent")).hasSize(1600);
+            assertThat(store.listTestExecutions("concurrent")).hasSize(800);
+        }
+    }
+
+    private static void upsert(Connection conn, String sql, String id, String host, Integer n) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, id);
+            ps.setString(2, host);
+            ps.setObject(3, n, java.sql.Types.INTEGER);
+            ps.executeUpdate();
+        }
+    }
+
+    private static List<String> readRow(Connection conn) throws SQLException {
+        try (Statement stmt = conn.createStatement(); ResultSet rs = stmt.executeQuery("SELECT host, n FROM t")) {
+            assertThat(rs.next()).isTrue();
+            List<String> row = new ArrayList<>();
+            row.add(rs.getString(1));
+            row.add(rs.getString(2));
+            assertThat(rs.next()).isFalse();
+            return row;
+        }
+    }
+
     private static WorkUnitSpec unit(String key, long estimate) {
         return new WorkUnitSpec(key, key, null, null, Map.of(), estimate);
     }
@@ -359,6 +661,52 @@ class JdbcDistributionStorePostgresIT {
                                            List<WorkUnitSpec> units, long startedAt, long finishedAt) {
         store.savePartition(new PartitionRecord(partitionId, sessionId, "w", PartitionState.COMPLETED, 1, 1000,
                 startedAt, finishedAt, Map.of(), units, "core", true, "target", List.of(), List.of(), List.of(), null));
+    }
+
+    @Test
+    void shouldKeepTestsWhoseRunsHaveNoRecordedTime() throws Exception {
+        String jdbcUrl = PostgresTestDatabase.newDatabaseUrl();
+        try (JdbcDistributionStore store = open(jdbcUrl)) {
+            // Legacy rows without a recorded_at, inserted directly so that the store's binding is bypassed.
+            try (Connection conn = DriverManager.getConnection(jdbcUrl, PostgresTestDatabase.username(), PostgresTestDatabase.password());
+                 Statement stmt = conn.createStatement()) {
+                stmt.execute("INSERT INTO dist_test_executions (id, session_id, partition_id, worker_id, work_unit_key, "
+                        + "class_name, test_name, status, duration_ms, attempt, flaky) VALUES "
+                        + "('n-1', 's', 'p', 'w', 'legacy', 'a.Legacy', 't()', 'FAILED', 100, 1, FALSE), "
+                        + "('n-2', 's', 'p', 'w', 'legacy', 'a.Legacy', 't()', 'FAILED', 300, 2, FALSE)");
+            }
+            store.saveTestExecution(new TestExecutionRecord("r-1", "s", "p", "w", "recent", "a.Recent", "t()",
+                    TestOutcomeStatus.FAILED, 50L, 1, false, null, null, List.of(), 5_000L));
+
+            List<TestHistorySummary> history = store.listTestHistory(10);
+
+            assertThat(history).extracting(TestHistorySummary::workUnitKey).containsExactly("legacy", "recent");
+            assertThat(history.get(0)).satisfies(h -> {
+                assertThat(h.lastStatus()).isEqualTo(TestOutcomeStatus.PASSED);
+                assertThat(h.totalRuns()).isEqualTo(2);
+                assertThat(h.failedRuns()).isEqualTo(2);
+                assertThat(h.avgDurationMs()).isEqualTo(200L);
+                assertThat(h.maxDurationMs()).isEqualTo(300L);
+            });
+            assertThat(history.get(1).lastStatus()).isEqualTo(TestOutcomeStatus.FAILED);
+        }
+    }
+
+    @Test
+    void picksTheLatestStatusByAttemptThenIdOnRecordedAtTies() {
+        try (var store = open(PostgresTestDatabase.newDatabaseUrl())) {
+            store.saveTestExecution(new TestExecutionRecord("x-1", "s", "part", "worker", "byAttempt", "a.T", "t()",
+                    TestOutcomeStatus.FAILED, 10, 1, false, null, null, List.of(), 5_000L));
+            store.saveTestExecution(new TestExecutionRecord("x-2", "s", "part", "worker", "byAttempt", "a.T", "t()",
+                    TestOutcomeStatus.PASSED, 10, 2, false, null, null, List.of(), 5_000L));
+            store.saveTestExecution(new TestExecutionRecord("a", "s", "part", "worker", "byId", "a.T", "t()",
+                    TestOutcomeStatus.FAILED, 10, 1, false, null, null, List.of(), 5_000L));
+            store.saveTestExecution(new TestExecutionRecord("b", "s", "part", "worker", "byId", "a.T", "t()",
+                    TestOutcomeStatus.PASSED, 10, 1, false, null, null, List.of(), 5_000L));
+
+            assertThat(store.listTestHistory(10)).hasSize(2)
+                    .extracting(TestHistorySummary::lastStatus).containsOnly(TestOutcomeStatus.PASSED);
+        }
     }
 
     private static void saveDuration(JdbcDistributionStore store, String key, String session, int attempt,

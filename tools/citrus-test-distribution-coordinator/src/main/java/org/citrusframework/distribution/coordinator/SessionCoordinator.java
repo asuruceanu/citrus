@@ -30,6 +30,7 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 import org.citrusframework.distribution.TestExecutionIdentity;
@@ -80,6 +81,7 @@ import org.citrusframework.distribution.scheduler.CapabilityMatcher;
 import org.citrusframework.distribution.scheduler.LptPartitionScheduler;
 import org.citrusframework.distribution.store.DistributionStore.RecoverableWork;
 import org.citrusframework.distribution.store.DistributionStore;
+import org.citrusframework.distribution.store.DuplicateDeliveryException;
 import org.citrusframework.distribution.store.StoredRegistrationKey;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -90,6 +92,8 @@ import org.slf4j.LoggerFactory;
 public final class SessionCoordinator {
 
     private static final Logger LOG = LoggerFactory.getLogger(SessionCoordinator.class);
+    /** How long finishing a session waits for test result batches that are being written. */
+    private static final long PENDING_RESULTS_WAIT_MS = 30_000L;
     /** Sessions deleted per database transaction when a shard group is removed. */
     private static final int DELETE_CHUNK_SESSIONS = 8;
 
@@ -107,11 +111,69 @@ public final class SessionCoordinator {
     private final Set<String> deletingSessions = new HashSet<>();
     private long assignmentSequence;
 
+    /** A worker row to write, and whether to announce it with {@code worker.updated} afterwards. */
+    private record WorkerUpdate(WorkerRecord row, boolean publish) {}
+
+    /*
+     * Worker status and running summaries are UI telemetry written off the coordinator lock. The write functions use
+     * only the store and the event hub, never this coordinator's monitor, so flushing them under that monitor is safe.
+     */
+    private final LatestValueWriter<WorkerUpdate> workerWriter;
+    private final LatestValueWriter<SessionSummary> summaryWriter;
+    /**
+     * The newest worker row submitted for each worker and not yet written. It is what the store would hold if writes
+     * were synchronous. Put under this monitor before submitting; the writer removes exactly the row it wrote, without
+     * this monitor. Readers snapshot it before reading the store and prefer the snapshot, so they never see a row
+     * older than the coordinator's state at the snapshot: a row missing from the snapshot was already written.
+     */
+    private final Map<String, WorkerRecord> latestWorkerRows = new ConcurrentHashMap<>();
+    /** The newest running summary per session not yet written; handled like {@link #latestWorkerRows}. */
+    private final Map<String, SessionSummary> latestRunningSummaries = new ConcurrentHashMap<>();
+
     public SessionCoordinator(DistributionCoordinatorConfig config, DistributionStore store, CoordinatorEventStreamHub eventHub) {
         this.config = config;
         this.store = store;
         this.eventHub = eventHub;
         this.pools = new AgentPoolRegistry(store);
+        this.workerWriter = new LatestValueWriter<>("coordinator-worker-writer", this::writeWorker,
+                (older, newer) -> new WorkerUpdate(newer.row(), older.publish() || newer.publish()));
+        this.summaryWriter = new LatestValueWriter<>("coordinator-summary-writer", this::writeRunningSummary);
+    }
+
+    /** Runs on the writer thread. Must not take this coordinator's monitor. */
+    private void writeWorker(String workerId, WorkerUpdate update) {
+        WorkerRecord row = update.row();
+        store.upsertWorker(row);
+        if (update.publish()) {
+            eventHub.publish("worker.updated", null, row.activePartitionId(), workerId, Map.of("state", row.state().name()));
+        }
+        // Readers now find this row in the store. A newer row submitted meanwhile is a different value and stays.
+        latestWorkerRows.remove(workerId, row);
+    }
+
+    /** Runs on the writer thread. Must not take this coordinator's monitor. */
+    private void writeRunningSummary(String sessionId, SessionSummary summary) {
+        if (!store.updateRunningSessionSummary(sessionId, summary)) {
+            LOG.debug("Skipped the running summary of session {}: it is no longer running", sessionId);
+        }
+        latestRunningSummaries.remove(sessionId, summary);
+    }
+
+    /** Worker rows submitted but not yet written; for tests that check the overlay does not grow with churn. */
+    int unwrittenWorkerRowCount() {
+        return latestWorkerRows.size();
+    }
+
+    /** Writes the pending worker rows and running summaries, then stops the writers. Call before closing the store. */
+    public void close() {
+        workerWriter.close();
+        summaryWriter.close();
+    }
+
+    /** Lets tests check stored worker rows and running summaries right after a message. */
+    void flushWritesForTest() {
+        workerWriter.flush();
+        summaryWriter.flush();
     }
 
     synchronized void restorePendingWork() {
@@ -181,7 +243,7 @@ public final class SessionCoordinator {
     private void restoreInFlightTests(PartitionRuntime runtime) {
         PartitionRecord partition = runtime.record;
         SessionRuntime session = getOrRehydrateSession(partition.sessionId());
-        store.replayEvents(partition.sessionId(), 0, 0, event -> {
+        store.replayPartitionEvents(partition.sessionId(), partition.partitionId(), event -> {
             if ("test.event".equals(event.type()) && partition.partitionId().equals(event.partitionId())
                     && intField(event.data(), "attempt") == partition.attempt()) {
                 WorkerTestEventPayload test = DistributionJson.convert(event.data(), WorkerTestEventPayload.class);
@@ -465,10 +527,7 @@ public final class SessionCoordinator {
     }
 
     public synchronized BuildSessionRecord abortSession(String sessionId, String reason) {
-        SessionRuntime session = getOrRehydrateSession(sessionId);
-        if (session == null) {
-            throw new IllegalArgumentException("Unknown sessionId: " + sessionId);
-        }
+        SessionRuntime session = sessionToFinish(sessionId);
         if (session.record.status() != SessionStatus.RUNNING) {
             return session.record;
         }
@@ -543,7 +602,8 @@ public final class SessionCoordinator {
             for (WorkerConnection wc : workers.values()) {
                 liveWorkerIds.add(wc.workerId);
             }
-            for (WorkerRecord wr : store.listWorkers()) {
+            Map<String, WorkerRecord> unwritten = Map.copyOf(latestWorkerRows);
+            for (WorkerRecord wr : currentWorkerRows(unwritten, store.listWorkers())) {
                 if (wr.state() == WorkerState.BUSY
                         && wr.activePartitionId() != null
                         && abortedPartitionIds.contains(wr.activePartitionId())
@@ -554,6 +614,7 @@ public final class SessionCoordinator {
         }
 
         SessionSummary summary = computeSessionSummary(session, null, now);
+        discardRunningSummary(sessionId);
         eventHub.finishSession("session.aborted", sessionId, now, SessionStatus.ABORTED, summary, abortReason, Map.of(
                 "status", SessionStatus.ABORTED.name(),
                 "reason", abortReason,
@@ -570,10 +631,7 @@ public final class SessionCoordinator {
     }
 
     public synchronized BuildSessionRecord completeSession(String sessionId, CompleteSessionRequest request) {
-        SessionRuntime session = getOrRehydrateSession(sessionId);
-        if (session == null) {
-            throw new IllegalArgumentException("Unknown sessionId: " + sessionId);
-        }
+        SessionRuntime session = sessionToFinish(sessionId);
         if (session.record.status() != SessionStatus.RUNNING) {
             return session.record;
         }
@@ -612,6 +670,7 @@ public final class SessionCoordinator {
         String failureReason = finalStatus == SessionStatus.FAILED
                 ? describeFailure(request, summary, unrecoveredPartitionFailure)
                 : null;
+        discardRunningSummary(sessionId);
         eventHub.finishSession("session.completed", sessionId, finishedAt, finalStatus, summary, failureReason, Map.of(
                 "status", finalStatus.name(),
                 "totalTests", summary.totalTests(),
@@ -675,8 +734,9 @@ public final class SessionCoordinator {
         return peak[0];
     }
 
-    public synchronized Optional<SessionDetailResponse> getSessionDetail(String sessionId) {
-        return store.findSession(sessionId).map(session -> {
+    public Optional<SessionDetailResponse> getSessionDetail(String sessionId) {
+        SessionSummary unwritten = latestRunningSummaries.get(sessionId);
+        return store.findSession(sessionId).map(session -> withRunningSummary(session, unwritten)).map(session -> {
             List<WorkspaceChange> changes = store.findWorkspaceChanges(sessionId);
             return new SessionDetailResponse(session, changes.stream().map(WorkspaceChange::path).toList(),
                     store.listPartitions(sessionId), store.listTestExecutions(sessionId), changes);
@@ -684,11 +744,28 @@ public final class SessionCoordinator {
     }
 
     public List<BuildSessionRecord> listSessions(int limit) {
-        return store.listSessions(limit);
+        return listSessions(limit, false);
     }
 
     public List<BuildSessionRecord> listSessions(int limit, boolean completeGroups) {
-        return store.listSessions(limit, completeGroups);
+        Map<String, SessionSummary> unwritten = Map.copyOf(latestRunningSummaries);
+        return store.listSessions(limit, completeGroups).stream()
+                .map(session -> withRunningSummary(session, unwritten.get(session.sessionId()))).toList();
+    }
+
+    /**
+     * Overlays a running summary not yet written, taken before the row was read. A summary missing from that snapshot
+     * was already written, so the result is never older than the coordinator's state at the snapshot.
+     */
+    private static BuildSessionRecord withRunningSummary(BuildSessionRecord session, SessionSummary summary) {
+        if (summary == null || session.status() != SessionStatus.RUNNING) {
+            return session;
+        }
+        return new BuildSessionRecord(session.sessionId(), session.projectName(), session.gitBranch(),
+                session.gitCommit(), session.status(), session.startedAt(), session.finishedAt(), summary.totalTests(),
+                summary.passedTests(), summary.failedTests(), summary.skippedTests(), summary.totalBlobs(),
+                summary.cachedBlobs(), summary.serialDurationMs(), summary.wallDurationMs(), session.failureReason(),
+                session.modules(), session.runGroup(), session.executionCounts());
     }
 
     enum Deletion { DELETED, MISSING, ACTIVE, CHANGED }
@@ -777,24 +854,45 @@ public final class SessionCoordinator {
         if (connectionsByWorker.containsKey(workerId)) {
             return Deletion.ACTIVE;
         }
+        // Submissions happen only under this monitor, so after the flush no status write can recreate the row.
+        workerWriter.flush(workerId);
         if (!store.deleteOfflineWorker(workerId)) {
             return store.listWorkers().stream().anyMatch(worker -> workerId.equals(worker.workerId()))
                     ? Deletion.ACTIVE : Deletion.MISSING;
         }
+        latestWorkerRows.remove(workerId);
         eventHub.publish("worker.deleted", null, null, workerId, Map.of());
         return Deletion.DELETED;
     }
 
-    public synchronized List<WorkerRecord> listWorkers() {
-        return store.listWorkers().stream().map(worker -> {
-            var connections = connectionsByWorker.get(worker.workerId());
-            if (connections == null) {
-                return worker;
-            }
-            int slots = (int) connections.stream().map(conn -> conn.overflowSlot).distinct().count();
-            var active = connections.stream().map(conn -> conn.activePartitionId).filter(Objects::nonNull).toList();
-            return worker.withSlots(slots, active);
-        }).toList();
+    public List<WorkerRecord> listWorkers() {
+        // Snapshot the unwritten rows before reading the store; see latestWorkerRows. Store I/O stays outside the monitor.
+        Map<String, WorkerRecord> unwritten = Map.copyOf(latestWorkerRows);
+        List<WorkerRecord> stored = store.listWorkers();
+        synchronized (this) {
+            return currentWorkerRows(unwritten, stored).stream().map(worker -> {
+                var connections = connectionsByWorker.get(worker.workerId());
+                if (connections == null) {
+                    return worker;
+                }
+                int slots = (int) connections.stream().map(conn -> conn.overflowSlot).distinct().count();
+                var active = connections.stream().map(conn -> conn.activePartitionId).filter(Objects::nonNull).toList();
+                return worker.withSlots(slots, active);
+            }).toList();
+        }
+    }
+
+    /**
+     * Overlays unwritten worker rows, snapshot from {@link #latestWorkerRows} before {@code stored} was read, on the
+     * stored rows, adding workers not written yet.
+     */
+    private static List<WorkerRecord> currentWorkerRows(Map<String, WorkerRecord> unwritten, List<WorkerRecord> stored) {
+        Map<String, WorkerRecord> rows = new LinkedHashMap<>();
+        stored.forEach(row -> rows.put(row.workerId(), row));
+        rows.putAll(unwritten);
+        List<WorkerRecord> merged = new ArrayList<>(rows.values());
+        merged.sort(Comparator.comparingLong(WorkerRecord::registeredAt));
+        return merged;
     }
 
     public List<TestHistorySummary> listTestHistory(int limit) {
@@ -823,17 +921,21 @@ public final class SessionCoordinator {
         return store.findHistoricalDurationsMs(keys, recentLimit, historyScope);
     }
 
-    public synchronized UsageSampleRecord sampleUsageNow() {
-        var snapshot = new UsageSampleBuilder(pools.ordered());
-        for (var connections : connectionsByWorker.values()) {
-            WorkerConnection worker = displayedWorker(connections);
-            snapshot.addWorker(worker.pool, worker.capabilities, worker.utilized());
+    public UsageSampleRecord sampleUsageNow() {
+        long now;
+        UsageSampleRecord sample;
+        synchronized (this) {
+            var snapshot = new UsageSampleBuilder(pools.ordered());
+            for (var connections : connectionsByWorker.values()) {
+                WorkerConnection worker = displayedWorker(connections);
+                snapshot.addWorker(worker.pool, worker.capabilities, worker.utilized());
+            }
+            for (PartitionRuntime partition : partitions.values()) {
+                snapshot.addPartition(partition.record);
+            }
+            now = now();
+            sample = snapshot.build(now);
         }
-        for (PartitionRuntime partition : partitions.values()) {
-            snapshot.addPartition(partition.record);
-        }
-        long now = now();
-        var sample = snapshot.build(now);
         store.recordUsageSample(sample, now - config.usageRetentionMs());
         return sample;
     }
@@ -860,11 +962,21 @@ public final class SessionCoordinator {
         return pools.ordered().stream().map(this::summarize).toList();
     }
 
-    public synchronized Optional<AgentPoolDetail> getAgentPoolDetail(String poolId) {
-        return Optional.ofNullable(pools.get(poolId)).map(pool -> {
-            var keys = keyMetadata(poolId);
-            return new AgentPoolDetail(summarize(pool, keys), keys);
-        });
+    public Optional<AgentPoolDetail> getAgentPoolDetail(String poolId) {
+        AgentPoolSummary live;
+        synchronized (this) {
+            AgentPoolRecord pool = pools.get(poolId);
+            if (pool == null) {
+                return Optional.empty();
+            }
+            // Connection counts come from in-memory state; key counts are filled in after the store read.
+            live = summarize(pool, List.of());
+        }
+        var keys = keyMetadata(poolId);
+        int activeKeys = (int) keys.stream().filter(k -> k.revokedAt() == null).count();
+        var summary = new AgentPoolSummary(live.poolId(), live.displayName(), live.capabilities(), live.priorityOrder(),
+                live.connectedWorkers(), live.busyWorkers(), live.idleWorkers(), activeKeys, live.createdAt(), live.updatedAt());
+        return Optional.of(new AgentPoolDetail(summary, keys));
     }
 
     private AgentPoolSummary summarize(AgentPoolRecord pool) {
@@ -924,7 +1036,7 @@ public final class SessionCoordinator {
         }
         for (WorkerConnection conn : affected) {
             if (!expireWarning(conn, now)) {
-                tryPersistWorker(conn);
+                persistWorker(conn);
             }
         }
         poolUpdated(poolId);
@@ -940,7 +1052,7 @@ public final class SessionCoordinator {
         var affected = workersInPool(poolId);
         affected.forEach(conn -> conn.warn(WorkerWarningCode.POOL_DELETED, "Agent pool was deleted",
                 now, config.poolDriftGraceMs()));
-        affected.forEach(this::tryPersistWorker);
+        affected.forEach(this::persistWorker);
         eventHub.publish("pool.deleted", null, null, null, Map.of("poolId", poolId));
         return true;
     }
@@ -975,8 +1087,12 @@ public final class SessionCoordinator {
         return store.listRegistrationKeys(poolId).stream().map(StoredRegistrationKey::metadata).toList();
     }
 
-    public synchronized Optional<List<RegistrationKeyRecord>> listRegistrationKeys(String poolId) {
-        return Optional.ofNullable(pools.get(poolId)).map(p -> keyMetadata(p.poolId()));
+    public Optional<List<RegistrationKeyRecord>> listRegistrationKeys(String poolId) {
+        AgentPoolRecord pool;
+        synchronized (this) {
+            pool = pools.get(poolId);
+        }
+        return Optional.ofNullable(pool).map(p -> keyMetadata(p.poolId()));
     }
 
     public synchronized Optional<RegistrationKeyRecord> revokeRegistrationKey(String poolId, String keyId) {
@@ -987,7 +1103,7 @@ public final class SessionCoordinator {
         var affected = workersInPool(poolId).stream().filter(conn -> conn.key.metadata().keyId().equals(keyId)).toList();
         affected.forEach(conn -> conn.warn(WorkerWarningCode.KEY_REVOKED, "Registration key was revoked",
                 key.revokedAt(), config.keyRevocationGraceMs()));
-        affected.forEach(this::tryPersistWorker);
+        affected.forEach(this::persistWorker);
         poolUpdated(poolId);
         return Optional.of(key);
     }
@@ -1142,24 +1258,51 @@ public final class SessionCoordinator {
         return true;
     }
 
-    public synchronized void handleWorkerMessage(String connectionId, WorkerWsMessage message) {
+    public void handleWorkerMessage(String connectionId, WorkerWsMessage message) {
+        if (WorkerWsMessage.TEST_EVENT.equals(message.type()) || WorkerWsMessage.TEST_EVENTS.equals(message.type())) {
+            handleTestEvents(connectionId, message);
+            return;
+        }
+        synchronized (this) {
+            Arrival arrival = arrive(connectionId);
+            if (arrival == null) {
+                return;
+            }
+            processWorkerMessage(arrival.conn(), message);
+            dispatchIfEligibleAgain(arrival);
+        }
+    }
+
+    /** How a worker stood just before its message arrived. */
+    private record Arrival(WorkerConnection conn, boolean wasSilent, boolean wasCancelling) {
+    }
+
+    /**
+     * Records a message's arrival on {@code connectionId}. Call under this monitor. Returns {@code null} when the
+     * message must be dropped: the connection is gone, or it was terminated for an expired warning.
+     */
+    private Arrival arrive(String connectionId) {
         WorkerConnection conn = workers.get(connectionId);
         if (conn == null) {
-            return;
+            return null;
         }
         long receivedAt = now();
         if (expireWarning(conn, receivedAt)) {
-            return;
+            return null;
         }
         boolean wasSilent = conn.lastHeartbeatAt < receivedAt - config.leaseTimeoutMs();
         boolean wasCancelling = conn.cancelledPartitionId != null;
         conn.lastHeartbeatAt = receivedAt;
+        return new Arrival(conn, wasSilent, wasCancelling);
+    }
 
-        processWorkerMessage(conn, message);
-
-        // Dispatch only after the message is fully handled, so a message that makes the worker eligible again (back
-        // within the liveness window, or confirming a cancellation) is never itself taken as part of new work.
-        if (wasSilent || (wasCancelling && conn.cancelledPartitionId == null)) {
+    /**
+     * Dispatch only after the message is fully handled, so a message that makes the worker eligible again (back
+     * within the liveness window, or confirming a cancellation) is never itself taken as part of new work. Call under
+     * this monitor.
+     */
+    private void dispatchIfEligibleAgain(Arrival arrival) {
+        if (arrival.wasSilent() || (arrival.wasCancelling() && arrival.conn().cancelledPartitionId == null)) {
             dispatchPendingPartitions();
         }
     }
@@ -1182,7 +1325,7 @@ public final class SessionCoordinator {
                         pr.lastProgressAt = now();
                     }
                 }
-                tryPersistWorker(conn);
+                persistWorker(conn);
             }
             case WorkerWsMessage.WORKER_DRAINING -> {
                 conn.state = WorkerState.DRAINING;
@@ -1226,34 +1369,93 @@ public final class SessionCoordinator {
                     }
                 }
             }
-            case WorkerWsMessage.TEST_EVENT, WorkerWsMessage.TEST_EVENTS -> handleTestEvents(conn, message);
             case WorkerWsMessage.PARTITION_COMPLETED -> handleCompletion(conn, message.payload());
             default -> LOG.debug("Ignoring unknown worker message type {}", message.type());
         }
     }
 
-    private void handleTestEvents(WorkerConnection conn, WorkerWsMessage message) {
-        Map<String, Object> payload = message.payload();
-        String deliveryId = stringField(payload, WorkerWsMessage.DELIVERY_ID);
-        if (deliveryId != null) {
-            if (!validDeliveryId(deliveryId)) {
+    /**
+     * Records a worker's test events in three phases, so the event and result transaction, the coordinator's most
+     * frequent write, commits without holding this monitor:
+     * <ol>
+     *   <li>under this monitor: the arrival, validation, and building the rows; a batch carrying results counts
+     *       towards {@link SessionRuntime#pendingResultBatches}, which session completion waits for;</li>
+     *   <li>without this monitor: the commit. A racing delivery of the same batch on another connection fails on
+     *       the unique delivery index and is acknowledged;</li>
+     *   <li>under this monitor: the in-memory effects, the in-flight tests only while the attempt is still live.</li>
+     * </ol>
+     * Messages of one connection are handled one at a time, so a later message of the same worker never overtakes
+     * these phases.
+     */
+    private void handleTestEvents(String connectionId, WorkerWsMessage message) {
+        String deliveryId = stringField(message.payload(), WorkerWsMessage.DELIVERY_ID);
+        // Only short-circuits a redelivery; the unique delivery index is what rejects a racing one.
+        boolean delivered = deliveryId != null && validDeliveryId(deliveryId) && store.hasDelivery(deliveryId);
+        Arrival arrival;
+        TestEventBatch batch;
+        synchronized (this) {
+            arrival = arrive(connectionId);
+            if (arrival == null) {
                 return;
             }
-            if (store.hasDelivery(deliveryId)) {
-                acknowledgeResult(conn, deliveryId);
+            batch = prepareTestEvents(arrival.conn(), message, deliveryId, delivered);
+            if (batch == null) {
+                dispatchIfEligibleAgain(arrival);
                 return;
+            }
+        }
+        try {
+            eventHub.publishTestEvents(deliveryId, batch.writes());
+        } catch (RuntimeException | Error failure) {
+            synchronized (this) {
+                settle(batch);
+                if (failure instanceof DuplicateDeliveryException) {
+                    acknowledgeResult(arrival.conn(), deliveryId);
+                    dispatchIfEligibleAgain(arrival);
+                    return;
+                }
+            }
+            // Unacknowledged, so the worker resends the batch.
+            throw failure;
+        }
+        synchronized (this) {
+            applyTestEvents(arrival.conn(), batch);
+            dispatchIfEligibleAgain(arrival);
+        }
+    }
+
+    /**
+     * The rows of one test-event message, and what applying them needs once they committed. {@code runtime} is the
+     * partition that was live for the message when it was prepared, or {@code null}.
+     */
+    private record TestEventBatch(String deliveryId, List<WorkerTestEventPayload> events, List<String> keys,
+                                  List<DistributionStore.TestEventWrite> writes, PartitionRuntime runtime,
+                                  String partitionId, int attempt, SessionRuntime session, boolean countsResults) {
+    }
+
+    /** Phase 1 of {@link #handleTestEvents}. Call under this monitor. Returns {@code null} when nothing is written. */
+    private TestEventBatch prepareTestEvents(WorkerConnection conn, WorkerWsMessage message, String deliveryId,
+                                             boolean delivered) {
+        Map<String, Object> payload = message.payload();
+        if (deliveryId != null) {
+            if (!validDeliveryId(deliveryId)) {
+                return null;
+            }
+            if (delivered) {
+                acknowledgeResult(conn, deliveryId);
+                return null;
             }
         }
         List<WorkerTestEventPayload> events;
         if (WorkerWsMessage.TEST_EVENTS.equals(message.type())) {
             if (deliveryId == null) {
-                return;
+                return null;
             }
             if (!(payload.get("events") instanceof List<?> entries)
                     || entries.isEmpty() || entries.size() > WorkerWsMessage.MAX_BATCH_EVENTS) {
                 rejectTestEvents(conn, deliveryId, "empty, malformed or larger than "
                         + WorkerWsMessage.MAX_BATCH_EVENTS + " events");
-                return;
+                return null;
             }
             events = entries.stream().map(entry -> DistributionJson.convert(entry, WorkerTestEventPayload.class)).toList();
         } else {
@@ -1266,7 +1468,7 @@ public final class SessionCoordinator {
             if (deliveryId != null) {
                 rejectTestEvents(conn, deliveryId, "events without a status or for more than one partition attempt");
             }
-            return;
+            return null;
         }
         PartitionRuntime runtime = partitions.get(evt.partitionId());
         boolean live = acceptsAttempt(runtime, conn, evt.attempt());
@@ -1279,7 +1481,7 @@ public final class SessionCoordinator {
                     .findFirst().orElse(null);
         }
         if (record == null) {
-            return;
+            return null;
         }
         if (live) {
             runtime.lastProgressAt = now();
@@ -1313,35 +1515,104 @@ public final class SessionCoordinator {
                     conn.workerId, now(), data);
             writes.add(new DistributionStore.TestEventWrite(entry, result));
         }
-        eventHub.publishTestEvents(deliveryId, writes);
+        boolean countsResults = session != null && writes.stream().anyMatch(write -> write.result() != null);
+        if (countsResults) {
+            session.pendingResultBatches++;
+        }
+        return new TestEventBatch(deliveryId, events, keys, writes, live ? runtime : null, evt.partitionId(),
+                evt.attempt(), session, countsResults);
+    }
+
+    /** Phase 3 of {@link #handleTestEvents}, once the batch committed. Call under this monitor. */
+    private void applyTestEvents(WorkerConnection conn, TestEventBatch batch) {
+        PartitionRuntime runtime = batch.runtime();
+        // The attempt may have been requeued, cancelled or aborted while the batch was being written.
+        boolean live = runtime != null && partitions.get(batch.partitionId()) == runtime
+                && acceptsAttempt(runtime, conn, batch.attempt());
+        SessionRuntime session = batch.session();
         boolean summaryChanged = false;
-        for (int i = 0; i < events.size(); i++) {
-            var event = events.get(i);
-            String key = keys.get(i);
-            if (live) {
-                if (event.status() == TestOutcomeStatus.STARTED) {
-                    runtime.inFlightTestKeys.add(key);
-                    conn.activeTests.putLast(key, testDisplay(event));
-                } else {
-                    runtime.inFlightTestKeys.remove(key);
-                    conn.activeTests.remove(key);
+        try {
+            for (int i = 0; i < batch.events().size(); i++) {
+                var event = batch.events().get(i);
+                String key = batch.keys().get(i);
+                if (live) {
+                    if (event.status() == TestOutcomeStatus.STARTED) {
+                        runtime.inFlightTestKeys.add(key);
+                        conn.activeTests.putLast(key, testDisplay(event));
+                    } else {
+                        runtime.inFlightTestKeys.remove(key);
+                        conn.activeTests.remove(key);
+                    }
+                }
+                var result = batch.writes().get(i).result();
+                if (result != null && session != null) {
+                    session.recordExecution(result);
+                    summaryChanged = true;
                 }
             }
-            var result = writes.get(i).result();
-            if (result != null && session != null) {
-                session.recordExecution(result);
-                summaryChanged = true;
-            }
+        } finally {
+            settle(batch);
         }
-        if (summaryChanged) {
+        // A session that finished meanwhile (its completion stopped waiting) must not get a running summary again.
+        if (summaryChanged && sessions.get(session.record.sessionId()) == session) {
             refreshRunningSessionSummary(session);
         }
         if (live) {
             persistWorker(conn);
         }
-        if (deliveryId != null) {
-            acknowledgeResult(conn, deliveryId);
+        if (batch.deliveryId() != null) {
+            acknowledgeResult(conn, batch.deliveryId());
         }
+    }
+
+    /** Ends a batch's count towards its session's pending results. Call under this monitor. */
+    private void settle(TestEventBatch batch) {
+        if (batch.countsResults()) {
+            batch.session().pendingResultBatches--;
+            notifyAll();
+        }
+    }
+
+    /**
+     * Waits, releasing this monitor, until every test result batch counted for {@code session} has committed and
+     * been applied, so the finished summary counts every result committed before completion. Call under this monitor.
+     */
+    private void awaitPendingResultBatches(SessionRuntime session) {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(PENDING_RESULTS_WAIT_MS);
+        while (session.pendingResultBatches > 0) {
+            long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+            if (remainingMs <= 0) {
+                LOG.warn("Finishing session {} while {} test result batch(es) are still being written; their results "
+                        + "are stored but not counted in its summary", session.record.sessionId(),
+                        session.pendingResultBatches);
+                return;
+            }
+            try {
+                wait(remainingMs);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                LOG.warn("Interrupted while session {} waited for {} test result batch(es); finishing without them",
+                        session.record.sessionId(), session.pendingResultBatches);
+                return;
+            }
+        }
+    }
+
+    /**
+     * The session to finish: unknown sessions fail, and a running one first waits for its pending result batches.
+     * The wait releases this monitor, so the session is looked up again afterwards: another call may have finished
+     * it meanwhile. Call under this monitor.
+     */
+    private SessionRuntime sessionToFinish(String sessionId) {
+        SessionRuntime session = getOrRehydrateSession(sessionId);
+        if (session != null && session.record.status() == SessionStatus.RUNNING && session.pendingResultBatches > 0) {
+            awaitPendingResultBatches(session);
+            session = getOrRehydrateSession(sessionId);
+        }
+        if (session == null) {
+            throw new IllegalArgumentException("Unknown sessionId: " + sessionId);
+        }
+        return session;
     }
 
     /**
@@ -1422,7 +1693,7 @@ public final class SessionCoordinator {
         conn.warnings.clear();
         String inFlightPartitionId = conn.activePartitionId;
         conn.activePartitionId = null;
-        tryPersistWorker(conn);
+        persistWorker(conn);
 
         if (remaining.isEmpty()) {
             eventHub.publish("worker.offline", null, inFlightPartitionId, conn.workerId, Map.of());
@@ -1595,7 +1866,7 @@ public final class SessionCoordinator {
             matchingWorker.lastAssignedAt = ++assignmentSequence;
             matchingWorker.activePartitionId = pr.record.partitionId();
             pr.activeConnectionId = matchingWorker.connectionId;
-            tryPersistWorker(matchingWorker);
+            persistWorker(matchingWorker);
 
             PartitionAssignPayload assignPayload = new PartitionAssignPayload(
                     pr.record.partitionId(),
@@ -1882,15 +2153,6 @@ public final class SessionCoordinator {
         return connections.getLast();
     }
 
-    /** A worker status projection must not interrupt an assignment or a committed pool transition. */
-    private void tryPersistWorker(WorkerConnection conn) {
-        try {
-            persistWorker(conn);
-        } catch (RuntimeException e) {
-            LOG.warn("Could not persist status for worker {}", conn.workerId, e);
-        }
-    }
-
     private void persistWorker(WorkerConnection conn) {
         if (conn.activePartitionId == null) {
             conn.activeTests.clear();
@@ -1910,27 +2172,23 @@ public final class SessionCoordinator {
         var connections = connectionsByWorker.get(conn.workerId);
         WorkerConnection displayed = connections == null ? conn : displayedWorker(connections);
         WorkerRecord visible = displayed == conn ? row : displayed.lastPersisted;
-        store.upsertWorker(visible);
         conn.lastPersisted = row;
-        if (conn.updatePending || stateChanged || !Objects.equals(old.poolDisplayName(), row.poolDisplayName())
-                || !old.warnings().equals(row.warnings()) || !Objects.equals(old.cacheStats(), row.cacheStats())) {
-            try {
-                eventHub.publish("worker.updated", null, visible.activePartitionId(), visible.workerId(),
-                        Map.of("state", visible.state().name()));
-                conn.updatePending = false;
-            } catch (RuntimeException e) {
-                // The row already committed. Retry the notification with the latest visible status on the next heartbeat.
-                conn.updatePending = true;
-                LOG.warn("Could not publish status update for worker {}", conn.workerId, e);
-            }
-        }
+        boolean publish = stateChanged || !Objects.equals(old.poolDisplayName(), row.poolDisplayName())
+                || !old.warnings().equals(row.warnings()) || !Objects.equals(old.cacheStats(), row.cacheStats());
+        // The writer retries a failed upsert or announcement with the newest row.
+        submitWorkerRow(visible, publish);
     }
 
     private void resetPersistedWorker(WorkerRecord worker, WorkerState state) {
-        store.upsertWorker(new WorkerRecord(worker.workerId(), worker.host(), worker.version(), worker.poolId(),
+        submitWorkerRow(new WorkerRecord(worker.workerId(), worker.host(), worker.version(), worker.poolId(),
                 worker.poolDisplayName(), worker.capabilities(), state, null, null, now(), worker.lastHeartbeatAt(),
-                worker.registeredAt(), worker.cacheStats(), List.of()));
-        eventHub.publish("worker.updated", null, null, worker.workerId(), Map.of("state", state.name()));
+                worker.registeredAt(), worker.cacheStats(), List.of()), true);
+    }
+
+    /** Call under this monitor: {@link #deleteWorker} relies on submissions never racing its flush. */
+    private void submitWorkerRow(WorkerRecord row, boolean publish) {
+        latestWorkerRows.put(row.workerId(), row);
+        workerWriter.submit(row.workerId(), new WorkerUpdate(row, publish));
     }
 
     private void refreshRunningSessionSummary(SessionRuntime session) {
@@ -1941,7 +2199,15 @@ public final class SessionCoordinator {
         SessionSummary summary = new SessionSummary(
                 Math.max(session.submittedUnitCount, executedTests), session.passed, session.failed, session.skipped,
                 session.cachedBlobs + session.uploadedBlobs, session.cachedBlobs, session.serialDurationMs, 0L);
-        store.updateSessionStatus(session.record.sessionId(), SessionStatus.RUNNING, 0L, summary);
+        // Recorded before it is submitted, so readers that overlay it never see an older stored summary.
+        latestRunningSummaries.put(session.record.sessionId(), summary);
+        summaryWriter.submit(session.record.sessionId(), summary);
+    }
+
+    /** A finishing session's own status write carries the final summary; a late running summary must not follow. */
+    private void discardRunningSummary(String sessionId) {
+        summaryWriter.discard(sessionId);
+        latestRunningSummaries.remove(sessionId);
     }
 
     private static SessionSummary computeSessionSummary(SessionRuntime session, CompleteSessionRequest request, long finishedAt) {
@@ -2093,6 +2359,8 @@ public final class SessionCoordinator {
         private int failed;
         private int skipped;
         private long serialDurationMs;
+        /** Test-event batches with results that are being written or not yet applied; guarded by the coordinator. */
+        private int pendingResultBatches;
 
         private SessionRuntime(BuildSessionRecord record, int maxPartitionSize, int maxRetries,
                                int requestedMaxPartitionSize, String historyScope) {
@@ -2233,7 +2501,6 @@ public final class SessionCoordinator {
         private long lastHeartbeatAt;
         private long stateUpdatedAt;
         private WorkerRecord lastPersisted;
-        private boolean updatePending;
         private WorkerState state = WorkerState.IDLE;
         /** Sequence number of this worker's latest assignment (0 = never), for least-recently-used dispatch. */
         private long lastAssignedAt;

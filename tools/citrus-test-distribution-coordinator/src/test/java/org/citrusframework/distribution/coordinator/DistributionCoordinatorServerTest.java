@@ -16,6 +16,8 @@
 
 package org.citrusframework.distribution.coordinator;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -27,18 +29,21 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.BlockingQueue;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionStage;
-import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.function.UnaryOperator;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import org.citrusframework.distribution.cache.BlobCacheDirectory;
 import org.citrusframework.distribution.cache.ClasspathPackager;
 import org.citrusframework.distribution.config.DistributionJson;
+import org.citrusframework.distribution.coordinator.WorkerTestClient.WsCollector;
 import org.citrusframework.distribution.model.AgentPoolSummary;
 import org.citrusframework.distribution.model.ArtifactKind;
 import org.citrusframework.distribution.model.ArtifactRef;
@@ -69,6 +74,7 @@ import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.model.WorkerRegisterPayload;
 import org.citrusframework.distribution.model.WorkerTestEventPayload;
 import org.citrusframework.distribution.model.WorkerWsMessage;
+import org.citrusframework.distribution.store.DistributionStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
@@ -76,6 +82,10 @@ import org.junit.jupiter.api.parallel.Resources;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.citrusframework.distribution.coordinator.WorkerTestClient.api;
+import static org.citrusframework.distribution.coordinator.WorkerTestClient.connectWorker;
+import static org.citrusframework.distribution.coordinator.WorkerTestClient.postJson;
+import static org.citrusframework.distribution.coordinator.WorkerTestClient.sendWs;
 
 class DistributionCoordinatorServerTest {
 
@@ -331,8 +341,11 @@ class DistributionCoordinatorServerTest {
                     assertThat(collector.closeReason).doesNotContain(key.secretKey(), hash);
                     assertThat(api("DELETE", pool, null).statusCode()).isEqualTo(200);
                     var events = delivered.get(5, TimeUnit.SECONDS);
+                    // worker.updated is published by the coordinator's background status writer, so only its presence
+                    // is guaranteed, not its position among the events published under the coordinator lock.
                     assertThat(events).extracting(CoordinatorEvent::type).containsSubsequence("pool.updated",
-                            "worker.registered", "worker.updated", "pool.updated", "worker.rejected", "pool.deleted");
+                            "worker.registered", "pool.updated", "worker.rejected", "pool.deleted");
+                    assertThat(events).extracting(CoordinatorEvent::type).contains("worker.updated");
                     assertThat(events).filteredOn(event -> event.type().equals("worker.rejected")).singleElement()
                             .satisfies(event -> assertThat(event.data()).containsEntry("code", "REVOKED_REGISTRATION_KEY"));
                     assertThat(DistributionJson.toJson(events)).doesNotContain(key.secretKey(), hash, "secretKey", "keyHash");
@@ -343,17 +356,133 @@ class DistributionCoordinatorServerTest {
         }
     }
 
+    /** Collects until both pool.deleted and the asynchronously published worker.updated have arrived. */
     private static List<CoordinatorEvent> collectUntilPoolDeleted(Stream<String> lines) {
         var events = new ArrayList<CoordinatorEvent>();
         var data = lines.filter(line -> line.startsWith("data: ")).iterator();
+        boolean poolDeleted = false;
+        boolean workerUpdated = false;
         while (data.hasNext()) {
             var event = DistributionJson.fromJson(data.next().substring("data: ".length()), CoordinatorEvent.class);
             events.add(event);
-            if ("pool.deleted".equals(event.type())) {
+            poolDeleted |= "pool.deleted".equals(event.type());
+            workerUpdated |= "worker.updated".equals(event.type());
+            if (poolDeleted && workerUpdated) {
                 break;
             }
         }
         return events;
+    }
+
+    @Test
+    void shouldStopTheWriterThreadsWhenStartFailsAfterCreatingTheCoordinator() throws InterruptedException {
+        var duringStart = new java.util.concurrent.atomic.AtomicReference<Set<Thread>>();
+        UnaryOperator<DistributionStore> failRestore = delegate -> (DistributionStore) Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[] {DistributionStore.class}, (proxy, method, args) -> {
+                    if ("listWorkers".equals(method.getName())) {
+                        // The coordinator exists here, so its writer threads are running.
+                        duringStart.set(writerThreads());
+                        throw new IllegalStateException("restore failed");
+                    }
+                    try {
+                        return method.invoke(delegate, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+        DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder()
+                .port(0)
+                .cacheDir(tempDir.resolve("failed-start-cache"))
+                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_failed_" + System.nanoTime()) + ";shutdown=true")
+                .build();
+        var server = new DistributionCoordinatorServer(config, failRestore);
+        Set<Thread> before = writerThreads();
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(server::start)
+                .isInstanceOf(IllegalStateException.class).hasMessage("restore failed");
+
+        // Only the writer threads this start created count; other tests' coordinators may still have theirs.
+        Set<Thread> created = new HashSet<>(duringStart.get());
+        created.removeAll(before);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (created.stream().anyMatch(Thread::isAlive) && System.nanoTime() < deadline) {
+            Thread.sleep(10);
+        }
+        assertThat(server.store()).isNull();
+        assertThat(created).as("writer threads of the failed start").isNotEmpty();
+        assertThat(created.stream().filter(Thread::isAlive).map(Thread::getName).toList())
+                .as("writer threads still alive after the failed start").isEmpty();
+    }
+
+    private static Set<Thread> writerThreads() {
+        return Thread.getAllStackTraces().keySet().stream()
+                .filter(t -> t.isAlive() && t.getName().startsWith("coordinator-") && t.getName().endsWith("-writer"))
+                .collect(Collectors.toCollection(HashSet::new));
+    }
+
+    @Test
+    void shouldServeSessionDetailWhileAWorkerMessageIsBlocked() throws Exception {
+        var appendStarted = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        UnaryOperator<DistributionStore> blockAppends = delegate -> (DistributionStore) Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[] {DistributionStore.class}, (proxy, method, args) -> {
+                    if ("appendTestEvents".equals(method.getName())) {
+                        appendStarted.countDown();
+                        release.await(30, TimeUnit.SECONDS);
+                    }
+                    try {
+                        return method.invoke(delegate, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+        DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder()
+                .port(0)
+                .cacheDir(tempDir.resolve("blocked-cache"))
+                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_blocked_" + System.nanoTime()) + ";shutdown=true")
+                .build();
+
+        try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(config, blockAppends)) {
+            server.start();
+            BuildSessionResponse session = DistributionJson.fromJson(postJson(server.baseUrl() + "/api/v1/sessions",
+                    new CreateSessionRequest("citrus", "main", "abc", List.of(), 1, 1)).body(), BuildSessionResponse.class);
+            WorkUnitSpec unit = new WorkUnitSpec("org.example.SlowIT", "org.example.SlowIT", null, null, Map.of(), 1_000L);
+            ArtifactRef artifact = new ArtifactRef("test.jar", "c".repeat(64), ArtifactKind.JAR, 128L);
+            assertThat(postJson(server.baseUrl() + "/api/v1/sessions/" + session.sessionId() + "/work",
+                    new SubmitWorkRequest("sub-1", "citrus-http", List.of(artifact), Map.of(), List.of(unit), 1, 0))
+                    .statusCode()).isEqualTo(200);
+
+            WsCollector collector = new WsCollector();
+            WebSocket ws = connectWorker(server.wsUrl(), collector, new WorkerRegisterPayload("worker-slow", "host", Map.of()));
+            try {
+                assertThat(collector.nextMessage().type()).isEqualTo(WorkerWsMessage.WORKER_REGISTERED);
+                PartitionAssignPayload assign = DistributionJson.convert(collector.nextMessage().payload(), PartitionAssignPayload.class);
+                sendWs(ws, WorkerWsMessage.PARTITION_STARTED, Map.of("partitionId", assign.partitionId(), "sessionId", session.sessionId()));
+
+                @SuppressWarnings("unchecked")
+                Map<String, Object> event = DistributionJson.convert(new WorkerTestEventPayload(assign.partitionId(),
+                        session.sessionId(), assign.attempt(), unit.key(), unit.className(), "slow",
+                        TestOutcomeStatus.PASSED, 10L, null, null, List.of()), Map.class);
+                sendWs(ws, WorkerWsMessage.TEST_EVENTS, Map.of(WorkerWsMessage.DELIVERY_ID, "0000000000000000001-" + java.util.UUID.randomUUID(), "events", List.of(event)));
+                assertThat(appendStarted.await(10, TimeUnit.SECONDS)).isTrue();
+
+                var detail = httpClient.sendAsync(HttpRequest.newBuilder(
+                        URI.create(server.baseUrl() + "/api/v1/sessions/" + session.sessionId())).GET().build(),
+                        HttpResponse.BodyHandlers.ofString()).get(2, TimeUnit.SECONDS);
+                assertThat(detail.statusCode()).isEqualTo(200);
+            } finally {
+                release.countDown();
+                ws.abort();
+            }
+        }
+    }
+
+    private boolean workerMessagesApplied(DistributionCoordinatorServer server, String sessionId) throws Exception {
+        HttpResponse<String> response = httpClient.send(
+                HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/sessions/" + sessionId)).GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+        SessionDetailResponse detail = DistributionJson.fromJson(response.body(), SessionDetailResponse.class);
+        return detail.partitions().size() == 2 && detail.partitions().get(1).state() == PartitionState.COMPLETED;
     }
 
     private DistributionCoordinatorConfig.Builder poolConfig() {
@@ -367,14 +496,6 @@ class DistributionCoordinatorServerTest {
                 "generateRegistrationKey", true));
         assertThat(response.statusCode()).isEqualTo(201);
         return DistributionJson.fromJson(response.body(), SessionCoordinator.CreatedAgentPool.class);
-    }
-
-    private HttpResponse<String> api(String method, String url, Object body) throws Exception {
-        var request = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(5))
-                .header("Authorization", "Bearer top-secret-token").header("Content-Type", "application/json")
-                .method(method, body == null ? HttpRequest.BodyPublishers.noBody()
-                        : HttpRequest.BodyPublishers.ofString(DistributionJson.toJson(body)));
-        return httpClient.send(request.build(), HttpResponse.BodyHandlers.ofString());
     }
 
     @Test
@@ -635,6 +756,14 @@ class DistributionCoordinatorServerTest {
                     Map.class);
             sendWs(dockerWs2, WorkerWsMessage.PARTITION_COMPLETED, doneMap);
 
+            // Worker messages and REST calls no longer share one queue, so wait until the worker's messages are applied.
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (!workerMessagesApplied(server, session.sessionId()) && System.nanoTime() < deadline) {
+                Thread.sleep(20);
+            }
+            assertThat(workerMessagesApplied(server, session.sessionId()))
+                    .as("worker messages (partition 2 COMPLETED) applied within 10s").isTrue();
+
             HttpResponse<String> completeResp = postJson(
                     server.baseUrl() + "/api/v1/sessions/" + session.sessionId() + "/complete",
                     new CompleteSessionRequest(1, 0, 0, 100L));
@@ -819,65 +948,6 @@ class DistributionCoordinatorServerTest {
                     HttpResponse.BodyHandlers.ofString());
             assertThat(sseReplay.statusCode()).isEqualTo(200);
             assertThat(sseReplay.body()).contains("event: session.aborted");
-        }
-    }
-
-    private HttpResponse<String> postJson(String url, Object body) throws Exception {
-        return httpClient.send(
-                HttpRequest.newBuilder(URI.create(url))
-                        .header("Content-Type", "application/json")
-                        .POST(HttpRequest.BodyPublishers.ofString(DistributionJson.toJson(body)))
-                        .build(),
-                HttpResponse.BodyHandlers.ofString());
-    }
-
-    private WebSocket connectWorker(String wsUrl, WsCollector collector, WorkerRegisterPayload registerPayload) {
-        WebSocket ws = httpClient.newWebSocketBuilder()
-                .buildAsync(URI.create(wsUrl), collector)
-                .join();
-        @SuppressWarnings("unchecked")
-        Map<String, Object> payloadMap = DistributionJson.convert(registerPayload, Map.class);
-        sendWs(ws, WorkerWsMessage.WORKER_REGISTER, payloadMap);
-        return ws;
-    }
-
-    private void sendWs(WebSocket ws, String type, Map<String, Object> payload) {
-        ws.sendText(DistributionJson.toJson(new WorkerWsMessage(type, payload)), true).join();
-    }
-
-    private static final class WsCollector implements WebSocket.Listener {
-        private final CompletableFuture<Integer> closeCode = new CompletableFuture<>();
-        private String closeReason;
-        private final StringBuilder buffer = new StringBuilder();
-        private final BlockingQueue<WorkerWsMessage> messages = new LinkedBlockingQueue<>();
-
-        @Override
-        public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
-            buffer.append(data);
-            if (last) {
-                String json = buffer.toString();
-                buffer.setLength(0);
-                messages.offer(DistributionJson.fromJson(json, WorkerWsMessage.class));
-            }
-            webSocket.request(1);
-            return null;
-        }
-
-        @Override
-        public CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
-            closeReason = reason;
-            closeCode.complete(statusCode);
-            return null;
-        }
-
-        WorkerWsMessage nextMessage() throws InterruptedException {
-            WorkerWsMessage msg = messages.poll(5, TimeUnit.SECONDS);
-            assertThat(msg).as("Expected WebSocket message within 5s").isNotNull();
-            return msg;
-        }
-
-        WorkerWsMessage pollMessage(long timeoutMs) throws InterruptedException {
-            return messages.poll(timeoutMs, TimeUnit.MILLISECONDS);
         }
     }
 

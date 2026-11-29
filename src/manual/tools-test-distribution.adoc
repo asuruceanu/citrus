@@ -267,6 +267,13 @@ for additional events before sending a partial batch. Full batches are sent imme
 transaction, preserving the order of the individual events for reports and live subscribers. A worker reconnecting
 after a lost acknowledgment can replay the whole batch using its original delivery ID.
 
+Test results and delivery receipts are committed to the database before the coordinator acknowledges them. Worker status
+and the running summary of a session are written asynchronously, so they can lag briefly, and a hard crash of the
+coordinator can lose their last update. Completing or aborting a session waits up to 30 seconds for results that are
+still being written. The first start after upgrading from an earlier release adds the `dist_events.partition_id` column
+and the `idx_dist_events_partition` index once. On a large PostgreSQL event table, this blocks writes to `dist_events`
+and makes that startup slower.
+
 If Maven or its test JVM exits abruptly, use the same checkout, Maven goals, selectors, and options, and add the existing
 running session ID from the log or dashboard:
 

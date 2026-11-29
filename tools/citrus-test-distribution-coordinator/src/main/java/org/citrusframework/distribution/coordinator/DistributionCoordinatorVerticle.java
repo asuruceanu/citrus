@@ -142,7 +142,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         router.delete("/api/v1/sessions/:sessionId").handler(ctx -> deleteRecord(ctx,
                 () -> coordinator.deleteSession(ctx.pathParam("sessionId")), "Only finished sessions can be deleted"));
         router.get("/api/v1/run-groups").handler(ctx ->
-                vertx.executeBlocking(() -> coordinator.previewRunGroup(ctx.request().getParam("name")))
+                unordered(() -> coordinator.previewRunGroup(ctx.request().getParam("name")))
                         .onSuccess(p -> writeJson(ctx, 200, Map.of("shardCount", p.shardCount(),
                                 "resultCount", p.resultCount(), "running", p.running())))
                         .onFailure(err -> writeError(ctx, err)));
@@ -158,7 +158,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
             String session = ctx.pathParam("sessionId");
             String partition = ctx.pathParam("partitionId");
             int attempt = parseIntParam(ctx.request().getParam("attempt"), 1);
-            vertx.executeBlocking(() -> coordinator.observedWorkUnitPeak(session, partition, attempt))
+            unordered(() -> coordinator.observedWorkUnitPeak(session, partition, attempt))
                     .onSuccess(peak -> writeJson(ctx, 200, Map.of("peak", peak)))
                     .onFailure(err -> writeError(ctx, err));
         });
@@ -325,8 +325,13 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         throw new IllegalArgumentException("Missing agent pool request");
     }
 
+    // REST calls get their atomicity from the coordinator's monitor, so they need no Vert.x ordering.
+    private <T> Future<T> unordered(Callable<T> task) {
+        return vertx.executeBlocking(task, false);
+    }
+
     private void respond(RoutingContext ctx, int statusCode, Callable<?> action) {
-        vertx.executeBlocking(action).onSuccess(result -> {
+        unordered(action).onSuccess(result -> {
             if (result == null) {
                 writeJson(ctx, 404, Map.of("error", "Agent pool or registration key not found"));
             } else {
@@ -336,7 +341,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
     }
 
     private void deleteRecord(RoutingContext ctx, Callable<SessionCoordinator.Deletion> action, String activeMessage) {
-        vertx.executeBlocking(action).onSuccess(result -> {
+        unordered(action).onSuccess(result -> {
             switch (result) {
                 case DELETED -> writeJson(ctx, 200, Map.of("deleted", true));
                 case MISSING -> writeJson(ctx, 404, Map.of("error", "Record not found"));
@@ -347,7 +352,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
     }
 
     private void handleCreateSession(RoutingContext ctx) {
-        vertx.executeBlocking(() -> {
+        unordered(() -> {
             CreateSessionRequest req = DistributionJson.fromJson(ctx.body().asString(), CreateSessionRequest.class);
             return coordinator.createSession(req);
         }).onSuccess((BuildSessionResponse res) -> writeJson(ctx, 201, res))
@@ -357,14 +362,14 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
     private void handleListSessions(RoutingContext ctx) {
         int limit = parseIntParam(ctx.request().getParam("limit"), 50);
         boolean completeGroups = Boolean.parseBoolean(ctx.request().getParam("completeGroups"));
-        vertx.executeBlocking(() -> coordinator.listSessions(limit, completeGroups))
+        unordered(() -> coordinator.listSessions(limit, completeGroups))
                 .onSuccess(list -> writeJson(ctx, 200, list))
                 .onFailure(err -> writeError(ctx, err));
     }
 
     private void handleGetSession(RoutingContext ctx) {
         String sessionId = ctx.pathParam("sessionId");
-        vertx.executeBlocking(() -> coordinator.getSessionDetail(sessionId))
+        unordered(() -> coordinator.getSessionDetail(sessionId))
                 .onSuccess((Optional<SessionDetailResponse> detail) -> {
                     if (detail.isPresent()) {
                         writeJson(ctx, 200, detail.get());
@@ -377,7 +382,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
 
     private void handleSubmitWork(RoutingContext ctx) {
         String sessionId = ctx.pathParam("sessionId");
-        vertx.executeBlocking(() -> {
+        unordered(() -> {
             SubmitWorkRequest req = DistributionJson.fromJson(ctx.body().asString(), SubmitWorkRequest.class);
             return coordinator.submitWork(sessionId, req);
         }).onSuccess((SubmitWorkResponse res) -> writeJson(ctx, 200, res))
@@ -386,7 +391,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
 
     private void handleCompleteSession(RoutingContext ctx) {
         String sessionId = ctx.pathParam("sessionId");
-        vertx.executeBlocking(() -> {
+        unordered(() -> {
             String raw = ctx.body().asString();
             CompleteSessionRequest req = (raw != null && !raw.isBlank())
                     ? DistributionJson.fromJson(raw, CompleteSessionRequest.class)
@@ -398,7 +403,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
 
     private void handleReportLocalTests(RoutingContext ctx) {
         String sessionId = ctx.pathParam("sessionId");
-        vertx.executeBlocking(() -> {
+        unordered(() -> {
             String raw = ctx.body().asString();
             ReportLocalTestsRequest req = (raw != null && !raw.isBlank())
                     ? DistributionJson.fromJson(raw, ReportLocalTestsRequest.class)
@@ -410,7 +415,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
 
     private void handleAbortSession(RoutingContext ctx) {
         String sessionId = ctx.pathParam("sessionId");
-        vertx.executeBlocking(() -> {
+        unordered(() -> {
             String raw = ctx.body().asString();
             String reason = null;
             if (raw != null && !raw.isBlank()) {
@@ -427,7 +432,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
     private void handleSessionEvents(RoutingContext ctx) {
         String sessionId = ctx.pathParam("sessionId");
         long afterSeq = resolveAfterSequence(ctx);
-        eventHub.subscribeSession(sessionId, afterSeq, ctx.response());
+        subscribeOffEventLoop(ctx, () -> eventHub.subscribeSession(sessionId, afterSeq, ctx.response()));
     }
 
     private void handleGlobalEvents(RoutingContext ctx) {
@@ -436,11 +441,24 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
             return;
         }
         long afterSeq = resolveAfterSequence(ctx);
-        eventHub.subscribeGlobal(afterSeq, ctx.response());
+        subscribeOffEventLoop(ctx, () -> eventHub.subscribeGlobal(afterSeq, ctx.response()));
+    }
+
+    // Replaying history reads the store, so it runs on a worker. Vert.x allows writing the response from there.
+    private void subscribeOffEventLoop(RoutingContext ctx, Runnable subscribe) {
+        vertx.<Void>executeBlocking(() -> {
+            subscribe.run();
+            return null;
+        }, false).onFailure(err -> {
+            LOG.warn("Event stream subscription failed", err);
+            if (!ctx.response().ended() && !ctx.response().closed()) {
+                ctx.response().end();
+            }
+        });
     }
 
     private void handleMissingDigests(RoutingContext ctx) {
-        vertx.executeBlocking(() -> {
+        unordered(() -> {
             MissingDigestsRequest req = DistributionJson.fromJson(ctx.body().asString(), MissingDigestsRequest.class);
             List<String> missing = new ArrayList<>();
             if (req.digests() != null) {
@@ -460,7 +478,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         String sha256 = ctx.pathParam("sha256");
         Buffer body = ctx.body().buffer();
         byte[] bytes = body != null ? body.getBytes() : new byte[0];
-        vertx.executeBlocking(() -> {
+        unordered(() -> {
             blobCache.put(sha256, bytes);
             return sha256;
         }).onSuccess(saved -> writeJson(ctx, 201, Map.of("sha256", saved, "sizeBytes", bytes.length)))
@@ -469,7 +487,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
 
     private void handleGetBlob(RoutingContext ctx) {
         String sha256 = ctx.pathParam("sha256");
-        vertx.executeBlocking(() -> {
+        unordered(() -> {
             BlobCacheDirectory.validateDigest(sha256);
             if (!blobCache.contains(sha256)) {
                 return null;
@@ -490,7 +508,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
 
     private void handleTestHistory(RoutingContext ctx) {
         int limit = parseIntParam(ctx.request().getParam("limit"), 100);
-        vertx.executeBlocking(() -> coordinator.listTestHistory(limit))
+        unordered(() -> coordinator.listTestHistory(limit))
                 .onSuccess(list -> writeJson(ctx, 200, list))
                 .onFailure(err -> writeError(ctx, err));
     }
@@ -505,13 +523,13 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
             writeError(ctx, new IllegalArgumentException("Missing projectScope"));
             return;
         }
-        vertx.executeBlocking(() -> coordinator.listTestHistoryRuns(scope, workUnitKey, className, testName, limit))
+        unordered(() -> coordinator.listTestHistoryRuns(scope, workUnitKey, className, testName, limit))
                 .onSuccess(list -> writeJson(ctx, 200, list))
                 .onFailure(err -> writeError(ctx, err));
     }
 
     private void handleHistoricalDurations(RoutingContext ctx) {
-        vertx.executeBlocking(() -> {
+        unordered(() -> {
             String body = ctx.body().asString();
             HistoricalDurationsRequest request;
             try {
@@ -539,7 +557,9 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         wsFuture.onSuccess(ws -> {
             String connectionId = UUID.randomUUID().toString();
             var transport = new WorkerSocket(ws);
-            ws.textMessageHandler(text -> vertx.executeBlocking(() -> {
+            // One queue per connection: a worker's messages and its close run in order, other workers run in parallel.
+            var connectionQueue = new SerialBlockingQueue(vertx);
+            ws.textMessageHandler(text -> connectionQueue.submit(() -> {
                 WorkerWsMessage msg = DistributionJson.fromJson(text, WorkerWsMessage.class);
                 if (WorkerWsMessage.WORKER_REGISTER.equals(msg.type())) {
                     WorkerRegisterPayload reg = DistributionJson.convert(msg.payload(), WorkerRegisterPayload.class);
@@ -555,10 +575,10 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                 return null;
             }).onFailure(err -> LOG.warn("Error handling worker WebSocket message", err)));
 
-            ws.closeHandler(v -> vertx.executeBlocking(() -> {
+            ws.closeHandler(v -> connectionQueue.submit(() -> {
                 coordinator.handleWorkerDisconnect(connectionId);
                 return null;
-            }));
+            }).onFailure(err -> LOG.warn("Error handling worker WebSocket close", err)));
             ws.exceptionHandler(err -> LOG.debug("Worker WebSocket error ({}): {}", connectionId, err.getMessage()));
         }).onFailure(err -> LOG.warn("Failed to upgrade worker WebSocket", err));
     }

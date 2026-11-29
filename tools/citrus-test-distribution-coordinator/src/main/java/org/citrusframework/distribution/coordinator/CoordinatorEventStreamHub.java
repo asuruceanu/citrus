@@ -33,17 +33,21 @@ import org.citrusframework.distribution.model.SessionSummary;
 import org.citrusframework.distribution.model.TestExecutionRecord;
 import org.citrusframework.distribution.store.DistributionStore;
 import org.citrusframework.distribution.store.DistributionStore.RecoverableWork;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Publishes monotonically sequenced SSE events per session and globally, supporting Last-Event-ID replay.
  */
 public final class CoordinatorEventStreamHub {
 
+    private static final Logger LOG = LoggerFactory.getLogger(CoordinatorEventStreamHub.class);
+
     private static final int MAX_GLOBAL_HISTORY = 2_000;
 
     private final DistributionStore store;
-    private final Map<String, Set<HttpServerResponse>> sessionSubscribers = new ConcurrentHashMap<>();
-    private final Set<HttpServerResponse> globalSubscribers = new CopyOnWriteArraySet<>();
+    private final Map<String, Set<SseSubscriber>> sessionSubscribers = new ConcurrentHashMap<>();
+    private final Set<SseSubscriber> globalSubscribers = new CopyOnWriteArraySet<>();
 
     private final Set<HttpServerResponse> dashboardSubscribers = new CopyOnWriteArraySet<>();
     private final Set<String> dashboardChanges = new HashSet<>();
@@ -97,6 +101,12 @@ public final class CoordinatorEventStreamHub {
         return event;
     }
 
+    /**
+     * Commits a worker's test-event batch and broadcasts it. Called without the coordinator's monitor, and must never
+     * take it: the lock order is coordinator, then hub. Throws
+     * {@link org.citrusframework.distribution.store.DuplicateDeliveryException} when another delivery of the same
+     * batch committed first; then nothing is stored or broadcast.
+     */
     synchronized void publishTestEvents(String deliveryId, List<DistributionStore.TestEventWrite> writes) {
         List<Long> sequences = store.appendTestEvents(deliveryId, writes);
         for (int i = 0; i < writes.size(); i++) {
@@ -127,7 +137,17 @@ public final class CoordinatorEventStreamHub {
         broadcastEvent(new CoordinatorEvent(sequence, type, sessionId, null, null, finishedAt, data));
     }
 
+    // Runs under the hub lock, so subscribers see events in commit order, which is sequence order. The event is
+    // already committed, so a broadcast failure must not reach the publisher: it would treat the commit as failed.
     private void broadcastEvent(CoordinatorEvent event) {
+        try {
+            deliverEvent(event);
+        } catch (RuntimeException e) {
+            LOG.warn("Failed to broadcast committed event {} ({}) to subscribers", event.sequence(), event.type(), e);
+        }
+    }
+
+    private void deliverEvent(CoordinatorEvent event) {
         String sessionId = event.sessionId();
         String type = event.type();
         if (!dashboardSubscribers.isEmpty()) {
@@ -138,43 +158,84 @@ public final class CoordinatorEventStreamHub {
         if (globalSubscribers.isEmpty() && (sessionId == null || !sessionSubscribers.containsKey(sessionId))) {
             return;
         }
-        String formatted = formatSse(event);
-        broadcast(globalSubscribers, formatted);
+        String formatted = SseSubscriber.format(event);
+        broadcast(globalSubscribers, event, formatted);
         if (sessionId != null) {
-            Set<HttpServerResponse> subs = sessionSubscribers.get(sessionId);
+            Set<SseSubscriber> subs = sessionSubscribers.get(sessionId);
             if (subs != null) {
-                broadcast(subs, formatted);
-            }
-            if ("session.completed".equals(type) || "session.aborted".equals(type)) {
-                if (subs != null) {
-                    for (HttpServerResponse resp : subs) {
-                        closeQuietly(resp);
-                    }
+                // A session subscriber ends its own stream once it has written the completion event.
+                broadcast(subs, event, formatted);
+                if ("session.completed".equals(type) || "session.aborted".equals(type)) {
                     sessionSubscribers.remove(sessionId);
                 }
             }
         }
     }
 
-    public synchronized void subscribeSession(String sessionId, long afterSequence, HttpServerResponse response) {
+    /**
+     * Streams the session's events after {@code afterSequence}, then follows live events until the session ends.
+     * Blocks while replaying from the store, so call it off the event loop. Publishers are not held up meanwhile.
+     */
+    public void subscribeSession(String sessionId, long afterSequence, HttpServerResponse response) {
         prepareSseHeaders(response);
-        store.replayEvents(sessionId, afterSequence, 0, event -> response.write(formatSse(event)));
-        if (store.findSession(sessionId).map(record -> record.status() != SessionStatus.RUNNING).orElse(false)) {
-            closeQuietly(response);
-            return;
+        var subscriber = new SseSubscriber(response, afterSequence, true);
+        response.closeHandler(v -> removeSessionSubscriber(sessionId, subscriber));
+        response.exceptionHandler(err -> removeSessionSubscriber(sessionId, subscriber));
+        synchronized (this) {
+            sessionSubscribers.compute(sessionId, (id, subs) -> {
+                Set<SseSubscriber> registered = subs == null ? new CopyOnWriteArraySet<>() : subs;
+                registered.add(subscriber);
+                return registered;
+            });
         }
-        Set<HttpServerResponse> subs = sessionSubscribers.computeIfAbsent(sessionId, ignored -> new CopyOnWriteArraySet<>());
-        subs.add(response);
-        response.closeHandler(v -> subs.remove(response));
-        response.exceptionHandler(err -> subs.remove(response));
+        try {
+            store.replayEvents(sessionId, afterSequence, 0, subscriber::replayed);
+            subscriber.goLive();
+            if (!subscriber.closed()
+                    && store.findSession(sessionId).map(record -> record.status() != SessionStatus.RUNNING).orElse(false)) {
+                // The status and its completion event commit together, and the event is broadcast before the hub
+                // lock is released. Taking the lock once makes sure that event has reached this subscriber.
+                synchronized (this) {
+                    subscriber.close();
+                }
+            }
+        } catch (RuntimeException e) {
+            subscriber.close();
+            throw e;
+        } finally {
+            if (subscriber.closed()) {
+                removeSessionSubscriber(sessionId, subscriber);
+            }
+        }
     }
 
-    public synchronized void subscribeGlobal(long afterSequence, HttpServerResponse response) {
+    /**
+     * Streams up to the most recent {@value #MAX_GLOBAL_HISTORY} events after {@code afterSequence}, then follows
+     * live events. Blocks while replaying from the store, so call it off the event loop.
+     */
+    public void subscribeGlobal(long afterSequence, HttpServerResponse response) {
         prepareSseHeaders(response);
-        store.replayEvents(null, afterSequence, MAX_GLOBAL_HISTORY, event -> response.write(formatSse(event)));
-        globalSubscribers.add(response);
-        response.closeHandler(v -> globalSubscribers.remove(response));
-        response.exceptionHandler(err -> globalSubscribers.remove(response));
+        var subscriber = new SseSubscriber(response, afterSequence);
+        response.closeHandler(v -> globalSubscribers.remove(subscriber));
+        response.exceptionHandler(err -> globalSubscribers.remove(subscriber));
+        synchronized (this) {
+            globalSubscribers.add(subscriber);
+        }
+        try {
+            store.replayEvents(null, afterSequence, MAX_GLOBAL_HISTORY, subscriber::replayed);
+            subscriber.goLive();
+        } catch (RuntimeException e) {
+            subscriber.close();
+            globalSubscribers.remove(subscriber);
+            throw e;
+        }
+    }
+
+    private void removeSessionSubscriber(String sessionId, SseSubscriber subscriber) {
+        sessionSubscribers.computeIfPresent(sessionId, (id, subs) -> {
+            subs.remove(subscriber);
+            return subs.isEmpty() ? null : subs;
+        });
     }
 
     private void prepareSseHeaders(HttpServerResponse response) {
@@ -184,19 +245,20 @@ public final class CoordinatorEventStreamHub {
         response.write(": connected\n\n");
     }
 
-    private String formatSse(CoordinatorEvent event) {
-        return "id: " + event.sequence() + "\n"
-                + "event: " + event.type() + "\n"
-                + "data: " + DistributionJson.toJson(event) + "\n\n";
-    }
-
-    private void broadcast(Set<HttpServerResponse> subscribers, String frame) {
-        for (HttpServerResponse response : subscribers) {
-            if (response.closed() || response.ended()) {
-                subscribers.remove(response);
-                continue;
+    private void broadcast(Set<SseSubscriber> subscribers, CoordinatorEvent event, String frame) {
+        for (SseSubscriber subscriber : subscribers) {
+            if (!subscriber.closed()) {
+                try {
+                    subscriber.offer(event, frame);
+                } catch (RuntimeException e) {
+                    LOG.warn("Closing an event stream subscriber after a failed write of event {}", event.sequence(), e);
+                    subscriber.close();
+                }
             }
-            response.write(frame).onFailure(err -> subscribers.remove(response));
+            // Drop subscribers whose response is gone, whose write failed, or which just ended their stream.
+            if (subscriber.closed()) {
+                subscribers.remove(subscriber);
+            }
         }
     }
 
