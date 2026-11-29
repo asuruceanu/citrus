@@ -1025,7 +1025,9 @@ by one partition cannot affect the next. `AUTO` runs partitions in the shared wo
 only those with inputs, outputs or `fork=true`.
 |`ALWAYS`
 |`citrus.test.distribution.worker.forkJvmArgs` / `CITRUS_DIST_WORKER_FORK_JVM_ARGS`
-|Whitespace-separated JVM arguments for forked partitions (quoting is not interpreted).
+|Whitespace-separated JVM arguments for forked partitions (quoting is not interpreted). For short partitions,
+`-XX:TieredStopAtLevel=1 -XX:+UseSerialGC` can shorten JVM startup and use fewer threads, at the cost of slower
+long-running, CPU-heavy partitions.
 |Empty. Java determines the heap size and available processor count.
 |`citrus.test.distribution.worker.cwdCheck` / `CITRUS_DIST_WORKER_CWD_CHECK`
 |For partitions in the shared worker JVM: `FAIL` the partition, only `WARN`, or turn the check `OFF` when tests write
