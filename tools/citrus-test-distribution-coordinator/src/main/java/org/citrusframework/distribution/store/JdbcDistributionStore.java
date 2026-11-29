@@ -1814,10 +1814,19 @@ public class JdbcDistributionStore implements DistributionStore {
                        SUM(CASE WHEN e.duration_ms > 0 THEN CAST(e.duration_ms AS DECIMAL(38, 0)) ELSE 0 END) AS total_ms,
                        MAX(e.recorded_at) AS last_recorded_at
                 FROM candidates c
-                JOIN dist_test_executions e ON (c.candidate_kind = 0 AND c.candidate_id = e.id)
-                                            OR (c.candidate_kind = 1 AND c.candidate_id = e.session_id)
-                WHERE e.work_unit_key = ?
-                  AND (e.status IN ('PASSED', 'FAILED') OR (e.partition_id = 'local' AND e.status = 'SKIPPED'))
+                JOIN (
+                    SELECT 0 AS candidate_kind, id AS candidate_id, id, session_id, partition_id, status, attempt,
+                           unique_id, class_name, test_name, duration_ms, recorded_at
+                    FROM dist_test_executions
+                    WHERE work_unit_key = ?
+                      AND (status IN ('PASSED', 'FAILED') OR (partition_id = 'local' AND status = 'SKIPPED'))
+                    UNION ALL
+                    SELECT 1 AS candidate_kind, session_id AS candidate_id, id, session_id, partition_id, status, attempt,
+                           unique_id, class_name, test_name, duration_ms, recorded_at
+                    FROM dist_test_executions
+                    WHERE work_unit_key = ?
+                      AND (status IN ('PASSED', 'FAILED') OR (partition_id = 'local' AND status = 'SKIPPED'))
+                ) e ON e.candidate_kind = c.candidate_kind AND e.candidate_id = c.candidate_id
                 GROUP BY c.candidate_id, c.candidate_kind, c.upper_at, COALESCE(e.attempt, 1),
                          CASE WHEN e.partition_id = 'local' OR c.candidate_kind = 0 THEN e.id END
                 ORDER BY c.upper_at DESC, c.candidate_kind, c.candidate_id,
@@ -1863,7 +1872,9 @@ public class JdbcDistributionStore implements DistributionStore {
         ps.setInt(8, candidateKind);
         ps.setString(9, after == null ? "" : after.id());
         ps.setInt(10, Math.min(runLimit, HISTORY_PAGE_SIZE));
+        // The detail query repeats the key filter in its id branch and its session branch.
         ps.setString(11, key);
+        ps.setString(12, key);
 
         int count = 0;
         HistoryCursor cursor = null;

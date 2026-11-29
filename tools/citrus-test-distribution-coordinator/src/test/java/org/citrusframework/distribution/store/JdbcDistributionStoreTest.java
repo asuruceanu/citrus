@@ -664,6 +664,30 @@ class JdbcDistributionStoreTest {
         }
     }
 
+    @Test
+    void shouldLookUpHistoryForManyKeysQuickly() {
+        String scope = "key:example.many:shared";
+        List<String> keys = new java.util.ArrayList<>();
+        for (int k = 0; k < 2_000; k++) {
+            keys.add("pkg.ManyKeysTest" + k);
+        }
+        try (JdbcDistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:many_key_history", "SA", "")) {
+            store.initialize();
+            for (int s = 0; s < 20; s++) {
+                store.saveSession(new BuildSessionRecord("many-" + s, "shared", "main", "abc123", SessionStatus.PASSED,
+                        1, 2, 1, 1, 0, 0, 0, 0, 8, 8), 0, scope);
+                for (String key : keys) {
+                    saveDuration(store, key, "many-" + s, 1, TestOutcomeStatus.PASSED, 100L + s, 1_000L + s);
+                }
+            }
+
+            Map<String, Long> durations = org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(
+                    java.time.Duration.ofSeconds(5), () -> store.findHistoricalDurationsMs(keys, 10, scope));
+
+            assertThat(durations).hasSize(2_000);
+        }
+    }
+
     private static void saveDuration(JdbcDistributionStore store, String key, String session, int attempt,
                                      TestOutcomeStatus status, long duration, long recordedAt) {
         store.saveTestExecution(new TestExecutionRecord(UUID.randomUUID().toString(), session, "part",
