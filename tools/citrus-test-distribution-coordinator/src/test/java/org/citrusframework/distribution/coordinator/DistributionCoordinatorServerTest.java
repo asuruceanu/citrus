@@ -596,6 +596,7 @@ class DistributionCoordinatorServerTest {
                     HttpResponse.BodyHandlers.ofString());
             assertThat(health.statusCode()).isEqualTo(200);
             assertThat(health.body()).contains("UP");
+            assertThat(DistributionJson.fromJson(health.body(), Map.class)).containsEntry("sseSlowClientDisconnects", 0);
 
             HttpResponse<String> unauth = httpClient.send(
                     HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/sessions")).GET().build(),

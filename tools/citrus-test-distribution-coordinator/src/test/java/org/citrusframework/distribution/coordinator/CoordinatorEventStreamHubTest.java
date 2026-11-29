@@ -18,6 +18,7 @@ package org.citrusframework.distribution.coordinator;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -25,6 +26,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.LockSupport;
 
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
@@ -324,7 +326,7 @@ class CoordinatorEventStreamHubTest {
         var drainer = CompletableFuture.runAsync(() -> {
             while (!response.ended() && response.sequences().size() < published.size()) {
                 response.completeAll();
-                java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(2));
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(2));
             }
             response.completeAll();
         });
@@ -339,7 +341,7 @@ class CoordinatorEventStreamHubTest {
 
     @Test
     void replayDisconnectsAStalledClient() {
-        var hub = new CoordinatorEventStreamHub(store, java.time.Duration.ofMillis(200));
+        var hub = new CoordinatorEventStreamHub(store, Duration.ofMillis(200));
         for (int i = 0; i < 200; i++) {
             publishLarge(hub);
         }
@@ -352,6 +354,32 @@ class CoordinatorEventStreamHubTest {
         assertThat(response.ended()).isTrue();
         assertThat(hub.slowClientDisconnects()).isEqualTo(1);
         assertThat(response.eventBytes()).isPositive().isLessThanOrEqualTo(SseSubscriber.MAX_UNSENT_BYTES);
+    }
+
+    @Test
+    void replayDisconnectsAClientDrainingSlowerThanTheTotalBudget() throws Exception {
+        var hub = new CoordinatorEventStreamHub(store, Duration.ofMillis(300));
+        for (int i = 0; i < 300; i++) {
+            publishLarge(hub);
+        }
+        var response = new PendingResponse();
+        // Each write completes well within the replay wait, but the whole replay would take about 6 s.
+        var drainer = CompletableFuture.runAsync(() -> {
+            while (!response.ended()) {
+                response.completeOne();
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(20));
+            }
+        });
+
+        long started = System.nanoTime();
+        hub.subscribeGlobal(0, response.mock);
+        long elapsed = System.nanoTime() - started;
+        drainer.get(10, TimeUnit.SECONDS);
+
+        assertThat(elapsed).isLessThan(TimeUnit.SECONDS.toNanos(3));
+        assertThat(response.ended()).isTrue();
+        assertThat(hub.slowClientDisconnects()).isEqualTo(1);
+        assertThat(response.sequences()).isNotEmpty().hasSizeLessThan(300);
     }
 
     private static long publishLarge(CoordinatorEventStreamHub hub) {
@@ -425,6 +453,16 @@ class CoordinatorEventStreamHubTest {
                 pending.clear();
             }
             toComplete.forEach(Promise::tryComplete);
+        }
+
+        void completeOne() {
+            Promise<Void> next;
+            synchronized (frames) {
+                next = pending.isEmpty() ? null : pending.removeFirst();
+            }
+            if (next != null) {
+                next.tryComplete();
+            }
         }
 
         boolean ended() {

@@ -158,7 +158,8 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                 .allowedHeader("Last-Event-ID")
                 .exposedHeader(USAGE_INTERVAL_HEADER));
 
-        router.get("/health").handler(ctx -> writeJson(ctx, 200, Map.of("status", "UP")));
+        router.get("/health").handler(ctx -> writeJson(ctx, 200, Map.of("status", "UP",
+                "sseSlowClientDisconnects", eventHub.slowClientDisconnects())));
         router.get("/").handler(ctx -> ctx.redirect("/ui/index.html"));
         router.get("/ui").handler(ctx -> ctx.redirect("/ui/index.html"));
         router.route("/ui/*").handler(StaticHandler.create("META-INF/resources/dist-ui").setCachingEnabled(false));

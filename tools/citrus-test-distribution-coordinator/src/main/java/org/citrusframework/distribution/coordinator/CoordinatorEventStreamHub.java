@@ -17,7 +17,6 @@
 package org.citrusframework.distribution.coordinator;
 
 import java.time.Duration;
-import java.time.Instant;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;

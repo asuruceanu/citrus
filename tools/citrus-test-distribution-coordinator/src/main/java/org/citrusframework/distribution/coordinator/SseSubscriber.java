@@ -39,7 +39,9 @@ import org.slf4j.LoggerFactory;
  * A client may fall behind by at most {@link #MAX_UNSENT_BYTES}: bytes handed to the response whose write has not
  * completed yet, or bytes waiting in the catch-up buffer. A live event or a buffered event past that limit ends the
  * stream; the client reconnects with {@code Last-Event-ID} and resumes after the last event written. Replay runs on
- * a worker thread and instead waits up to the replay wait for the client to drain, then ends the stream the same way.
+ * a worker thread, inside the store's replay transaction, and instead waits for the client to drain. All of its waits
+ * share one deadline, the replay wait after replay starts, so a slow client cannot hold the worker thread or the
+ * store connection for longer; past it the stream ends the same way.
  * A single frame larger than the limit is still written when nothing else is pending.
  */
 final class SseSubscriber {
@@ -55,6 +57,9 @@ final class SseSubscriber {
     private final String kind;
     private final Runnable onSlowDisconnect;
     private final long replayWaitNanos;
+    // Set by the first replay or goLive call; only the replaying thread reads or writes it.
+    private long replayDeadline;
+    private boolean replayStarted;
     private final Deque<Frame> buffer = new ArrayDeque<>();
     // Written but not yet completed. Decremented from write completions, which may run on the event loop: they
     // never take this subscriber's monitor, only drainSignal's, so they cannot deadlock with a writer.
@@ -83,7 +88,8 @@ final class SseSubscriber {
     /**
      * @param kind             names the stream in the slow-client log message
      * @param onSlowDisconnect runs once when this stream is ended because the client fell too far behind
-     * @param replayWait       how long a replay write waits for the client to drain before ending the stream
+     * @param replayWait       the total time replay and goLive may wait for the client to drain before the stream
+     *                         ends
      */
     SseSubscriber(HttpServerResponse response, long afterSequence, boolean endsWithSession, String kind,
                   Runnable onSlowDisconnect, Duration replayWait) {
@@ -132,6 +138,7 @@ final class SseSubscriber {
      * events keep flowing into the buffer) for the client to drain before writing.
      */
     void replayed(CoordinatorEvent event) {
+        startReplay();
         synchronized (this) {
             if (closed() || event.sequence() <= lastSent || coveredByBuffer(event.sequence())) {
                 return;
@@ -154,11 +161,15 @@ final class SseSubscriber {
      * Writes the buffered events, waiting for the client to drain like {@link #replayed}, then switches to live.
      */
     void goLive() {
+        startReplay();
         while (true) {
             Frame next;
             synchronized (this) {
+                if (closed()) {
+                    return;
+                }
                 next = buffer.peekFirst();
-                if (next == null || closed()) {
+                if (next == null) {
                     live = true;
                     return;
                 }
@@ -215,11 +226,18 @@ final class SseSubscriber {
     }
 
     /**
-     * Waits until {@code bytes} more fit under the limit. Returns false, having ended the stream, when the client did
-     * not drain in time, or when the stream ended meanwhile.
+     * Waits until {@code bytes} more fit under the limit, at most until the stream's replay deadline. Returns false,
+     * having ended the stream, when the client did not drain in time, or when the stream ended meanwhile.
      */
+    private void startReplay() {
+        if (!replayStarted) {
+            replayStarted = true;
+            replayDeadline = System.nanoTime() + replayWaitNanos;
+        }
+    }
+
     private boolean awaitRoom(long bytes) {
-        long deadline = System.nanoTime() + replayWaitNanos;
+        long deadline = replayDeadline;
         boolean interrupted = false;
         while (!hasRoom(unsent.get(), bytes)) {
             long remaining = deadline - System.nanoTime();
