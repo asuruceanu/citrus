@@ -69,6 +69,7 @@ import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.model.WorkerRegisterPayload;
 import org.citrusframework.distribution.model.WorkerTestEventPayload;
 import org.citrusframework.distribution.model.WorkerWsMessage;
+import org.citrusframework.distribution.coordinator.WorkerTestClient.WsCollector;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
@@ -76,6 +77,10 @@ import org.junit.jupiter.api.parallel.Resources;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.citrusframework.distribution.coordinator.WorkerTestClient.api;
+import static org.citrusframework.distribution.coordinator.WorkerTestClient.connectWorker;
+import static org.citrusframework.distribution.coordinator.WorkerTestClient.postJson;
+import static org.citrusframework.distribution.coordinator.WorkerTestClient.sendWs;
 
 class DistributionCoordinatorServerTest {
 
@@ -367,14 +372,6 @@ class DistributionCoordinatorServerTest {
                 "generateRegistrationKey", true));
         assertThat(response.statusCode()).isEqualTo(201);
         return DistributionJson.fromJson(response.body(), SessionCoordinator.CreatedAgentPool.class);
-    }
-
-    private HttpResponse<String> api(String method, String url, Object body) throws Exception {
-        var request = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(5))
-                .header("Authorization", "Bearer top-secret-token").header("Content-Type", "application/json")
-                .method(method, body == null ? HttpRequest.BodyPublishers.noBody()
-                        : HttpRequest.BodyPublishers.ofString(DistributionJson.toJson(body)));
-        return httpClient.send(request.build(), HttpResponse.BodyHandlers.ofString());
     }
 
     @Test
@@ -819,65 +816,6 @@ class DistributionCoordinatorServerTest {
                     HttpResponse.BodyHandlers.ofString());
             assertThat(sseReplay.statusCode()).isEqualTo(200);
             assertThat(sseReplay.body()).contains("event: session.aborted");
-        }
-    }
-
-    private HttpResponse<String> postJson(String url, Object body) throws Exception {
-        return httpClient.send(
-                HttpRequest.newBuilder(URI.create(url))
-                        .header("Content-Type", "application/json")
-                        .POST(HttpRequest.BodyPublishers.ofString(DistributionJson.toJson(body)))
-                        .build(),
-                HttpResponse.BodyHandlers.ofString());
-    }
-
-    private WebSocket connectWorker(String wsUrl, WsCollector collector, WorkerRegisterPayload registerPayload) {
-        WebSocket ws = httpClient.newWebSocketBuilder()
-                .buildAsync(URI.create(wsUrl), collector)
-                .join();
-        @SuppressWarnings("unchecked")
-        Map<String, Object> payloadMap = DistributionJson.convert(registerPayload, Map.class);
-        sendWs(ws, WorkerWsMessage.WORKER_REGISTER, payloadMap);
-        return ws;
-    }
-
-    private void sendWs(WebSocket ws, String type, Map<String, Object> payload) {
-        ws.sendText(DistributionJson.toJson(new WorkerWsMessage(type, payload)), true).join();
-    }
-
-    private static final class WsCollector implements WebSocket.Listener {
-        private final CompletableFuture<Integer> closeCode = new CompletableFuture<>();
-        private String closeReason;
-        private final StringBuilder buffer = new StringBuilder();
-        private final BlockingQueue<WorkerWsMessage> messages = new LinkedBlockingQueue<>();
-
-        @Override
-        public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
-            buffer.append(data);
-            if (last) {
-                String json = buffer.toString();
-                buffer.setLength(0);
-                messages.offer(DistributionJson.fromJson(json, WorkerWsMessage.class));
-            }
-            webSocket.request(1);
-            return null;
-        }
-
-        @Override
-        public CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
-            closeReason = reason;
-            closeCode.complete(statusCode);
-            return null;
-        }
-
-        WorkerWsMessage nextMessage() throws InterruptedException {
-            WorkerWsMessage msg = messages.poll(5, TimeUnit.SECONDS);
-            assertThat(msg).as("Expected WebSocket message within 5s").isNotNull();
-            return msg;
-        }
-
-        WorkerWsMessage pollMessage(long timeoutMs) throws InterruptedException {
-            return messages.poll(timeoutMs, TimeUnit.MILLISECONDS);
         }
     }
 

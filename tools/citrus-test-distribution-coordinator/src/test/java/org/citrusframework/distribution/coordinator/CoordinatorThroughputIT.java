@@ -1,0 +1,279 @@
+/*
+ * Copyright the original author or authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.citrusframework.distribution.coordinator;
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.net.http.WebSocket;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+
+import org.citrusframework.distribution.config.DistributionJson;
+import org.citrusframework.distribution.coordinator.WorkerTestClient.WsCollector;
+import org.citrusframework.distribution.model.ArtifactKind;
+import org.citrusframework.distribution.model.ArtifactRef;
+import org.citrusframework.distribution.model.BuildSessionResponse;
+import org.citrusframework.distribution.model.CreateSessionRequest;
+import org.citrusframework.distribution.model.PartitionAssignPayload;
+import org.citrusframework.distribution.model.PartitionCompletedPayload;
+import org.citrusframework.distribution.model.SessionDetailResponse;
+import org.citrusframework.distribution.model.SubmitWorkRequest;
+import org.citrusframework.distribution.model.SubmitWorkResponse;
+import org.citrusframework.distribution.model.TestOutcomeStatus;
+import org.citrusframework.distribution.model.WorkUnitSpec;
+import org.citrusframework.distribution.model.WorkerRegisterPayload;
+import org.citrusframework.distribution.model.WorkerTestEventPayload;
+import org.citrusframework.distribution.model.WorkerWsMessage;
+import org.citrusframework.distribution.store.PostgresTestDatabase;
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.citrusframework.distribution.coordinator.WorkerTestClient.api;
+import static org.citrusframework.distribution.coordinator.WorkerTestClient.connectWorker;
+import static org.citrusframework.distribution.coordinator.WorkerTestClient.postJson;
+import static org.citrusframework.distribution.coordinator.WorkerTestClient.sendWs;
+
+/**
+ * Throughput benchmark of the coordinator through its real HTTP and WebSocket interfaces: 8 workers each report
+ * 250 two-event batches while a reader polls the session detail. It prints one {@code BENCHMARK} line per store and
+ * asserts only the stored result count, never a timing, so it cannot fail because the machine is slow.
+ */
+class CoordinatorThroughputIT {
+
+    private static final int WORKERS = 8;
+    private static final int BATCHES_PER_WORKER = 250;
+    private static final int EVENTS_PER_BATCH = 2;
+    private static final long WAIT_SECONDS = 180;
+
+    /** The reader tolerates slow reads (they are what the benchmark measures) instead of timing out after 5s. */
+    private static final HttpClient READER = HttpClient.newHttpClient();
+
+    @TempDir
+    Path tempDir;
+
+    @Test
+    void benchmarkOnHsqldbFile() throws Exception {
+        runBenchmark("hsqldb", DistributionCoordinatorConfig.builder().port(0).cacheDir(tempDir.resolve("cache"))
+                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("bench") + ";shutdown=true"));
+    }
+
+    @Test
+    void benchmarkOnPostgres() throws Exception {
+        Assumptions.assumeTrue(PostgresTestDatabase.start(), "Docker is not available");
+        runBenchmark("postgres", DistributionCoordinatorConfig.builder().port(0).cacheDir(tempDir.resolve("cache"))
+                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+                .jdbcUsername(PostgresTestDatabase.username())
+                .jdbcPassword(PostgresTestDatabase.password()));
+    }
+
+    private void runBenchmark(String store, DistributionCoordinatorConfig.Builder configBuilder) throws Exception {
+        try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(configBuilder.build())) {
+            server.start();
+            String sessionUrl = createSessionAndSubmitWork(server);
+            Metrics metrics = new Metrics();
+            AtomicBoolean reading = new AtomicBoolean(true);
+            ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+            ExecutorService pool = Executors.newFixedThreadPool(WORKERS + 1);
+            try {
+                Future<?> reader = pool.submit(() -> readSessionRepeatedly(sessionUrl, reading, metrics));
+                List<Future<?>> workers = new ArrayList<>();
+                for (int i = 0; i < WORKERS; i++) {
+                    int index = i;
+                    workers.add(pool.submit(() -> {
+                        runWorker(server.wsUrl(), "bench-worker-" + index, scheduler, metrics);
+                        return null;
+                    }));
+                }
+                for (Future<?> worker : workers) {
+                    await(worker, "worker");
+                }
+                reading.set(false);
+                await(reader, "session reader");
+            } finally {
+                reading.set(false);
+                scheduler.shutdownNow();
+                pool.shutdownNow();
+            }
+
+            SessionDetailResponse detail = DistributionJson.fromJson(api("GET", sessionUrl, null).body(),
+                    SessionDetailResponse.class);
+            assertThat(detail.session().passedTests()).isEqualTo(WORKERS * BATCHES_PER_WORKER);
+
+            long wallMs = TimeUnit.NANOSECONDS.toMillis(metrics.lastAckNanos.get() - metrics.firstAssignNanos.get());
+            int events = WORKERS * BATCHES_PER_WORKER * EVENTS_PER_BATCH;
+            List<Long> reads = new ArrayList<>(metrics.readNanos);
+            Collections.sort(reads);
+            System.out.printf("BENCHMARK store=%s workers=%d events=%d wallMs=%d eventsPerSec=%d readP50Ms=%d "
+                            + "readP95Ms=%d readMaxMs=%d%n", store, WORKERS, events, wallMs,
+                    wallMs == 0 ? 0 : events * 1000L / wallMs,
+                    percentileMs(reads, 0.50), percentileMs(reads, 0.95), percentileMs(reads, 1.0));
+        }
+    }
+
+    private String createSessionAndSubmitWork(DistributionCoordinatorServer server) throws Exception {
+        var created = postJson(server.baseUrl() + "/api/v1/sessions",
+                new CreateSessionRequest("citrus", "feature/bench", "abc1234", List.of("pom.xml"), BATCHES_PER_WORKER, 1));
+        assertThat(created.statusCode()).isEqualTo(201);
+        BuildSessionResponse session = DistributionJson.fromJson(created.body(), BuildSessionResponse.class);
+
+        List<WorkUnitSpec> units = new ArrayList<>();
+        for (int i = 0; i < WORKERS * BATCHES_PER_WORKER; i++) {
+            String className = "org.example.Bench" + i;
+            units.add(new WorkUnitSpec(className, className, null, null, Map.of(), 1_000L));
+        }
+        var artifact = new ArtifactRef("test.jar", "b".repeat(64), ArtifactKind.JAR, 128L);
+        var submitted = postJson(server.baseUrl() + "/api/v1/sessions/" + session.sessionId() + "/work",
+                new SubmitWorkRequest("bench", "citrus-bench", List.of(artifact), Map.of(), units, 1, 0));
+        assertThat(submitted.statusCode()).isEqualTo(200);
+        assertThat(DistributionJson.fromJson(submitted.body(), SubmitWorkResponse.class).partitionsCreated())
+                .as("partitions of %d units with maxPartitionSize %d", units.size(), BATCHES_PER_WORKER)
+                .isEqualTo(WORKERS);
+        return server.baseUrl() + "/api/v1/sessions/" + session.sessionId();
+    }
+
+    private void runWorker(String wsUrl, String workerId, ScheduledExecutorService scheduler, Metrics metrics) {
+        try {
+            WsCollector collector = new WsCollector();
+            WebSocket ws = connectWorker(wsUrl, collector, new WorkerRegisterPayload(workerId, "host", Map.of()));
+            Object sendLock = new Object();
+            WorkerWsMessage assigned = collector.nextMessage();
+            while (!WorkerWsMessage.PARTITION_ASSIGN.equals(assigned.type())) {
+                assigned = collector.nextMessage();
+            }
+            PartitionAssignPayload assign = DistributionJson.convert(assigned.payload(), PartitionAssignPayload.class);
+            metrics.firstAssignNanos.accumulateAndGet(System.nanoTime(), Math::min);
+            assertThat(assign.workUnits()).hasSize(BATCHES_PER_WORKER);
+
+            var heartbeat = scheduler.scheduleAtFixedRate(() -> {
+                synchronized (sendLock) {
+                    sendWs(ws, WorkerWsMessage.WORKER_HEARTBEAT, Map.of("activePartitionId", assign.partitionId()));
+                }
+            }, 100, 100, TimeUnit.MILLISECONDS);
+            try {
+                synchronized (sendLock) {
+                    sendWs(ws, WorkerWsMessage.PARTITION_STARTED, Map.of(
+                            "partitionId", assign.partitionId(), "sessionId", assign.sessionId()));
+                }
+                Map<String, Boolean> pending = new HashMap<>();
+                for (WorkUnitSpec unit : assign.workUnits()) {
+                    String deliveryId = String.format("%019d-%s", System.nanoTime(), UUID.randomUUID());
+                    pending.put(deliveryId, Boolean.TRUE);
+                    synchronized (sendLock) {
+                        sendWs(ws, WorkerWsMessage.TEST_EVENTS, Map.of(WorkerWsMessage.DELIVERY_ID, deliveryId,
+                                "events", List.of(event(assign, unit, TestOutcomeStatus.STARTED),
+                                        event(assign, unit, TestOutcomeStatus.PASSED))));
+                    }
+                }
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_SECONDS);
+                while (!pending.isEmpty()) {
+                    long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+                    WorkerWsMessage message = remainingMs <= 0 ? null : collector.pollMessage(remainingMs);
+                    assertThat(message).as("%s: %d of %d RESULT_ACKs missing after %ds", workerId, pending.size(),
+                            BATCHES_PER_WORKER, WAIT_SECONDS).isNotNull();
+                    if (WorkerWsMessage.RESULT_ACK.equals(message.type())) {
+                        pending.remove((String) message.payload().get(WorkerWsMessage.DELIVERY_ID));
+                    }
+                }
+                metrics.lastAckNanos.accumulateAndGet(System.nanoTime(), Math::max);
+                synchronized (sendLock) {
+                    sendWs(ws, WorkerWsMessage.PARTITION_COMPLETED, DistributionJson.convert(
+                            new PartitionCompletedPayload(assign.partitionId(), assign.sessionId(), assign.attempt(),
+                                    true, null, List.of()), Map.class));
+                }
+            } finally {
+                heartbeat.cancel(false);
+            }
+            synchronized (sendLock) {
+                ws.sendClose(WebSocket.NORMAL_CLOSURE, "done").join();
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(workerId + " interrupted", e);
+        }
+    }
+
+    private static Map<String, Object> event(PartitionAssignPayload assign, WorkUnitSpec unit, TestOutcomeStatus status) {
+        @SuppressWarnings("unchecked")
+        Map<String, Object> event = DistributionJson.convert(new WorkerTestEventPayload(assign.partitionId(),
+                assign.sessionId(), assign.attempt(), unit.key(), unit.className(), "shouldRun", status, 5L, null, null,
+                List.of()), Map.class);
+        return event;
+    }
+
+    private void readSessionRepeatedly(String sessionUrl, AtomicBoolean reading, Metrics metrics) {
+        try {
+            while (reading.get()) {
+                long start = System.nanoTime();
+                var response = READER.send(HttpRequest.newBuilder(URI.create(sessionUrl))
+                        .timeout(Duration.ofSeconds(WAIT_SECONDS)).GET().build(), HttpResponse.BodyHandlers.discarding());
+                metrics.readNanos.add(System.nanoTime() - start);
+                assertThat(response.statusCode()).isEqualTo(200);
+                TimeUnit.MILLISECONDS.sleep(20);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Exception e) {
+            throw new IllegalStateException("Session read failed", e);
+        }
+    }
+
+    private static void await(Future<?> future, String what) throws Exception {
+        try {
+            future.get(WAIT_SECONDS + 30, TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+            throw new AssertionError("Timed out waiting for the " + what, e);
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof Exception cause) {
+                throw cause;
+            }
+            throw e;
+        }
+    }
+
+    private static long percentileMs(List<Long> sortedNanos, double fraction) {
+        if (sortedNanos.isEmpty()) {
+            return 0;
+        }
+        int index = (int) Math.min(sortedNanos.size() - 1, Math.ceil(fraction * sortedNanos.size()) - 1);
+        return TimeUnit.NANOSECONDS.toMillis(sortedNanos.get(Math.max(0, index)));
+    }
+
+    private static final class Metrics {
+        final AtomicLong firstAssignNanos = new AtomicLong(Long.MAX_VALUE);
+        final AtomicLong lastAckNanos = new AtomicLong(Long.MIN_VALUE);
+        final List<Long> readNanos = Collections.synchronizedList(new ArrayList<>());
+    }
+}
