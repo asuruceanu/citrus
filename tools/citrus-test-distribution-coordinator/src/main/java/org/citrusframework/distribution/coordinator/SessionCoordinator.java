@@ -538,6 +538,12 @@ public final class SessionCoordinator {
         return recorded;
     }
 
+    /**
+     * Aborts a running session: its unfinished partitions end as lost and the session as aborted. Every row is written
+     * before any in-memory state changes and before workers are told to cancel; the session's status is written last.
+     * The writes are idempotent, so when one fails nothing in memory has changed, the session is still running, and
+     * retrying the abort completes it.
+     */
     public synchronized BuildSessionRecord abortSession(String sessionId, String reason) {
         SessionRuntime session = sessionToFinish(sessionId);
         if (session.record.status() != SessionStatus.RUNNING) {
@@ -546,48 +552,13 @@ public final class SessionCoordinator {
         String abortReason = (reason != null && !reason.isBlank()) ? reason : "Session aborted";
         long now = now();
 
-        Set<String> abortedPartitionIds = new HashSet<>();
-        for (PartitionRuntime pr : partitions.values()) {
-            if (!sessionId.equals(pr.record.sessionId())) {
-                continue;
-            }
-            if (pr.record.state() == PartitionState.ASSIGNED || pr.record.state() == PartitionState.RUNNING) {
-                String activeWorkerId = pr.record.workerId();
-                abortedPartitionIds.add(pr.record.partitionId());
-                releaseStalledWorker(pr);
-                pr.activeConnectionId = null;
-                pr.inFlightTestKeys.clear();
-                pr.record = pr.buildRecord(
-                        activeWorkerId,
-                        PartitionState.LOST,
-                        pr.record.attempt(),
-                        pr.record.startedAt() > 0L ? pr.record.startedAt() : now,
-                        now,
-                        pr.record.producedOutputs(),
-                        abortReason
-                );
-                store.savePartition(pr.record);
-            } else if (pr.record.state() == PartitionState.PENDING) {
-                abortedPartitionIds.add(pr.record.partitionId());
-                pr.record = pr.buildRecord(
-                        null,
-                        PartitionState.LOST,
-                        pr.record.attempt(),
-                        0L,
-                        now,
-                        List.of(),
-                        abortReason
-                );
-                store.savePartition(pr.record);
-            }
-        }
-
+        // Unfinished attempts as stored; the coordinator's own records below replace those it holds.
+        Map<String, PartitionRecord> lost = new LinkedHashMap<>();
         for (PartitionRecord persisted : store.listPartitions(sessionId)) {
             if (persisted.state() == PartitionState.ASSIGNED
                     || persisted.state() == PartitionState.RUNNING
                     || persisted.state() == PartitionState.PENDING) {
-                abortedPartitionIds.add(persisted.partitionId());
-                store.savePartition(new PartitionRecord(
+                lost.put(persisted.partitionId() + '#' + persisted.attempt(), new PartitionRecord(
                         persisted.partitionId(),
                         persisted.sessionId(),
                         persisted.workerId(),
@@ -608,7 +579,37 @@ public final class SessionCoordinator {
                 ));
             }
         }
-
+        record Cancellation(PartitionRuntime partition, WorkerConnection connection, int attempt) {
+        }
+        List<Cancellation> cancellations = new ArrayList<>();
+        for (PartitionRuntime pr : partitions.values()) {
+            if (!sessionId.equals(pr.record.sessionId())) {
+                continue;
+            }
+            PartitionRecord ended = null;
+            if (pr.record.state() == PartitionState.ASSIGNED || pr.record.state() == PartitionState.RUNNING) {
+                ended = pr.buildRecord(
+                        pr.record.workerId(),
+                        PartitionState.LOST,
+                        pr.record.attempt(),
+                        pr.record.startedAt() > 0L ? pr.record.startedAt() : now,
+                        now,
+                        pr.record.producedOutputs(),
+                        abortReason
+                );
+                cancellations.add(new Cancellation(pr,
+                        pr.activeConnectionId != null ? workers.get(pr.activeConnectionId) : null, pr.record.attempt()));
+            } else if (pr.record.state() == PartitionState.PENDING) {
+                ended = pr.buildRecord(null, PartitionState.LOST, pr.record.attempt(), 0L, now, List.of(), abortReason);
+            }
+            if (ended != null) {
+                lost.put(ended.partitionId() + '#' + ended.attempt(), ended);
+            }
+        }
+        Set<String> abortedPartitionIds = new HashSet<>();
+        lost.values().forEach(ended -> abortedPartitionIds.add(ended.partitionId()));
+        // Read before writing, so nothing after the session's commit can fail on a read.
+        List<WorkerRecord> orphanedWorkers = new ArrayList<>();
         if (!abortedPartitionIds.isEmpty()) {
             Set<String> liveWorkerIds = new HashSet<>();
             for (WorkerConnection wc : workers.values()) {
@@ -620,13 +621,16 @@ public final class SessionCoordinator {
                         && wr.activePartitionId() != null
                         && abortedPartitionIds.contains(wr.activePartitionId())
                         && !liveWorkerIds.contains(wr.workerId())) {
-                    resetPersistedWorker(wr, WorkerState.IDLE);
+                    orphanedWorkers.add(wr);
                 }
             }
         }
 
+        for (PartitionRecord ended : lost.values()) {
+            store.savePartition(ended);
+        }
+
         SessionSummary summary = computeSessionSummary(session, null, now);
-        discardRunningSummary(sessionId);
         eventHub.finishSession("session.aborted", sessionId, now, SessionStatus.ABORTED, summary, abortReason, Map.of(
                 "status", SessionStatus.ABORTED.name(),
                 "reason", abortReason,
@@ -636,8 +640,16 @@ public final class SessionCoordinator {
                 "skippedTests", summary.skippedTests(),
                 "wallDurationMs", summary.wallDurationMs()
         ));
-        BuildSessionRecord updated = store.findSession(sessionId).orElse(session.record);
+
+        // Committed: now release the workers and drop the session's in-memory state.
+        for (Cancellation cancellation : cancellations) {
+            releaseStalledWorker(cancellation.partition(), cancellation.connection(), cancellation.attempt());
+        }
+        orphanedWorkers.forEach(worker -> resetPersistedWorker(worker, WorkerState.IDLE));
+        discardRunningSummary(sessionId);
+        // Dropped before the lookup below: a retried abort then finds the session finished in the store.
         discardSessionRuntime(sessionId);
+        BuildSessionRecord updated = store.findSession(sessionId).orElse(session.record);
         dispatchPendingPartitions();
         return updated;
     }

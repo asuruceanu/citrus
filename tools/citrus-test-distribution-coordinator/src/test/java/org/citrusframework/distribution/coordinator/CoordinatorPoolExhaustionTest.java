@@ -44,6 +44,7 @@ import org.citrusframework.distribution.model.PartitionAssignPayload;
 import org.citrusframework.distribution.model.PartitionCompletedPayload;
 import org.citrusframework.distribution.model.PartitionRecord;
 import org.citrusframework.distribution.model.PartitionState;
+import org.citrusframework.distribution.model.SessionStatus;
 import org.citrusframework.distribution.model.SubmitWorkRequest;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
 import org.citrusframework.distribution.model.WorkUnitSpec;
@@ -299,6 +300,69 @@ class CoordinatorPoolExhaustionTest {
             } finally {
                 gate.release();
                 ws.abort();
+            }
+        }
+    }
+
+    @Test
+    void shouldLeaveTheSessionRunningWhenItsAbortCannotBeCommitted() throws Exception {
+        var gate = new PoolGate();
+        try (var server = new DistributionCoordinatorServer(config("abort").build(), gate)) {
+            server.start();
+            BuildSessionResponse session = createSession(server);
+            WorkUnitSpec unit = new WorkUnitSpec("org.example.PoolIT", "org.example.PoolIT", null, null, Map.of(), 1_000L);
+            submitWork(server, session, unit);
+
+            WsCollector collector = new WsCollector();
+            WebSocket ws = connectWorker(server.wsUrl(), collector, new WorkerRegisterPayload("worker-abort", "host", Map.of()));
+            try {
+                assertThat(collector.nextMessage().type()).isEqualTo(WorkerWsMessage.WORKER_REGISTERED);
+                PartitionAssignPayload assign = DistributionJson.convert(collector.nextMessage().payload(), PartitionAssignPayload.class);
+                sendWs(ws, WorkerWsMessage.PARTITION_STARTED, Map.of("partitionId", assign.partitionId(), "sessionId", session.sessionId()));
+                String started = sendBatch(ws, assign, session, unit, "aborted", TestOutcomeStatus.STARTED);
+                assertThat(acksUntil(collector, started)).containsExactly(started);
+                server.coordinator().flushWritesForTest();
+
+                String abortUrl = server.baseUrl() + "/api/v1/sessions/" + session.sessionId() + "/abort";
+                gate.exhaustOn("savePartition");
+                HttpResponse<String> failed = postJson(abortUrl, Map.of("reason", "stop"));
+                PartitionRecord inMemory = server.coordinator().partitionRecord(assign.partitionId());
+                gate.release();
+
+                assertThat(failed.statusCode()).isEqualTo(503);
+                assertThat(inMemory.state()).as("in-memory state matches the store").isEqualTo(PartitionState.RUNNING);
+                assertThat(server.store().findSession(session.sessionId()).orElseThrow().status())
+                        .isEqualTo(SessionStatus.RUNNING);
+                // Messages to one worker arrive in order: a cancel sent by the failed abort would precede this ack.
+                String probe = sendBatch(ws, assign, session, unit, "probe", TestOutcomeStatus.STARTED);
+                assertThat(typesUntilAck(collector, probe)).doesNotContain(WorkerWsMessage.PARTITION_CANCEL);
+
+                // Retrying the abort finishes it, and only then cancels the running attempt.
+                HttpResponse<String> retried = postJson(abortUrl, Map.of("reason", "stop"));
+                assertThat(retried.statusCode()).isEqualTo(200);
+                WorkerWsMessage cancel;
+                do {
+                    cancel = collector.nextMessage();
+                } while (!WorkerWsMessage.PARTITION_CANCEL.equals(cancel.type()));
+                assertThat(server.store().findSession(session.sessionId()).orElseThrow().status())
+                        .isEqualTo(SessionStatus.ABORTED);
+                assertThat(storedAttempt(server, session, assign).state()).isEqualTo(PartitionState.LOST);
+            } finally {
+                gate.release();
+                ws.abort();
+            }
+        }
+    }
+
+    /** Message types received up to and including the acknowledgement of {@code deliveryId}. */
+    private static List<String> typesUntilAck(WsCollector collector, String deliveryId) throws InterruptedException {
+        List<String> types = new ArrayList<>();
+        while (true) {
+            WorkerWsMessage message = collector.nextMessage();
+            types.add(message.type());
+            if (WorkerWsMessage.RESULT_ACK.equals(message.type())
+                    && deliveryId.equals(message.payload().get(WorkerWsMessage.DELIVERY_ID))) {
+                return types;
             }
         }
     }
