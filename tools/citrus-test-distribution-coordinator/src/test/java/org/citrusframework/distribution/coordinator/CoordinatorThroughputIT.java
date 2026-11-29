@@ -169,10 +169,13 @@ class CoordinatorThroughputIT {
             WsCollector collector = new WsCollector();
             WebSocket ws = connectWorker(wsUrl, collector, new WorkerRegisterPayload(workerId, "host", Map.of()));
             Object sendLock = new Object();
-            WorkerWsMessage assigned = collector.nextMessage();
-            while (!WorkerWsMessage.PARTITION_ASSIGN.equals(assigned.type())) {
-                assigned = collector.nextMessage();
-            }
+            long assignDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_SECONDS);
+            WorkerWsMessage assigned;
+            do {
+                long remainingMs = TimeUnit.NANOSECONDS.toMillis(assignDeadline - System.nanoTime());
+                assigned = remainingMs <= 0 ? null : collector.pollMessage(remainingMs);
+                assertThat(assigned).as("%s: no PARTITION_ASSIGN within %ds", workerId, WAIT_SECONDS).isNotNull();
+            } while (!WorkerWsMessage.PARTITION_ASSIGN.equals(assigned.type()));
             PartitionAssignPayload assign = DistributionJson.convert(assigned.payload(), PartitionAssignPayload.class);
             metrics.firstAssignNanos.accumulateAndGet(System.nanoTime(), Math::min);
             assertThat(assign.workUnits()).hasSize(BATCHES_PER_WORKER);
