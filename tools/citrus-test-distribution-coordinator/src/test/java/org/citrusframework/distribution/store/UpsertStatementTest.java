@@ -106,6 +106,9 @@ class UpsertStatementTest {
         assertThat(Dialect.of("jdbc:postgresql://x/y")).isEqualTo(Dialect.POSTGRESQL);
         assertThat(Dialect.of("jdbc:hsqldb:mem:a")).isEqualTo(Dialect.HSQLDB);
         assertThat(Dialect.of("jdbc:hsqldb:file:/a")).isEqualTo(Dialect.HSQLDB);
-        assertThatThrownBy(() -> Dialect.of("jdbc:mysql://x")).isInstanceOf(IllegalArgumentException.class);
+        assertThat(Dialect.of("JDBC:PostgreSQL://x/y")).isEqualTo(Dialect.POSTGRESQL);
+        assertThat(Dialect.of("jdbc:HSQLDB:mem:a")).isEqualTo(Dialect.HSQLDB);
+        assertThatThrownBy(() -> Dialect.of("jdbc:mysql://x")).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("jdbc:hsqldb:").hasMessageContaining("jdbc:postgresql:");
     }
 }

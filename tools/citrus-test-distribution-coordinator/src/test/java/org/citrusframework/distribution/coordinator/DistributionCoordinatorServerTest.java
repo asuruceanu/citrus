@@ -372,6 +372,44 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    void shouldStopTheWriterThreadsWhenStartFailsAfterCreatingTheCoordinator() {
+        UnaryOperator<DistributionStore> failRestore = delegate -> (DistributionStore) Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[] {DistributionStore.class}, (proxy, method, args) -> {
+                    if ("listWorkers".equals(method.getName())) {
+                        throw new IllegalStateException("restore failed");
+                    }
+                    try {
+                        return method.invoke(delegate, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+        DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder()
+                .port(0)
+                .cacheDir(tempDir.resolve("failed-start-cache"))
+                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_failed_" + System.nanoTime()) + ";shutdown=true")
+                .build();
+        var server = new DistributionCoordinatorServer(config, failRestore);
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(server::start)
+                .isInstanceOf(IllegalStateException.class).hasMessage("restore failed");
+
+        // Writer threads stop after draining; other tests' coordinators are closed by their own try-with-resources.
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (writerThreads() > 0 && System.nanoTime() < deadline) {
+            Thread.onSpinWait();
+        }
+        assertThat(server.store()).isNull();
+        assertThat(writerThreads()).isZero();
+    }
+
+    private static long writerThreads() {
+        return Thread.getAllStackTraces().keySet().stream()
+                .filter(t -> t.isAlive() && t.getName().startsWith("coordinator-") && t.getName().endsWith("-writer"))
+                .count();
+    }
+
+    @Test
     void shouldServeSessionDetailWhileAWorkerMessageIsBlocked() throws Exception {
         var appendStarted = new CountDownLatch(1);
         var release = new CountDownLatch(1);

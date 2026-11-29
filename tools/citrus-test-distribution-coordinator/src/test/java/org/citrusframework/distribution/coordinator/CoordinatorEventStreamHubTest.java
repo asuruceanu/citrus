@@ -194,6 +194,30 @@ class CoordinatorEventStreamHubTest {
         assertThat(response.ended()).isTrue();
     }
 
+    @Test
+    void shouldReturnCommittedSequencesWhenASubscriberWriteFails() {
+        var hub = new CoordinatorEventStreamHub(store);
+        var healthy = new RecordingResponse();
+        var failing = new RecordingResponse();
+        hub.subscribeGlobal(0, failing.mock);
+        hub.subscribeGlobal(0, healthy.mock);
+        when(failing.mock.write(anyString())).thenThrow(new IllegalStateException("Response has already been ended"));
+
+        var writes = List.of(
+                new DistributionStore.TestEventWrite(
+                        new org.citrusframework.distribution.model.CoordinatorEvent(0, "test.progress", SESSION, null, null, 1L, Map.of()),
+                        null),
+                new DistributionStore.TestEventWrite(
+                        new org.citrusframework.distribution.model.CoordinatorEvent(0, "test.progress", SESSION, null, null, 2L, Map.of()),
+                        null));
+        hub.publishTestEvents("delivery-1", writes);
+        long next = hub.publish("test.progress", SESSION, null, null, Map.of()).sequence();
+
+        assertThat(store.hasDelivery("delivery-1")).isTrue();
+        assertThat(healthy.sequences()).hasSize(3).endsWith(next);
+        assertThat(failing.ended()).isTrue();
+    }
+
     /**
      * Blocks {@code replayEvents} until released, either before the real replay (events published meanwhile are seen
      * by both the replay and the live buffer) or after it (they reach only the live buffer).

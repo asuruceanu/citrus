@@ -19,6 +19,7 @@ package org.citrusframework.distribution.store;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -32,13 +33,15 @@ final class UpsertStatement {
         HSQLDB, POSTGRESQL;
 
         static Dialect of(String jdbcUrl) {
-            if (jdbcUrl != null && jdbcUrl.startsWith("jdbc:postgresql:")) {
+            String url = jdbcUrl == null ? null : jdbcUrl.toLowerCase(Locale.ROOT);
+            if (url != null && url.startsWith("jdbc:postgresql:")) {
                 return POSTGRESQL;
             }
-            if (jdbcUrl != null && jdbcUrl.startsWith("jdbc:hsqldb:")) {
+            if (url != null && url.startsWith("jdbc:hsqldb:")) {
                 return HSQLDB;
             }
-            throw new IllegalArgumentException("Unsupported JDBC URL for upserts: " + jdbcUrl);
+            throw new IllegalArgumentException("Unsupported JDBC URL for upserts (supported prefixes: jdbc:hsqldb:, "
+                    + "jdbc:postgresql:): " + jdbcUrl);
         }
     }
 

@@ -33,11 +33,15 @@ import org.citrusframework.distribution.model.SessionSummary;
 import org.citrusframework.distribution.model.TestExecutionRecord;
 import org.citrusframework.distribution.store.DistributionStore;
 import org.citrusframework.distribution.store.DistributionStore.RecoverableWork;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Publishes monotonically sequenced SSE events per session and globally, supporting Last-Event-ID replay.
  */
 public final class CoordinatorEventStreamHub {
+
+    private static final Logger LOG = LoggerFactory.getLogger(CoordinatorEventStreamHub.class);
 
     private static final int MAX_GLOBAL_HISTORY = 2_000;
 
@@ -133,8 +137,17 @@ public final class CoordinatorEventStreamHub {
         broadcastEvent(new CoordinatorEvent(sequence, type, sessionId, null, null, finishedAt, data));
     }
 
-    // Runs under the hub lock, so subscribers see events in commit order, which is sequence order.
+    // Runs under the hub lock, so subscribers see events in commit order, which is sequence order. The event is
+    // already committed, so a broadcast failure must not reach the publisher: it would treat the commit as failed.
     private void broadcastEvent(CoordinatorEvent event) {
+        try {
+            deliverEvent(event);
+        } catch (RuntimeException e) {
+            LOG.warn("Failed to broadcast committed event {} ({}) to subscribers", event.sequence(), event.type(), e);
+        }
+    }
+
+    private void deliverEvent(CoordinatorEvent event) {
         String sessionId = event.sessionId();
         String type = event.type();
         if (!dashboardSubscribers.isEmpty()) {
@@ -235,7 +248,12 @@ public final class CoordinatorEventStreamHub {
     private void broadcast(Set<SseSubscriber> subscribers, CoordinatorEvent event, String frame) {
         for (SseSubscriber subscriber : subscribers) {
             if (!subscriber.closed()) {
-                subscriber.offer(event, frame);
+                try {
+                    subscriber.offer(event, frame);
+                } catch (RuntimeException e) {
+                    LOG.warn("Closing an event stream subscriber after a failed write of event {}", event.sequence(), e);
+                    subscriber.close();
+                }
             }
             // Drop subscribers whose response is gone, whose write failed, or which just ended their stream.
             if (subscriber.closed()) {

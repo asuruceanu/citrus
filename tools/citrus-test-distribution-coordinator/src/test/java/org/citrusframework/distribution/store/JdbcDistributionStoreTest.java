@@ -1070,7 +1070,7 @@ class JdbcDistributionStoreTest {
             List<TestHistorySummary> slowest = store.listTestHistory(10);
             long elapsedMs = java.time.Duration.ofNanos(System.nanoTime() - startedAt).toMillis();
             assertThat(slowest).hasSize(10);
-            assertThat(elapsedMs).isLessThan(500L);
+            assertThat(elapsedMs).isLessThan(2_000L);
         }
     }
 

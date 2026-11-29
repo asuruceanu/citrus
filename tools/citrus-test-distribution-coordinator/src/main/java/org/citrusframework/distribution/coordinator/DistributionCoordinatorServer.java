@@ -72,7 +72,17 @@ public final class DistributionCoordinatorServer implements AutoCloseable {
         store = storeDecorator.apply(jdbcStore);
         CoordinatorEventStreamHub eventHub = new CoordinatorEventStreamHub(store);
         coordinator = new SessionCoordinator(config, store, eventHub);
-        coordinator.restorePendingWork();
+        try {
+            coordinator.restorePendingWork();
+        } catch (RuntimeException e) {
+            // Stops the coordinator's writer threads, which would otherwise run until close().
+            try {
+                close();
+            } catch (RuntimeException closeFailure) {
+                e.addSuppressed(closeFailure);
+            }
+            throw e;
+        }
 
         vertx = Vertx.vertx();
         verticle = new DistributionCoordinatorVerticle(config, blobCache, eventHub, coordinator);
