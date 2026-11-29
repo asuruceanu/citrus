@@ -115,6 +115,25 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void lptKeepsSplittingWhenOnlySplitRunsOfAChangedSelectionRemainInHistory() {
+        var units = IntStream.range(0, 4).mapToObj(i -> new WorkUnitSpec("K" + i, "K" + i, null, null, Map.of("os", "linux"), 10_000L)).toList();
+        store.saveSession(new BuildSessionRecord("history", "sample", "main", "abc", SessionStatus.FAILED,
+                1, 50_001, 4, 3, 1, 0, 0, 0, 100_000, 50_000), 0, "name:sample");
+        store.savePartition(new PartitionRecord("previous-a", "history", "first", PartitionState.COMPLETED, 1,
+                50_000, 1, 50_001, Map.of(), units.subList(0, 2), "module", false, "", List.of(), List.of(), List.of(), null));
+        store.savePartition(new PartitionRecord("previous-b", "history", "second", PartitionState.FAILED, 1,
+                50_000, 1, 50_001, Map.of(), units.subList(2, 4), "module", false, "", List.of(), List.of(), List.of(), null));
+        IntStream.range(0, 4).forEach(i -> register("w" + i, "w" + i, Map.of("os", "linux")));
+        var renamed = new java.util.ArrayList<>(units.subList(0, 3));
+        renamed.add(new WorkUnitSpec("K4", "K4", null, null, Map.of("os", "linux"), 10_000L));
+
+        var session = coordinator.createSession(new CreateSessionRequest("sample", "main", "abc", List.of(), 0, 0)).sessionId();
+        coordinator.submitWork(session, new SubmitWorkRequest("first", "module", List.of(), Map.of(), renamed, 0, 0));
+
+        assertThat(store.listPartitions(session)).hasSizeGreaterThan(1);
+    }
+
+    @Test
     void lptSharesWorkersAmongRunningShardsAndReleasesCapacityWhenAShardFinishes() {
         var units = IntStream.range(0, 4).mapToObj(i -> new WorkUnitSpec("K" + i, "K" + i, null, null, Map.of("os", "linux"), 10_000L)).toList();
         store.saveSession(new BuildSessionRecord("history", "sample", "main", "abc", SessionStatus.PASSED,

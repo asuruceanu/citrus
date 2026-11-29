@@ -27,6 +27,7 @@ import java.sql.Types;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -37,6 +38,7 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.PriorityQueue;
+import java.util.Set;
 import java.util.function.Consumer;
 
 import org.apache.commons.dbcp2.BasicDataSource;
@@ -87,6 +89,10 @@ public class JdbcDistributionStore implements DistributionStore {
             + "last_used_at, last_used_by, revoked_at, key_hash";
 
     private static final int HISTORY_PAGE_SIZE = 32;
+    /** Recent partitions searched for a run of the exact selection in one partition. */
+    private static final int EXACT_WALL_ROWS = 128;
+    /** Recent partitions searched for per-unit shares when no exact run is found. */
+    private static final int ESTIMATE_WALL_ROWS = 512;
     private static final int LEGACY_HISTORY_ROW = 0;
     private static final int SESSION_HISTORY = 1;
     private static final Comparator<DurationObservation> HISTORY_ORDER =
@@ -1236,6 +1242,17 @@ public class JdbcDistributionStore implements DistributionStore {
         }
     }
 
+    /**
+     * Estimates the elapsed time of {@code group} run in one partition.
+     * <p>
+     * The preferred observation is the median of up to three recent successful first attempts that ran exactly this
+     * selection in one partition, within the latest {@value #EXACT_WALL_ROWS} completed partitions of the phase.
+     * Without one, the estimate is assembled per work unit from the latest {@value #ESTIMATE_WALL_ROWS} finished
+     * partitions of the same phase, whatever the session outcome or partition split: each partition's wall time is
+     * divided among its units in proportion to their estimated durations, and the most recent share of every unit is
+     * summed. Units without a share count as the average covered unit. The estimate is empty when fewer than half of
+     * the units have a share, so a mostly new phase is measured in one partition again.
+     */
     @Override
     public OptionalLong recentPartitionWallMs(String scope, String module, boolean fork, String workingDirectory,
                                               List<WorkUnitSpec> group) {
@@ -1243,42 +1260,79 @@ public class JdbcDistributionStore implements DistributionStore {
             return OptionalLong.empty();
         }
         String sql = """
-                SELECT p.work_units_json, p.finished_at - p.started_at AS wall_ms
+                SELECT p.work_units_json, p.finished_at - p.started_at AS wall_ms, p.state, p.attempt, s.status
                 FROM dist_partitions p JOIN dist_sessions s ON p.session_id = s.session_id
-                WHERE p.module_name = ? AND p.fork_workspace = ? AND p.working_directory = ?
+                WHERE %s AND p.fork_workspace = ? AND COALESCE(p.working_directory, '') = ?
                   AND COALESCE(s.history_scope, CONCAT('name:', s.project_name)) = ?
-                  AND s.status = 'PASSED' AND p.state = 'COMPLETED' AND p.attempt = 1
+                  AND p.state IN ('COMPLETED', 'FAILED') AND s.status <> 'RUNNING'
                   AND p.started_at > 0 AND p.finished_at > p.started_at
                 ORDER BY p.finished_at DESC, p.partition_id
-                FETCH FIRST 128 ROWS ONLY
-                """;
+                FETCH FIRST %d ROWS ONLY
+                """.formatted(module == null ? "p.module_name IS NULL" : "p.module_name = ?", ESTIMATE_WALL_ROWS);
         var keys = group.stream().map(WorkUnitSpec::key).sorted().toList();
         var caps = group.getFirst().requiredCapabilities();
         var times = new ArrayList<Long>(3);
+        Map<String, Long> shares = new HashMap<>();
+        Set<String> wanted = new HashSet<>(keys);
         try (Connection conn = dataSource.getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setString(1, module);
-            ps.setBoolean(2, fork);
-            ps.setString(3, workingDirectory == null ? "" : workingDirectory);
-            ps.setString(4, scope);
+            int index = 1;
+            if (module != null) {
+                ps.setString(index++, module);
+            }
+            ps.setBoolean(index++, fork);
+            ps.setString(index++, workingDirectory == null ? "" : workingDirectory);
+            ps.setString(index, scope);
             try (ResultSet rs = ps.executeQuery()) {
+                int row = 0;
                 while (times.size() < 3 && rs.next()) {
+                    row++;
                     var previous = DistributionJson.fromJson(rs.getString(1), WORK_UNITS_TYPE);
-                    if (previous != null && previous.size() == keys.size()
-                            && previous.stream().allMatch(u -> Objects.equals(caps, u.requiredCapabilities()))
+                    if (previous == null || previous.isEmpty()
+                            || !previous.stream().allMatch(u -> Objects.equals(caps, u.requiredCapabilities()))) {
+                        continue;
+                    }
+                    long wall = rs.getLong(2);
+                    boolean firstSuccess = "COMPLETED".equals(rs.getString(3)) && rs.getInt(4) == 1
+                            && SessionStatus.PASSED.name().equals(rs.getString(5));
+                    if (firstSuccess && row <= EXACT_WALL_ROWS && previous.size() == keys.size()
                             && previous.stream().map(WorkUnitSpec::key).sorted().toList().equals(keys)) {
-                        times.add(rs.getLong(2));
+                        times.add(wall);
+                    }
+                    if (shares.size() < wanted.size()) {
+                        attributeWall(previous, wall, wanted, shares);
+                    } else if (row >= EXACT_WALL_ROWS) {
+                        break;
                     }
                 }
             }
         } catch (SQLException e) {
             throw new IllegalStateException("Cannot read recent partition wall times for " + module, e);
         }
-        times.sort(Long::compare);
-        if (times.isEmpty()) {
+        if (!times.isEmpty()) {
+            times.sort(Long::compare);
+            long middle = times.get(times.size() / 2);
+            return OptionalLong.of(times.size() == 2 ? times.getFirst() + (middle - times.getFirst()) / 2 : middle);
+        }
+        if (shares.isEmpty() || shares.size() * 2 < wanted.size()) {
             return OptionalLong.empty();
         }
-        long middle = times.get(times.size() / 2);
-        return OptionalLong.of(times.size() == 2 ? times.getFirst() + (middle - times.getFirst()) / 2 : middle);
+        long covered = shares.values().stream().mapToLong(Long::longValue).sum();
+        long average = covered / shares.size();
+        return OptionalLong.of(covered + average * (wanted.size() - shares.size()));
+    }
+
+    /** Records each wanted unit's share of a partition's wall time unless a more recent partition already did. */
+    private static void attributeWall(List<WorkUnitSpec> units, long wall, Set<String> wanted, Map<String, Long> shares) {
+        double weights = units.stream().mapToLong(JdbcDistributionStore::wallWeight).sum();
+        for (WorkUnitSpec unit : units) {
+            if (wanted.contains(unit.key()) && !shares.containsKey(unit.key())) {
+                shares.put(unit.key(), Math.round(wall * (wallWeight(unit) / weights)));
+            }
+        }
+    }
+
+    private static long wallWeight(WorkUnitSpec unit) {
+        return Math.max(1L, unit.estimatedDurationMs());
     }
 
     @Override

@@ -220,10 +220,19 @@ submission because it does not know the value.
 Adaptive sizing applies to LPT submissions that do not declare workspace outputs and leave `maxPartitionSize` unset.
 For a matching set of work units previously run in one partition, LPT uses the median of up to three recent successful
 first-attempt wall times to choose how many eligible workers to use at submission. The lookup checks the latest 128
-completed partitions for the same project, module, fork mode and working directory. Each additional partition needs
-enough independent work outside the longest class to justify a fork. LPT assigns the longest estimated classes
-first to the lightest partition. Without a matching whole-partition observation, adaptive LPT keeps each compatible group in submission order
-in one partition to measure its elapsed time. For shards sharing a run group, the coordinator divides the matching
+completed partitions for the same project, module, fork mode and working directory. A submission without a module name
+matches earlier submissions without one.
+
+When no partition ran exactly this set, for example after a class was added or renamed, after a failed shard, or once
+only split runs remain in history, LPT estimates the elapsed time from the latest 512 finished partitions of the same
+phase. Each partition's elapsed time is divided among its classes in proportion to their estimated durations. The most
+recent share of every class is summed, and a class without a share counts as the average of the others. Failed
+partitions and sessions count as well, because the tests ran. The estimate needs a share for at least half of the
+classes. Otherwise, adaptive LPT keeps each compatible group in submission order in one partition to measure its
+elapsed time again.
+
+Each additional partition needs enough independent work outside the longest class to justify a fork. LPT assigns the
+longest estimated classes first to the lightest partition. For shards sharing a run group, the coordinator divides the matching
 worker pool among the active shards before allocating extra partitions. As shards finish, their share becomes available. An explicit partition-size cap or a disabled duration target uses the
 configured size and wave limits.
 
