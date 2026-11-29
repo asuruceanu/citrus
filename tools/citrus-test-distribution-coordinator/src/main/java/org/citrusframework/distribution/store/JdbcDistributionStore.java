@@ -555,8 +555,8 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     @Override
-    public synchronized void updateSessionStatus(String sessionId, SessionStatus status, long finishedAt,
-                                                 SessionSummary summary, String failureReason) {
+    public void updateSessionStatus(String sessionId, SessionStatus status, long finishedAt,
+                                    SessionSummary summary, String failureReason) {
         try (Connection conn = dataSource.getConnection()) {
             updateSessionStatus(conn, sessionId, status, finishedAt, summary, failureReason);
         } catch (SQLException e) {
@@ -565,8 +565,8 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     @Override
-    public synchronized long finishSession(CoordinatorEvent event, SessionStatus status, SessionSummary summary,
-                                           String failureReason) {
+    public long finishSession(CoordinatorEvent event, SessionStatus status, SessionSummary summary,
+                              String failureReason) {
         try (Connection conn = dataSource.getConnection()) {
             conn.setAutoCommit(false);
             updateSessionStatus(conn, event.sessionId(), status, event.timestamp(), summary, failureReason);
@@ -961,7 +961,7 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     @Override
-    public synchronized void recordUsageSample(UsageSampleRecord sample, long pruneBeforeTimestamp) {
+    public void recordUsageSample(UsageSampleRecord sample, long pruneBeforeTimestamp) {
         String json = DistributionJson.toJson(sample);
         inTransaction("record usage sample", conn -> {
             try (PreparedStatement ps = conn.prepareStatement(upsertUsageSampleSql)) {
@@ -1019,7 +1019,7 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     @Override
-    public synchronized void upsertWorker(WorkerRecord w) {
+    public void upsertWorker(WorkerRecord w) {
         try (Connection conn = dataSource.getConnection();
              PreparedStatement ps = conn.prepareStatement(upsertWorkerSql)) {
             ps.setString(1, w.workerId());
@@ -1184,7 +1184,7 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     @Override
-    public synchronized void savePartition(PartitionRecord p) {
+    public void savePartition(PartitionRecord p) {
         try (Connection conn = dataSource.getConnection()) {
             savePartition(conn, p);
         } catch (SQLException e) {
@@ -1388,7 +1388,7 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     @Override
-    public synchronized void saveWorkSubmission(String sessionId, SubmitWorkResponse response) {
+    public void saveWorkSubmission(String sessionId, SubmitWorkResponse response) {
         if (sessionId == null || response == null || response.submissionId() == null) {
             return;
         }
@@ -1409,8 +1409,8 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     @Override
-    public synchronized long saveWorkSubmission(RecoverableWork work, List<PartitionRecord> partitions,
-                                                List<LendingPreference> lendingPreferences, CoordinatorEvent event) {
+    public long saveWorkSubmission(RecoverableWork work, List<PartitionRecord> partitions,
+                                   List<LendingPreference> lendingPreferences, CoordinatorEvent event) {
         String sql = "INSERT INTO dist_work_submissions (session_id, submission_id, response_json, recorded_at, "
                 + "request_json, max_retries) VALUES (?, ?, ?, ?, ?, ?)";
         try (Connection conn = dataSource.getConnection();
@@ -1612,7 +1612,7 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     @Override
-    public synchronized void saveTestExecution(TestExecutionRecord t) {
+    public void saveTestExecution(TestExecutionRecord t) {
         try (Connection conn = dataSource.getConnection()) {
             saveTestExecution(conn, t);
         } catch (SQLException e) {

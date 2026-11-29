@@ -379,6 +379,44 @@ class JdbcDistributionStorePostgresIT {
         }
     }
 
+    @Test
+    void shouldSaveDistinctPartitionsAndResultsConcurrently() throws Exception {
+        try (var store = open(PostgresTestDatabase.newDatabaseUrl())) {
+            passedSession(store, "concurrent", 1L);
+            int threads = 8;
+            var ready = new java.util.concurrent.CountDownLatch(1);
+            var executor = java.util.concurrent.Executors.newFixedThreadPool(threads);
+            try {
+                var futures = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+                for (int t = 0; t < threads; t++) {
+                    int thread = t;
+                    futures.add(executor.submit(() -> {
+                        ready.await();
+                        for (int i = 0; i < 100; i++) {
+                            String id = "t" + thread + "-" + i;
+                            for (int attempt = 1; attempt <= 2; attempt++) {
+                                store.savePartition(new PartitionRecord(id, "concurrent", "w", PartitionState.COMPLETED,
+                                        attempt, 1000, 1, 2, Map.of(), List.of(unit(id, 1)), "core", true, "target",
+                                        List.of(), List.of(), List.of(), null));
+                            }
+                            store.saveTestExecution(new TestExecutionRecord("e-" + id, "concurrent", id, "w", id,
+                                    "a.T", "t()", TestOutcomeStatus.PASSED, 1, 1, false, null, null, List.of(), 1, id));
+                        }
+                        return null;
+                    }));
+                }
+                ready.countDown();
+                for (var future : futures) {
+                    future.get(120, java.util.concurrent.TimeUnit.SECONDS);
+                }
+            } finally {
+                executor.shutdownNow();
+            }
+            assertThat(store.listPartitions("concurrent")).hasSize(1600);
+            assertThat(store.listTestExecutions("concurrent")).hasSize(800);
+        }
+    }
+
     private static void upsert(Connection conn, String sql, String id, String host, Integer n) throws SQLException {
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, id);
