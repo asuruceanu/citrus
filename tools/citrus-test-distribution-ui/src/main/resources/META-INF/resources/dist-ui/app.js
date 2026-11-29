@@ -968,8 +968,13 @@ function openDeleteDialog(type, id, focusId, action) {
       }
     }
     if (type === 'group') state.expandedRunGroups.delete(id);
-    await refreshAll();
-    dialog.close();
+    try {
+      await refreshAll();
+    } finally {
+      // The record is already deleted; a failed refresh must not leave the dialog locked.
+      pending = false;
+      dialog.close();
+    }
   }
   dialog.addEventListener('cancel', event => { if (pending) event.preventDefault(); });
   dialog.addEventListener('close', () => {
