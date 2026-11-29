@@ -57,6 +57,11 @@ public final class ResultJournal {
         var data = new LinkedHashMap<>(payload);
         data.put(WorkerWsMessage.DELIVERY_ID, id);
         WorkerWsMessage message = new WorkerWsMessage(type, data);
+        write(id, message);
+        return message;
+    }
+
+    private void write(String id, WorkerWsMessage message) {
         Path temporary = directory.resolve(id + ".tmp");
         try {
             ByteBuffer bytes = ByteBuffer.wrap(DistributionJson.toJson(message).getBytes(StandardCharsets.UTF_8));
@@ -67,17 +72,33 @@ public final class ResultJournal {
                 channel.force(true);
             }
             Files.move(temporary, directory.resolve(id + ".json"), StandardCopyOption.ATOMIC_MOVE);
-            return message;
         } catch (IOException e) {
             throw new UncheckedIOException("Cannot persist a test result", e);
         }
     }
 
     public void replay(Consumer<WorkerWsMessage> sender) {
+        replay(sender, true);
+    }
+
+    /**
+     * Replays unacknowledged messages in order. A coordinator that does not advertise {@code test.events} ignores
+     * batches, so for it every journaled batch is first rewritten into single {@code test.event} entries that keep the
+     * batch's position and that it acknowledges one by one.
+     */
+    public void replay(Consumer<WorkerWsMessage> sender, boolean batchesSupported) {
         try (var files = Files.list(directory)) {
             for (Path path : files.filter(file -> isMessage(file.getFileName().toString())).sorted().toList()) {
                 try {
-                    sender.accept(DistributionJson.fromJson(Files.readString(path), WorkerWsMessage.class));
+                    WorkerWsMessage message = DistributionJson.fromJson(Files.readString(path), WorkerWsMessage.class);
+                    if (!batchesSupported && WorkerWsMessage.TEST_EVENTS.equals(message.type())) {
+                        var singles = splitBatch(path, message);
+                        if (singles != null) {
+                            singles.forEach(sender);
+                            continue;
+                        }
+                    }
+                    sender.accept(message);
                 } catch (java.nio.file.NoSuchFileException ignored) {
                     // The coordinator acknowledged it while replay was starting.
                 }
@@ -85,6 +106,30 @@ public final class ResultJournal {
         } catch (IOException e) {
             throw new UncheckedIOException("Cannot replay the test result journal", e);
         }
+    }
+
+    /** Returns the single-event replacements of a batch, or {@code null} if the batch is malformed and stays as is. */
+    private java.util.List<WorkerWsMessage> splitBatch(Path batchPath, WorkerWsMessage batch) throws IOException {
+        if (!(batch.payload() != null && batch.payload().get("events") instanceof java.util.List<?> events)
+                || events.isEmpty() || !events.stream().allMatch(Map.class::isInstance)) {
+            return null;
+        }
+        String prefix = batchPath.getFileName().toString().substring(0, 19);
+        var singles = new java.util.ArrayList<WorkerWsMessage>();
+        int index = 0;
+        for (Object event : events) {
+            // Same order prefix as the batch plus an ascending suffix keeps the singles in place among later entries.
+            String id = String.format(Locale.ROOT, "%s-00000000-0000-0000-0000-%012x", prefix, index++);
+            var data = new LinkedHashMap<String, Object>();
+            ((Map<?, ?>) event).forEach((key, value) -> data.put(String.valueOf(key), value));
+            data.put(WorkerWsMessage.DELIVERY_ID, id);
+            WorkerWsMessage single = new WorkerWsMessage(WorkerWsMessage.TEST_EVENT, data);
+            write(id, single);
+            singles.add(single);
+        }
+        // Singles are durable before the batch goes; a crash in between only replays duplicates.
+        Files.deleteIfExists(batchPath);
+        return singles;
     }
 
     public void acknowledge(String id) {
