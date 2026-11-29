@@ -217,6 +217,7 @@ Jackson 3 (`tools.jackson`, annotations from `com.fasterxml.jackson.annotation`)
 **Interfaces:**
 - `SseSubscriber.MAX_UNSENT_BYTES = 1 MiB`; unsent = bytes written minus bytes whose write future completed. Live write past the limit → `close()` + `CoordinatorEventStreamHub.slowClientDisconnects` (`LongAdder`, getter `slowClientDisconnects()`) + WARN log. `replayed()` waits up to 10 s for unsent to drop below the limit, then disconnects. The catch-up buffer (`buffer` deque) is limited to the same byte count.
 - HTTP server options: `maxWebSocketFrameSize = maxWebSocketMessageSize = 2 MiB`.
+- Update the stale "64 KiB WebSocket frame" comment at `ForkedPartitionRunner.EVENT_BATCH_BYTES` (worker), and add `failedEventWithFullOutputPassesWebSocket` in `DistributionCoordinatorServerTest`: a worker WebSocket message carrying one FAILED event whose `output` holds 64 KiB of text (with characters that JSON-escape, e.g. `\u0001`) is accepted and the connection stays open (ledger ruling R10).
 
 - [ ] **Step 1: Write failing tests** with a fake `HttpServerResponse` whose write futures stay pending: `liveClientBeyondOneMiBIsDisconnected` (counter 1, response ended); `catchUpBufferBeyondOneMiBDisconnects`; `drainingClientStaysConnected` (futures completed → 5 MiB written, still open); `reconnectResumesAfterLastEvent` (sequences continue from Last-Event-ID without gaps).
 - [ ] **Step 2:** Run `-Dtest=CoordinatorEventStreamHubTest` — fails.
