@@ -115,6 +115,40 @@ class DistributionCoordinatorServerTest {
         }
     }
 
+    @Test
+    @ResourceLock(Resources.SYSTEM_PROPERTIES)
+    void shouldReadBoundedConnectionPoolSettings() {
+        var defaults = DistributionCoordinatorConfig.builder().build().jdbcPool();
+        assertThat(defaults.maxTotal()).isEqualTo(24);
+        assertThat(defaults.minIdle()).isEqualTo(1);
+        assertThat(defaults.maxWait()).isEqualTo(Duration.ofSeconds(10));
+
+        String maxTotalKey = "citrus.test.distribution.coordinator.jdbcPoolMaxTotal";
+        String minIdleKey = "citrus.test.distribution.coordinator.jdbcPoolMinIdle";
+        String maxWaitKey = "citrus.test.distribution.coordinator.jdbcPoolMaxWaitMs";
+        String previousMaxTotal = System.setProperty(maxTotalKey, "40");
+        String previousMinIdle = System.setProperty(minIdleKey, "4");
+        String previousMaxWait = System.setProperty(maxWaitKey, "2500");
+        try {
+            var pool = DistributionCoordinatorConfig.builder().build().jdbcPool();
+            assertThat(pool.maxTotal()).isEqualTo(40);
+            assertThat(pool.minIdle()).isEqualTo(4);
+            assertThat(pool.maxWait()).isEqualTo(Duration.ofMillis(2_500));
+
+            // A wait of zero or less would mean waiting forever in DBCP, so it is rejected.
+            System.setProperty(maxWaitKey, "-1");
+            assertThatThrownBy(() -> DistributionCoordinatorConfig.builder().build())
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("maxWait");
+            assertThatThrownBy(() -> DistributionCoordinatorConfig.builder().jdbcPoolMaxWaitMs(1_000)
+                    .jdbcPoolMaxTotal(2).jdbcPoolMinIdle(3).build())
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("minIdle");
+        } finally {
+            restoreProperty(maxTotalKey, previousMaxTotal);
+            restoreProperty(minIdleKey, previousMinIdle);
+            restoreProperty(maxWaitKey, previousMaxWait);
+        }
+    }
+
     private static void restoreProperty(String key, String previous) {
         if (previous == null) {
             System.clearProperty(key);

@@ -53,6 +53,7 @@ import org.citrusframework.distribution.model.SubmitWorkRequest;
 import org.citrusframework.distribution.model.SubmitWorkResponse;
 import org.citrusframework.distribution.model.WorkerRegisterPayload;
 import org.citrusframework.distribution.model.WorkerWsMessage;
+import org.citrusframework.distribution.store.StoreUnavailableException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import tools.jackson.core.JacksonException;
@@ -82,6 +83,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                     .setCoercion(CoercionInputShape.Boolean, CoercionAction.Fail))
             .build().reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     private static final long MAX_BODY_BYTES = 256L * 1024L * 1024L;
+    private static final String RETRY_AFTER_SECONDS = "1";
 
     private final DistributionCoordinatorConfig config;
     private final BlobCacheDirectory blobCache;
@@ -205,7 +207,14 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         return vertx.<Void>executeBlocking(() -> {
             work.run();
             return null;
-        }, false).onFailure(err -> LOG.warn("{} failed", name, err));
+        }, false).onFailure(err -> {
+            if (StoreUnavailableException.isCause(err)) {
+                // The store already logged the pool's state; the next run tries again.
+                LOG.warn("{} skipped: {}", name, err.getMessage());
+            } else {
+                LOG.warn("{} failed", name, err);
+            }
+        });
     }
 
     static String resolveListenHost(DistributionCoordinatorConfig config) {
@@ -450,7 +459,12 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
             subscribe.run();
             return null;
         }, false).onFailure(err -> {
-            LOG.warn("Event stream subscription failed", err);
+            // Ending the stream makes the client reconnect with Last-Event-ID and resume after its last event.
+            if (StoreUnavailableException.isCause(err)) {
+                LOG.warn("Ending an event stream whose replay could not read the store: {}", err.getMessage());
+            } else {
+                LOG.warn("Event stream subscription failed", err);
+            }
             if (!ctx.response().ended() && !ctx.response().closed()) {
                 ctx.response().end();
             }
@@ -573,7 +587,14 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                     coordinator.handleWorkerMessage(connectionId, msg);
                 }
                 return null;
-            }).onFailure(err -> LOG.warn("Error handling worker WebSocket message", err)));
+            }).onFailure(err -> {
+                if (StoreUnavailableException.isCause(err)) {
+                    // Not acknowledged, so the worker resends any result it carried.
+                    LOG.warn("Worker WebSocket message from connection {} not handled: {}", connectionId, err.getMessage());
+                } else {
+                    LOG.warn("Error handling worker WebSocket message", err);
+                }
+            }));
 
             ws.closeHandler(v -> connectionQueue.submit(() -> {
                 coordinator.handleWorkerDisconnect(connectionId);
@@ -645,6 +666,11 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
     }
 
     private void writeError(RoutingContext ctx, Throwable err) {
+        if (StoreUnavailableException.isCause(err)) {
+            ctx.response().putHeader("Retry-After", RETRY_AFTER_SECONDS);
+            writeJson(ctx, 503, Map.of("error", "Coordinator database connection pool exhausted; retry later"));
+            return;
+        }
         int code = (err instanceof IllegalArgumentException) ? 400 : 500;
         writeJson(ctx, code, Map.of("error", err.getMessage() != null ? err.getMessage() : err.getClass().getSimpleName()));
     }

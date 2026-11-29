@@ -170,6 +170,12 @@ public final class SessionCoordinator {
         summaryWriter.close();
     }
 
+    /** Result batches of {@code sessionId} counted but not yet settled; for tests. */
+    synchronized int pendingResultBatches(String sessionId) {
+        SessionRuntime session = sessions.get(sessionId);
+        return session == null ? 0 : session.pendingResultBatches;
+    }
+
     /** Lets tests check stored worker rows and running summaries right after a message. */
     void flushWritesForTest() {
         workerWriter.flush();
@@ -1728,18 +1734,17 @@ public final class SessionCoordinator {
     private void completePartition(WorkerConnection conn, PartitionCompletedPayload done, String deliveryId) {
         PartitionRuntime pr = partitions.get(done.partitionId());
         if (pr != null) {
-            pr.activeConnectionId = null;
-            pr.inFlightTestKeys.clear();
             PartitionState endState = done.success() ? PartitionState.COMPLETED : PartitionState.FAILED;
             long now = now();
             long started = pr.record.startedAt() > 0L ? pr.record.startedAt() : now;
             List<String> producedOutputs = done.outputArtifacts().stream()
                     .map(WorkspaceFileSet::relativePath)
                     .toList();
+            InputPreparation previousPreparation = pr.inputPreparation;
             if (done.inputPreparation() != null) {
                 pr.inputPreparation = done.inputPreparation();
             }
-            pr.record = pr.buildRecord(
+            PartitionRecord finished = pr.buildRecord(
                     conn.workerId,
                     endState,
                     pr.record.attempt(),
@@ -1750,16 +1755,26 @@ public final class SessionCoordinator {
             );
             Map<String, Object> data = new LinkedHashMap<>();
             data.put("state", endState.name());
-            data.put("attempt", pr.record.attempt());
-            data.put("workUnits", pr.record.workUnits().stream().map(WorkUnitSpec::key).toList());
+            data.put("attempt", finished.attempt());
+            data.put("workUnits", finished.workUnits().stream().map(WorkUnitSpec::key).toList());
             if (done.errorMessage() != null) {
                 data.put("errorMessage", done.errorMessage());
             }
             if (!done.outputArtifacts().isEmpty()) {
                 data.put("outputArtifacts", done.outputArtifacts());
             }
-            eventHub.publish("partition.completed", pr.record.sessionId(), pr.record.partitionId(), conn.workerId, data,
-                    deliveryId, null, List.of(pr.record));
+            try {
+                eventHub.publish("partition.completed", finished.sessionId(), finished.partitionId(), conn.workerId,
+                        data, deliveryId, null, List.of(finished));
+            } catch (RuntimeException e) {
+                // Nothing committed and nothing acknowledged: the attempt stays live, so the completion the worker
+                // resends is accepted instead of being treated as stale.
+                pr.inputPreparation = previousPreparation;
+                throw e;
+            }
+            pr.activeConnectionId = null;
+            pr.inFlightTestKeys.clear();
+            pr.record = finished;
         }
 
         if (done.partitionId().equals(conn.activePartitionId)) {

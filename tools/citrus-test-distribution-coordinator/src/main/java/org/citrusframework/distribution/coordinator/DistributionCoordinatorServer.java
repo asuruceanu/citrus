@@ -24,6 +24,7 @@ import io.vertx.core.Vertx;
 import org.citrusframework.distribution.cache.BlobCacheDirectory;
 import org.citrusframework.distribution.store.DistributionStore;
 import org.citrusframework.distribution.store.JdbcDistributionStore;
+import org.citrusframework.distribution.store.StoreUnavailableException;
 
 /**
  * Embeddable and standalone lifecycle manager for the Citrus Test Distribution Coordinator.
@@ -67,21 +68,34 @@ public final class DistributionCoordinatorServer implements AutoCloseable {
             throw new IllegalStateException("Could not mark blob cache " + blobCache.getRootDir() + " as owned by the coordinator", e);
         }
 
-        DistributionStore jdbcStore = new JdbcDistributionStore(config.jdbcUrl(), config.jdbcUsername(), config.jdbcPassword());
-        jdbcStore.initialize();
+        DistributionStore jdbcStore = new JdbcDistributionStore(config.jdbcUrl(), config.jdbcUsername(),
+                config.jdbcPassword(), config.jdbcPool());
+        try {
+            jdbcStore.initialize();
+        } catch (RuntimeException e) {
+            try {
+                jdbcStore.close();
+            } catch (RuntimeException closeFailure) {
+                e.addSuppressed(closeFailure);
+            }
+            throw e;
+        }
         store = storeDecorator.apply(jdbcStore);
         CoordinatorEventStreamHub eventHub = new CoordinatorEventStreamHub(store);
         coordinator = new SessionCoordinator(config, store, eventHub);
         try {
             coordinator.restorePendingWork();
         } catch (RuntimeException e) {
+            RuntimeException failure = StoreUnavailableException.isCause(e)
+                    ? new IllegalStateException("Coordinator could not restore pending work: " + e.getMessage(), e)
+                    : e;
             // Stops the coordinator's writer threads, which would otherwise run until close().
             try {
                 close();
             } catch (RuntimeException closeFailure) {
-                e.addSuppressed(closeFailure);
+                failure.addSuppressed(closeFailure);
             }
-            throw e;
+            throw failure;
         }
 
         vertx = Vertx.vertx();
@@ -106,6 +120,11 @@ public final class DistributionCoordinatorServer implements AutoCloseable {
     public String wsUrl() {
         String connectHost = "0.0.0.0".equals(config.host()) ? "127.0.0.1" : config.host();
         return "ws://" + connectHost + ":" + port() + "/ws/v1/worker";
+    }
+
+    /** The running coordinator, for tests. */
+    SessionCoordinator coordinator() {
+        return coordinator;
     }
 
     public DistributionStore store() {

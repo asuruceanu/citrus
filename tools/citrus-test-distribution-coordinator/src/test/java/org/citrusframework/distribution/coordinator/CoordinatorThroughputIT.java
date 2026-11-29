@@ -68,8 +68,11 @@ import static org.citrusframework.distribution.coordinator.WorkerTestClient.send
 
 /**
  * Throughput benchmark of the coordinator through its real HTTP and WebSocket interfaces: 8 workers each report
- * 250 two-event batches while a reader polls the session detail. It prints one {@code BENCHMARK} line per store and
- * asserts only the stored result count, never a timing, so it cannot fail because the machine is slow.
+ * 250 two-event batches while a reader polls the session detail. The {@code dashboard} scenario instead runs
+ * {@value #DASHBOARD_READERS} concurrent readers that cycle without pause through the dashboard's REST reads, which
+ * compete with ingest for Vert.x worker threads and pooled connections. It prints one {@code BENCHMARK} line per store
+ * and scenario and asserts only the stored result count, never a timing, so it cannot fail because the machine is
+ * slow. Readers count non-200 answers (such as 503 from an exhausted pool) instead of failing.
  */
 class CoordinatorThroughputIT {
 
@@ -77,6 +80,7 @@ class CoordinatorThroughputIT {
     private static final int BATCHES_PER_WORKER = 250;
     private static final int EVENTS_PER_BATCH = 2;
     private static final long WAIT_SECONDS = 180;
+    private static final int DASHBOARD_READERS = 12;
 
     /** The reader tolerates slow reads (they are what the benchmark measures) instead of timing out after 5s. */
     private static final HttpClient READER = HttpClient.newHttpClient();
@@ -86,29 +90,57 @@ class CoordinatorThroughputIT {
 
     @Test
     void benchmarkOnHsqldbFile() throws Exception {
-        runBenchmark("hsqldb", DistributionCoordinatorConfig.builder().port(0).cacheDir(tempDir.resolve("cache"))
-                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("bench") + ";shutdown=true"));
+        runBenchmark("hsqldb", hsqldb("bench"), false);
     }
 
     @Test
     void benchmarkOnPostgres() throws Exception {
         Assumptions.assumeTrue(PostgresTestDatabase.start(), "Docker is not available");
-        runBenchmark("postgres", DistributionCoordinatorConfig.builder().port(0).cacheDir(tempDir.resolve("cache"))
-                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
-                .jdbcUsername(PostgresTestDatabase.username())
-                .jdbcPassword(PostgresTestDatabase.password()));
+        runBenchmark("postgres", postgres(), false);
     }
 
-    private void runBenchmark(String store, DistributionCoordinatorConfig.Builder configBuilder) throws Exception {
-        try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(configBuilder.build())) {
+    @Test
+    void benchmarkDashboardReadersOnHsqldbFile() throws Exception {
+        runBenchmark("hsqldb", hsqldb("bench-dashboard"), true);
+    }
+
+    @Test
+    void benchmarkDashboardReadersOnPostgres() throws Exception {
+        Assumptions.assumeTrue(PostgresTestDatabase.start(), "Docker is not available");
+        runBenchmark("postgres", postgres(), true);
+    }
+
+    private DistributionCoordinatorConfig.Builder hsqldb(String name) {
+        return DistributionCoordinatorConfig.builder().port(0).cacheDir(tempDir.resolve(name + "-cache"))
+                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve(name) + ";shutdown=true");
+    }
+
+    private DistributionCoordinatorConfig.Builder postgres() {
+        return DistributionCoordinatorConfig.builder().port(0).cacheDir(tempDir.resolve("cache"))
+                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+                .jdbcUsername(PostgresTestDatabase.username())
+                .jdbcPassword(PostgresTestDatabase.password());
+    }
+
+    private void runBenchmark(String store, DistributionCoordinatorConfig.Builder configBuilder, boolean dashboard)
+            throws Exception {
+        DistributionCoordinatorConfig config = configBuilder.build();
+        try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(config)) {
             server.start();
             String sessionUrl = createSessionAndSubmitWork(server);
+            List<String> readUrls = dashboard ? List.of(sessionUrl, server.baseUrl() + "/api/v1/sessions",
+                    server.baseUrl() + "/api/v1/tests/history", server.baseUrl() + "/api/v1/workers") : List.of(sessionUrl);
+            int readers = dashboard ? DASHBOARD_READERS : 1;
             Metrics metrics = new Metrics();
             AtomicBoolean reading = new AtomicBoolean(true);
             ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
-            ExecutorService pool = Executors.newFixedThreadPool(WORKERS + 1);
+            ExecutorService pool = Executors.newFixedThreadPool(WORKERS + readers);
             try {
-                Future<?> reader = pool.submit(() -> readSessionRepeatedly(sessionUrl, reading, metrics));
+                List<Future<?>> readerTasks = new ArrayList<>();
+                for (int i = 0; i < readers; i++) {
+                    int offset = i;
+                    readerTasks.add(pool.submit(() -> readRepeatedly(readUrls, offset, dashboard ? 0 : 20, reading, metrics)));
+                }
                 List<Future<?>> workers = new ArrayList<>();
                 for (int i = 0; i < WORKERS; i++) {
                     int index = i;
@@ -121,7 +153,9 @@ class CoordinatorThroughputIT {
                     await(worker, "worker");
                 }
                 reading.set(false);
-                await(reader, "session reader");
+                for (Future<?> reader : readerTasks) {
+                    await(reader, "reader");
+                }
             } finally {
                 reading.set(false);
                 scheduler.shutdownNow();
@@ -136,9 +170,10 @@ class CoordinatorThroughputIT {
             int events = WORKERS * BATCHES_PER_WORKER * EVENTS_PER_BATCH;
             List<Long> reads = new ArrayList<>(metrics.readNanos);
             Collections.sort(reads);
-            System.out.printf("BENCHMARK store=%s workers=%d events=%d wallMs=%d eventsPerSec=%d readP50Ms=%d "
-                            + "readP95Ms=%d readMaxMs=%d%n", store, WORKERS, events, wallMs,
-                    wallMs == 0 ? 0 : events * 1000L / wallMs,
+            System.out.printf("BENCHMARK store=%s scenario=%s poolMaxTotal=%d workers=%d readers=%d events=%d wallMs=%d "
+                            + "eventsPerSec=%d reads=%d readErrors=%d readP50Ms=%d readP95Ms=%d readMaxMs=%d%n", store,
+                    dashboard ? "dashboard" : "single-reader", config.jdbcPool().maxTotal(), WORKERS, readers, events,
+                    wallMs, wallMs == 0 ? 0 : events * 1000L / wallMs, reads.size(), metrics.readErrors.get(),
                     percentileMs(reads, 0.50), percentileMs(reads, 0.95), percentileMs(reads, 1.0));
         }
     }
@@ -236,15 +271,21 @@ class CoordinatorThroughputIT {
         return event;
     }
 
-    private void readSessionRepeatedly(String sessionUrl, AtomicBoolean reading, Metrics metrics) {
+    /** Reads {@code urls} round robin, starting at {@code offset}, until {@code reading} turns false. */
+    private void readRepeatedly(List<String> urls, int offset, long pauseMs, AtomicBoolean reading, Metrics metrics) {
         try {
-            while (reading.get()) {
+            for (int i = offset; reading.get(); i++) {
+                String url = urls.get(i % urls.size());
                 long start = System.nanoTime();
-                var response = READER.send(HttpRequest.newBuilder(URI.create(sessionUrl))
+                var response = READER.send(HttpRequest.newBuilder(URI.create(url))
                         .timeout(Duration.ofSeconds(WAIT_SECONDS)).GET().build(), HttpResponse.BodyHandlers.discarding());
                 metrics.readNanos.add(System.nanoTime() - start);
-                assertThat(response.statusCode()).isEqualTo(200);
-                TimeUnit.MILLISECONDS.sleep(20);
+                if (response.statusCode() != 200) {
+                    metrics.readErrors.incrementAndGet();
+                }
+                if (pauseMs > 0) {
+                    TimeUnit.MILLISECONDS.sleep(pauseMs);
+                }
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -278,5 +319,6 @@ class CoordinatorThroughputIT {
         final AtomicLong firstAssignNanos = new AtomicLong(Long.MAX_VALUE);
         final AtomicLong lastAckNanos = new AtomicLong(Long.MIN_VALUE);
         final List<Long> readNanos = Collections.synchronizedList(new ArrayList<>());
+        final AtomicLong readErrors = new AtomicLong();
     }
 }
