@@ -648,7 +648,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
-    void shouldCountRecordedExecutionsAndIncludeOlderSiblingsWhenListingCompleteGroups() {
+    void shouldCountDistinctTestsNotRetriedAttemptsAndIncludeOlderSiblingsWhenListingCompleteGroups() {
         try (JdbcDistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:split_" + System.nanoTime(), "SA", "")) {
             store.initialize();
             for (int i = 1; i <= 3; i++) {
@@ -658,11 +658,15 @@ class JdbcDistributionStoreTest {
             saveDuration(store, "test", "s1", 1, TestOutcomeStatus.PASSED, 10, 20);
             store.saveTestExecution(new TestExecutionRecord("local-id", "s1", "local", null, "unit", "Test",
                     "local", TestOutcomeStatus.PASSED, 1, 1, false, null, null, List.of(), 20));
+            store.saveTestExecution(new TestExecutionRecord("retry-id", "s1", "p1", "w1", "unit", "Test",
+                    "retried", TestOutcomeStatus.FAILED, 1, 1, false, null, null, List.of(), 21));
+            store.saveTestExecution(new TestExecutionRecord("retry-id-2", "s1", "p1", "w1", "unit", "Test",
+                    "retried", TestOutcomeStatus.PASSED, 1, 2, true, null, null, List.of(), 22));
             assertThat(store.listSessions(1)).extracting(BuildSessionRecord::sessionId).containsExactly("s3");
             List<BuildSessionRecord> group = store.listSessions(1, true);
             assertThat(group).extracting(BuildSessionRecord::sessionId).containsExactly("s3", "s1");
             assertThat(group).extracting(BuildSessionRecord::executionCounts).containsExactly(
-                    new BuildSessionRecord.ExecutionCounts(0, 0), new BuildSessionRecord.ExecutionCounts(1, 1));
+                    new BuildSessionRecord.ExecutionCounts(0, 0), new BuildSessionRecord.ExecutionCounts(1, 2));
         }
     }
 

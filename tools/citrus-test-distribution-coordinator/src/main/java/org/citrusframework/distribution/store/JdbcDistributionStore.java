@@ -575,6 +575,10 @@ public class JdbcDistributionStore implements DistributionStore {
         }
     }
 
+    /** One test across its retried attempts; mirrors the identity the UI uses to group attempts. */
+    private static final String TEST_IDENTITY = "COALESCE(e.work_unit_key, e.class_name, '') || '#' || "
+            + "COALESCE(e.class_name, '') || '#' || COALESCE(e.test_name, '')";
+
     @Override
     public List<BuildSessionRecord> listSessions(int limit, boolean completeGroups) {
         String selected = completeGroups
@@ -583,8 +587,9 @@ public class JdbcDistributionStore implements DistributionStore {
                 : "SELECT * FROM recent";
         String sql = "WITH recent AS (SELECT * FROM dist_sessions ORDER BY started_at DESC, session_id FETCH FIRST ? ROWS ONLY), "
                 + "selected AS (" + selected + "), "
-                + "counts AS (SELECT e.session_id, COUNT(*) AS executions, "
-                + "COUNT(CASE WHEN e.partition_id='local' THEN 1 END) AS local_count FROM dist_test_executions e "
+                + "counts AS (SELECT e.session_id, COUNT(DISTINCT " + TEST_IDENTITY + ") AS executions, "
+                + "COUNT(DISTINCT CASE WHEN e.partition_id='local' THEN " + TEST_IDENTITY + " END) AS local_count "
+                + "FROM dist_test_executions e "
                 + "JOIN selected s ON s.session_id=e.session_id GROUP BY e.session_id) "
                 + "SELECT s.*, COALESCE(c.local_count,0) AS local_count, "
                 + "COALESCE(c.executions-c.local_count,0) AS worker_count FROM selected s "

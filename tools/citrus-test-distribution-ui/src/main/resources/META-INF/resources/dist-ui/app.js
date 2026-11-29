@@ -1008,7 +1008,7 @@ function groupSessions(sessions) {
 }
 
 function renderLocationCounts(counts) {
-  return counts?.local > 0 ? html`<div class="kpi-meta">Executions · ${counts.local.toLocaleString()} local · ${counts.workers.toLocaleString()} on workers</div>` : null;
+  return counts?.local > 0 ? html`<div class="kpi-meta">Distinct tests · ${counts.local.toLocaleString()} local · ${counts.workers.toLocaleString()} on workers</div>` : null;
 }
 
 function renderRunGroup(group, showActions) {
@@ -1595,10 +1595,22 @@ function collectPartitionFailures(partitions) {
   return out;
 }
 
+function testIdentity(t) {
+  return `${t.workUnitKey || t.className || ''}#${t.className || ''}#${t.testName || ''}`;
+}
+
+// Retried attempts record one execution each: count distinct tests per location and report the retries apart.
+function countTestExecutions(tests) {
+  const local = new Set();
+  const workers = new Set();
+  for (const t of tests) (t.partitionId === 'local' ? local : workers).add(testIdentity(t));
+  return { local: local.size, workers: workers.size, retries: tests.length - local.size - workers.size };
+}
+
 function collectLatestTestFailures(tests) {
   const latestByIdentity = new Map();
   for (const t of tests) {
-    const key = `${t.workUnitKey || t.className || ''}#${t.className || ''}#${t.testName || ''}`;
+    const key = testIdentity(t);
     const prev = latestByIdentity.get(key);
     if (!prev || (t.attempt || 1) >= (prev.attempt || 1)) {
       latestByIdentity.set(key, t);
@@ -1837,7 +1849,8 @@ function renderSessionDetail() {
     ? formatDuration(session.wallDurationMs)
     : (session.status === 'RUNNING' ? `Live · ${formatDuration(Math.max(0, Date.now() - session.startedAt))}` : '—');
 
-  const localCount = tests.filter(t => t.partitionId === 'local').length;
+  const executionCounts = countTestExecutions(tests);
+  const localCount = executionCounts.local;
   const localOnly = localCount > 0 && state.localTestsSession === session.sessionId;
   const testFilterPills = ['ALL', 'FAILED', 'FLAKY', 'PASSED', 'SKIPPED'];
   const tq = state.testQuery.trim().toLowerCase();
@@ -1910,10 +1923,11 @@ function renderSessionDetail() {
           <div class="kpi-meta">of ${session.totalTests} total tests</div>
         </div>
         <div class="kpi-card accent-blue">
-          <div class="kpi-label">Test executions by location</div>
+          <div class="kpi-label">Distinct tests by location</div>
           <div class="execution-counts">
             <span><strong>${localCount.toLocaleString()}</strong> local (Maven host)</span>
-            <span><strong>${(tests.length - localCount).toLocaleString()}</strong> on workers</span>
+            <span><strong>${executionCounts.workers.toLocaleString()}</strong> on workers</span>
+            ${executionCounts.retries > 0 ? html`<span><strong>+${executionCounts.retries.toLocaleString()}</strong> retried attempt${executionCounts.retries === 1 ? '' : 's'}</span>` : null}
           </div>
         </div>
         <div class="kpi-card accent-rose">
