@@ -23,7 +23,6 @@ import org.citrusframework.annotations.CitrusTest;
 import org.citrusframework.http.endpoint.builder.HttpEndpoints;
 import org.citrusframework.http.server.HttpServer;
 import org.citrusframework.spi.BindToRegistry;
-import org.citrusframework.util.SocketUtils;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.junit.jupiter.api.AfterEach;
@@ -31,12 +30,13 @@ import org.junit.jupiter.api.Test;
 
 public class SendEventIT extends AbstractKnativeIT implements TestActionSupport {
 
-    private final int port = SocketUtils.findAvailableTcpPort(8081);
+    /** Generous for a loaded worker; a passing run replies in milliseconds. */
+    private static final long EVENT_TIMEOUT_MS = 10_000L;
 
     @BindToRegistry
     public HttpServer knativeBroker = HttpEndpoints.http()
             .server()
-            .port(port)
+            .port(0)
             .defaultStatus(HttpStatus.ACCEPTED)
             .autoStart(true)
             .build();
@@ -53,7 +53,8 @@ public class SendEventIT extends AbstractKnativeIT implements TestActionSupport 
                 .event()
                 .send()
                 .fork(true)
-                .brokerUrl("http://localhost:%d".formatted(port))
+                .brokerUrl("http://localhost:%d".formatted(knativeBroker.getPort()))
+                .timeout(EVENT_TIMEOUT_MS)
                 .eventData("Hello Knative broker"));
 
         runner.then(
