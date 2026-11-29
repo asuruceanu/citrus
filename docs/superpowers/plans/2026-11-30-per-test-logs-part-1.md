@@ -135,6 +135,7 @@ Jackson 3 (`tools.jackson`, annotations from `com.fasterxml.jackson.annotation`)
 - `CoordinatorBlobClient.uploadTestLog(String sessionId, Path file) : ArtifactRef` → `PUT /api/v1/sessions/{sid}/test-log-blobs/{sha256}`, timeout 30 s, kind `REGULAR_FILE`, name `test-logs.gz`.
 - `PartitionExecutionResult` gains `ArtifactRef testLogs, TestOutputState outputCapture`; `DistributionWorkerClient` copies both into `PartitionCompletedPayload`.
 - Mode comes from `assignment.systemProperties().get(OUTPUT_CAPTURE_PROPERTY)`; in-process runs report `NOT_CAPTURED_IN_WORKER` unless mode is `NONE` (`DISABLED`).
+- Failed-test events always carry an `output` object: under mode `NONE` it is `FailureOutput.of(DISABLED)`, for in-process (AUTO) runs `FailureOutput.of(NOT_CAPTURED_IN_WORKER)` (ledger ruling R1). Add test `inProcessFailedTestCarriesNotCapturedState`.
 
 - [ ] **Step 1: Write failing tests** in `ForkedPartitionRunnerTest` (it already runs a real child JVM against a stub coordinator; extend the stub to accept the log PUT):
   - `uploadsOneLogBlobPerBatch`: two tests printing `"hello-A"` / `"hello-B"` → one PUT whose body, read with `TestLogReader`, has both tests with their own text; result `testLogs` sha matches; local log file gone.
@@ -177,6 +178,7 @@ Jackson 3 (`tools.jackson`, annotations from `com.fasterxml.jackson.annotation`)
 - `TestLogBlobStore(Path root)` where root = `<cacheDir>/test-logs`: `Path newTempFile(String sessionId)`, `Path store(String sessionId, String sha256, Path verifiedTemp)`, `Optional<Path> find(String sessionId, String sha256)`, `boolean delete(String sessionId, String sha256)`, `void deleteSession(String sessionId)`, `void sweep(Predicate<String> sessionRunning)`. Session ids validated (`[A-Za-z0-9._-]{1,64}`).
 - Routes: `PUT|GET|DELETE /api/v1/sessions/:sessionId/test-log-blobs/:sha256` (PUT limit 64 MiB, via Task 6).
 - Cleanup: `SessionCoordinator` gets an `Consumer<String> sessionFinishedListener` invoked after a session completes, aborts or is deleted → `deleteSession`; `DistributionCoordinatorServer.start()` runs `sweep` for sessions not `RUNNING`.
+- `SessionCoordinator.completePartition` adds `testLogs` (the `ArtifactRef`) and `outputCapture` to the `partition.completed` event data when the payload has them (ledger ruling R2). Add test `partitionCompletedEventCarriesTestLogs`.
 
 - [ ] **Step 1: Write failing tests:** `TestLogBlobStoreTest.storesFindsAndDeletes`, `rejectsPathTraversalSessionId` (`"../x"` → `IllegalArgumentException`), `sweepKeepsRunningSessions`; server test `logBlobUploadDownloadDelete` (PUT 201, GET same bytes, DELETE 204, GET 404) and `logBlobsDeletedWhenSessionCompletes`.
 - [ ] **Step 2:** Run `-Dtest='TestLogBlobStoreTest,DistributionCoordinatorServerTest'` — fails.
@@ -232,6 +234,7 @@ Jackson 3 (`tools.jackson`, annotations from `com.fasterxml.jackson.annotation`)
 - `CoordinatorHttpClient.downloadTestLog(String sessionId, String sha256, Path target) : boolean` (false on 404) and `deleteTestLog(sessionId, sha256)` (best effort).
 - `RemoteResultReplayer.complete(String partitionId, int attempt, Collection<String> unitKeys, PartitionLogs logs)`; `record PartitionLogs(TestLogReader reader, TestOutputState state)` with `NONE`. During replay of a test: after `start(id)`, `entry.copyTo(System.out, System.err)`, then `executionFinished`. A class entry is printed once, before that class's first replayed test. State `NOT_CAPTURED_IN_WORKER` prints the AUTO note (Global Constraints) to `System.out` per test.
 - `DistributedLauncher` on `partition.completed`: download into a temp dir under `java.io.tmpdir`, delete on the coordinator, `TestLogReader.index`, pass to `complete`, close the reader after replay unless the report writer needs it (Task 11). Any exception → `PartitionLogs.NONE` and a WARNING log.
+- `DistributedLauncher` puts `DistributionSettings.OUTPUT_CAPTURE_PROPERTY` = `getOutputCaptureMode().name()` into the submitted partition properties after the host-property filter, which drops every `citrus.test.distribution.*` key (ledger ruling R3). Add test `submitsOutputCaptureModeToWorkers`.
 
 - [ ] **Step 1: Write failing tests:**
   - `replaysTestOutputBetweenStartAndFinish` — recording listener plus `System.setOut` capture: the test's text is printed after `executionStarted` and before `executionFinished`.
