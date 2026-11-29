@@ -169,6 +169,157 @@ class CoordinatorPoolExhaustionTest {
     }
 
     @Test
+    void shouldKeepAPartitionAssignedWhenItsStartCannotBeCommitted() throws Exception {
+        var gate = new PoolGate();
+        try (var server = new DistributionCoordinatorServer(config("started").build(), gate)) {
+            server.start();
+            BuildSessionResponse session = createSession(server);
+            WorkUnitSpec unit = new WorkUnitSpec("org.example.PoolIT", "org.example.PoolIT", null, null, Map.of(), 1_000L);
+            submitWork(server, session, unit);
+
+            WsCollector collector = new WsCollector();
+            WebSocket ws = connectWorker(server.wsUrl(), collector, new WorkerRegisterPayload("worker-start", "host", Map.of()));
+            try {
+                assertThat(collector.nextMessage().type()).isEqualTo(WorkerWsMessage.WORKER_REGISTERED);
+                PartitionAssignPayload assign = DistributionJson.convert(collector.nextMessage().payload(), PartitionAssignPayload.class);
+                server.coordinator().flushWritesForTest();
+
+                gate.exhaustOn("appendEvent");
+                sendWs(ws, WorkerWsMessage.PARTITION_STARTED, Map.of("partitionId", assign.partitionId(),
+                        "sessionId", session.sessionId(), "attempt", assign.attempt()));
+                assertThat(gate.awaitFailure("appendEvent")).as("start commit failed on the exhausted pool").isTrue();
+                // The handler holds the coordinator's monitor until it gives up, so this reads its final state.
+                PartitionRecord inMemory = server.coordinator().partitionRecord(assign.partitionId());
+                gate.release();
+
+                assertThat(inMemory.state()).as("in-memory state matches the store").isEqualTo(PartitionState.ASSIGNED);
+                assertThat(storedAttempt(server, session, assign).state()).isEqualTo(PartitionState.ASSIGNED);
+
+                // The attempt is still live, so the worker's later results and its completion are accepted.
+                String result = sendBatch(ws, assign, session, unit, "after-start", TestOutcomeStatus.PASSED);
+                assertThat(acksUntil(collector, result)).containsExactly(result);
+            } finally {
+                gate.release();
+                ws.abort();
+            }
+        }
+    }
+
+    @Test
+    void shouldKeepInputPreparationUnchangedWhenItCannotBeCommitted() throws Exception {
+        var gate = new PoolGate();
+        try (var server = new DistributionCoordinatorServer(config("inputs").build(), gate)) {
+            server.start();
+            BuildSessionResponse session = createSession(server);
+            WorkUnitSpec unit = new WorkUnitSpec("org.example.PoolIT", "org.example.PoolIT", null, null, Map.of(), 1_000L);
+            submitWork(server, session, unit);
+
+            WsCollector collector = new WsCollector();
+            WebSocket ws = connectWorker(server.wsUrl(), collector, new WorkerRegisterPayload("worker-inputs", "host", Map.of()));
+            try {
+                assertThat(collector.nextMessage().type()).isEqualTo(WorkerWsMessage.WORKER_REGISTERED);
+                PartitionAssignPayload assign = DistributionJson.convert(collector.nextMessage().payload(), PartitionAssignPayload.class);
+                server.coordinator().flushWritesForTest();
+
+                gate.exhaustOn("appendEvent");
+                sendWs(ws, WorkerWsMessage.PARTITION_INPUTS_READY, Map.of("partitionId", assign.partitionId(),
+                        "sessionId", session.sessionId(), "attempt", assign.attempt(),
+                        "inputPreparation", Map.of("startedAt", 1_000L, "readyAt", 1_500L, "waitMs", 500L)));
+                assertThat(gate.awaitFailure("appendEvent")).as("inputs-ready commit failed on the exhausted pool").isTrue();
+                PartitionRecord inMemory = server.coordinator().partitionRecord(assign.partitionId());
+                gate.release();
+
+                assertThat(inMemory.inputPreparation()).as("in-memory record matches the store").isNull();
+                assertThat(storedAttempt(server, session, assign).inputPreparation()).isNull();
+            } finally {
+                gate.release();
+                ws.abort();
+            }
+        }
+    }
+
+    @Test
+    void shouldNotCancelAStalledWorkerUntilTheLeaseSweepCommitsTheRequeue() throws Exception {
+        var gate = new PoolGate();
+        var clock = new java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis());
+        long leaseMs = 60_000L;
+        var config = config("sweep").leaseTimeoutMs(leaseMs).clock(clock::get).build();
+        try (var server = new DistributionCoordinatorServer(config, gate)) {
+            server.start();
+            BuildSessionResponse session = createSession(server);
+            WorkUnitSpec unit = new WorkUnitSpec("org.example.PoolIT", "org.example.PoolIT", null, null, Map.of(), 1_000L);
+            submitWork(server, session, unit);
+
+            WsCollector collector = new WsCollector();
+            WebSocket ws = connectWorker(server.wsUrl(), collector, new WorkerRegisterPayload("worker-stalled", "host", Map.of()));
+            try {
+                assertThat(collector.nextMessage().type()).isEqualTo(WorkerWsMessage.WORKER_REGISTERED);
+                PartitionAssignPayload assign = DistributionJson.convert(collector.nextMessage().payload(), PartitionAssignPayload.class);
+                sendWs(ws, WorkerWsMessage.PARTITION_STARTED, Map.of("partitionId", assign.partitionId(), "sessionId", session.sessionId()));
+                String started = sendBatch(ws, assign, session, unit, "stalled", TestOutcomeStatus.STARTED);
+                assertThat(acksUntil(collector, started)).containsExactly(started);
+                server.coordinator().flushWritesForTest();
+
+                gate.exhaustOn("appendEvent");
+                clock.addAndGet(leaseMs + 1);
+                // The coordinator's periodic sweep may get there first; either way one sweep fails on the pool.
+                sweepIgnoringUnavailable(server);
+                assertThat(gate.awaitFailure("appendEvent")).as("requeue commit failed on the exhausted pool").isTrue();
+                PartitionRecord inMemory = server.coordinator().partitionRecord(assign.partitionId());
+                gate.release();
+
+                assertThat(inMemory.state()).as("in-memory state matches the store").isEqualTo(PartitionState.RUNNING);
+                assertThat(inMemory.attempt()).isEqualTo(assign.attempt());
+                // Messages to one worker arrive in order: a cancel sent by the failed sweep would precede this ack.
+                String probe = sendBatch(ws, assign, session, unit, "probe", TestOutcomeStatus.STARTED);
+                List<String> types = new ArrayList<>();
+                List<String> acks = new ArrayList<>();
+                while (!acks.contains(probe)) {
+                    WorkerWsMessage message = collector.nextMessage();
+                    types.add(message.type());
+                    if (WorkerWsMessage.RESULT_ACK.equals(message.type())) {
+                        acks.add((String) message.payload().get(WorkerWsMessage.DELIVERY_ID));
+                    }
+                }
+                assertThat(types).doesNotContain(WorkerWsMessage.PARTITION_CANCEL);
+
+                // The probe counted as progress. Once the lease expires again, the next sweep commits the requeue and
+                // only then cancels the stalled attempt (the periodic sweep may again be the one that does it).
+                clock.addAndGet(leaseMs + 1);
+                server.coordinator().sweepExpiredLeases();
+                WorkerWsMessage cancel;
+                do {
+                    cancel = collector.nextMessage();
+                } while (!WorkerWsMessage.PARTITION_CANCEL.equals(cancel.type()));
+                assertThat(server.store().listPartitions(session.sessionId()))
+                        .filteredOn(partition -> partition.partitionId().equals(assign.partitionId())
+                                && partition.attempt() == assign.attempt())
+                        .extracting(PartitionRecord::state)
+                        .containsExactly(PartitionState.LOST);
+            } finally {
+                gate.release();
+                ws.abort();
+            }
+        }
+    }
+
+    private static void sweepIgnoringUnavailable(DistributionCoordinatorServer server) {
+        try {
+            server.coordinator().sweepExpiredLeases();
+        } catch (StoreUnavailableException expected) {
+            // Counted by the gate.
+        }
+    }
+
+    private static PartitionRecord storedAttempt(DistributionCoordinatorServer server, BuildSessionResponse session,
+                                                 PartitionAssignPayload assign) {
+        return server.store().listPartitions(session.sessionId()).stream()
+                .filter(partition -> partition.partitionId().equals(assign.partitionId())
+                        && partition.attempt() == assign.attempt())
+                .findFirst().orElseThrow();
+    }
+
+    @Test
     void shouldAnswerRestCallsWithServiceUnavailableWhileThePoolIsExhausted() throws Exception {
         var gate = new PoolGate();
         try (var server = new DistributionCoordinatorServer(config("rest").build(), gate)) {
