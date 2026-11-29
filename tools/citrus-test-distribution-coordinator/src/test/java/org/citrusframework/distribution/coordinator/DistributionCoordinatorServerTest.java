@@ -29,12 +29,15 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.function.UnaryOperator;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import org.citrusframework.distribution.cache.BlobCacheDirectory;
@@ -372,10 +375,13 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
-    void shouldStopTheWriterThreadsWhenStartFailsAfterCreatingTheCoordinator() {
+    void shouldStopTheWriterThreadsWhenStartFailsAfterCreatingTheCoordinator() throws InterruptedException {
+        var duringStart = new java.util.concurrent.atomic.AtomicReference<Set<Thread>>();
         UnaryOperator<DistributionStore> failRestore = delegate -> (DistributionStore) Proxy.newProxyInstance(
                 getClass().getClassLoader(), new Class<?>[] {DistributionStore.class}, (proxy, method, args) -> {
                     if ("listWorkers".equals(method.getName())) {
+                        // The coordinator exists here, so its writer threads are running.
+                        duringStart.set(writerThreads());
                         throw new IllegalStateException("restore failed");
                     }
                     try {
@@ -390,23 +396,28 @@ class DistributionCoordinatorServerTest {
                 .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_failed_" + System.nanoTime()) + ";shutdown=true")
                 .build();
         var server = new DistributionCoordinatorServer(config, failRestore);
+        Set<Thread> before = writerThreads();
 
         org.assertj.core.api.Assertions.assertThatThrownBy(server::start)
                 .isInstanceOf(IllegalStateException.class).hasMessage("restore failed");
 
-        // Writer threads stop after draining; other tests' coordinators are closed by their own try-with-resources.
+        // Only the writer threads this start created count; other tests' coordinators may still have theirs.
+        Set<Thread> created = new HashSet<>(duringStart.get());
+        created.removeAll(before);
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-        while (writerThreads() > 0 && System.nanoTime() < deadline) {
-            Thread.onSpinWait();
+        while (created.stream().anyMatch(Thread::isAlive) && System.nanoTime() < deadline) {
+            Thread.sleep(10);
         }
         assertThat(server.store()).isNull();
-        assertThat(writerThreads()).isZero();
+        assertThat(created).as("writer threads of the failed start").isNotEmpty();
+        assertThat(created.stream().filter(Thread::isAlive).map(Thread::getName).toList())
+                .as("writer threads still alive after the failed start").isEmpty();
     }
 
-    private static long writerThreads() {
+    private static Set<Thread> writerThreads() {
         return Thread.getAllStackTraces().keySet().stream()
                 .filter(t -> t.isAlive() && t.getName().startsWith("coordinator-") && t.getName().endsWith("-writer"))
-                .count();
+                .collect(Collectors.toCollection(HashSet::new));
     }
 
     @Test

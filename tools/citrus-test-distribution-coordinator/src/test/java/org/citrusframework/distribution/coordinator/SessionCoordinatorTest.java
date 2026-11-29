@@ -17,6 +17,7 @@
 package org.citrusframework.distribution.coordinator;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.BrokenBarrierException;
@@ -62,6 +63,7 @@ import org.citrusframework.distribution.model.WorkerWsMessage;
 import org.citrusframework.distribution.model.WorkspaceFileSet;
 import org.citrusframework.distribution.store.DistributionStore;
 import org.citrusframework.distribution.store.JdbcDistributionStore;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -82,6 +84,25 @@ class SessionCoordinatorTest {
     private JdbcDistributionStore store;
     private CoordinatorEventStreamHub hub;
     private SessionCoordinator coordinator;
+    /** Every coordinator a test creates, closed afterwards so their writer threads do not outlive the test. */
+    private final List<SessionCoordinator> createdCoordinators = new ArrayList<>();
+
+    private SessionCoordinator newCoordinator(DistributionCoordinatorConfig config, DistributionStore store,
+                                              CoordinatorEventStreamHub eventHub) {
+        SessionCoordinator created = new SessionCoordinator(config, store, eventHub);
+        synchronized (createdCoordinators) {
+            createdCoordinators.add(created);
+        }
+        return created;
+    }
+
+    @AfterEach
+    void closeCoordinators() {
+        synchronized (createdCoordinators) {
+            createdCoordinators.forEach(SessionCoordinator::close);
+            createdCoordinators.clear();
+        }
+    }
 
     @BeforeEach
     void setUp() {
@@ -93,7 +114,7 @@ class SessionCoordinatorTest {
         store = new JdbcDistributionStore("jdbc:hsqldb:mem:coordinator_" + System.nanoTime(), "SA", "");
         store.initialize();
         hub = new CoordinatorEventStreamHub(store);
-        coordinator = new SessionCoordinator(config, store, hub);
+        coordinator = newCoordinator(config, store, hub);
     }
 
     @Test
@@ -226,7 +247,7 @@ class SessionCoordinatorTest {
         var units = IntStream.range(0, 4).mapToObj(i -> new WorkUnitSpec("L" + i, "L" + i, null, null, Map.of(), 10_000L)).toList();
         try (var running = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
             running.initialize();
-            coordinator = new SessionCoordinator(config, running, new CoordinatorEventStreamHub(running));
+            coordinator = newCoordinator(config, running, new CoordinatorEventStreamHub(running));
             running.saveSession(new BuildSessionRecord("history", "lending", "main", "abc", SessionStatus.PASSED,
                     1, 40_001, 4, 4, 0, 0, 0, 0, 40_000, 40_000), 0, "name:lending");
             running.savePartition(new PartitionRecord("previous", "history", "w", PartitionState.COMPLETED, 1,
@@ -259,7 +280,7 @@ class SessionCoordinatorTest {
 
         try (var restarted = new JdbcDistributionStore(loan.jdbcUrl(), "SA", "")) {
             restarted.initialize();
-            coordinator = new SessionCoordinator(loan.config(), restarted, new CoordinatorEventStreamHub(restarted));
+            coordinator = newCoordinator(loan.config(), restarted, new CoordinatorEventStreamHub(restarted));
             coordinator.restorePendingWork();
             Worker first = register("first-connection", "first", Map.of());
             assertThat(first.lastAssignment().partitionId()).isNotEqualTo(loan.extraPartitionId());
@@ -278,7 +299,7 @@ class SessionCoordinatorTest {
 
         try (var restarted = new JdbcDistributionStore(loan.jdbcUrl(), "SA", "")) {
             restarted.initialize();
-            coordinator = new SessionCoordinator(loan.config(), restarted, new CoordinatorEventStreamHub(restarted));
+            coordinator = newCoordinator(loan.config(), restarted, new CoordinatorEventStreamHub(restarted));
             coordinator.restorePendingWork();
             assertThat(restarted.listLendingPreferences(loan.sessionId())).singleElement()
                     .extracting(DistributionStore.LendingPreference::partitionId).isEqualTo(loan.extraPartitionId());
@@ -303,7 +324,7 @@ class SessionCoordinatorTest {
 
     @Test
     void loanDoesNotTakeAWorkerThatWasIdleAtSubmission() {
-        coordinator = new SessionCoordinator(DistributionCoordinatorConfig.builder().cacheDir(tempDir.resolve("loan-cache"))
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder().cacheDir(tempDir.resolve("loan-cache"))
                 .minPartitionDurationMs(5_000).build(), store, hub);
         var units = IntStream.range(0, 6).mapToObj(i -> new WorkUnitSpec("I" + i, "I" + i, null, null, Map.of(), 10_000L)).toList();
         store.saveSession(new BuildSessionRecord("history", "loan", "main", "abc", SessionStatus.PASSED,
@@ -370,7 +391,7 @@ class SessionCoordinatorTest {
             }
         };
         observing.initialize();
-        owner.set(new SessionCoordinator(DistributionCoordinatorConfig.builder().cacheDir(tempDir.resolve("unlocked"))
+        owner.set(newCoordinator(DistributionCoordinatorConfig.builder().cacheDir(tempDir.resolve("unlocked"))
                         .minPartitionDurationMs(5_000).build(),
                 observing, new CoordinatorEventStreamHub(observing)));
         String session = owner.get().createSession(new CreateSessionRequest("unlocked", "main", "abc", List.of(), 0, 0)).sessionId();
@@ -419,7 +440,7 @@ class SessionCoordinatorTest {
         String sessionId;
         try (JdbcDistributionStore before = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
             before.initialize();
-            SessionCoordinator running = new SessionCoordinator(
+            SessionCoordinator running = newCoordinator(
                     DistributionCoordinatorConfig.builder().defaultMaxPartitionSize(10).build(),
                     before, new CoordinatorEventStreamHub(before));
             sessionId = running.createSession(
@@ -428,7 +449,7 @@ class SessionCoordinatorTest {
 
         try (JdbcDistributionStore after = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
             after.initialize();
-            SessionCoordinator restarted = new SessionCoordinator(
+            SessionCoordinator restarted = newCoordinator(
                     DistributionCoordinatorConfig.builder().defaultMaxPartitionSize(4).minPartitionDurationMs(5_000L).build(),
                     after, new CoordinatorEventStreamHub(after));
             List<WorkUnitSpec> units = IntStream.range(0, 6).mapToObj(i -> unit("pkg.RestartTest" + i)).toList();
@@ -453,7 +474,7 @@ class SessionCoordinatorTest {
                 Map.of("test.setting", "durable"), List.of(unit("pkg.First"), unit("pkg.Second")), 0, 0);
         try (var running = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
             running.initialize();
-            coordinator = new SessionCoordinator(config, running, new CoordinatorEventStreamHub(running));
+            coordinator = newCoordinator(config, running, new CoordinatorEventStreamHub(running));
             sessionId = coordinator.createSession(new CreateSessionRequest("citrus", "main", "abc", List.of(), 1, 2))
                     .sessionId();
             var initial = coordinator.submitWork(sessionId, request);
@@ -467,7 +488,7 @@ class SessionCoordinatorTest {
         }
         try (var persisted = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
             persisted.initialize();
-            coordinator = new SessionCoordinator(config, persisted, new CoordinatorEventStreamHub(persisted));
+            coordinator = newCoordinator(config, persisted, new CoordinatorEventStreamHub(persisted));
             coordinator.restorePendingWork();
             assertThat(coordinator.submitWork(sessionId, request).partitionIds()).hasSize(2);
             Worker recovered = register("new-connection", "worker-a", Map.of());
@@ -588,7 +609,7 @@ class SessionCoordinatorTest {
         var delivery = new ReportLocalTestsRequest("local-host", List.of(event),
                 "0000000000000000001-00000000-0000-0000-0000-000000000002");
         assertThat(coordinator.reportLocalTests(sessionId, delivery)).isEqualTo(1);
-        coordinator = new SessionCoordinator(DistributionCoordinatorConfig.builder().build(), store, new CoordinatorEventStreamHub(store));
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder().build(), store, new CoordinatorEventStreamHub(store));
         assertThat(coordinator.reportLocalTests(sessionId, delivery)).isZero();
         assertThat(store.listTestExecutions(sessionId)).hasSize(1);
         assertThat(coordinator.completeSession(sessionId, new CompleteSessionRequest(0, 0, 0, 0L)).passedTests())
@@ -625,7 +646,7 @@ class SessionCoordinatorTest {
 
     @Test
     void shouldCapWavesByDistinctEligibleOnlineWorkersIncludingBusyWorkers() {
-        coordinator = new SessionCoordinator(DistributionCoordinatorConfig.builder()
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder()
                 .defaultMaxPartitionSize(2)
                 .minPartitionDurationMs(0L)
                 .maxWavesPerWorker(2)
@@ -1462,7 +1483,7 @@ class SessionCoordinatorTest {
             }
         };
         slowStore.initialize();
-        var slow = new SessionCoordinator(DistributionCoordinatorConfig.builder()
+        var slow = newCoordinator(DistributionCoordinatorConfig.builder()
                 .cacheDir(tempDir.resolve("slow-cache")).clock(fixtureClock::get).leaseTimeoutMs(LEASE_MS).build(),
                 slowStore, new CoordinatorEventStreamHub(slowStore));
         String group = "sample / main #43";
@@ -1709,7 +1730,7 @@ class SessionCoordinatorTest {
                         "local", sessionId, 1, "pkg.LostIT#testRecover", "pkg.LostIT", "testRecover",
                         TestOutcomeStatus.PASSED, 90L, null, null, List.of()))));
 
-        SessionCoordinator rehydrated = new SessionCoordinator(
+        SessionCoordinator rehydrated = newCoordinator(
                 DistributionCoordinatorConfig.builder().cacheDir(tempDir.resolve("cache-rehydrated")).leaseTimeoutMs(LEASE_MS).build(),
                 store,
                 new CoordinatorEventStreamHub(store));
@@ -1731,7 +1752,7 @@ class SessionCoordinatorTest {
 
     private AtomicLong useControlledClock(boolean requirePool, long leaseMs) {
         AtomicLong clock = new AtomicLong(10_000_000L);
-        coordinator = new SessionCoordinator(DistributionCoordinatorConfig.builder().clock(clock::get)
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder().clock(clock::get)
                 .requireAgentPool(requirePool).leaseTimeoutMs(leaseMs).build(), store, hub);
         return clock;
     }
@@ -1803,7 +1824,7 @@ class SessionCoordinatorTest {
         }) {
             failing.initialize();
             var config = DistributionCoordinatorConfig.builder().requireAgentPool(true).build();
-            var rejecting = new SessionCoordinator(config, failing, new CoordinatorEventStreamHub(failing));
+            var rejecting = newCoordinator(config, failing, new CoordinatorEventStreamHub(failing));
             var worker = new Worker("rejected");
             assertThatThrownBy(() -> rejecting.registerWorker(worker.connectionId,
                     new WorkerRegisterPayload("worker", "host", JDK),
@@ -1971,7 +1992,7 @@ class SessionCoordinatorTest {
         replay.put(WorkerWsMessage.DELIVERY_ID, "0000000000000000001-00000000-0000-0000-0000-000000000001");
         worker.send(WorkerWsMessage.TEST_EVENT, replay);
         assertThat(row("worker").activeTestDisplay()).isNull();
-        coordinator = new SessionCoordinator(DistributionCoordinatorConfig.builder().clock(now::get).build(), store, hub);
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder().clock(now::get).build(), store, hub);
         coordinator.restorePendingWork();
         var offline = row("worker");
         assertThat(offline.state()).isEqualTo(WorkerState.OFFLINE);
@@ -2030,7 +2051,7 @@ class SessionCoordinatorTest {
     @Test
     void adaptiveSizingUsesPoolCapabilitiesAndIncludesBusyWorkers() {
         var now = new AtomicLong(500L);
-        coordinator = new SessionCoordinator(DistributionCoordinatorConfig.builder().clock(now::get)
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder().clock(now::get)
                 .defaultMaxPartitionSize(2).minPartitionDurationMs(0).maxWavesPerWorker(2).build(), store, hub);
         var java = coordinator.createAgentPool("Java", JDK, true, null);
         var containers = coordinator.createAgentPool("Containers", DOCKER, true, null);
@@ -2326,7 +2347,7 @@ class SessionCoordinatorTest {
         try (var failing = new FailingStore()) {
             failing.initialize();
             var config = DistributionCoordinatorConfig.builder().leaseTimeoutMs(60_000L).build();
-            coordinator = new SessionCoordinator(config, failing, new CoordinatorEventStreamHub(failing));
+            coordinator = newCoordinator(config, failing, new CoordinatorEventStreamHub(failing));
             var worker = join("worker", null, null, JDK);
             String session = newSession(1);
             demand(session, "partition", JDK);
