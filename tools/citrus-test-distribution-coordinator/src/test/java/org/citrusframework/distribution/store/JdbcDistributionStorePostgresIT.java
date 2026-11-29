@@ -30,6 +30,8 @@ import java.util.UUID;
 
 import org.citrusframework.distribution.model.BuildSessionRecord;
 import org.citrusframework.distribution.model.CoordinatorEvent;
+import org.citrusframework.distribution.model.FailureOutput;
+import org.citrusframework.distribution.model.OutputChunk;
 import org.citrusframework.distribution.model.PartitionRecord;
 import org.citrusframework.distribution.model.PartitionState;
 import org.citrusframework.distribution.model.SessionStatus;
@@ -38,7 +40,9 @@ import org.citrusframework.distribution.model.SubmitWorkRequest;
 import org.citrusframework.distribution.model.SubmitWorkResponse;
 import org.citrusframework.distribution.model.TestExecutionRecord;
 import org.citrusframework.distribution.model.TestHistorySummary;
+import org.citrusframework.distribution.model.TestLogRecord;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
+import org.citrusframework.distribution.model.TestOutputState;
 import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.model.WorkerRecord;
 import org.citrusframework.distribution.model.WorkerState;
@@ -70,6 +74,44 @@ class JdbcDistributionStorePostgresIT {
         var store = new JdbcDistributionStore(url, PostgresTestDatabase.username(), PostgresTestDatabase.password());
         store.initialize();
         return store;
+    }
+
+    @Test
+    void savesFailureOutputAsByteaAndDeletesItWithTheSession() {
+        String url = PostgresTestDatabase.newDatabaseUrl();
+        try (var store = open(url)) {
+            store.saveSession(new BuildSessionRecord("s", "shared", "main", "abc", SessionStatus.RUNNING,
+                    1, 0, 0, 0, 0, 0, 0, 0, 0, 0), 0, SCOPE);
+            var output = new FailureOutput(TestOutputState.CAPTURED,
+                    List.of(OutputChunk.out("out ".repeat(4000)), OutputChunk.gap(7), OutputChunk.err("err")), 16_010, 16_003, true);
+            var event = new CoordinatorEvent(0, "test.event", "s", "p", "w", 1, Map.of());
+            var result = new TestExecutionRecord("exec-1", "s", "p", "w", "key", "pkg.FailingIT", "fails",
+                    TestOutcomeStatus.FAILED, 1, 1, false, "boom", null, List.of(), 1, "u");
+            store.appendTestEvents("delivery-1", List.of(new DistributionStore.TestEventWrite(event, result, output)));
+            assertThatThrownBy(() -> store.appendTestEvents("delivery-1",
+                    List.of(new DistributionStore.TestEventWrite(event, result, output))))
+                    .isInstanceOf(DuplicateDeliveryException.class);
+            var local = new TestExecutionRecord("exec-2", "s", "local", "host", "key2", "pkg.LocalIT", "fails",
+                    TestOutcomeStatus.FAILED, 1, 1, false, "boom", null, List.of(), 2, "u2");
+            // A repeated write of the same execution upserts instead of failing.
+            store.appendEvent(event, null, local, List.of(), FailureOutput.of(TestOutputState.EMPTY));
+            store.appendEvent(event, null, local, List.of(), FailureOutput.of(TestOutputState.BUDGET_EXCEEDED));
+
+            assertThat(store.listTestLogs("s"))
+                    .extracting(TestLogRecord::executionId, TestLogRecord::state, TestLogRecord::chunks)
+                    .containsExactly(tuple("exec-1", TestOutputState.CAPTURED, null),
+                            tuple("exec-2", TestOutputState.BUDGET_EXCEEDED, null));
+            assertThat(store.findTestLog("s", "exec-1")).hasValueSatisfying(log -> {
+                assertThat(log.chunks()).containsExactlyElementsOf(output.chunks());
+                assertThat(log.reportFile()).isEqualTo("TEST-pkg.FailingIT.xml");
+                assertThat(log.truncated()).isTrue();
+            });
+            assertThat(store.findTestLog("s", "exec-2")).hasValueSatisfying(log -> assertThat(log.chunks()).isEmpty());
+
+            store.updateSessionStatus("s", SessionStatus.FAILED, 2, new SessionSummary(0, 0, 0, 0, 0, 0, 0L, 0L), "done");
+            store.deleteFinishedSessions(List.of("s"));
+            assertThat(store.listTestLogs("s")).isEmpty();
+        }
     }
 
     @Test

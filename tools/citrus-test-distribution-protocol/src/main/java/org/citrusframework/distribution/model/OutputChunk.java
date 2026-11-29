@@ -17,6 +17,7 @@
 
 package org.citrusframework.distribution.model;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonInclude;
 
 /**
@@ -42,6 +43,7 @@ public record OutputChunk(String stream, String text, Long droppedBytes) {
         return new OutputChunk(GAP, null, droppedBytes);
     }
 
+    @JsonIgnore
     public boolean isGap() {
         return GAP.equals(stream);
     }

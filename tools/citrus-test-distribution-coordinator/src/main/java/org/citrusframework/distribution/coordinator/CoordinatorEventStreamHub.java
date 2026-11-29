@@ -27,6 +27,7 @@ import java.util.concurrent.CopyOnWriteArraySet;
 import io.vertx.core.http.HttpServerResponse;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.model.CoordinatorEvent;
+import org.citrusframework.distribution.model.FailureOutput;
 import org.citrusframework.distribution.model.PartitionRecord;
 import org.citrusframework.distribution.model.SessionStatus;
 import org.citrusframework.distribution.model.SessionSummary;
@@ -91,10 +92,22 @@ public final class CoordinatorEventStreamHub {
 
     synchronized CoordinatorEvent publish(String type, String sessionId, String partitionId, String workerId,
                                           Map<String, Object> data, String deliveryId, TestExecutionRecord result, List<PartitionRecord> partitions) {
+        return publish(type, sessionId, partitionId, workerId, data, deliveryId, result, partitions, null);
+    }
+
+    /**
+     * Commits the event, its result and a failed test's {@code output} (saved under the result's id, never broadcast)
+     * in one transaction, then broadcasts the event.
+     */
+    synchronized CoordinatorEvent publish(String type, String sessionId, String partitionId, String workerId,
+                                          Map<String, Object> data, String deliveryId, TestExecutionRecord result,
+                                          List<PartitionRecord> partitions, FailureOutput output) {
         long timestamp = System.currentTimeMillis();
         Map<String, Object> eventData = data == null ? Map.of() : data;
-        long sequence = store.appendEvent(new CoordinatorEvent(0, type, sessionId, partitionId, workerId, timestamp, eventData),
-                deliveryId, result, partitions);
+        var stored = new CoordinatorEvent(0, type, sessionId, partitionId, workerId, timestamp, eventData);
+        long sequence = output == null
+                ? store.appendEvent(stored, deliveryId, result, partitions)
+                : store.appendEvent(stored, deliveryId, result, partitions, output);
         CoordinatorEvent event = new CoordinatorEvent(sequence, type, sessionId, partitionId, workerId, timestamp, eventData);
 
         broadcastEvent(event);

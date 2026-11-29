@@ -51,12 +51,14 @@ import org.citrusframework.distribution.model.BuildSessionResponse;
 import org.citrusframework.distribution.model.CompleteSessionRequest;
 import org.citrusframework.distribution.model.CoordinatorEvent;
 import org.citrusframework.distribution.model.CreateSessionRequest;
+import org.citrusframework.distribution.model.FailureOutput;
 import org.citrusframework.distribution.model.GeneratedRegistrationKey;
 import org.citrusframework.distribution.model.HistoricalDurationsRequest;
 import org.citrusframework.distribution.model.HistoricalDurationsResponse;
 import org.citrusframework.distribution.model.HistoricalUsageResponse;
 import org.citrusframework.distribution.model.MissingDigestsRequest;
 import org.citrusframework.distribution.model.MissingDigestsResponse;
+import org.citrusframework.distribution.model.OutputChunk;
 import org.citrusframework.distribution.model.PartitionAssignPayload;
 import org.citrusframework.distribution.model.PartitionCompletedPayload;
 import org.citrusframework.distribution.model.PartitionPolicy;
@@ -70,6 +72,7 @@ import org.citrusframework.distribution.model.SubmitWorkResponse;
 import org.citrusframework.distribution.model.TestExecutionRecord;
 import org.citrusframework.distribution.model.TestHistorySummary;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
+import org.citrusframework.distribution.model.TestOutputState;
 import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.model.WorkerRegisterPayload;
 import org.citrusframework.distribution.model.WorkerTestEventPayload;
@@ -882,6 +885,54 @@ class DistributionCoordinatorServerTest {
                         .as("no logs are stored for a finished session").isEqualTo(404);
                 assertThat(sessionDir).doesNotExist();
             }
+        }
+    }
+
+    @Test
+    void testLogsRestEndpoints() throws Exception {
+        try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(
+                blobConfig(tempDir.resolve("test-logs-cache"), "test_logs"))) {
+            server.start();
+            String sessionId = createSession(server);
+            String logs = server.baseUrl() + "/api/v1/sessions/" + sessionId + "/test-logs";
+            assertThat(logRequest(logs, "GET", HttpRequest.BodyPublishers.noBody()).body()).isEqualTo("[]");
+
+            var output = new FailureOutput(TestOutputState.CAPTURED,
+                    List.of(OutputChunk.out("hello\n"), OutputChunk.gap(10), OutputChunk.err("bye\n")), 22, 12, true);
+            HttpResponse<String> reported = postJson(server.baseUrl() + "/api/v1/sessions/" + sessionId + "/local-tests",
+                    new ReportLocalTestsRequest("maven-host", List.of(new WorkerTestEventPayload("local", sessionId, 1,
+                            "org.example.LocalIT#fails", "org.example.LocalIT", "fails", TestOutcomeStatus.FAILED, 5L,
+                            "boom", null, List.of(), "uid", null, output))));
+            assertThat(reported.statusCode()).as(reported.body()).isEqualTo(200);
+
+            HttpResponse<String> list = logRequest(logs, "GET", HttpRequest.BodyPublishers.noBody());
+            assertThat(list.statusCode()).as(list.body()).isEqualTo(200);
+            List<Map<String, Object>> summaries = DistributionJson.fromJson(list.body(), List.class);
+            assertThat(summaries).singleElement().satisfies(summary -> assertThat(summary)
+                    .containsOnlyKeys("executionId", "state", "totalBytes", "keptBytes", "truncated")
+                    .containsEntry("state", "CAPTURED").containsEntry("totalBytes", 22)
+                    .containsEntry("keptBytes", 12).containsEntry("truncated", true));
+            String executionId = (String) summaries.getFirst().get("executionId");
+
+            HttpResponse<String> detail = logRequest(logs + "/" + executionId, "GET", HttpRequest.BodyPublishers.noBody());
+            assertThat(detail.statusCode()).as(detail.body()).isEqualTo(200);
+            Map<String, Object> record = DistributionJson.fromJson(detail.body(), Map.class);
+            assertThat(record).containsEntry("executionId", executionId)
+                    .containsEntry("reportFile", "TEST-org.example.LocalIT.xml");
+            assertThat(record.get("chunks")).isEqualTo(List.of(
+                    Map.of("stream", "OUT", "text", "hello\n"),
+                    Map.of("stream", "GAP", "droppedBytes", 10),
+                    Map.of("stream", "ERR", "text", "bye\n")));
+
+            HttpResponse<String> missing = logRequest(logs + "/unknown", "GET", HttpRequest.BodyPublishers.noBody());
+            assertThat(missing.statusCode()).isEqualTo(404);
+            assertThat(DistributionJson.fromJson(missing.body(), Map.class)).containsKey("error");
+            assertThat(logRequest(server.baseUrl() + "/api/v1/sessions/sess-unknown/test-logs", "GET",
+                    HttpRequest.BodyPublishers.noBody()).body()).isEqualTo("[]");
+
+            HttpResponse<String> sessionDetail = logRequest(server.baseUrl() + "/api/v1/sessions/" + sessionId, "GET",
+                    HttpRequest.BodyPublishers.noBody());
+            assertThat(sessionDetail.body()).doesNotContain("hello").doesNotContain("\"output\"");
         }
     }
 

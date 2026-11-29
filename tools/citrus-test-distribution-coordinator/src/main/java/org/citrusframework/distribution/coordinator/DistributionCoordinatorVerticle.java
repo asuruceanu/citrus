@@ -52,6 +52,7 @@ import org.citrusframework.distribution.model.ReportLocalTestsRequest;
 import org.citrusframework.distribution.model.SessionDetailResponse;
 import org.citrusframework.distribution.model.SubmitWorkRequest;
 import org.citrusframework.distribution.model.SubmitWorkResponse;
+import org.citrusframework.distribution.model.TestLogRecord;
 import org.citrusframework.distribution.model.WorkerRegisterPayload;
 import org.citrusframework.distribution.model.WorkerWsMessage;
 import org.citrusframework.distribution.store.StoreUnavailableException;
@@ -201,6 +202,8 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         router.post("/api/v1/cache/missing").handler(this::handleMissingDigests);
         router.get("/api/v1/cache/blobs/:sha256").handler(this::handleGetBlob);
         router.get(TEST_LOG_BLOB_ROUTE).handler(this::handleGetTestLog);
+        router.get("/api/v1/sessions/:sessionId/test-logs").handler(this::handleListFailureOutputs);
+        router.get("/api/v1/sessions/:sessionId/test-logs/:executionId").handler(this::handleGetFailureOutput);
         router.delete(TEST_LOG_BLOB_ROUTE).handler(this::handleDeleteTestLog);
 
         registerAgentPoolRoutes(router);
@@ -629,6 +632,26 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                                 .putHeader("Content-Type", "application/octet-stream")
                                 .sendFile(path.get().toString())
                                 .onFailure(ctx::fail);
+                    }
+                }).onFailure(err -> writeError(ctx, err));
+    }
+
+    private void handleListFailureOutputs(RoutingContext ctx) {
+        String sessionId = ctx.pathParam("sessionId");
+        unordered(() -> coordinator.listTestLogs(sessionId))
+                .onSuccess(logs -> writeJson(ctx, 200, logs))
+                .onFailure(err -> writeError(ctx, err));
+    }
+
+    private void handleGetFailureOutput(RoutingContext ctx) {
+        String sessionId = ctx.pathParam("sessionId");
+        String executionId = ctx.pathParam("executionId");
+        unordered(() -> coordinator.findTestLog(sessionId, executionId))
+                .onSuccess((Optional<TestLogRecord> log) -> {
+                    if (log.isPresent()) {
+                        writeJson(ctx, 200, log.get());
+                    } else {
+                        writeJson(ctx, 404, Map.of("error", "Test output not found: " + executionId));
                     }
                 }).onFailure(err -> writeError(ctx, err));
     }

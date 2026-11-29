@@ -45,6 +45,7 @@ import org.citrusframework.distribution.model.BuildSessionResponse;
 import org.citrusframework.distribution.model.CompleteSessionRequest;
 import org.citrusframework.distribution.model.CoordinatorEvent;
 import org.citrusframework.distribution.model.CreateSessionRequest;
+import org.citrusframework.distribution.model.FailureOutput;
 import org.citrusframework.distribution.model.GeneratedRegistrationKey;
 import org.citrusframework.distribution.model.HistoricalUsageResponse;
 import org.citrusframework.distribution.model.PartitionAssignPayload;
@@ -62,6 +63,7 @@ import org.citrusframework.distribution.model.SubmitWorkResponse;
 import org.citrusframework.distribution.model.TestExecutionRecord;
 import org.citrusframework.distribution.model.TestHistoryRun;
 import org.citrusframework.distribution.model.TestHistorySummary;
+import org.citrusframework.distribution.model.TestLogRecord;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
 import org.citrusframework.distribution.model.UsageSampleRecord;
 import org.citrusframework.distribution.model.WorkUnitSpec;
@@ -550,11 +552,13 @@ public final class SessionCoordinator {
             session.reportedLocalTestCount++;
             recorded++;
 
+            // The output is saved in its own table, never in the event history or the result row.
             @SuppressWarnings("unchecked")
-            Map<String, Object> evtData = DistributionJson.convert(evt, Map.class);
+            Map<String, Object> evtData = DistributionJson.convert(evt.withoutOutput(), Map.class);
             evtData.put("sessionId", sessionId);
             evtData.put("partitionId", "local");
-            eventHub.publish("test.event", sessionId, "local", workerId, evtData, deliveryId, execRecord, List.of());
+            eventHub.publish("test.event", sessionId, "local", workerId, evtData, deliveryId, execRecord, List.of(),
+                    failureOutputOf(evt));
         }
         if (recorded > 0) {
             refreshRunningSessionSummary(session);
@@ -944,6 +948,21 @@ public final class SessionCoordinator {
         List<WorkerRecord> merged = new ArrayList<>(rows.values());
         merged.sort(Comparator.comparingLong(WorkerRecord::registeredAt));
         return merged;
+    }
+
+    /** Summaries of the failed tests' output saved for the session; empty for an unknown session. */
+    public List<TestLogRecord> listTestLogs(String sessionId) {
+        return store.listTestLogs(sessionId);
+    }
+
+    /** A failed test's saved output, by the id of its test execution record. */
+    public Optional<TestLogRecord> findTestLog(String sessionId, String executionId) {
+        return store.findTestLog(sessionId, executionId);
+    }
+
+    /** Only a failed test's output is saved, whatever its state, so the UI can say why there is no text. */
+    private static FailureOutput failureOutputOf(WorkerTestEventPayload event) {
+        return event.status() == TestOutcomeStatus.FAILED ? event.output() : null;
     }
 
     public List<TestHistorySummary> listTestHistory(int limit) {
@@ -1574,13 +1593,14 @@ public final class SessionCoordinator {
                         record.attempt(), flaky, event.errorMessage(), event.stackTrace(),
                         event.endpoints() == null ? List.of() : event.endpoints(), now(), event.uniqueId());
             }
+            // The output is saved in its own table, never in the event history or the result row.
             @SuppressWarnings("unchecked")
-            Map<String, Object> data = DistributionJson.convert(event, Map.class);
+            Map<String, Object> data = DistributionJson.convert(event.withoutOutput(), Map.class);
             data.put("sessionId", record.sessionId());
             data.put("partitionId", record.partitionId());
             var entry = new CoordinatorEvent(0, WorkerWsMessage.TEST_EVENT, record.sessionId(), record.partitionId(),
                     conn.workerId, now(), data);
-            writes.add(new DistributionStore.TestEventWrite(entry, result));
+            writes.add(new DistributionStore.TestEventWrite(entry, result, result == null ? null : failureOutputOf(event)));
         }
         boolean countsResults = session != null && writes.stream().anyMatch(write -> write.result() != null);
         if (countsResults) {
