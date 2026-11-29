@@ -1718,6 +1718,10 @@
           <configuration>
             <failIfNoTests>false</failIfNoTests>
             <skipTests>${skip.unit.tests}</skipTests>
+            <excludes>
+              <exclude>**/*$*</exclude>
+              <exclude>**/*IT.java</exclude>
+            </excludes>
             <workingDirectory>${project.build.directory}</workingDirectory>
             <systemPropertyVariables>
               <citrus.test.distribution.basedir>${project.basedir}</citrus.test.distribution.basedir>
