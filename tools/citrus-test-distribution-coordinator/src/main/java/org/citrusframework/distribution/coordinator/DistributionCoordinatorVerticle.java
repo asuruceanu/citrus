@@ -17,6 +17,7 @@
 package org.citrusframework.distribution.coordinator;
 
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
@@ -28,7 +29,6 @@ import java.util.concurrent.Callable;
 import io.vertx.core.AbstractVerticle;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
-import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpMethod;
 import io.vertx.core.http.HttpServer;
 import io.vertx.core.http.ServerWebSocket;
@@ -82,13 +82,14 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                     .setCoercion(CoercionInputShape.Float, CoercionAction.Fail)
                     .setCoercion(CoercionInputShape.Boolean, CoercionAction.Fail))
             .build().reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
-    private static final long MAX_BODY_BYTES = 256L * 1024L * 1024L;
+    static final long MAX_BODY_BYTES = 256L * 1024L * 1024L;
     private static final String RETRY_AFTER_SECONDS = "1";
 
     private final DistributionCoordinatorConfig config;
     private final BlobCacheDirectory blobCache;
     private final CoordinatorEventStreamHub eventHub;
     private final SessionCoordinator coordinator;
+    private final long maxBlobUploadBytes;
 
     private HttpServer httpServer;
     private long dashboardTimerId = -1L;
@@ -101,10 +102,20 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                                       BlobCacheDirectory blobCache,
                                       CoordinatorEventStreamHub eventHub,
                                       SessionCoordinator coordinator) {
+        this(config, blobCache, eventHub, coordinator, MAX_BODY_BYTES);
+    }
+
+    /** {@code maxBlobUploadBytes} lets tests lower the blob upload limit. */
+    DistributionCoordinatorVerticle(DistributionCoordinatorConfig config,
+                                    BlobCacheDirectory blobCache,
+                                    CoordinatorEventStreamHub eventHub,
+                                    SessionCoordinator coordinator,
+                                    long maxBlobUploadBytes) {
         this.config = config;
         this.blobCache = blobCache;
         this.eventHub = eventHub;
         this.coordinator = coordinator;
+        this.maxBlobUploadBytes = maxBlobUploadBytes;
     }
 
     public int actualPort() {
@@ -135,6 +146,8 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
 
         // Auth + BodyHandler on /api/*
         router.route("/api/*").handler(this::enforceAuth);
+        // Streaming uploads go before the BodyHandler so their bodies are never buffered in memory.
+        router.put("/api/v1/cache/blobs/:sha256").handler(this::handlePutBlob);
         router.post("/api/*").handler(BodyHandler.create().setBodyLimit(MAX_BODY_BYTES));
         router.put("/api/*").handler(BodyHandler.create().setBodyLimit(MAX_BODY_BYTES));
 
@@ -168,7 +181,6 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         router.get("/api/v1/events/stream").handler(this::handleGlobalEvents);
 
         router.post("/api/v1/cache/missing").handler(this::handleMissingDigests);
-        router.put("/api/v1/cache/blobs/:sha256").handler(this::handlePutBlob);
         router.get("/api/v1/cache/blobs/:sha256").handler(this::handleGetBlob);
 
         registerAgentPoolRoutes(router);
@@ -490,13 +502,23 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
 
     private void handlePutBlob(RoutingContext ctx) {
         String sha256 = ctx.pathParam("sha256");
-        Buffer body = ctx.body().buffer();
-        byte[] bytes = body != null ? body.getBytes() : new byte[0];
-        unordered(() -> {
-            blobCache.put(sha256, bytes);
-            return sha256;
-        }).onSuccess(saved -> writeJson(ctx, 201, Map.of("sha256", saved, "sizeBytes", bytes.length)))
-          .onFailure(err -> writeError(ctx, err));
+        StreamingBlobUpload.receive(vertx, ctx, sha256, maxBlobUploadBytes,
+                        () -> blobCache.newTempFile(sha256.substring(0, 8) + "-"))
+                .compose(tmp -> unordered(() -> {
+                    try {
+                        long size = Files.size(tmp);
+                        blobCache.moveVerifiedTempBlob(sha256, tmp);
+                        return size;
+                    } finally {
+                        Files.deleteIfExists(tmp);
+                    }
+                }))
+                .onSuccess(size -> writeJson(ctx, 201, Map.of("sha256", sha256, "sizeBytes", size)))
+                .onFailure(err -> {
+                    if (!ctx.response().closed()) {
+                        writeError(ctx, err);
+                    }
+                });
     }
 
     private void handleGetBlob(RoutingContext ctx) {
@@ -671,7 +693,8 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
             writeJson(ctx, 503, Map.of("error", "Coordinator database connection pool exhausted; retry later"));
             return;
         }
-        int code = (err instanceof IllegalArgumentException) ? 400 : 500;
+        int code = err instanceof StreamingBlobUpload.BlobTooLargeException ? 413
+                : (err instanceof IllegalArgumentException) ? 400 : 500;
         writeJson(ctx, code, Map.of("error", err.getMessage() != null ? err.getMessage() : err.getClass().getSimpleName()));
     }
 }

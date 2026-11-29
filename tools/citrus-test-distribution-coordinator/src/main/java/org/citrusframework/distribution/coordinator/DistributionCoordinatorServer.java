@@ -38,6 +38,7 @@ public final class DistributionCoordinatorServer implements AutoCloseable {
     private DistributionCoordinatorVerticle verticle;
 
     private final UnaryOperator<DistributionStore> storeDecorator;
+    private final long maxBlobUploadBytes;
 
     public DistributionCoordinatorServer(DistributionCoordinatorConfig config) {
         this(config, UnaryOperator.identity());
@@ -45,8 +46,15 @@ public final class DistributionCoordinatorServer implements AutoCloseable {
 
     /** Lets tests wrap the real store, for example to block a call. */
     DistributionCoordinatorServer(DistributionCoordinatorConfig config, UnaryOperator<DistributionStore> storeDecorator) {
+        this(config, storeDecorator, DistributionCoordinatorVerticle.MAX_BODY_BYTES);
+    }
+
+    /** Lets tests lower the blob upload limit. */
+    DistributionCoordinatorServer(DistributionCoordinatorConfig config, UnaryOperator<DistributionStore> storeDecorator,
+                                  long maxBlobUploadBytes) {
         this.config = config;
         this.storeDecorator = storeDecorator;
+        this.maxBlobUploadBytes = maxBlobUploadBytes;
     }
 
     public synchronized void start() {
@@ -99,7 +107,7 @@ public final class DistributionCoordinatorServer implements AutoCloseable {
         }
 
         vertx = Vertx.vertx();
-        verticle = new DistributionCoordinatorVerticle(config, blobCache, eventHub, coordinator);
+        verticle = new DistributionCoordinatorVerticle(config, blobCache, eventHub, coordinator, maxBlobUploadBytes);
         try {
             vertx.deployVerticle(verticle).toCompletionStage().toCompletableFuture().get(30, TimeUnit.SECONDS);
         } catch (Exception e) {

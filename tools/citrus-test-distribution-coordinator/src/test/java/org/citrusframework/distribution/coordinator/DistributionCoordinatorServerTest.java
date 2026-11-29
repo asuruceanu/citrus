@@ -685,6 +685,155 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    void putBlobStreamsToDisk() throws Exception {
+        Path cacheDir = tempDir.resolve("stream-cache");
+        byte[] payload = randomBytes(8 * 1024 * 1024);
+        String sha256 = ClasspathPackager.sha256Hex(payload);
+
+        try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(blobConfig(cacheDir, "stream"))) {
+            server.start();
+
+            HttpResponse<String> upload = putBlob(server, sha256, HttpRequest.BodyPublishers.ofByteArray(payload));
+            assertThat(upload.statusCode()).as(upload.body()).isEqualTo(201);
+            assertThat(DistributionJson.fromJson(upload.body(), Map.class))
+                    .containsEntry("sha256", sha256)
+                    .containsEntry("sizeBytes", payload.length);
+            assertThat(java.nio.file.Files.readAllBytes(new BlobCacheDirectory(cacheDir).resolveBlobPath(sha256)))
+                    .isEqualTo(payload);
+
+            // A second upload of the same blob keeps the stored copy and leaves no temporary file behind.
+            HttpResponse<String> again = putBlob(server, sha256,
+                    HttpRequest.BodyPublishers.ofInputStream(() -> new java.io.ByteArrayInputStream(payload)));
+            assertThat(again.statusCode()).as(again.body()).isEqualTo(201);
+            assertThat(tempFiles(cacheDir)).isEmpty();
+        }
+    }
+
+    @Test
+    void putBlobRejectsDigestMismatch() throws Exception {
+        Path cacheDir = tempDir.resolve("mismatch-cache");
+        byte[] payload = randomBytes(512 * 1024);
+        String otherSha = "b".repeat(64);
+
+        try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(blobConfig(cacheDir, "mismatch"))) {
+            server.start();
+
+            HttpResponse<String> upload = putBlob(server, otherSha, HttpRequest.BodyPublishers.ofByteArray(payload));
+            assertThat(upload.statusCode()).as(upload.body()).isEqualTo(400);
+            assertThat(upload.body()).contains("SHA-256 mismatch");
+            assertThat(new BlobCacheDirectory(cacheDir).contains(otherSha)).isFalse();
+            assertThat(tempFiles(cacheDir)).isEmpty();
+        }
+    }
+
+    @Test
+    void putBlobRejectsOversizedBody() throws Exception {
+        Path cacheDir = tempDir.resolve("oversized-cache");
+        byte[] payload = randomBytes(2 * 1024 * 1024);
+        String sha256 = ClasspathPackager.sha256Hex(payload);
+
+        try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(
+                blobConfig(cacheDir, "oversized"), UnaryOperator.identity(), 1024 * 1024)) {
+            server.start();
+
+            // No Content-Length: the limit is enforced while streaming.
+            HttpResponse<String> upload = putBlob(server, sha256,
+                    HttpRequest.BodyPublishers.ofInputStream(() -> new java.io.ByteArrayInputStream(payload)));
+            assertThat(upload.statusCode()).as(upload.body()).isEqualTo(413);
+            assertThat(new BlobCacheDirectory(cacheDir).contains(sha256)).isFalse();
+            assertThat(tempFiles(cacheDir)).isEmpty();
+
+            // The server is still usable afterwards.
+            byte[] small = randomBytes(1024);
+            HttpResponse<String> ok = putBlob(server, ClasspathPackager.sha256Hex(small),
+                    HttpRequest.BodyPublishers.ofByteArray(small));
+            assertThat(ok.statusCode()).as(ok.body()).isEqualTo(201);
+        }
+    }
+
+    @Test
+    void putBlobRejectsOversizedContentLengthBeforeReadingTheBody() throws Exception {
+        Path cacheDir = tempDir.resolve("content-length-cache");
+        byte[] payload = randomBytes(2 * 1024 * 1024);
+        String sha256 = ClasspathPackager.sha256Hex(payload);
+
+        try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(
+                blobConfig(cacheDir, "content_length"), UnaryOperator.identity(), 1024 * 1024)) {
+            server.start();
+
+            HttpResponse<String> upload = putBlob(server, sha256, HttpRequest.BodyPublishers.ofByteArray(payload));
+            assertThat(upload.statusCode()).as(upload.body()).isEqualTo(413);
+            assertThat(new BlobCacheDirectory(cacheDir).contains(sha256)).isFalse();
+            assertThat(tempFiles(cacheDir)).isEmpty();
+        }
+    }
+
+    @Test
+    void putBlobDeletesTheTemporaryFileWhenTheClientDisconnects() throws Exception {
+        Path cacheDir = tempDir.resolve("disconnect-cache");
+        String sha256 = "c".repeat(64);
+
+        try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(blobConfig(cacheDir, "disconnect"))) {
+            server.start();
+
+            try (java.net.Socket socket = new java.net.Socket("127.0.0.1", server.port())) {
+                var out = socket.getOutputStream();
+                out.write(("PUT /api/v1/cache/blobs/" + sha256 + " HTTP/1.1\r\nHost: localhost\r\n"
+                        + "Content-Length: 4194304\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                out.write(randomBytes(256 * 1024));
+                out.flush();
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                while (tempFiles(cacheDir).isEmpty() && System.nanoTime() < deadline) {
+                    Thread.sleep(10);
+                }
+                assertThat(tempFiles(cacheDir)).as("temporary file while the upload runs").hasSize(1);
+            }
+
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (!tempFiles(cacheDir).isEmpty() && System.nanoTime() < deadline) {
+                Thread.sleep(10);
+            }
+            assertThat(tempFiles(cacheDir)).isEmpty();
+            assertThat(new BlobCacheDirectory(cacheDir).contains(sha256)).isFalse();
+        }
+    }
+
+    private DistributionCoordinatorConfig blobConfig(Path cacheDir, String name) {
+        return DistributionCoordinatorConfig.builder()
+                .port(0)
+                .cacheDir(cacheDir)
+                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_" + name + "_" + System.nanoTime()) + ";shutdown=true")
+                .build();
+    }
+
+    private HttpResponse<String> putBlob(DistributionCoordinatorServer server, String sha256,
+                                         HttpRequest.BodyPublisher body) throws Exception {
+        return httpClient.send(
+                HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/cache/blobs/" + sha256))
+                        .version(HttpClient.Version.HTTP_1_1)
+                        .timeout(Duration.ofSeconds(30))
+                        .PUT(body)
+                        .build(),
+                HttpResponse.BodyHandlers.ofString());
+    }
+
+    private static byte[] randomBytes(int size) {
+        byte[] bytes = new byte[size];
+        new java.util.Random(size).nextBytes(bytes);
+        return bytes;
+    }
+
+    private static List<Path> tempFiles(Path cacheDir) throws java.io.IOException {
+        Path tmp = cacheDir.resolve("tmp");
+        if (!java.nio.file.Files.isDirectory(tmp)) {
+            return List.of();
+        }
+        try (Stream<Path> files = java.nio.file.Files.list(tmp)) {
+            return files.toList();
+        }
+    }
+
+    @Test
     void shouldDispatchPartitionsMatchCapabilitiesRequeueOnDisconnectAndReplaySse() throws Exception {
         DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder()
                 .port(0)

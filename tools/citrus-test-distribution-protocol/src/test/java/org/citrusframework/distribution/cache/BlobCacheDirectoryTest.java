@@ -59,6 +59,28 @@ class BlobCacheDirectoryTest {
     Path tempDir;
 
     @Test
+    void shouldMoveAVerifiedTempBlobIntoPlaceAndKeepAnExistingBlob() throws Exception {
+        BlobCacheDirectory cache = new BlobCacheDirectory(tempDir.resolve("cache"));
+        byte[] bytes = "verified".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        String sha = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+
+        Path first = Files.write(cache.newTempFile("output-"), bytes);
+        Path target = cache.moveVerifiedTempBlob(sha, first);
+        assertThat(target).isEqualTo(cache.resolveBlobPath(sha));
+        assertThat(Files.readAllBytes(target)).isEqualTo(bytes);
+        assertThat(first).doesNotExist();
+
+        Path second = Files.write(cache.newTempFile("output-"), bytes);
+        assertThat(cache.moveVerifiedTempBlob(sha, second)).isEqualTo(target);
+        assertThat(second).doesNotExist();
+        assertThat(Files.readAllBytes(target)).isEqualTo(bytes);
+
+        Path outside = Files.write(tempDir.resolve("outside.tmp"), bytes);
+        assertThatThrownBy(() -> cache.moveVerifiedTempBlob(sha, outside)).isInstanceOf(IllegalArgumentException.class);
+        assertThat(outside).exists();
+    }
+
+    @Test
     void shouldPutJarsOnTheClasspathUnderTheirOriginalJarFileName() throws Exception {
         // Libraries look at classpath file names: Testcontainers' MountableFile only extracts a resource from an
         // archive when its URL contains ".jar!", and copies the whole archive otherwise.
