@@ -216,6 +216,9 @@ public final class DistributionSettings {
     public static final String WORKER_FORK_MODE_PROPERTY = "citrus.test.distribution.worker.forkMode";
     public static final String WORKER_FORK_MODE_ENV = "CITRUS_DIST_WORKER_FORK_MODE";
 
+    public static final String OUTPUT_CAPTURE_PROPERTY = "citrus.test.distribution.output.capture";
+    public static final String OUTPUT_CAPTURE_ENV = "CITRUS_DIST_OUTPUT_CAPTURE";
+
     public static final String WORKER_FORK_JVM_ARGS_PROPERTY = "citrus.test.distribution.worker.forkJvmArgs";
     public static final String WORKER_FORK_JVM_ARGS_ENV = "CITRUS_DIST_WORKER_FORK_JVM_ARGS";
     public static final List<String> DEFAULT_FORK_JVM_ARGS = List.of();
@@ -230,6 +233,13 @@ public final class DistributionSettings {
     public enum WorkerForkMode {
         AUTO,
         ALWAYS
+    }
+
+    /** Which tests have their console output captured: all, only failed ones, or none. */
+    public enum OutputCaptureMode {
+        ALL,
+        FAILED,
+        NONE
     }
 
     /** How a worker reacts when a test partition writes into the worker daemon's working directory. */
@@ -376,6 +386,20 @@ public final class DistributionSettings {
      */
     public static WorkerForkMode parseWorkerForkMode(String rawValue) {
         return parseEnum(rawValue, WorkerForkMode.class, WorkerForkMode.ALWAYS, WORKER_FORK_MODE_PROPERTY);
+    }
+
+    /**
+     * Parses the output capture mode; {@code null}/blank yields {@link OutputCaptureMode#ALL}.
+     *
+     * @throws IllegalArgumentException for an unknown mode
+     */
+    public static OutputCaptureMode parseOutputCaptureMode(String rawValue) {
+        return parseEnum(rawValue, OutputCaptureMode.class, OutputCaptureMode.ALL, OUTPUT_CAPTURE_PROPERTY);
+    }
+
+    /** The configured output capture mode (system property, then environment variable, default {@code ALL}). */
+    public static OutputCaptureMode getOutputCaptureMode() {
+        return parseOutputCaptureMode(getString(OUTPUT_CAPTURE_PROPERTY, OUTPUT_CAPTURE_ENV, null));
     }
 
     /**
