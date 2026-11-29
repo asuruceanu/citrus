@@ -90,6 +90,8 @@ import org.slf4j.LoggerFactory;
 public final class SessionCoordinator {
 
     private static final Logger LOG = LoggerFactory.getLogger(SessionCoordinator.class);
+    /** Sessions deleted per database transaction when a shard group is removed. */
+    private static final int DELETE_CHUNK_SESSIONS = 8;
 
     private final DistributionCoordinatorConfig config;
     private final DistributionStore store;
@@ -101,6 +103,8 @@ public final class SessionCoordinator {
     private final Map<String, PartitionRuntime> partitions = new ConcurrentHashMap<>();
     private final Map<String, WorkerConnection> workers = new ConcurrentHashMap<>();
     private final Map<String, List<WorkerConnection>> connectionsByWorker = new HashMap<>();
+    /** Finished sessions whose rows are being deleted outside the coordinator lock. */
+    private final Set<String> deletingSessions = new HashSet<>();
     private long assignmentSequence;
 
     public SessionCoordinator(DistributionCoordinatorConfig config, DistributionStore store, CoordinatorEventStreamHub eventHub) {
@@ -660,7 +664,7 @@ public final class SessionCoordinator {
 
     enum Deletion { DELETED, MISSING, ACTIVE, CHANGED }
 
-    synchronized Deletion deleteSession(String sessionId) {
+    Deletion deleteSession(String sessionId) {
         var session = store.findSession(sessionId);
         if (session.isEmpty()) {
             return Deletion.MISSING;
@@ -668,11 +672,7 @@ public final class SessionCoordinator {
         if (session.get().status() == SessionStatus.RUNNING) {
             return Deletion.ACTIVE;
         }
-        store.deleteFinishedSessions(List.of(sessionId));
-        sessions.remove(sessionId);
-        partitions.values().removeIf(p -> sessionId.equals(p.record.sessionId()));
-        eventHub.publish("session.deleted", null, null, null, Map.of("sessionId", sessionId));
-        return Deletion.DELETED;
+        return deleteFinished(List.of(sessionId), Map.of("sessionId", sessionId));
     }
 
     record RunGroupPreview(int shardCount, long resultCount, boolean running) {
@@ -694,7 +694,11 @@ public final class SessionCoordinator {
         return RunGroupPreview.from(runGroupMembers(runGroup));
     }
 
-    synchronized Deletion deleteRunGroup(String runGroup, String expectedCounts) {
+    /**
+     * Deletes a finished shard group. Only the membership checks and in-memory removal run under the coordinator lock.
+     * The cascading database delete runs afterwards in chunks, so other builds keep running while it proceeds.
+     */
+    Deletion deleteRunGroup(String runGroup, String expectedCounts) {
         var members = runGroupMembers(runGroup);
         if (members.isEmpty()) {
             return Deletion.MISSING;
@@ -706,10 +710,37 @@ public final class SessionCoordinator {
         if (expectedCounts != null && !expectedCounts.equals(preview.shardCount() + ":" + preview.resultCount())) {
             return Deletion.CHANGED;
         }
-        store.deleteFinishedSessions(List.copyOf(members.keySet()));
-        members.keySet().forEach(sessions::remove);
-        partitions.values().removeIf(p -> members.containsKey(p.record.sessionId()));
-        eventHub.publish("session.deleted", null, null, null, Map.of("runGroup", runGroup));
+        // A shard created in this group meanwhile is not a member read above, so it is kept.
+        return deleteFinished(List.copyOf(members.keySet()), Map.of("runGroup", runGroup));
+    }
+
+    private Deletion deleteFinished(List<String> sessionIds, Map<String, Object> eventData) {
+        synchronized (this) {
+            for (String sessionId : sessionIds) {
+                SessionRuntime runtime = sessions.get(sessionId);
+                if (runtime != null && runtime.record.status() == SessionStatus.RUNNING) {
+                    return Deletion.ACTIVE;
+                }
+                if (deletingSessions.contains(sessionId)) {
+                    return Deletion.CHANGED;
+                }
+            }
+            // Requests for these sessions now see them as unknown and cannot rehydrate them from the store.
+            deletingSessions.addAll(sessionIds);
+            sessionIds.forEach(sessions::remove);
+            Set<String> ids = Set.copyOf(sessionIds);
+            partitions.values().removeIf(p -> ids.contains(p.record.sessionId()));
+        }
+        try {
+            for (int from = 0; from < sessionIds.size(); from += DELETE_CHUNK_SESSIONS) {
+                store.deleteFinishedSessions(sessionIds.subList(from, Math.min(sessionIds.size(), from + DELETE_CHUNK_SESSIONS)));
+            }
+        } finally {
+            synchronized (this) {
+                sessionIds.forEach(deletingSessions::remove);
+            }
+        }
+        eventHub.publish("session.deleted", null, null, null, eventData);
         return Deletion.DELETED;
     }
 
@@ -1939,6 +1970,9 @@ public final class SessionCoordinator {
         SessionRuntime existing = sessions.get(sessionId);
         if (existing != null) {
             return existing;
+        }
+        if (deletingSessions.contains(sessionId)) {
+            return null;
         }
         Optional<BuildSessionRecord> stored = store.findSession(sessionId);
         if (stored.isEmpty()) {

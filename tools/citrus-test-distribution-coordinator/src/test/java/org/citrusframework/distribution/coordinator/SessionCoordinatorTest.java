@@ -1269,6 +1269,55 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void deletingAShardGroupDoesNotBlockOtherCoordinatorCalls() throws Exception {
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var slowStore = new JdbcDistributionStore("jdbc:hsqldb:mem:slow_delete_" + System.nanoTime(), "SA", "") {
+            @Override
+            public void deleteFinishedSessions(List<String> sessionIds) {
+                entered.countDown();
+                try {
+                    release.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                super.deleteFinishedSessions(sessionIds);
+            }
+        };
+        slowStore.initialize();
+        var slow = new SessionCoordinator(DistributionCoordinatorConfig.builder()
+                .cacheDir(tempDir.resolve("slow-cache")).clock(fixtureClock::get).leaseTimeoutMs(LEASE_MS).build(),
+                slowStore, new CoordinatorEventStreamHub(slowStore));
+        String group = "sample / main #43";
+        var request = new CreateSessionRequest("build", "main", "abc", List.of(), 0, 0, List.of(), null, group);
+        String finished = slow.createSession(request).sessionId();
+        slow.abortSession(finished, "finished");
+
+        var deletion = java.util.concurrent.CompletableFuture.supplyAsync(() -> slow.deleteRunGroup(group, null));
+        String added;
+        try {
+            assertThat(entered.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            // Other builds, including a new shard of the same group, use the coordinator while rows are deleted.
+            added = java.util.concurrent.CompletableFuture.supplyAsync(() -> slow.createSession(request).sessionId())
+                    .get(5, java.util.concurrent.TimeUnit.SECONDS);
+            assertThat(java.util.concurrent.CompletableFuture.supplyAsync(slow::listAgentPools)
+                    .get(5, java.util.concurrent.TimeUnit.SECONDS)).isEmpty();
+            // The shard being deleted takes no new work and is not deleted twice.
+            assertThatThrownBy(() -> slow.submitWork(finished, new SubmitWorkRequest("late", "module", List.of(),
+                    Map.of(), List.of(unit("pkg.LateIT")), 0, 0))).isInstanceOf(IllegalArgumentException.class);
+            assertThat(slow.deleteSession(finished)).isEqualTo(SessionCoordinator.Deletion.CHANGED);
+            assertThat(deletion).isNotDone();
+        } finally {
+            release.countDown();
+        }
+        assertThat(deletion.get(10, java.util.concurrent.TimeUnit.SECONDS)).isEqualTo(SessionCoordinator.Deletion.DELETED);
+        assertThat(slowStore.findSession(finished)).isEmpty();
+        assertThat(slowStore.findSession(added)).isPresent();
+        assertThat(slow.getSessionDetail(added)).isPresent();
+        slowStore.close();
+    }
+
+    @Test
     void shouldRemoveOnlyFinishedSessionsAndOfflineWorkers() {
         String session = newSession(1);
         String other = newSession(1);
