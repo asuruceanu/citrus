@@ -55,6 +55,14 @@ class JdbcDistributionStoreTest {
     Path tempDir;
 
     @Test
+    void shouldPoolPreparedStatements() {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:pool_prepared_statements", "SA", "")) {
+            assertThat(store.dataSource().isPoolPreparedStatements()).isTrue();
+            assertThat(store.dataSource().getMaxOpenPreparedStatements()).isEqualTo(128);
+        }
+    }
+
+    @Test
     void calibratesWallTimeOnlyForTheSameCompleteWorkSelection() {
         try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:lpt_wall", "SA", "")) {
             store.initialize();

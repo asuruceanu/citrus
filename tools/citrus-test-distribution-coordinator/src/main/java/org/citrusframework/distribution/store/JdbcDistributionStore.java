@@ -120,6 +120,14 @@ public class JdbcDistributionStore implements DistributionStore {
         this.dataSource.setPassword(password != null ? password : "");
         this.dataSource.setMinIdle(1);
         this.dataSource.setMaxTotal(8);
+        // Cache prepared statements per connection. The cap bounds findModules' IN lists, which
+        // produce up to 200 distinct SQL texts.
+        this.dataSource.setPoolPreparedStatements(true);
+        this.dataSource.setMaxOpenPreparedStatements(128);
+    }
+
+    BasicDataSource dataSource() {
+        return dataSource;
     }
 
     public static String resolveDriverClassName(String jdbcUrl) {
