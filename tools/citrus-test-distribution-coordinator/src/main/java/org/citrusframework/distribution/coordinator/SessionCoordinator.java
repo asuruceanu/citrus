@@ -123,6 +123,7 @@ public final class SessionCoordinator {
         }
         Map<String, Set<String>> previousWorkers = new HashMap<>();
         Map<String, Map<String, PartitionRecord>> latest = new HashMap<>();
+        List<PartitionRuntime> interrupted = new ArrayList<>();
         for (RecoverableWork work : store.listRecoverableWork()) {
             Map<String, PartitionRecord> records = latest.computeIfAbsent(work.sessionId(), sessionId -> {
                 Map<String, PartitionRecord> byId = new HashMap<>();
@@ -146,10 +147,34 @@ public final class SessionCoordinator {
                 runtime.earlierAttemptWorkerIds.addAll(previousWorkers.getOrDefault(partitionId, Set.of()));
                 partitions.put(partitionId, runtime);
                 if (record.state() != PartitionState.PENDING) {
-                    restoreInFlightTests(runtime);
-                    requeueOrLosePartition(runtime, record.workerId(), "Coordinator restarted during execution");
+                    interrupted.add(runtime);
                 }
             }
+        }
+        latest.keySet().forEach(this::restoreLendingPreferences);
+        for (PartitionRuntime runtime : interrupted) {
+            restoreInFlightTests(runtime);
+            requeueOrLosePartition(runtime, runtime.record.workerId(), "Coordinator restarted during execution");
+        }
+    }
+
+    /**
+     * Reattaches the stored lending preferences of queued extra batches. Initial batches that already finished are
+     * not restored, so a preference whose initial batches all finished no longer restricts placement. Assignments
+     * after the restart count as made after submission.
+     */
+    private void restoreLendingPreferences(String sessionId) {
+        Map<List<String>, Loan> loans = new HashMap<>();
+        for (DistributionStore.LendingPreference preference : store.listLendingPreferences(sessionId)) {
+            PartitionRuntime batch = partitions.get(preference.partitionId());
+            if (batch == null) {
+                continue;
+            }
+            Loan loan = loans.computeIfAbsent(preference.initialPartitionIds(), ids -> {
+                List<PartitionRuntime> initial = ids.stream().map(partitions::get).filter(Objects::nonNull).toList();
+                return initial.isEmpty() ? null : new Loan(assignmentSequence, Set.copyOf(preference.busyWorkerIds()), initial);
+            });
+            batch.loan = loan;
         }
     }
 
@@ -350,8 +375,12 @@ public final class SessionCoordinator {
                 request.cachedBlobs(),
                 request.uploadedBlobs()
         );
+        List<DistributionStore.LendingPreference> lendingPreferences = runtimes.stream()
+                .filter(runtime -> runtime.loan != null)
+                .map(runtime -> runtime.loan.preference(runtime.record))
+                .toList();
         long cursor = eventHub.publishSubmission(new RecoverableWork(sessionId, request, response, session.maxRetries),
-                runtimes.stream().map(runtime -> runtime.record).toList(), Map.of(
+                runtimes.stream().map(runtime -> runtime.record).toList(), lendingPreferences, Map.of(
                         "moduleName", request.moduleName() != null ? request.moduleName() : "",
                         "partitionsCreated", scheduled.size(),
                         "workUnits", units.size(),
@@ -1811,7 +1840,14 @@ public final class SessionCoordinator {
         return true;
     }
 
-    private record Loan(long sequence, Set<String> busyAtSubmission, List<PartitionRuntime> initial) {}
+    private record Loan(long sequence, Set<String> busyAtSubmission, List<PartitionRuntime> initial) {
+
+        private DistributionStore.LendingPreference preference(PartitionRecord batch) {
+            return new DistributionStore.LendingPreference(batch.partitionId(), batch.sessionId(),
+                    initial.stream().map(runtime -> runtime.record.partitionId()).toList(),
+                    busyAtSubmission.stream().sorted().toList());
+        }
+    }
 
     private static boolean slotOccupied(WorkerConnection conn) {
         return conn.activePartitionId != null || conn.cancelledPartitionId != null;

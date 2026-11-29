@@ -252,6 +252,12 @@ Queued work, dispatch instructions, partition attempts, retry limits, results, a
 After a coordinator restart, pending work becomes available to reconnecting workers. Interrupted attempts are retried
 under the original policy, and the previous attempts remain visible in the session history.
 
+The lending preference of each queued extra LPT batch is stored with its submission in the
+`dist_lending_preferences` table, which the coordinator creates on startup on HSQLDB and PostgreSQL. After a restart,
+an extra batch still waits while an initial batch of its submission is pending or running. It goes only to a fully
+idle worker that was busy at submission or that has received another assignment since the restart. Once all initial
+batches have finished, the extra batches drain normally. Deleting a session also deletes its preferences.
+
 Use a persistent cache directory for each worker and keep the same worker identity when restarting it. The worker writes
 test events and partition completions to its on-disk journal and removes them after the coordinator acknowledges them.
 The coordinator keeps a record of accepted delivery IDs, so repeating a delivery does not create another test result.

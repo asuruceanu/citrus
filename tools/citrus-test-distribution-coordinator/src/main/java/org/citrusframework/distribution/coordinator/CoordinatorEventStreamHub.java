@@ -107,9 +107,15 @@ public final class CoordinatorEventStreamHub {
     }
 
     synchronized long publishSubmission(RecoverableWork work, List<PartitionRecord> partitions, Map<String, Object> data) {
+        return publishSubmission(work, partitions, List.of(), data);
+    }
+
+    synchronized long publishSubmission(RecoverableWork work, List<PartitionRecord> partitions,
+                                        List<DistributionStore.LendingPreference> lendingPreferences,
+                                        Map<String, Object> data) {
         long timestamp = System.currentTimeMillis();
         var event = new CoordinatorEvent(0, "work.submitted", work.sessionId(), null, null, timestamp, data);
-        long sequence = store.saveWorkSubmission(work, partitions, event);
+        long sequence = store.saveWorkSubmission(work, partitions, lendingPreferences, event);
         broadcastEvent(new CoordinatorEvent(sequence, event.type(), event.sessionId(), null, null, timestamp, data));
         return sequence;
     }

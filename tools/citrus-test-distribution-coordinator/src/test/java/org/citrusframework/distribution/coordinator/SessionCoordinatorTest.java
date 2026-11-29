@@ -204,6 +204,54 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void keepsLendingPreferencesOfQueuedBatchesAcrossACoordinatorRestart() {
+        String jdbcUrl = "jdbc:hsqldb:file:" + tempDir.resolve("lending/store") + ";shutdown=true";
+        var config = DistributionCoordinatorConfig.builder().cacheDir(tempDir.resolve("lending-cache"))
+                .minPartitionDurationMs(5_000).build();
+        var units = IntStream.range(0, 4).mapToObj(i -> new WorkUnitSpec("L" + i, "L" + i, null, null, Map.of(), 10_000L)).toList();
+        String lending;
+        String extra;
+        try (var running = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+            running.initialize();
+            coordinator = new SessionCoordinator(config, running, new CoordinatorEventStreamHub(running));
+            running.saveSession(new BuildSessionRecord("history", "lending", "main", "abc", SessionStatus.PASSED,
+                    1, 40_001, 4, 4, 0, 0, 0, 0, 40_000, 40_000), 0, "name:lending");
+            running.savePartition(new PartitionRecord("previous", "history", "w", PartitionState.COMPLETED, 1,
+                    40_000, 1, 40_001, Map.of(), units, "phase", false, "", List.of(), List.of(), List.of(), null));
+            String other = coordinator.createSession(new CreateSessionRequest("other", "main", "abc", List.of(), 0, 1)).sessionId();
+            register("busy-connection", "busy", Map.of());
+            coordinator.submitWork(other, new SubmitWorkRequest("other", "other", List.of(), Map.of(), List.of(unit("pkg.OtherIT")), 0, 0));
+            register("idle-connection", "idle", Map.of());
+
+            lending = coordinator.createSession(new CreateSessionRequest("lending", "main", "abc", List.of(), 0, 1)).sessionId();
+            coordinator.submitWork(lending, new SubmitWorkRequest("phase", "phase", List.of(), Map.of(), units, 0, 0));
+            var batches = running.listPartitions(lending);
+            assertThat(batches).extracting(PartitionRecord::state)
+                    .containsExactlyInAnyOrder(PartitionState.ASSIGNED, PartitionState.PENDING);
+            extra = batches.stream().filter(p -> p.state() == PartitionState.PENDING).findFirst().orElseThrow().partitionId();
+            assertThat(running.listLendingPreferences(lending)).singleElement().satisfies(preference -> {
+                assertThat(preference.partitionId()).isEqualTo(extra);
+                assertThat(preference.busyWorkerIds()).containsExactly("busy");
+            });
+            coordinator.abortSession(other, "finished");
+        }
+
+        try (var restarted = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+            restarted.initialize();
+            coordinator = new SessionCoordinator(config, restarted, new CoordinatorEventStreamHub(restarted));
+            coordinator.restorePendingWork();
+            Worker first = register("first-connection", "first", Map.of());
+            assertThat(first.lastAssignment().partitionId()).isNotEqualTo(extra);
+            // The initial batch runs again, so a worker that was idle at submission does not take the extra batch.
+            Worker fresh = register("fresh-connection", "fresh", Map.of());
+            assertThat(fresh.assignments()).isEmpty();
+            Worker lender = register("busy-again", "busy", Map.of());
+            assertThat(lender.lastAssignment().partitionId()).isEqualTo(extra);
+            assertThat(lender.lastAssignment().sessionId()).isEqualTo(lending);
+        }
+    }
+
+    @Test
     void readsSubmissionHistoryWithoutHoldingTheCoordinatorMonitor() {
         var owner = new java.util.concurrent.atomic.AtomicReference<SessionCoordinator>();
         var lockedReads = new CopyOnWriteArrayList<String>();

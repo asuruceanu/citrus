@@ -136,6 +136,30 @@ class JdbcDistributionStoreTest {
         }
     }
 
+    @Test
+    void persistsLendingPreferencesWithTheSubmissionAndDeletesThemWithTheSession() {
+        String url = "jdbc:hsqldb:file:" + tempDir.resolve("lending") + ";shutdown=true";
+        var request = new org.citrusframework.distribution.model.SubmitWorkRequest("sub", "core", List.of(), Map.of(),
+                List.of(unit("A", 1L), unit("B", 1L)), 0, 0);
+        var response = new org.citrusframework.distribution.model.SubmitWorkResponse("sub", 2, List.of("initial", "extra"), 0, 0);
+        var preference = new DistributionStore.LendingPreference("extra", "s", List.of("initial"), List.of("busy-a", "busy-b"));
+        try (DistributionStore store = new JdbcDistributionStore(url, "SA", "")) {
+            store.initialize();
+            store.saveSession(new BuildSessionRecord("s", "shared", "main", "abc", SessionStatus.RUNNING,
+                    1, 0, 0, 0, 0, 0, 0, 0, 0, 0), 0, "key:project");
+            store.saveWorkSubmission(new DistributionStore.RecoverableWork("s", request, response, 1), List.of(),
+                    List.of(preference), new CoordinatorEvent(0, "work.submitted", "s", null, null, 1, Map.of()));
+        }
+        try (DistributionStore store = new JdbcDistributionStore(url, "SA", "")) {
+            store.initialize();
+            assertThat(store.listLendingPreferences("s")).containsExactly(preference);
+            assertThat(store.listLendingPreferences("other")).isEmpty();
+            store.updateSessionStatus("s", SessionStatus.ABORTED, 2, new SessionSummary(0, 0, 0, 0, 0, 0, 0L, 0L), "done");
+            store.deleteFinishedSessions(List.of("s"));
+            assertThat(store.listLendingPreferences("s")).isEmpty();
+        }
+    }
+
     private static WorkUnitSpec unit(String key, long estimate) {
         return new WorkUnitSpec(key, key, null, null, Map.of(), estimate);
     }
