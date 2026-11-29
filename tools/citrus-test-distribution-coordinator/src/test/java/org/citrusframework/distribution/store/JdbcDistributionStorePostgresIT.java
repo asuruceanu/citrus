@@ -25,6 +25,7 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.UUID;
 
 import org.citrusframework.distribution.model.BuildSessionRecord;
@@ -50,7 +51,7 @@ import static org.assertj.core.api.Assertions.tuple;
 
 /**
  * Runs the PostgreSQL-specific SQL of {@link JdbcDistributionStore} against a real PostgreSQL server: the partial
- * history index, the LATERAL scoped history query, multi-row batch inserts with generated keys, the lending
+ * history index, the LATERAL scoped history query and its batched first page, multi-row batch inserts with generated keys, the lending
  * preference table, the adaptive LPT wall-time query and the distinct session-list counts.
  * Each test gets its own database. Skipped when no Docker environment is available.
  */
@@ -144,6 +145,173 @@ class JdbcDistributionStorePostgresIT {
             assertThat(store.findHistoricalDurationsMs(List.of(key), 2, SCOPE)).containsEntry(key, 2_000L);
             // The unscoped query takes the other branch and must agree.
             assertThat(store.findHistoricalDurationsMs(List.of(key), 2)).containsEntry(key, 2_000L);
+        }
+    }
+
+    @Test
+    void batchedHistoryMatchesPerKeyLookup() throws SQLException {
+        String url = PostgresTestDatabase.newDatabaseUrl();
+        try (var store = open(url)) {
+            var random = new Random(42);
+            List<String> sessions = new ArrayList<>();
+            List<Object[]> sessionRows = new ArrayList<>();
+            for (int s = 0; s < 60; s++) {
+                String session = "hist-" + s;
+                sessions.add(session);
+                // Every tenth session belongs to another scope and must not count.
+                sessionRows.add(new Object[] {session, s % 10 == 9 ? "key:other" : SCOPE});
+            }
+            // Blank legacy session ids: every row is its own candidate.
+            for (String blank : List.of("", " ")) {
+                sessions.add(blank);
+                sessionRows.add(new Object[] {blank, SCOPE});
+            }
+            List<Object[]> rows = new ArrayList<>();
+            List<String> allKeys = new ArrayList<>();
+            int keysBeyondOnePage = 0;
+            for (int k = 0; k < 1_200; k++) {
+                String key = "pkg.HistoryTest" + k;
+                allKeys.add(key);
+                List<String> chosen = new ArrayList<>(sessions);
+                java.util.Collections.shuffle(chosen, random);
+                int candidates = 0;
+                for (String session : chosen.subList(0, random.nextInt(41))) {
+                    boolean blank = session.isBlank();
+                    int rowsInSession = blank ? 1 + random.nextInt(4) : 1 + random.nextInt(3);
+                    if (!session.startsWith("hist-") || Integer.parseInt(session.substring(5)) % 10 != 9) {
+                        candidates += blank ? rowsInSession : 1;
+                    }
+                    for (int r = 0; r < rowsInSession; r++) {
+                        int attempt = 1 + random.nextInt(3);
+                        boolean local = random.nextInt(4) == 0;
+                        int roll = random.nextInt(10);
+                        String status = roll < 6 ? "PASSED" : roll < 8 ? "FAILED" : "SKIPPED";
+                        String test = "t" + random.nextInt(3);
+                        // Narrow timestamp ranges produce recorded-at ties across sessions and rows. Every fifth
+                        // key ties so often that a full first page usually ends on the selection's last timestamp.
+                        Long recordedAt = random.nextInt(50) == 0 ? null : (long) random.nextInt(k % 5 == 0 ? 3 : 120);
+                        rows.add(new Object[] {UUID.randomUUID().toString(), session, local ? "local" : "part", key,
+                                key, test, status, (long) random.nextInt(2_000) - 50, attempt, recordedAt,
+                                local ? key + "#" + test : null});
+                    }
+                }
+                if (candidates > 32) {
+                    keysBeyondOnePage++;
+                }
+            }
+            // Tie keys: 45 candidates share one upper bound. The first 32 in candidate order select an earlier
+            // retry, so the later candidates win, and only a page after the batched first page can find them.
+            for (int t = 0; t < 45; t++) {
+                sessionRows.add(new Object[] {"tie-%02d".formatted(t), SCOPE});
+            }
+            for (int k = 0; k < 3; k++) {
+                String key = "pkg.TieTest" + k;
+                allKeys.add(key);
+                for (int t = 0; t < 45; t++) {
+                    String session = "tie-%02d".formatted(t);
+                    rows.add(new Object[] {UUID.randomUUID().toString(), session, "part", key, key, "t", "PASSED",
+                            9_000L, 1, 5L, null});
+                    if (t < 32) {
+                        rows.add(new Object[] {UUID.randomUUID().toString(), session, "part", key, key, "t", "PASSED",
+                                1_000L + t, 2, 4L, null});
+                    } else {
+                        rows.set(rows.size() - 1, new Object[] {UUID.randomUUID().toString(), session, "part", key,
+                                key, "t", "PASSED", 1_000L + t, 1, 5L, null});
+                    }
+                }
+            }
+            insertHistory(url, sessionRows, rows);
+            // An upper bound: rows that are SKIPPED outside local runs are no candidates.
+            System.out.printf("History differential seed: %d keys, %d rows, up to %d keys beyond one page%n",
+                    allKeys.size(), rows.size(), keysBeyondOnePage);
+            assertThat(keysBeyondOnePage).as("keys that need a continuation page").isPositive();
+
+            var keys = new ArrayList<>(allKeys);
+            keys.add(allKeys.get(0));
+            keys.add("never-ran");
+            for (int limit : new int[] {1, 10, 40}) {
+                assertThat(store.findHistoricalDurationsMs(keys, limit, SCOPE))
+                        .as("recent limit %d", limit)
+                        .isEqualTo(store.findHistoricalDurationsMsPerKey(keys, limit, SCOPE))
+                        .doesNotContainKey("never-ran");
+            }
+            // tie-32 .. tie-41: 1_032 .. 1_041 ms.
+            assertThat(store.findHistoricalDurationsMs(keys, 10, SCOPE)).containsEntry("pkg.TieTest0", 1_037L);
+            assertThat(store.findHistoricalDurationsMs(keys, 10, "key:other"))
+                    .isEqualTo(store.findHistoricalDurationsMsPerKey(keys, 10, "key:other"));
+        }
+    }
+
+    @Test
+    void shouldLookUpHistoryForManyKeysQuickly() throws SQLException {
+        String url = PostgresTestDatabase.newDatabaseUrl();
+        List<String> keys = new ArrayList<>();
+        for (int k = 0; k < 2_000; k++) {
+            keys.add("pkg.ManyKeysTest" + k);
+        }
+        try (var store = open(url)) {
+            List<Object[]> sessionRows = new ArrayList<>();
+            List<Object[]> rows = new ArrayList<>();
+            for (int s = 0; s < 20; s++) {
+                sessionRows.add(new Object[] {"many-" + s, SCOPE});
+                for (String key : keys) {
+                    rows.add(new Object[] {UUID.randomUUID().toString(), "many-" + s, "part", key, key, "test",
+                            "PASSED", 100L + s, 1, 1_000L + s, null});
+                }
+            }
+            insertHistory(url, sessionRows, rows);
+
+            long started = System.nanoTime();
+            Map<String, Long> durations = org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(
+                    java.time.Duration.ofSeconds(5), () -> store.findHistoricalDurationsMs(keys, 10, SCOPE));
+            long batchedMs = (System.nanoTime() - started) / 1_000_000;
+            started = System.nanoTime();
+            Map<String, Long> perKey = store.findHistoricalDurationsMsPerKey(keys, 10, SCOPE);
+            long perKeyMs = (System.nanoTime() - started) / 1_000_000;
+            System.out.printf("PostgreSQL history lookup for %d keys: batched %d ms, per key %d ms%n",
+                    keys.size(), batchedMs, perKeyMs);
+
+            assertThat(durations).hasSize(2_000).isEqualTo(perKey);
+        }
+    }
+
+    /**
+     * Inserts sessions ({@code session_id, history_scope}) and results ({@code id, session_id, partition_id,
+     * work_unit_key, class_name, test_name, status, duration_ms, attempt, recorded_at, unique_id}) in JDBC batches.
+     */
+    private static void insertHistory(String url, List<Object[]> sessions, List<Object[]> results) throws SQLException {
+        try (Connection conn = DriverManager.getConnection(url, PostgresTestDatabase.username(), PostgresTestDatabase.password())) {
+            conn.setAutoCommit(false);
+            try (PreparedStatement ps = conn.prepareStatement("""
+                    INSERT INTO dist_sessions (session_id, project_name, status, started_at, finished_at, history_scope)
+                    VALUES (?, 'shared', 'PASSED', 1, 2, ?)
+                    """)) {
+                for (Object[] session : sessions) {
+                    ps.setString(1, (String) session[0]);
+                    ps.setString(2, (String) session[1]);
+                    ps.addBatch();
+                }
+                ps.executeBatch();
+            }
+            try (PreparedStatement ps = conn.prepareStatement("""
+                    INSERT INTO dist_test_executions (id, session_id, partition_id, worker_id, work_unit_key, class_name,
+                        test_name, status, duration_ms, attempt, flaky, recorded_at, unique_id)
+                    VALUES (?, ?, ?, 'worker', ?, ?, ?, ?, ?, ?, FALSE, ?, ?)
+                    """)) {
+                int pending = 0;
+                for (Object[] row : results) {
+                    for (int i = 0; i < row.length; i++) {
+                        ps.setObject(i + 1, row[i]);
+                    }
+                    ps.addBatch();
+                    if (++pending == 1_000) {
+                        ps.executeBatch();
+                        pending = 0;
+                    }
+                }
+                ps.executeBatch();
+            }
+            conn.commit();
         }
     }
 

@@ -18,6 +18,7 @@ package org.citrusframework.distribution.store;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.sql.Array;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -30,6 +31,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -89,6 +91,8 @@ public class JdbcDistributionStore implements DistributionStore {
             + "last_used_at, last_used_by, revoked_at, key_hash";
 
     private static final int HISTORY_PAGE_SIZE = 32;
+    /** Distinct work unit keys whose first history page PostgreSQL reads in one query. */
+    private static final int HISTORY_BATCH_KEYS = 500;
     /** Recent partitions searched for a run of the exact selection in one partition. */
     private static final int EXACT_WALL_ROWS = 128;
     /** Recent partitions searched for per-unit shares when no exact run is found. */
@@ -1756,7 +1760,84 @@ public class JdbcDistributionStore implements DistributionStore {
     @Override
     public Map<String, Long> findHistoricalDurationsMs(Collection<String> workUnitKeys, int recentLimit,
                                                        String historyScope) {
-        return findHistoricalDurationsMsPerKey(workUnitKeys, recentLimit, historyScope);
+        if (workUnitKeys == null || workUnitKeys.isEmpty()) {
+            return Map.of();
+        }
+        List<String> keys = new ArrayList<>(new LinkedHashSet<>(workUnitKeys));
+        // HSQLDB cannot join a LATERAL subquery to UNNEST of an array parameter, and unscoped history has no
+        // LATERAL form. Both keep reading one key at a time.
+        if (historyScope == null || dialect != UpsertStatement.Dialect.POSTGRESQL) {
+            return findHistoricalDurationsMsPerKey(keys, recentLimit, historyScope);
+        }
+        int runLimit = Math.max(1, recentLimit);
+        Map<String, Long> durations = new LinkedHashMap<>();
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement firstPages = conn.prepareStatement(batchedHistorySql());
+             PreparedStatement nextPages = conn.prepareStatement(perKeyHistorySql(true))) {
+            for (int from = 0; from < keys.size(); from += HISTORY_BATCH_KEYS) {
+                List<String> chunk = keys.subList(from, Math.min(keys.size(), from + HISTORY_BATCH_KEYS));
+                Map<String, List<HistoryRow>> rowsByKey = collectFirstHistoryPages(conn, firstPages, chunk, historyScope);
+                for (String key : chunk) {
+                    List<HistoryRow> rows = rowsByKey.get(key);
+                    if (rows == null) {
+                        // No candidate at all: the per-key path stops after its first, empty page too.
+                        continue;
+                    }
+                    PriorityQueue<DurationObservation> recent = new PriorityQueue<>(HISTORY_ORDER.reversed());
+                    HistoryPage page = applyHistoryPage(rows, key, recent, runLimit, HISTORY_PAGE_SIZE);
+                    collectRemainingHistory(nextPages, key, historyScope, page, recent, runLimit);
+                    averageDuration(recent).ifPresent(average -> durations.put(key, average));
+                }
+            }
+            return durations;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to query historical durations", e);
+        }
+    }
+
+    /**
+     * The first page of up to {@value #HISTORY_PAGE_SIZE} candidates for every key of an array parameter, in
+     * the per-key order within each key. The parameters are the key array and the history scope twice.
+     */
+    private static String batchedHistorySql() {
+        return """
+                SELECT k.key AS history_key, h.*
+                FROM unnest(CAST(? AS varchar[])) AS k(key)
+                CROSS JOIN LATERAL (
+                    %s
+                ) h
+                ORDER BY k.key, h.upper_at DESC, h.candidate_kind, h.candidate_id,
+                         h.last_recorded_at ASC NULLS FIRST, h.run_attempt, h.row_id
+                """.formatted(historyDetailSql("""
+                (
+                    SELECT candidate_kind, candidate_id, upper_at
+                    FROM (
+                        %s
+                    ) AS runs
+                    ORDER BY upper_at DESC, candidate_kind, candidate_id
+                    FETCH FIRST %d ROWS ONLY
+                )""".formatted(historyCandidatesSql(true, "k.key"), HISTORY_PAGE_SIZE), "k.key"));
+    }
+
+    private static Map<String, List<HistoryRow>> collectFirstHistoryPages(Connection conn, PreparedStatement ps,
+                                                                          List<String> keys, String historyScope)
+            throws SQLException {
+        Array keyArray = conn.createArrayOf("varchar", keys.toArray());
+        try {
+            ps.setArray(1, keyArray);
+            ps.setString(2, historyScope);
+            ps.setString(3, historyScope);
+            Map<String, List<HistoryRow>> rowsByKey = new HashMap<>();
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    rowsByKey.computeIfAbsent(rs.getString("history_key"), ignored -> new ArrayList<>())
+                            .add(readHistoryRow(rs));
+                }
+            }
+            return rowsByKey;
+        } finally {
+            keyArray.free();
+        }
     }
 
     /**
