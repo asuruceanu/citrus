@@ -321,6 +321,43 @@ pre,
   color: var(--citrus-orange);
 }
 
+.sidebar.collapsed .nav-group { align-items: center; }
+
+.sidebar.collapsed .nav-btn {
+  position: relative;
+  width: 42px;
+  height: 42px;
+  padding: 0;
+  justify-content: center;
+}
+.sidebar.collapsed .nav-icon { width: 20px; height: 20px; color: currentColor; }
+.sidebar.collapsed .nav-btn.active { color: var(--citrus-orange); }
+.sidebar.collapsed .nav-btn:focus-visible { outline: 2px solid var(--citrus-orange); outline-offset: 2px; }
+.sidebar.collapsed .nav-section-label:not(:first-child) {
+  display: block;
+  width: 24px;
+  height: 1px;
+  margin: 6px 0;
+  padding: 0;
+  background: var(--nav-border);
+  font-size: 0;
+}
+.sidebar.collapsed .sidebar-footer { display: none; }
+.sidebar.collapsed .nav-btn:is(:hover, :focus-visible)::after {
+  content: attr(data-nav-label);
+  position: absolute;
+  z-index: 5;
+  left: calc(100% + 8px);
+  padding: 6px 10px;
+  border: 1px solid var(--nav-border);
+  border-radius: 6px;
+  background: var(--nav-bg);
+  color: #f8fafc;
+  font-size: 12px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
 .nav-badge {
   flex-shrink: 0;
   white-space: nowrap;
@@ -493,6 +530,19 @@ pre,
   margin-top: 3px;
 }
 
+.execution-counts {
+  display: grid;
+  gap: 4px;
+  margin-top: 6px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+.execution-counts strong {
+  color: var(--text-primary);
+  font-size: 17px;
+  font-variant-numeric: tabular-nums;
+}
+
 /* Cards, Toolbars & Filter Pills */
 .card {
   background: var(--bg-card);
@@ -524,24 +574,40 @@ pre,
   align-items: center;
   flex-wrap: wrap;
   justify-content: space-between;
-  gap: 8px 16px;
+  gap: 12px 20px;
   margin-bottom: 16px;
-  padding: 10px 14px;
-  background: var(--bg-subtle);
+  padding: 14px 16px;
+  border: 1px solid var(--border-color);
+  border-inline-start: 4px solid var(--blue);
   border-radius: 8px;
+  background: var(--blue-bg);
 }
-
-.local-results-summary {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 2px 10px;
+.local-results-summary h3 {
+  margin: 0;
+  font-size: 14px;
+  color: var(--text-primary);
+}
+.local-results-summary p {
+  margin: 4px 0 0;
   color: var(--text-secondary);
   font-size: 13px;
+  line-height: 1.4;
 }
-
 .local-results-summary strong {
-  color: var(--text-primary);
+  margin-inline-end: 3px;
+  color: var(--blue-text);
+  font-size: 24px;
+  font-variant-numeric: tabular-nums;
+}
+.local-results-link {
+  min-height: 36px;
+  color: var(--blue-text);
+  background: var(--bg-card);
+  border-color: currentColor;
+}
+.local-results-link:hover { color: var(--blue-text); border-color: currentColor; background: var(--bg-hover); }
+@media (max-width: 520px) {
+  .local-results-link { width: 100%; justify-content: center; }
 }
 
 .card-body {
@@ -1708,8 +1774,67 @@ form.dashboard-actions { align-items: end; }
 .pool-health-row .overview-worker-badges { flex-wrap: wrap; }
 .pool-health-row .badge { margin-top: 10px; }
 
+tbody + .shard-group > tr:first-child > td,
+.shard-group + tbody > tr:first-child > td {
+  border-block-start: 8px solid var(--bg-canvas);
+  box-shadow: inset 0 1px var(--border-strong);
+}
+.shard-group > .clickable-row > td:first-child {
+  border-inline-start: 3px solid color-mix(in srgb, var(--citrus-orange) 40%, var(--border-color));
+}
 .shard-group-row { background: var(--bg-subtle); }
 .shard-group-row td:first-child { border-inline-start: 3px solid var(--citrus-orange); }
+.record-delete {
+  display: inline-grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  vertical-align: middle;
+}
+.record-delete:hover:not(:disabled), .record-delete:focus-visible {
+  background: var(--rose-bg);
+  color: var(--rose-text);
+}
+.record-delete:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.record-delete:disabled { opacity: 0.45; cursor: default; }
+.record-delete-dialog {
+  box-sizing: border-box;
+  width: min(31rem, calc(100vw - 2rem));
+  padding: 0;
+  margin: auto;
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  color: var(--text-primary);
+  background: var(--bg-card);
+  box-shadow: 0 18px 68px rgb(0 0 0 / 26%);
+}
+.record-delete-dialog::backdrop {
+  background: rgb(12 19 31 / 48%);
+  backdrop-filter: blur(2px);
+}
+.delete-content { padding: 22px 22px 0; }
+.delete-heading { display: flex; align-items: center; gap: 12px; }
+.delete-heading h2 { margin: 0; font-size: 1.25rem; line-height: 1.25; }
+.delete-emblem {
+  display: grid; place-items: center; flex: none; width: 32px; height: 32px;
+  border-radius: 9px; background: var(--rose-bg); color: var(--rose-text);
+}
+.delete-content p { margin: 14px 0 0; line-height: 1.5; color: var(--text-secondary); }
+.delete-target {
+  margin-top: 12px; padding: 9px 12px; border-radius: 6px;
+  background: var(--bg-subtle); color: var(--text-secondary);
+  font-size: .85rem; line-height: 1.5; overflow-wrap: anywhere;
+}
+.delete-content [role="alert"] { color: var(--rose-text); }
+.delete-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; padding: 20px 22px; }
+.delete-actions .btn-danger { color: white; background: #b42336; border-color: transparent; }
+.delete-actions .btn-danger:hover:not(:disabled) { background: #991d2d; }
 .shard-group-row .btn { margin-top: 0.4rem; }
 .shard-group-id { color: var(--text-muted); font-size: 0.75rem; overflow-wrap: anywhere; }
 .shard-status-list { display: flex; flex-wrap: wrap; gap: 0.35rem; }
