@@ -17,10 +17,12 @@
 package org.citrusframework.distribution.coordinator;
 
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.Objects;
 import java.util.function.LongSupplier;
 
 import org.citrusframework.distribution.config.DistributionSettings;
+import org.citrusframework.distribution.store.ConnectionPoolSettings;
 
 /**
  * Configuration for {@link DistributionCoordinatorServer}.
@@ -41,6 +43,7 @@ public final class DistributionCoordinatorConfig {
     private final String jdbcUrl;
     private final String jdbcUsername;
     private final String jdbcPassword;
+    private final ConnectionPoolSettings jdbcPool;
     private final int defaultMaxPartitionSize;
     private final int defaultMaxRetries;
     private final long defaultDurationMs;
@@ -62,6 +65,8 @@ public final class DistributionCoordinatorConfig {
         this.jdbcUrl = builder.jdbcUrl;
         this.jdbcUsername = builder.jdbcUsername;
         this.jdbcPassword = builder.jdbcPassword;
+        this.jdbcPool = new ConnectionPoolSettings(builder.jdbcPoolMaxTotal, builder.jdbcPoolMinIdle,
+                Duration.ofMillis(builder.jdbcPoolMaxWaitMs));
         this.defaultMaxPartitionSize = builder.defaultMaxPartitionSize;
         this.defaultMaxRetries = builder.defaultMaxRetries;
         this.defaultDurationMs = builder.defaultDurationMs;
@@ -121,6 +126,11 @@ public final class DistributionCoordinatorConfig {
         return jdbcPassword;
     }
 
+    /** Size and connection wait of the store's connection pool. */
+    public ConnectionPoolSettings jdbcPool() {
+        return jdbcPool;
+    }
+
     public int defaultMaxPartitionSize() {
         return defaultMaxPartitionSize;
     }
@@ -177,6 +187,9 @@ public final class DistributionCoordinatorConfig {
         private String jdbcUrl = "jdbc:hsqldb:file:" + Path.of(System.getProperty("user.home"), ".citrus", "dist-db", "citrus_dist");
         private String jdbcUsername = "SA";
         private String jdbcPassword = "";
+        private int jdbcPoolMaxTotal = DistributionSettings.getCoordinatorJdbcPoolMaxTotal();
+        private int jdbcPoolMinIdle = DistributionSettings.getCoordinatorJdbcPoolMinIdle();
+        private long jdbcPoolMaxWaitMs = DistributionSettings.getCoordinatorJdbcPoolMaxWaitMs();
         private int defaultMaxPartitionSize = 10;
         private int defaultMaxRetries = 1;
         private long defaultDurationMs = 5_000L;
@@ -222,6 +235,23 @@ public final class DistributionCoordinatorConfig {
 
         public Builder jdbcPassword(String jdbcPassword) {
             this.jdbcPassword = jdbcPassword;
+            return this;
+        }
+
+        /** Most open database connections; also the number of idle connections kept. */
+        public Builder jdbcPoolMaxTotal(int jdbcPoolMaxTotal) {
+            this.jdbcPoolMaxTotal = jdbcPoolMaxTotal;
+            return this;
+        }
+
+        public Builder jdbcPoolMinIdle(int jdbcPoolMinIdle) {
+            this.jdbcPoolMinIdle = jdbcPoolMinIdle;
+            return this;
+        }
+
+        /** How long a store call waits for a free connection before it fails. Must be positive. */
+        public Builder jdbcPoolMaxWaitMs(long jdbcPoolMaxWaitMs) {
+            this.jdbcPoolMaxWaitMs = jdbcPoolMaxWaitMs;
             return this;
         }
 

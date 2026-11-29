@@ -25,6 +25,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Types;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
@@ -35,6 +36,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
@@ -80,6 +82,7 @@ import tools.jackson.core.type.TypeReference;
 public class JdbcDistributionStore implements DistributionStore {
 
     private static final Logger LOG = LoggerFactory.getLogger(JdbcDistributionStore.class);
+    private static final Duration EVICTION_INTERVAL = Duration.ofSeconds(30);
 
     /** SQLState of a unique violation on both PostgreSQL and HSQLDB. */
     private static final String UNIQUE_VIOLATION = "23505";
@@ -110,6 +113,8 @@ public class JdbcDistributionStore implements DistributionStore {
 
     private final String jdbcUrl;
     private final BasicDataSource dataSource;
+    /** Set when a borrow timed out, cleared by the next successful one. */
+    private volatile boolean exhausted;
     private final UpsertStatement.Dialect dialect;
     private final String upsertSessionSql;
     private final String upsertAgentPoolSql;
@@ -120,6 +125,11 @@ public class JdbcDistributionStore implements DistributionStore {
     private final String upsertTestExecutionSql;
 
     public JdbcDistributionStore(String jdbcUrl, String username, String password) {
+        this(jdbcUrl, username, password, ConnectionPoolSettings.DEFAULT);
+    }
+
+    public JdbcDistributionStore(String jdbcUrl, String username, String password, ConnectionPoolSettings pool) {
+        Objects.requireNonNull(pool, "pool");
         this.jdbcUrl = jdbcUrl;
         this.dialect = UpsertStatement.Dialect.of(jdbcUrl);
         String longText = resolveLongTextType(jdbcUrl);
@@ -181,12 +191,61 @@ public class JdbcDistributionStore implements DistributionStore {
         }
         this.dataSource.setUsername(username != null ? username : "SA");
         this.dataSource.setPassword(password != null ? password : "");
-        this.dataSource.setMinIdle(1);
-        this.dataSource.setMaxTotal(8);
-        // Cache prepared statements per connection. The cap bounds findModules' IN lists, which
-        // produce up to 200 distinct SQL texts.
+        this.dataSource.setMaxTotal(pool.maxTotal());
+        // DBCP closes returned connections above maxIdle (8 by default), and with them their statement caches.
+        this.dataSource.setMaxIdle(pool.maxTotal());
+        this.dataSource.setMinIdle(pool.minIdle());
+        // DBCP opens initialSize connections when the pool starts, and only its evictor restores minIdle afterwards.
+        this.dataSource.setInitialSize(pool.minIdle());
+        this.dataSource.setDurationBetweenEvictionRuns(EVICTION_INTERVAL);
+        // A finite wait turns an exhausted pool into StoreUnavailableException instead of an unbounded stall.
+        this.dataSource.setMaxWait(pool.maxWait());
+        // Cache prepared statements per connection. The cap bounds findModules' IN lists, which produce up to 200
+        // distinct SQL texts on one connection, so it does not depend on the pool size. Abandoned-connection
+        // tracking stays off: an SSE replay legitimately holds its connection for as long as the client reads, and
+        // tracking records a stack trace on every borrow.
         this.dataSource.setPoolPreparedStatements(true);
         this.dataSource.setMaxOpenPreparedStatements(128);
+    }
+
+    /**
+     * Borrows a pooled connection, waiting at most the configured {@link ConnectionPoolSettings#maxWait()}. Throws
+     * {@link StoreUnavailableException}, and logs the pool's state, when none became free in time.
+     */
+    private Connection connection() throws SQLException {
+        // After a timeout, callers queued behind it fail at once while every connection is still taken, instead of
+        // each waiting out maxWait in turn (some of them while holding the event hub's lock).
+        if (exhausted && dataSource.getNumIdle() == 0 && dataSource.getNumActive() >= dataSource.getMaxTotal()) {
+            String message = "Database connection pool exhausted: still no free connection (active="
+                    + dataSource.getNumActive() + ", idle=0, maxTotal=" + dataSource.getMaxTotal() + ")";
+            LOG.debug(message);
+            throw new StoreUnavailableException(message, null);
+        }
+        try {
+            Connection connection = dataSource.getConnection();
+            exhausted = false;
+            return connection;
+        } catch (SQLException e) {
+            if (!isPoolExhausted(e)) {
+                throw e;
+            }
+            exhausted = true;
+            String message = "Database connection pool exhausted: no connection became free within "
+                    + dataSource.getMaxWaitDuration().toMillis() + " ms (active=" + dataSource.getNumActive()
+                    + ", idle=" + dataSource.getNumIdle() + ", maxTotal=" + dataSource.getMaxTotal() + ")";
+            LOG.warn(message);
+            throw new StoreUnavailableException(message, e);
+        }
+    }
+
+    /**
+     * Whether a failed borrow timed out on a full pool. Commons Pool also reports a connection it could not activate
+     * or validate as a {@link NoSuchElementException}; that is a database problem, so it is rethrown as it is.
+     */
+    static boolean isPoolExhausted(SQLException e) {
+        return e.getCause() instanceof NoSuchElementException cause && cause.getMessage() != null
+                && (cause.getMessage().startsWith("Timeout waiting for idle object")
+                || cause.getMessage().startsWith("Pool exhausted"));
     }
 
     private static UpsertStatement.Column col(String name, String sqlType) {
@@ -330,7 +389,7 @@ public class JdbcDistributionStore implements DistributionStore {
                         "recorded_at BIGINT NOT NULL)"
         );
 
-        try (Connection conn = dataSource.getConnection();
+        try (Connection conn = connection();
              Statement stmt = conn.createStatement()) {
             for (String sql : ddl) {
                 stmt.execute(sql);
@@ -492,7 +551,7 @@ public class JdbcDistributionStore implements DistributionStore {
 
     private void saveSession(BuildSessionRecord s, Integer requestedMaxPartitionSize, String historyScope,
                              Integer maxRetries) {
-        try (Connection conn = dataSource.getConnection();
+        try (Connection conn = connection();
              PreparedStatement ps = conn.prepareStatement(upsertSessionSql)) {
             ps.setString(1, s.sessionId());
             ps.setString(2, s.projectName());
@@ -528,7 +587,7 @@ public class JdbcDistributionStore implements DistributionStore {
     @Override
     public Optional<String> findSessionHistoryScope(String sessionId) {
         String sql = "SELECT history_scope FROM dist_sessions WHERE session_id=?";
-        try (Connection conn = dataSource.getConnection();
+        try (Connection conn = connection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, sessionId);
             try (ResultSet rs = ps.executeQuery()) {
@@ -546,7 +605,7 @@ public class JdbcDistributionStore implements DistributionStore {
 
     private OptionalInt findSessionInt(String sessionId, String column) {
         String sql = "SELECT " + column + " FROM dist_sessions WHERE session_id=?";
-        try (Connection conn = dataSource.getConnection();
+        try (Connection conn = connection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, sessionId);
             try (ResultSet rs = ps.executeQuery()) {
@@ -566,7 +625,7 @@ public class JdbcDistributionStore implements DistributionStore {
     @Override
     public void updateSessionStatus(String sessionId, SessionStatus status, long finishedAt,
                                     SessionSummary summary, String failureReason) {
-        try (Connection conn = dataSource.getConnection()) {
+        try (Connection conn = connection()) {
             updateSessionStatus(conn, sessionId, status, finishedAt, summary, failureReason);
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to update session status for " + sessionId, e);
@@ -579,7 +638,7 @@ public class JdbcDistributionStore implements DistributionStore {
         String sql = "UPDATE dist_sessions SET total_tests=?, passed_tests=?, failed_tests=?, skipped_tests=?, " +
                 "total_blobs=?, cached_blobs=?, serial_duration_ms=?, wall_duration_ms=? " +
                 "WHERE session_id=? AND status='RUNNING'";
-        try (Connection conn = dataSource.getConnection();
+        try (Connection conn = connection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setInt(1, summary.totalTests());
             ps.setInt(2, summary.passedTests());
@@ -599,7 +658,7 @@ public class JdbcDistributionStore implements DistributionStore {
     @Override
     public long finishSession(CoordinatorEvent event, SessionStatus status, SessionSummary summary,
                               String failureReason) {
-        try (Connection conn = dataSource.getConnection()) {
+        try (Connection conn = connection()) {
             conn.setAutoCommit(false);
             updateSessionStatus(conn, event.sessionId(), status, event.timestamp(), summary, failureReason);
             long sequence = insertEvent(conn, event, null);
@@ -637,7 +696,7 @@ public class JdbcDistributionStore implements DistributionStore {
         String sql = "SELECT session_id, project_name, git_branch, git_commit, status, started_at, finished_at, " +
                 "total_tests, passed_tests, failed_tests, skipped_tests, total_blobs, cached_blobs, " +
                 "serial_duration_ms, wall_duration_ms, failure_reason, run_group FROM dist_sessions WHERE session_id=?";
-        try (Connection conn = dataSource.getConnection();
+        try (Connection conn = connection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, sessionId);
             try (ResultSet rs = ps.executeQuery()) {
@@ -675,7 +734,7 @@ public class JdbcDistributionStore implements DistributionStore {
                 + "COALESCE(c.worker_count,0) AS worker_count FROM selected s "
                 + "LEFT JOIN counts c ON c.session_id=s.session_id ORDER BY s.started_at DESC, s.session_id";
         List<BuildSessionRecord> result = new ArrayList<>();
-        try (Connection conn = dataSource.getConnection();
+        try (Connection conn = connection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setInt(1, Math.max(1, limit));
             try (ResultSet rs = ps.executeQuery()) {
@@ -718,7 +777,7 @@ public class JdbcDistributionStore implements DistributionStore {
         }
         String deleteSql = "DELETE FROM dist_session_changes WHERE session_id=?";
         String insertSql = "INSERT INTO dist_session_changes (session_id, file_path, change_json) VALUES (?, ?, ?)";
-        try (Connection conn = dataSource.getConnection();
+        try (Connection conn = connection();
              PreparedStatement del = conn.prepareStatement(deleteSql);
              PreparedStatement ins = conn.prepareStatement(insertSql)) {
             conn.setAutoCommit(false);
@@ -741,7 +800,7 @@ public class JdbcDistributionStore implements DistributionStore {
     public List<WorkspaceChange> findWorkspaceChanges(String sessionId) {
         String sql = "SELECT file_path, change_json FROM dist_session_changes WHERE session_id=? ORDER BY file_path ASC";
         List<WorkspaceChange> changes = new ArrayList<>();
-        try (Connection conn = dataSource.getConnection();
+        try (Connection conn = connection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, sessionId);
             try (ResultSet rs = ps.executeQuery()) {
@@ -763,7 +822,7 @@ public class JdbcDistributionStore implements DistributionStore {
     public List<String> findChangedFiles(String sessionId) {
         String sql = "SELECT file_path FROM dist_session_changes WHERE session_id=? ORDER BY file_path ASC";
         List<String> files = new ArrayList<>();
-        try (Connection conn = dataSource.getConnection();
+        try (Connection conn = connection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, sessionId);
             try (ResultSet rs = ps.executeQuery()) {
@@ -779,7 +838,7 @@ public class JdbcDistributionStore implements DistributionStore {
 
     @Override
     public synchronized void upsertAgentPool(AgentPoolRecord pool) {
-        try (Connection conn = dataSource.getConnection()) {
+        try (Connection conn = connection()) {
             // Parameters bind values first for the plain INSERT (POOL_COLUMNS), so bind keys-then-values here.
             try (PreparedStatement ps = conn.prepareStatement(upsertAgentPoolSql)) {
                 ps.setString(1, pool.poolId());
@@ -827,7 +886,7 @@ public class JdbcDistributionStore implements DistributionStore {
     @Override
     public Optional<AgentPoolRecord> findAgentPool(String poolId) {
         String sql = "SELECT " + POOL_COLUMNS + " FROM dist_agent_pools WHERE pool_id=?";
-        try (Connection conn = dataSource.getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+        try (Connection conn = connection(); PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, poolId);
             try (ResultSet rs = ps.executeQuery()) {
                 return rs.next() ? Optional.of(mapPool(rs)) : Optional.empty();
@@ -840,7 +899,7 @@ public class JdbcDistributionStore implements DistributionStore {
     @Override
     public List<AgentPoolRecord> listAgentPools() {
         String sql = "SELECT " + POOL_COLUMNS + " FROM dist_agent_pools ORDER BY priority_order, created_at, pool_id";
-        try (Connection conn = dataSource.getConnection(); PreparedStatement ps = conn.prepareStatement(sql);
+        try (Connection conn = connection(); PreparedStatement ps = conn.prepareStatement(sql);
              ResultSet rs = ps.executeQuery()) {
             List<AgentPoolRecord> pools = new ArrayList<>();
             while (rs.next()) {
@@ -862,7 +921,7 @@ public class JdbcDistributionStore implements DistributionStore {
     public synchronized boolean deleteAgentPool(String poolId) {
         // The foreign key cascades to every owned registration key in the same transaction.
         String sql = "DELETE FROM dist_agent_pools WHERE pool_id=?";
-        try (Connection conn = dataSource.getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+        try (Connection conn = connection(); PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, poolId);
             return ps.executeUpdate() == 1;
         } catch (SQLException e) {
@@ -900,7 +959,7 @@ public class JdbcDistributionStore implements DistributionStore {
 
     @Override
     public void insertRegistrationKey(StoredRegistrationKey key) {
-        try (Connection conn = dataSource.getConnection()) {
+        try (Connection conn = connection()) {
             insertRegistrationKey(conn, key);
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to insert registration key " + key.metadata().keyId(), e);
@@ -929,7 +988,7 @@ public class JdbcDistributionStore implements DistributionStore {
     public List<StoredRegistrationKey> listRegistrationKeys(String poolId) {
         String sql = "SELECT " + REGISTRATION_KEY_COLUMNS
                 + " FROM dist_registration_keys WHERE pool_id=? ORDER BY created_at, key_id";
-        try (Connection conn = dataSource.getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+        try (Connection conn = connection(); PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, poolId);
             try (ResultSet rs = ps.executeQuery()) {
                 List<StoredRegistrationKey> keys = new ArrayList<>();
@@ -946,7 +1005,7 @@ public class JdbcDistributionStore implements DistributionStore {
     @Override
     public Optional<StoredRegistrationKey> findRegistrationKey(String keyId) {
         String sql = "SELECT " + REGISTRATION_KEY_COLUMNS + " FROM dist_registration_keys WHERE key_id=?";
-        try (Connection conn = dataSource.getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+        try (Connection conn = connection(); PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, keyId);
             try (ResultSet rs = ps.executeQuery()) {
                 return rs.next() ? Optional.of(mapRegistrationKey(rs)) : Optional.empty();
@@ -967,7 +1026,7 @@ public class JdbcDistributionStore implements DistributionStore {
     @Override
     public boolean revokeRegistrationKey(String poolId, String keyId, long revokedAt) {
         String sql = "UPDATE dist_registration_keys SET revoked_at=COALESCE(revoked_at, ?) WHERE pool_id=? AND key_id=?";
-        try (Connection conn = dataSource.getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+        try (Connection conn = connection(); PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setLong(1, revokedAt);
             ps.setString(2, poolId);
             ps.setString(3, keyId);
@@ -981,7 +1040,7 @@ public class JdbcDistributionStore implements DistributionStore {
     public void touchRegistrationKeyUsage(String keyId, long usedAt, String workerId) {
         String sql = "UPDATE dist_registration_keys SET last_used_at=?, last_used_by=? WHERE key_id=? "
                 + "AND revoked_at IS NULL AND (last_used_at IS NULL OR last_used_at <= ?)";
-        try (Connection conn = dataSource.getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+        try (Connection conn = connection(); PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setLong(1, usedAt);
             ps.setString(2, workerId);
             ps.setString(3, keyId);
@@ -1011,7 +1070,7 @@ public class JdbcDistributionStore implements DistributionStore {
     @Override
     public List<UsageSampleRecord> listUsageSamples(long fromTimestamp, long toTimestamp) {
         String sql = "SELECT payload_json FROM dist_usage_samples WHERE sampled_at BETWEEN ? AND ? ORDER BY sampled_at";
-        try (Connection conn = dataSource.getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+        try (Connection conn = connection(); PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setLong(1, fromTimestamp);
             ps.setLong(2, toTimestamp);
             try (ResultSet rs = ps.executeQuery()) {
@@ -1032,7 +1091,7 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     private void inTransaction(String operation, SqlTransaction action) {
-        try (Connection conn = dataSource.getConnection()) {
+        try (Connection conn = connection()) {
             conn.setAutoCommit(false);
             try {
                 action.execute(conn);
@@ -1052,7 +1111,7 @@ public class JdbcDistributionStore implements DistributionStore {
 
     @Override
     public void upsertWorker(WorkerRecord w) {
-        try (Connection conn = dataSource.getConnection();
+        try (Connection conn = connection();
              PreparedStatement ps = conn.prepareStatement(upsertWorkerSql)) {
             ps.setString(1, w.workerId());
             ps.setString(2, w.host());
@@ -1089,7 +1148,7 @@ public class JdbcDistributionStore implements DistributionStore {
                 FROM dist_sessions s LEFT JOIN dist_test_executions t ON t.session_id = s.session_id
                 WHERE s.run_group = ? GROUP BY s.session_id, s.status
                 """;
-        try (Connection conn = dataSource.getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+        try (Connection conn = connection(); PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, runGroup);
             Map<String, RunGroupMember> members = new LinkedHashMap<>();
             try (ResultSet rs = ps.executeQuery()) {
@@ -1130,7 +1189,7 @@ public class JdbcDistributionStore implements DistributionStore {
 
     @Override
     public boolean deleteOfflineWorker(String workerId) {
-        try (Connection conn = dataSource.getConnection();
+        try (Connection conn = connection();
              PreparedStatement ps = conn.prepareStatement("DELETE FROM dist_workers WHERE worker_id=? AND state='OFFLINE'")) {
             ps.setString(1, workerId);
             return ps.executeUpdate() == 1;
@@ -1145,7 +1204,7 @@ public class JdbcDistributionStore implements DistributionStore {
                 "last_heartbeat_at, registered_at, cache_stats_json, version, pool_id, pool_display_name, " +
                 "active_test_display, state_updated_at, warnings_json FROM dist_workers ORDER BY registered_at ASC";
         List<WorkerRecord> workers = new ArrayList<>();
-        try (Connection conn = dataSource.getConnection();
+        try (Connection conn = connection();
              PreparedStatement ps = conn.prepareStatement(sql);
              ResultSet rs = ps.executeQuery()) {
             while (rs.next()) {
@@ -1217,7 +1276,7 @@ public class JdbcDistributionStore implements DistributionStore {
 
     @Override
     public void savePartition(PartitionRecord p) {
-        try (Connection conn = dataSource.getConnection()) {
+        try (Connection conn = connection()) {
             savePartition(conn, p);
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to save partition " + p.partitionId(), e);
@@ -1262,7 +1321,7 @@ public class JdbcDistributionStore implements DistributionStore {
                   AND status = 'PASSED' AND wall_duration_ms > 0
                 ORDER BY finished_at DESC, session_id FETCH FIRST 1 ROW ONLY
                 """;
-        try (Connection conn = dataSource.getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+        try (Connection conn = connection(); PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, historyScope);
             ps.setString(2, projectName);
             try (ResultSet rs = ps.executeQuery()) {
@@ -1308,7 +1367,7 @@ public class JdbcDistributionStore implements DistributionStore {
         Map<String, Long> shares = new HashMap<>();
         Map<String, Long> failedShares = new HashMap<>();
         Set<String> wanted = new HashSet<>(keys);
-        try (Connection conn = dataSource.getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+        try (Connection conn = connection(); PreparedStatement ps = conn.prepareStatement(sql)) {
             int index = 1;
             if (module != null) {
                 ps.setString(index++, module);
@@ -1380,7 +1439,7 @@ public class JdbcDistributionStore implements DistributionStore {
                 "FROM dist_partitions WHERE session_id=? " +
                 "ORDER BY CASE WHEN started_at > 0 THEN 0 ELSE 1 END ASC, started_at ASC, partition_id ASC, attempt ASC";
         List<PartitionRecord> partitions = new ArrayList<>();
-        try (Connection conn = dataSource.getConnection();
+        try (Connection conn = connection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, sessionId);
             try (ResultSet rs = ps.executeQuery()) {
@@ -1427,7 +1486,7 @@ public class JdbcDistributionStore implements DistributionStore {
         String responseJson = DistributionJson.toJson(response);
         long now = System.currentTimeMillis();
         String submissionId = truncate(response.submissionId(), 128);
-        try (Connection conn = dataSource.getConnection();
+        try (Connection conn = connection();
              PreparedStatement ps = conn.prepareStatement(upsertWorkSubmissionSql)) {
             ps.setString(1, sessionId);
             ps.setString(2, submissionId);
@@ -1445,7 +1504,7 @@ public class JdbcDistributionStore implements DistributionStore {
                                    List<LendingPreference> lendingPreferences, CoordinatorEvent event) {
         String sql = "INSERT INTO dist_work_submissions (session_id, submission_id, response_json, recorded_at, "
                 + "request_json, max_retries) VALUES (?, ?, ?, ?, ?, ?)";
-        try (Connection conn = dataSource.getConnection();
+        try (Connection conn = connection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             conn.setAutoCommit(false);
             long sequence = insertEvent(conn, event, null);
@@ -1491,7 +1550,7 @@ public class JdbcDistributionStore implements DistributionStore {
     public List<LendingPreference> listLendingPreferences(String sessionId) {
         String sql = "SELECT partition_id, initial_partition_ids_json, busy_worker_ids_json "
                 + "FROM dist_lending_preferences WHERE session_id=? ORDER BY partition_id";
-        try (Connection conn = dataSource.getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+        try (Connection conn = connection(); PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, sessionId);
             List<LendingPreference> preferences = new ArrayList<>();
             try (ResultSet rs = ps.executeQuery()) {
@@ -1511,7 +1570,7 @@ public class JdbcDistributionStore implements DistributionStore {
     public List<RecoverableWork> listRecoverableWork() {
         String sql = "SELECT w.session_id, w.request_json, w.response_json, w.max_retries FROM dist_work_submissions w "
                 + "JOIN dist_sessions s ON s.session_id = w.session_id WHERE s.status = ? AND w.request_json IS NOT NULL";
-        try (Connection conn = dataSource.getConnection();
+        try (Connection conn = connection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, SessionStatus.RUNNING.name());
             List<RecoverableWork> work = new ArrayList<>();
@@ -1533,7 +1592,7 @@ public class JdbcDistributionStore implements DistributionStore {
             return Optional.empty();
         }
         String sql = "SELECT response_json FROM dist_work_submissions WHERE session_id=? AND submission_id=?";
-        try (Connection conn = dataSource.getConnection();
+        try (Connection conn = connection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, sessionId);
             ps.setString(2, truncate(submissionId, 128));
@@ -1555,7 +1614,7 @@ public class JdbcDistributionStore implements DistributionStore {
     @Override
     public long appendEvent(CoordinatorEvent event, String deliveryId, TestExecutionRecord result,
                             List<PartitionRecord> partitions) {
-        try (Connection conn = dataSource.getConnection()) {
+        try (Connection conn = connection()) {
             conn.setAutoCommit(false);
             if (result != null) {
                 saveTestExecution(conn, result);
@@ -1590,7 +1649,7 @@ public class JdbcDistributionStore implements DistributionStore {
 
     @Override
     public boolean hasDelivery(String deliveryId) {
-        try (Connection conn = dataSource.getConnection();
+        try (Connection conn = connection();
              PreparedStatement ps = conn.prepareStatement("SELECT sequence_id FROM dist_events WHERE delivery_id=?")) {
             ps.setString(1, deliveryId);
             try (ResultSet rs = ps.executeQuery()) {
@@ -1619,7 +1678,7 @@ public class JdbcDistributionStore implements DistributionStore {
                     + "ORDER BY sequence_id"
                 : "SELECT sequence_id, event_json FROM dist_events WHERE sequence_id > ? AND session_id = ?"
                     + (partitionId == null ? "" : " AND (partition_id = ? OR (partition_id IS NULL AND event_json LIKE ?))") + " ORDER BY sequence_id";
-        try (Connection conn = dataSource.getConnection();
+        try (Connection conn = connection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             // PostgreSQL only uses a cursor with autocommit disabled.
             conn.setAutoCommit(false);
@@ -1648,7 +1707,7 @@ public class JdbcDistributionStore implements DistributionStore {
 
     @Override
     public void saveTestExecution(TestExecutionRecord t) {
-        try (Connection conn = dataSource.getConnection()) {
+        try (Connection conn = connection()) {
             saveTestExecution(conn, t);
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to save test execution " + t.id(), e);
@@ -1705,7 +1764,7 @@ public class JdbcDistributionStore implements DistributionStore {
     @Override
     public List<Long> appendTestEvents(String deliveryId, List<TestEventWrite> events) {
         boolean insertingEvents = false;
-        try (Connection conn = dataSource.getConnection()) {
+        try (Connection conn = connection()) {
             conn.setAutoCommit(false);
             try (var history = conn.prepareStatement("INSERT INTO dist_events (session_id, event_json, delivery_id, partition_id) VALUES (?, ?, ?, ?)",
                          new String[] {"sequence_id"});
@@ -1790,7 +1849,7 @@ public class JdbcDistributionStore implements DistributionStore {
                 "status, duration_ms, attempt, flaky, error_message, stack_trace, endpoints_json, recorded_at, unique_id " +
                 "FROM dist_test_executions WHERE session_id=? ORDER BY recorded_at ASC";
         List<TestExecutionRecord> records = new ArrayList<>();
-        try (Connection conn = dataSource.getConnection();
+        try (Connection conn = connection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, sessionId);
             try (ResultSet rs = ps.executeQuery()) {
@@ -1836,7 +1895,7 @@ public class JdbcDistributionStore implements DistributionStore {
         }
         int runLimit = Math.max(1, recentLimit);
         Map<String, Long> durations = new LinkedHashMap<>();
-        try (Connection conn = dataSource.getConnection();
+        try (Connection conn = connection();
              PreparedStatement firstPages = conn.prepareStatement(batchedHistorySql());
              PreparedStatement nextPages = conn.prepareStatement(perKeyHistorySql(true))) {
             for (int from = 0; from < keys.size(); from += HISTORY_BATCH_KEYS) {
@@ -1917,7 +1976,7 @@ public class JdbcDistributionStore implements DistributionStore {
         int runLimit = Math.max(1, recentLimit);
         Map<String, Long> durations = new LinkedHashMap<>();
         boolean lateral = historyScope != null && "org.postgresql.Driver".equals(resolveDriverClassName(jdbcUrl));
-        try (Connection conn = dataSource.getConnection();
+        try (Connection conn = connection();
              PreparedStatement ps = conn.prepareStatement(perKeyHistorySql(lateral))) {
             for (String key : workUnitKeys) {
                 PriorityQueue<DurationObservation> recent = new PriorityQueue<>(HISTORY_ORDER.reversed());
@@ -2234,7 +2293,7 @@ public class JdbcDistributionStore implements DistributionStore {
                 ORDER BY t.avg_ms DESC, t.project_scope, t.work_unit_key, t.class_name, t.test_name, e.attempt, e.id
                 """;
         Map<String, TestHistorySummary> history = new java.util.LinkedHashMap<>();
-        try (Connection conn = dataSource.getConnection();
+        try (Connection conn = connection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setInt(1, Math.max(1, limit));
             try (ResultSet rs = ps.executeQuery()) {
@@ -2287,7 +2346,7 @@ public class JdbcDistributionStore implements DistributionStore {
                 ORDER BY e.recorded_at DESC NULLS LAST, e.attempt DESC, e.id
                 """;
         List<TestHistoryRun> runs = new ArrayList<>();
-        try (Connection conn = dataSource.getConnection();
+        try (Connection conn = connection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, Objects.requireNonNullElse(workUnitKey, ""));
             ps.setString(2, Objects.requireNonNullElse(className, ""));

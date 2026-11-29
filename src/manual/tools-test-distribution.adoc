@@ -359,6 +359,59 @@ When embedding `DistributionCoordinatorConfig.fromSettings()`, the coordinator a
 directory from `citrus.test.distribution.jdbcUrl` (`CITRUS_DIST_JDBC_URL`) and
 `citrus.test.distribution.cacheDir` (`CITRUS_DIST_CACHE_DIR`).
 
+[[test-distribution-coordinator-connection-pool]]
+==== Database connection pool
+
+The coordinator keeps its JDBC connections in an Apache Commons DBCP2 pool that caches prepared statements per
+connection (up to 128 each). The following settings size the pool and bound how long a call waits for a connection.
+The CLI and `DistributionCoordinatorConfig.builder()` read them as system properties or environment variables;
+embedded coordinators can also set them on the builder (`jdbcPoolMaxTotal`, `jdbcPoolMinIdle`, `jdbcPoolMaxWaitMs`).
+
+.Coordinator connection pool settings
+[cols="3,3,1,4",options="header"]
+|===
+|System property |Environment variable |Default |Description
+
+|`citrus.test.distribution.coordinator.jdbcPoolMaxTotal`
+|`CITRUS_DIST_COORDINATOR_JDBC_POOL_MAX_TOTAL`
+|`24`
+|Most connections open at once. Idle connections are kept up to the same number, so a connection keeps its
+statement cache when it goes back to the pool. The coordinator runs every blocking call (REST calls, worker
+messages, SSE replays, maintenance) on the Vert.x worker pool of 20 threads, and its two background status writers
+use one more thread each. With 24 connections each of those threads finds a free connection, so even many slow
+dashboard reads or SSE replays cannot keep the event commit waiting. Each connection caches up to 128 statements,
+so a full default pool keeps up to 3,072 (24 × 128) prepared statements in the database. On PostgreSQL, leave enough
+`max_connections` for every coordinator.
+
+|`citrus.test.distribution.coordinator.jdbcPoolMinIdle`
+|`CITRUS_DIST_COORDINATOR_JDBC_POOL_MIN_IDLE`
+|`1`
+|Idle connections the pool keeps open. The pool opens them at startup, and a background check every 30 seconds
+reopens any that were closed. Must not exceed `jdbcPoolMaxTotal`.
+
+|`citrus.test.distribution.coordinator.jdbcPoolMaxWaitMs`
+|`CITRUS_DIST_COORDINATOR_JDBC_POOL_MAX_WAIT_MS`
+|`10000`
+|How long a call waits for a free connection, in milliseconds. Must be positive, so no call waits forever.
+|===
+
+When no connection becomes free in time, the coordinator logs a `WARN` naming the active and idle connection counts.
+Until a connection is free again, later calls fail at once instead of each waiting out `jdbcPoolMaxWaitMs`.
+A call that fails this way reads or writes nothing:
+
+* REST calls answer `503 Service Unavailable` with a `Retry-After` header.
+* A worker's test result batch is not acknowledged. The worker resends it with its next heartbeat, and the delivery
+  id keeps the retry from being stored twice.
+* An SSE subscription whose replay cannot read the store ends its stream. `EventSource` clients reconnect and resume
+  after their `Last-Event-ID`.
+* The background writers keep the worker row or session summary they could not write and retry it.
+* Lease sweeps and usage samples log the failure and run again on their next interval.
+* Startup fails with a message that names the exhausted pool instead of waiting.
+
+DBCP's abandoned-connection tracking stays off. An SSE replay legitimately holds its connection for as long as the
+client takes to read the replayed events, so no timeout fits every replay, and tracking records a stack trace on every
+borrow.
+
 === Coordinator HTTP, SSE, and WebSocket Endpoints
 
 When `--auth-token` is configured, all `/api/*` and `/ws/v1/worker` endpoints require either an `Authorization: Bearer <token>` header or a `?token=<token>` query parameter (used by WebSocket clients). `/health` and static `/ui/*` assets remain unauthenticated for load-balancer health probes and dashboard loading.
@@ -972,7 +1025,9 @@ by one partition cannot affect the next. `AUTO` runs partitions in the shared wo
 only those with inputs, outputs or `fork=true`.
 |`ALWAYS`
 |`citrus.test.distribution.worker.forkJvmArgs` / `CITRUS_DIST_WORKER_FORK_JVM_ARGS`
-|Whitespace-separated JVM arguments for forked partitions (quoting is not interpreted).
+|Whitespace-separated JVM arguments for forked partitions (quoting is not interpreted). For short partitions,
+`-XX:TieredStopAtLevel=1 -XX:+UseSerialGC` can shorten JVM startup and use fewer threads, at the cost of slower
+long-running, CPU-heavy partitions.
 |Empty. Java determines the heap size and available processor count.
 |`citrus.test.distribution.worker.cwdCheck` / `CITRUS_DIST_WORKER_CWD_CHECK`
 |For partitions in the shared worker JVM: `FAIL` the partition, only `WARN`, or turn the check `OFF` when tests write

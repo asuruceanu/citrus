@@ -16,6 +16,8 @@
 
 package org.citrusframework.distribution.coordinator;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -27,6 +29,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.IntStream;
@@ -63,6 +66,7 @@ import org.citrusframework.distribution.model.WorkerWsMessage;
 import org.citrusframework.distribution.model.WorkspaceFileSet;
 import org.citrusframework.distribution.store.DistributionStore;
 import org.citrusframework.distribution.store.JdbcDistributionStore;
+import org.citrusframework.distribution.store.StoreUnavailableException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -842,6 +846,46 @@ class SessionCoordinatorTest {
 
         silent.heartbeat(null);
         assertThat(silent.assignments()).hasSize(1);
+    }
+
+    @Test
+    void shouldDispatchToAWorkerBackFromSilenceEvenWhenItsBatchCannotBeCommitted() {
+        var failCommits = new AtomicBoolean();
+        DistributionStore failing = (DistributionStore) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[] {DistributionStore.class}, (proxy, method, args) -> {
+                    if (failCommits.get() && method.getName().equals("appendTestEvents")) {
+                        throw new StoreUnavailableException("Database connection pool exhausted", null);
+                    }
+                    try {
+                        return method.invoke(store, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder()
+                .cacheDir(tempDir.resolve("cache"))
+                .clock(fixtureClock::get)
+                .leaseTimeoutMs(LEASE_MS)
+                .build(), store, new CoordinatorEventStreamHub(failing));
+        String sessionId = newSession(1);
+        Worker worker = register("conn-1", "worker-1", WORKSPACE_CAPS);
+        submit(sessionId, "sub-1", List.of(), List.of(), true, unit("a.A"));
+        PartitionAssignPayload first = worker.lastAssignment();
+        worker.complete(first, first.attempt(), List.of());
+        fixtureClock.addAndGet(LEASE_MS * 2);
+        submit(sessionId, "sub-2", List.of(), List.of(), true, unit("b.B"));
+        assertThat(worker.assignments()).as("a silent worker gets no new work").hasSize(1);
+
+        failCommits.set(true);
+        // A durable result of the finished attempt, replayed from the worker's outbox.
+        Map<?, ?> event = DistributionJson.convert(new WorkerTestEventPayload(first.partitionId(), sessionId,
+                first.attempt(), "key", "pkg.Test", "late", TestOutcomeStatus.PASSED, 5L, null, null, List.of()), Map.class);
+        assertThatThrownBy(() -> worker.send(WorkerWsMessage.TEST_EVENTS, Map.of(WorkerWsMessage.DELIVERY_ID,
+                String.format("%019d", System.nanoTime()) + "-" + java.util.UUID.randomUUID(), "events", List.of(event))))
+                .isInstanceOf(StoreUnavailableException.class);
+
+        assertThat(worker.assignments()).as("the message brought the worker back, though its batch failed").hasSize(2);
+        assertThat(worker.lastAssignment().workUnits()).extracting(WorkUnitSpec::key).containsExactly("b.B");
     }
 
     @Test

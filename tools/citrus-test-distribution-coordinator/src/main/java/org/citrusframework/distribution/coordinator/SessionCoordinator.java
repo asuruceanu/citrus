@@ -170,6 +170,18 @@ public final class SessionCoordinator {
         summaryWriter.close();
     }
 
+    /** Result batches of {@code sessionId} counted but not yet settled; for tests. */
+    synchronized int pendingResultBatches(String sessionId) {
+        SessionRuntime session = sessions.get(sessionId);
+        return session == null ? 0 : session.pendingResultBatches;
+    }
+
+    /** The coordinator's current record of {@code partitionId}, or {@code null}; for tests. */
+    synchronized PartitionRecord partitionRecord(String partitionId) {
+        PartitionRuntime pr = partitions.get(partitionId);
+        return pr == null ? null : pr.record;
+    }
+
     /** Lets tests check stored worker rows and running summaries right after a message. */
     void flushWritesForTest() {
         workerWriter.flush();
@@ -526,6 +538,12 @@ public final class SessionCoordinator {
         return recorded;
     }
 
+    /**
+     * Aborts a running session: its unfinished partitions end as lost and the session as aborted. Every row is written
+     * before any in-memory state changes and before workers are told to cancel; the session's status is written last.
+     * The writes are idempotent, so when one fails nothing in memory has changed, the session is still running, and
+     * retrying the abort completes it.
+     */
     public synchronized BuildSessionRecord abortSession(String sessionId, String reason) {
         SessionRuntime session = sessionToFinish(sessionId);
         if (session.record.status() != SessionStatus.RUNNING) {
@@ -534,48 +552,13 @@ public final class SessionCoordinator {
         String abortReason = (reason != null && !reason.isBlank()) ? reason : "Session aborted";
         long now = now();
 
-        Set<String> abortedPartitionIds = new HashSet<>();
-        for (PartitionRuntime pr : partitions.values()) {
-            if (!sessionId.equals(pr.record.sessionId())) {
-                continue;
-            }
-            if (pr.record.state() == PartitionState.ASSIGNED || pr.record.state() == PartitionState.RUNNING) {
-                String activeWorkerId = pr.record.workerId();
-                abortedPartitionIds.add(pr.record.partitionId());
-                releaseStalledWorker(pr);
-                pr.activeConnectionId = null;
-                pr.inFlightTestKeys.clear();
-                pr.record = pr.buildRecord(
-                        activeWorkerId,
-                        PartitionState.LOST,
-                        pr.record.attempt(),
-                        pr.record.startedAt() > 0L ? pr.record.startedAt() : now,
-                        now,
-                        pr.record.producedOutputs(),
-                        abortReason
-                );
-                store.savePartition(pr.record);
-            } else if (pr.record.state() == PartitionState.PENDING) {
-                abortedPartitionIds.add(pr.record.partitionId());
-                pr.record = pr.buildRecord(
-                        null,
-                        PartitionState.LOST,
-                        pr.record.attempt(),
-                        0L,
-                        now,
-                        List.of(),
-                        abortReason
-                );
-                store.savePartition(pr.record);
-            }
-        }
-
+        // Unfinished attempts as stored; the coordinator's own records below replace those it holds.
+        Map<String, PartitionRecord> lost = new LinkedHashMap<>();
         for (PartitionRecord persisted : store.listPartitions(sessionId)) {
             if (persisted.state() == PartitionState.ASSIGNED
                     || persisted.state() == PartitionState.RUNNING
                     || persisted.state() == PartitionState.PENDING) {
-                abortedPartitionIds.add(persisted.partitionId());
-                store.savePartition(new PartitionRecord(
+                lost.put(persisted.partitionId() + '#' + persisted.attempt(), new PartitionRecord(
                         persisted.partitionId(),
                         persisted.sessionId(),
                         persisted.workerId(),
@@ -596,7 +579,37 @@ public final class SessionCoordinator {
                 ));
             }
         }
-
+        record Cancellation(PartitionRuntime partition, WorkerConnection connection, int attempt) {
+        }
+        List<Cancellation> cancellations = new ArrayList<>();
+        for (PartitionRuntime pr : partitions.values()) {
+            if (!sessionId.equals(pr.record.sessionId())) {
+                continue;
+            }
+            PartitionRecord ended = null;
+            if (pr.record.state() == PartitionState.ASSIGNED || pr.record.state() == PartitionState.RUNNING) {
+                ended = pr.buildRecord(
+                        pr.record.workerId(),
+                        PartitionState.LOST,
+                        pr.record.attempt(),
+                        pr.record.startedAt() > 0L ? pr.record.startedAt() : now,
+                        now,
+                        pr.record.producedOutputs(),
+                        abortReason
+                );
+                cancellations.add(new Cancellation(pr,
+                        pr.activeConnectionId != null ? workers.get(pr.activeConnectionId) : null, pr.record.attempt()));
+            } else if (pr.record.state() == PartitionState.PENDING) {
+                ended = pr.buildRecord(null, PartitionState.LOST, pr.record.attempt(), 0L, now, List.of(), abortReason);
+            }
+            if (ended != null) {
+                lost.put(ended.partitionId() + '#' + ended.attempt(), ended);
+            }
+        }
+        Set<String> abortedPartitionIds = new HashSet<>();
+        lost.values().forEach(ended -> abortedPartitionIds.add(ended.partitionId()));
+        // Read before writing, so nothing after the session's commit can fail on a read.
+        List<WorkerRecord> orphanedWorkers = new ArrayList<>();
         if (!abortedPartitionIds.isEmpty()) {
             Set<String> liveWorkerIds = new HashSet<>();
             for (WorkerConnection wc : workers.values()) {
@@ -608,13 +621,16 @@ public final class SessionCoordinator {
                         && wr.activePartitionId() != null
                         && abortedPartitionIds.contains(wr.activePartitionId())
                         && !liveWorkerIds.contains(wr.workerId())) {
-                    resetPersistedWorker(wr, WorkerState.IDLE);
+                    orphanedWorkers.add(wr);
                 }
             }
         }
 
+        for (PartitionRecord ended : lost.values()) {
+            store.savePartition(ended);
+        }
+
         SessionSummary summary = computeSessionSummary(session, null, now);
-        discardRunningSummary(sessionId);
         eventHub.finishSession("session.aborted", sessionId, now, SessionStatus.ABORTED, summary, abortReason, Map.of(
                 "status", SessionStatus.ABORTED.name(),
                 "reason", abortReason,
@@ -624,8 +640,16 @@ public final class SessionCoordinator {
                 "skippedTests", summary.skippedTests(),
                 "wallDurationMs", summary.wallDurationMs()
         ));
-        BuildSessionRecord updated = store.findSession(sessionId).orElse(session.record);
+
+        // Committed: now release the workers and drop the session's in-memory state.
+        for (Cancellation cancellation : cancellations) {
+            releaseStalledWorker(cancellation.partition(), cancellation.connection(), cancellation.attempt());
+        }
+        orphanedWorkers.forEach(worker -> resetPersistedWorker(worker, WorkerState.IDLE));
+        discardRunningSummary(sessionId);
+        // Dropped before the lookup below: a retried abort then finds the session finished in the store.
         discardSessionRuntime(sessionId);
+        BuildSessionRecord updated = store.findSession(sessionId).orElse(session.record);
         dispatchPendingPartitions();
         return updated;
     }
@@ -1341,8 +1365,7 @@ public final class SessionCoordinator {
                             message.type(), partitionId, conn.workerId, conn.connectionId);
                 } else {
                     long now = now();
-                    pr.lastProgressAt = now;
-                    pr.record = pr.buildRecord(
+                    PartitionRecord running = pr.buildRecord(
                             conn.workerId,
                             PartitionState.RUNNING,
                             pr.record.attempt(),
@@ -1351,8 +1374,11 @@ public final class SessionCoordinator {
                             pr.record.producedOutputs(),
                             null
                     );
-                    eventHub.publish("partition.started", pr.record.sessionId(), partitionId, conn.workerId, Map.of(
-                            "attempt", pr.record.attempt()), null, null, List.of(pr.record));
+                    // Commit first: if it fails the partition stays ASSIGNED, as stored, and the attempt stays live.
+                    eventHub.publish("partition.started", running.sessionId(), partitionId, conn.workerId, Map.of(
+                            "attempt", running.attempt()), null, null, List.of(running));
+                    pr.lastProgressAt = now;
+                    pr.record = running;
                 }
             }
             case WorkerWsMessage.PARTITION_INPUTS_READY -> {
@@ -1361,11 +1387,19 @@ public final class SessionCoordinator {
                 if (acceptsAttempt(pr, conn, intField(message.payload(), "attempt"))) {
                     InputPreparation ready = DistributionJson.convert(message.payload().get("inputPreparation"), InputPreparation.class);
                     if (ready != null && ready.startedAt() > 0 && ready.readyAt() >= ready.startedAt() && ready.waitMs() >= 0) {
+                        InputPreparation previous = pr.inputPreparation;
                         pr.inputPreparation = ready;
-                        pr.record = pr.buildRecord(conn.workerId, pr.record.state(), pr.record.attempt(),
-                                pr.record.startedAt(), 0, pr.record.producedOutputs(), null);
-                        eventHub.publish(WorkerWsMessage.PARTITION_INPUTS_READY, pr.record.sessionId(), partitionId,
-                                conn.workerId, Map.of("attempt", pr.record.attempt()), null, null, List.of(pr.record));
+                        PartitionRecord prepared;
+                        try {
+                            prepared = pr.buildRecord(conn.workerId, pr.record.state(), pr.record.attempt(),
+                                    pr.record.startedAt(), 0, pr.record.producedOutputs(), null);
+                            eventHub.publish(WorkerWsMessage.PARTITION_INPUTS_READY, prepared.sessionId(), partitionId,
+                                    conn.workerId, Map.of("attempt", prepared.attempt()), null, null, List.of(prepared));
+                        } catch (RuntimeException e) {
+                            pr.inputPreparation = previous;
+                            throw e;
+                        }
+                        pr.record = prepared;
                     }
                 }
             }
@@ -1413,6 +1447,12 @@ public final class SessionCoordinator {
                     acknowledgeResult(arrival.conn(), deliveryId);
                     dispatchIfEligibleAgain(arrival);
                     return;
+                }
+                // The arrival still made the worker eligible again, whether or not its batch committed.
+                try {
+                    dispatchIfEligibleAgain(arrival);
+                } catch (RuntimeException dispatchFailure) {
+                    failure.addSuppressed(dispatchFailure);
                 }
             }
             // Unacknowledged, so the worker resends the batch.
@@ -1718,8 +1758,11 @@ public final class SessionCoordinator {
             if ((pr.record.state() == PartitionState.ASSIGNED || pr.record.state() == PartitionState.RUNNING)
                     && pr.lastProgressAt < cutoff) {
                 String stalledWorkerId = pr.record.workerId();
-                releaseStalledWorker(pr);
+                WorkerConnection stalled = pr.activeConnectionId != null ? workers.get(pr.activeConnectionId) : null;
+                int stalledAttempt = pr.record.attempt();
+                // Cancel only once the requeue committed. If it fails, nothing changed and the next sweep retries.
                 requeueOrLosePartition(pr, stalledWorkerId, "Worker heartbeat lease expired");
+                releaseStalledWorker(pr, stalled, stalledAttempt);
             }
         }
         dispatchPendingPartitions();
@@ -1728,18 +1771,17 @@ public final class SessionCoordinator {
     private void completePartition(WorkerConnection conn, PartitionCompletedPayload done, String deliveryId) {
         PartitionRuntime pr = partitions.get(done.partitionId());
         if (pr != null) {
-            pr.activeConnectionId = null;
-            pr.inFlightTestKeys.clear();
             PartitionState endState = done.success() ? PartitionState.COMPLETED : PartitionState.FAILED;
             long now = now();
             long started = pr.record.startedAt() > 0L ? pr.record.startedAt() : now;
             List<String> producedOutputs = done.outputArtifacts().stream()
                     .map(WorkspaceFileSet::relativePath)
                     .toList();
+            InputPreparation previousPreparation = pr.inputPreparation;
             if (done.inputPreparation() != null) {
                 pr.inputPreparation = done.inputPreparation();
             }
-            pr.record = pr.buildRecord(
+            PartitionRecord finished = pr.buildRecord(
                     conn.workerId,
                     endState,
                     pr.record.attempt(),
@@ -1750,16 +1792,26 @@ public final class SessionCoordinator {
             );
             Map<String, Object> data = new LinkedHashMap<>();
             data.put("state", endState.name());
-            data.put("attempt", pr.record.attempt());
-            data.put("workUnits", pr.record.workUnits().stream().map(WorkUnitSpec::key).toList());
+            data.put("attempt", finished.attempt());
+            data.put("workUnits", finished.workUnits().stream().map(WorkUnitSpec::key).toList());
             if (done.errorMessage() != null) {
                 data.put("errorMessage", done.errorMessage());
             }
             if (!done.outputArtifacts().isEmpty()) {
                 data.put("outputArtifacts", done.outputArtifacts());
             }
-            eventHub.publish("partition.completed", pr.record.sessionId(), pr.record.partitionId(), conn.workerId, data,
-                    deliveryId, null, List.of(pr.record));
+            try {
+                eventHub.publish("partition.completed", finished.sessionId(), finished.partitionId(), conn.workerId,
+                        data, deliveryId, null, List.of(finished));
+            } catch (RuntimeException e) {
+                // Nothing committed and nothing acknowledged: the attempt stays live, so the completion the worker
+                // resends is accepted instead of being treated as stale.
+                pr.inputPreparation = previousPreparation;
+                throw e;
+            }
+            pr.activeConnectionId = null;
+            pr.inFlightTestKeys.clear();
+            pr.record = finished;
         }
 
         if (done.partitionId().equals(conn.activePartitionId)) {
@@ -1772,60 +1824,59 @@ public final class SessionCoordinator {
         dispatchPendingPartitions();
     }
 
+    /**
+     * Ends the partition's current attempt: requeues it while retries remain, otherwise marks it lost. The change is
+     * committed before any in-memory state changes, so a failed commit leaves the attempt exactly as stored.
+     */
     private void requeueOrLosePartition(PartitionRuntime pr, String previousWorkerId, String reason) {
-        pr.activeConnectionId = null;
         SessionRuntime session = getOrRehydrateSession(pr.record.sessionId());
         List<String> interrupted = List.copyOf(pr.inFlightTestKeys);
+        long now = now();
+        long startedAt = pr.record.startedAt() > 0L ? pr.record.startedAt() : now;
+        PartitionRecord ended = pr.buildRecord(
+                previousWorkerId,
+                PartitionState.LOST,
+                pr.record.attempt(),
+                startedAt,
+                now,
+                pr.record.producedOutputs(),
+                reason
+        );
+        boolean requeue = pr.retriesUsed < pr.maxRetries;
+        PartitionRecord next = ended;
+        // Building a record for another attempt drops the input preparation, so keep it until the commit succeeds.
+        InputPreparation preparation = pr.inputPreparation;
+        try {
+            if (requeue) {
+                int nextAttempt = pr.retriesUsed + 2;
+                next = pr.buildRecord(null, PartitionState.PENDING, nextAttempt, 0L, 0L, List.of(), null);
+                eventHub.publish("partition.requeued", next.sessionId(), next.partitionId(), previousWorkerId, Map.of(
+                        "reason", reason,
+                        "retriesUsed", pr.retriesUsed + 1,
+                        "maxRetries", pr.maxRetries,
+                        "nextAttempt", nextAttempt,
+                        "interruptedTestKeys", interrupted
+                ), null, null, List.of(ended, next));
+            } else {
+                eventHub.publish("partition.lost", ended.sessionId(), ended.partitionId(), previousWorkerId, Map.of(
+                        "reason", reason,
+                        "workUnits", ended.workUnits().stream().map(WorkUnitSpec::key).toList(),
+                        "interruptedTestKeys", interrupted
+                ), null, null, List.of(ended));
+            }
+        } catch (RuntimeException e) {
+            pr.inputPreparation = preparation;
+            throw e;
+        }
+        if (requeue) {
+            pr.retriesUsed++;
+        }
+        pr.record = next;
+        pr.activeConnectionId = null;
         if (session != null) {
             session.failedOrInterruptedTests.addAll(interrupted);
         }
         pr.inFlightTestKeys.clear();
-        long now = now();
-        long startedAt = pr.record.startedAt() > 0L ? pr.record.startedAt() : now;
-        if (pr.retriesUsed < pr.maxRetries) {
-            PartitionRecord evictedAttempt = pr.buildRecord(
-                    previousWorkerId,
-                    PartitionState.LOST,
-                    pr.record.attempt(),
-                    startedAt,
-                    now,
-                    pr.record.producedOutputs(),
-                    reason
-            );
-            pr.retriesUsed++;
-            int nextAttempt = pr.retriesUsed + 1;
-            pr.record = pr.buildRecord(
-                    null,
-                    PartitionState.PENDING,
-                    nextAttempt,
-                    0L,
-                    0L,
-                    List.of(),
-                    null
-            );
-            eventHub.publish("partition.requeued", pr.record.sessionId(), pr.record.partitionId(), previousWorkerId, Map.of(
-                    "reason", reason,
-                    "retriesUsed", pr.retriesUsed,
-                    "maxRetries", pr.maxRetries,
-                    "nextAttempt", nextAttempt,
-                    "interruptedTestKeys", interrupted
-            ), null, null, List.of(evictedAttempt, pr.record));
-        } else {
-            pr.record = pr.buildRecord(
-                    previousWorkerId,
-                    PartitionState.LOST,
-                    pr.record.attempt(),
-                    startedAt,
-                    now,
-                    pr.record.producedOutputs(),
-                    reason
-            );
-            eventHub.publish("partition.lost", pr.record.sessionId(), pr.record.partitionId(), previousWorkerId, Map.of(
-                    "reason", reason,
-                    "workUnits", pr.record.workUnits().stream().map(WorkUnitSpec::key).toList(),
-                    "interruptedTestKeys", interrupted
-            ), null, null, List.of(pr.record));
-        }
     }
 
     private void dispatchPendingPartitions() {
@@ -1918,15 +1969,20 @@ public final class SessionCoordinator {
      * lease expired is usually frozen or still running the attempt.
      */
     private void releaseStalledWorker(PartitionRuntime pr) {
-        WorkerConnection stalled = pr.activeConnectionId != null ? workers.get(pr.activeConnectionId) : null;
-        if (stalled == null) {
+        releaseStalledWorker(pr, pr.activeConnectionId != null ? workers.get(pr.activeConnectionId) : null,
+                pr.record.attempt());
+    }
+
+    /** Cancels {@code attempt} of {@code pr} on {@code stalled}, the connection that was running it, if still open. */
+    private void releaseStalledWorker(PartitionRuntime pr, WorkerConnection stalled, int attempt) {
+        if (stalled == null || workers.get(stalled.connectionId) != stalled) {
             return;
         }
         try {
             stalled.sender.accept(new WorkerWsMessage(WorkerWsMessage.PARTITION_CANCEL, Map.of(
                     "partitionId", pr.record.partitionId(),
                     "sessionId", pr.record.sessionId(),
-                    "attempt", pr.record.attempt())));
+                    "attempt", attempt)));
         } catch (RuntimeException e) {
             LOG.debug("Failed to send {} to worker {}", WorkerWsMessage.PARTITION_CANCEL, stalled.workerId, e);
         }
@@ -1934,7 +1990,7 @@ public final class SessionCoordinator {
             stalled.activePartitionId = null;
         }
         stalled.cancelledPartitionId = pr.record.partitionId();
-        stalled.cancelledAttempt = pr.record.attempt();
+        stalled.cancelledAttempt = attempt;
         stalled.allowLegacyCancelAck = !pr.earlierAttemptWorkerIds.contains(stalled.workerId);
         persistWorker(stalled);
     }
