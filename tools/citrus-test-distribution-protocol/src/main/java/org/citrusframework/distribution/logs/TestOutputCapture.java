@@ -41,10 +41,15 @@ import org.citrusframework.distribution.model.TestOutputState;
  * A write on thread T is attributed to, in this order:
  * <ol>
  *     <li>the test bound to T, if it has not finished (threads started by a test inherit its binding);</li>
+ *     <li>the class bound to T, if it has not finished (inherited the same way), so class setup and
+ *     teardown output and output of threads that outlive their test go to the class;</li>
  *     <li>the single running test, if exactly one test is running;</li>
- *     <li>the class bound to T, if it has not finished (inherited the same way);</li>
  *     <li>the partition entry.</li>
  * </ol>
+ * {@link #classStarted} clears the thread's test binding and {@link #testStarted} replaces its class binding,
+ * so bindings inherited by pooled threads (for example JUnit's ForkJoinPool workers) never leak to another
+ * test or class.
+ * <p>
  * Test and class entries also feed a {@link FailureOutputCollector} so that a failed test (or class) returns
  * a trimmed copy of its output, claimed from a per-batch {@link FailureOutputBudget}.
  * <p>
@@ -144,6 +149,8 @@ public final class TestOutputCapture implements TestOutputHooks, AutoCloseable {
         boundTest.set(test);
         if (classSlot != null) {
             boundClass.set(classSlot);
+        } else {
+            boundClass.remove();
         }
     }
 
@@ -165,6 +172,7 @@ public final class TestOutputCapture implements TestOutputHooks, AutoCloseable {
         } finally {
             lock.writeLock().unlock();
         }
+        boundTest.remove();
         boundClass.set(classSlot);
     }
 
@@ -310,12 +318,12 @@ public final class TestOutputCapture implements TestOutputHooks, AutoCloseable {
         if (test != null && !test.finished) {
             return test;
         }
-        if (tests.size() == 1) {
-            return tests.values().iterator().next();
-        }
         Slot classSlot = boundClass.get();
         if (classSlot != null && !classSlot.finished) {
             return classSlot;
+        }
+        if (tests.size() == 1) {
+            return tests.values().iterator().next();
         }
         return partition;
     }

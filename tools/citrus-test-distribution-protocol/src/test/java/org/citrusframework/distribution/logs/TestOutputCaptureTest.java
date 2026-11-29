@@ -286,6 +286,113 @@ class TestOutputCaptureTest {
         }
     }
 
+    @Test
+    void inheritedTestBindingDoesNotLeakIntoClassSetup() throws Exception {
+        String classB = "org.example.BTest";
+        try (TestOutputCapture capture = TestOutputCapture.create(newWriter(), OutputCaptureMode.ALL, nullStream())) {
+            runOnNewThread(() -> {
+                capture.classStarted(CLASS_A);
+                capture.testStarted(id("x"), CLASS_A, "x()");
+                // created while bound to the running test x, like a ForkJoinPool worker
+                runOnNewThread(() -> {
+                    capture.classStarted(classB);
+                    capture.out().println("B setup");
+                    capture.classFinished(classB, false);
+                });
+                capture.out().println("in x");
+                capture.testFinished(id("x"), false);
+                capture.classFinished(CLASS_A, false);
+            });
+        }
+        String nl = System.lineSeparator();
+        try (TestLogReader reader = TestLogReader.index(log, tempDir)) {
+            assertThat(reader.classEntry(classB).orElseThrow().text(false)).isEqualTo("B setup" + nl);
+            assertThat(reader.test(id("x")).orElseThrow().text(false)).isEqualTo("in x" + nl);
+        }
+    }
+
+    @Test
+    void testStartedReplacesInheritedClassBinding() throws Exception {
+        try (TestOutputCapture capture = TestOutputCapture.create(newWriter(), OutputCaptureMode.ALL, nullStream())) {
+            capture.classStarted(CLASS_A);
+            runOnNewThread(() -> {
+                // inherits class A; starts a test of a class that has no class entry
+                capture.testStarted(id("y"), "org.example.Other", "y()");
+                capture.testFinished(id("y"), false);
+                capture.out().println("after y");
+            });
+            capture.classFinished(CLASS_A, false);
+        }
+        try (TestLogReader reader = TestLogReader.index(log, tempDir)) {
+            assertThat(reader.classEntry(CLASS_A)).isEmpty();
+            assertThat(reader.partitionEntry().orElseThrow().text(false))
+                    .isEqualTo("after y" + System.lineSeparator());
+        }
+    }
+
+    @Test
+    void unboundThreadGoesToSingleRunningTestElsePartition() throws Exception {
+        try (TestOutputCapture capture = TestOutputCapture.create(newWriter(), OutputCaptureMode.ALL, nullStream())) {
+            runOnNewThread(() -> capture.testStarted(id("one"), CLASS_A, "one()"));
+            capture.out().println("while one runs");
+            runOnNewThread(() -> capture.testStarted(id("two"), CLASS_A, "two()"));
+            capture.out().println("while two run");
+            capture.testFinished(id("one"), false);
+            capture.testFinished(id("two"), false);
+        }
+        String nl = System.lineSeparator();
+        try (TestLogReader reader = TestLogReader.index(log, tempDir)) {
+            assertThat(reader.test(id("one")).orElseThrow().text(false)).isEqualTo("while one runs" + nl);
+            assertThat(reader.test(id("two"))).isEmpty();
+            assertThat(reader.partitionEntry().orElseThrow().text(false)).isEqualTo("while two run" + nl);
+        }
+    }
+
+    @Test
+    void threadBoundToClassWinsOverSingleRunningTest() throws Exception {
+        String classB = "org.example.BTest";
+        try (TestOutputCapture capture = TestOutputCapture.create(newWriter(), OutputCaptureMode.ALL, nullStream())) {
+            runOnNewThread(() -> {
+                capture.classStarted(CLASS_A);
+                capture.testStarted(id("one"), CLASS_A, "one()");
+            });
+            capture.classStarted(classB);
+            capture.out().println("B setup");
+            capture.classFinished(classB, false);
+            capture.testFinished(id("one"), false);
+            capture.classFinished(CLASS_A, false);
+        }
+        try (TestLogReader reader = TestLogReader.index(log, tempDir)) {
+            assertThat(reader.classEntry(classB).orElseThrow().text(false))
+                    .isEqualTo("B setup" + System.lineSeparator());
+            assertThat(reader.test(id("one"))).isEmpty();
+        }
+    }
+
+    private interface ThrowingRunnable {
+        void run() throws Exception;
+    }
+
+    /** Runs the action on a new thread (which inherits the current thread's bindings) and waits for it. */
+    private static void runOnNewThread(ThrowingRunnable action) throws Exception {
+        AtomicReference<Throwable> error = new AtomicReference<>();
+        Thread thread = new Thread(() -> {
+            try {
+                action.run();
+            } catch (Throwable t) {
+                error.set(t);
+            }
+        });
+        thread.start();
+        thread.join(10_000);
+        assertThat(thread.isAlive()).isFalse();
+        if (error.get() instanceof Exception e) {
+            throw e;
+        } else if (error.get() instanceof Error e) {
+            throw e;
+        }
+    }
+
     private static PrintStream nullStream() {
         return new PrintStream(OutputStream.nullOutputStream(), true, StandardCharsets.UTF_8);
     }
