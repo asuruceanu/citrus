@@ -98,6 +98,7 @@ class DistributionUiResourcesTest {
                     .contains("errorMessage")
                     .contains("safeDecodeSegment")
                     .contains("collectLatestTestFailures")
+                    .contains("function countTestExecutions(", "retried attempt", "Distinct tests by location")
                     .contains("session.failureReason")
                     .contains("session-failure-banner")
                     .contains("refreshInFlight")
