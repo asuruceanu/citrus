@@ -936,6 +936,59 @@ class DistributionCoordinatorServerTest {
         }
     }
 
+    @Test
+    void failedEventWithFullOutputPassesWebSocket() throws Exception {
+        try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(
+                blobConfig(tempDir.resolve("full-output-cache"), "full_output"))) {
+            server.start();
+            BuildSessionResponse session = DistributionJson.fromJson(postJson(server.baseUrl() + "/api/v1/sessions",
+                    new CreateSessionRequest("citrus", "main", "abc", List.of(), 1, 1)).body(), BuildSessionResponse.class);
+            WorkUnitSpec unit = new WorkUnitSpec("org.example.NoisyIT", "org.example.NoisyIT", null, null, Map.of(), 1_000L);
+            ArtifactRef artifact = new ArtifactRef("test.jar", "d".repeat(64), ArtifactKind.JAR, 128L);
+            assertThat(postJson(server.baseUrl() + "/api/v1/sessions/" + session.sessionId() + "/work",
+                    new SubmitWorkRequest("sub-1", "citrus-http", List.of(artifact), Map.of(), List.of(unit), 1, 0))
+                    .statusCode()).isEqualTo(200);
+
+            WsCollector collector = new WsCollector();
+            WebSocket ws = connectWorker(server.wsUrl(), collector, new WorkerRegisterPayload("worker-noisy", "host", Map.of()));
+            try {
+                assertThat(collector.nextMessage().type()).isEqualTo(WorkerWsMessage.WORKER_REGISTERED);
+                PartitionAssignPayload assign = DistributionJson.convert(collector.nextMessage().payload(), PartitionAssignPayload.class);
+                sendWs(ws, WorkerWsMessage.PARTITION_STARTED, Map.of("partitionId", assign.partitionId(), "sessionId", session.sessionId()));
+
+                // 64 KiB of output (first 32 KiB + last 32 KiB) of control characters that JSON-escape to six bytes each,
+                // so the message is well above the default 64 KiB frame and 256 KiB message limits.
+                String half = "\u0001".repeat(32 * 1024);
+                var output = new FailureOutput(TestOutputState.CAPTURED,
+                        List.of(OutputChunk.out(half), OutputChunk.gap(1_000), OutputChunk.err(half)),
+                        64 * 1024 + 1_000, 64 * 1024, true);
+                @SuppressWarnings("unchecked")
+                Map<String, Object> event = DistributionJson.convert(new WorkerTestEventPayload(assign.partitionId(),
+                        session.sessionId(), assign.attempt(), unit.key(), unit.className(), "noisy",
+                        TestOutcomeStatus.FAILED, 10L, "boom", null, List.of(), "uid", null, output), Map.class);
+                String deliveryId = "0000000000000000001-" + java.util.UUID.randomUUID();
+                Map<String, Object> payload = Map.of(WorkerWsMessage.DELIVERY_ID, deliveryId, "events", List.of(event));
+                assertThat(DistributionJson.toJson(new WorkerWsMessage(WorkerWsMessage.TEST_EVENTS, payload)).length())
+                        .isGreaterThan(262_144);
+                sendWs(ws, WorkerWsMessage.TEST_EVENTS, payload);
+
+                WorkerWsMessage ack = collector.nextMessage();
+                assertThat(ack.type()).isEqualTo(WorkerWsMessage.RESULT_ACK);
+                assertThat(ack.payload()).containsEntry(WorkerWsMessage.DELIVERY_ID, deliveryId);
+                assertThat(collector.closeCode).isNotDone();
+
+                HttpResponse<String> logs = logRequest(server.baseUrl() + "/api/v1/sessions/" + session.sessionId()
+                        + "/test-logs", "GET", HttpRequest.BodyPublishers.noBody());
+                assertThat(logs.statusCode()).as(logs.body()).isEqualTo(200);
+                List<Map<String, Object>> summaries = DistributionJson.fromJson(logs.body(), List.class);
+                assertThat(summaries).singleElement().satisfies(summary ->
+                        assertThat(summary).containsEntry("keptBytes", 64 * 1024));
+            } finally {
+                ws.abort();
+            }
+        }
+    }
+
     private String createSession(DistributionCoordinatorServer server) throws Exception {
         HttpResponse<String> created = postJson(server.baseUrl() + "/api/v1/sessions",
                 new CreateSessionRequest("citrus", "main", "abc", List.of(), 1, 0));

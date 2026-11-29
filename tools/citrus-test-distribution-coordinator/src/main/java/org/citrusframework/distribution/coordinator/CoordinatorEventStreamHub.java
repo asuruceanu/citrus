@@ -16,6 +16,7 @@
 
 package org.citrusframework.distribution.coordinator;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.HashSet;
 import java.util.List;
@@ -23,6 +24,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.atomic.LongAdder;
 
 import io.vertx.core.http.HttpServerResponse;
 import org.citrusframework.distribution.config.DistributionJson;
@@ -47,6 +49,8 @@ public final class CoordinatorEventStreamHub {
     private static final int MAX_GLOBAL_HISTORY = 2_000;
 
     private final DistributionStore store;
+    private final Duration replayWait;
+    private final LongAdder slowClientDisconnects = new LongAdder();
     private final Map<String, Set<SseSubscriber>> sessionSubscribers = new ConcurrentHashMap<>();
     private final Set<SseSubscriber> globalSubscribers = new CopyOnWriteArraySet<>();
 
@@ -83,7 +87,22 @@ public final class CoordinatorEventStreamHub {
     }
 
     public CoordinatorEventStreamHub(DistributionStore store) {
+        this(store, SseSubscriber.DEFAULT_REPLAY_WAIT);
+    }
+
+    /**
+     * @param replayWait how long replay waits for a slow client to drain before disconnecting it
+     */
+    CoordinatorEventStreamHub(DistributionStore store, Duration replayWait) {
         this.store = store;
+        this.replayWait = replayWait;
+    }
+
+    /**
+     * Event stream clients disconnected because they fell more than {@link SseSubscriber#MAX_UNSENT_BYTES} behind.
+     */
+    public long slowClientDisconnects() {
+        return slowClientDisconnects.sum();
     }
 
     public CoordinatorEvent publish(String type, String sessionId, String partitionId, String workerId, Map<String, Object> data) {
@@ -172,12 +191,13 @@ public final class CoordinatorEventStreamHub {
             return;
         }
         String formatted = SseSubscriber.format(event);
-        broadcast(globalSubscribers, event, formatted);
+        long bytes = SseSubscriber.utf8Length(formatted);
+        broadcast(globalSubscribers, event, formatted, bytes);
         if (sessionId != null) {
             Set<SseSubscriber> subs = sessionSubscribers.get(sessionId);
             if (subs != null) {
                 // A session subscriber ends its own stream once it has written the completion event.
-                broadcast(subs, event, formatted);
+                broadcast(subs, event, formatted, bytes);
                 if ("session.completed".equals(type) || "session.aborted".equals(type)) {
                     sessionSubscribers.remove(sessionId);
                 }
@@ -191,7 +211,8 @@ public final class CoordinatorEventStreamHub {
      */
     public void subscribeSession(String sessionId, long afterSequence, HttpServerResponse response) {
         prepareSseHeaders(response);
-        var subscriber = new SseSubscriber(response, afterSequence, true);
+        var subscriber = new SseSubscriber(response, afterSequence, true, "session", slowClientDisconnects::increment,
+                replayWait);
         response.closeHandler(v -> removeSessionSubscriber(sessionId, subscriber));
         response.exceptionHandler(err -> removeSessionSubscriber(sessionId, subscriber));
         synchronized (this) {
@@ -228,7 +249,8 @@ public final class CoordinatorEventStreamHub {
      */
     public void subscribeGlobal(long afterSequence, HttpServerResponse response) {
         prepareSseHeaders(response);
-        var subscriber = new SseSubscriber(response, afterSequence);
+        var subscriber = new SseSubscriber(response, afterSequence, false, "global", slowClientDisconnects::increment,
+                replayWait);
         response.closeHandler(v -> globalSubscribers.remove(subscriber));
         response.exceptionHandler(err -> globalSubscribers.remove(subscriber));
         synchronized (this) {
@@ -258,11 +280,11 @@ public final class CoordinatorEventStreamHub {
         response.write(": connected\n\n");
     }
 
-    private void broadcast(Set<SseSubscriber> subscribers, CoordinatorEvent event, String frame) {
+    private void broadcast(Set<SseSubscriber> subscribers, CoordinatorEvent event, String frame, long bytes) {
         for (SseSubscriber subscriber : subscribers) {
             if (!subscriber.closed()) {
                 try {
-                    subscriber.offer(event, frame);
+                    subscriber.offer(event, frame, bytes);
                 } catch (RuntimeException e) {
                     LOG.warn("Closing an event stream subscriber after a failed write of event {}", event.sequence(), e);
                     subscriber.close();

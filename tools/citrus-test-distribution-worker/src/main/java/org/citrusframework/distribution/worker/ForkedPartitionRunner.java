@@ -102,7 +102,8 @@ final class ForkedPartitionRunner implements PartitionRunner {
 
     private static final int MAX_HELLO_LINE = 1024 * 1024;
     private static final long EVENT_BATCH_WAIT_NANOS = TimeUnit.MILLISECONDS.toNanos(2);
-    // Leave headroom for the delivery envelope under the default 64 KiB WebSocket frame limit.
+    // Target batch size. An event larger than this, such as a failed test with 64 KiB of output (several times that
+    // once JSON-escaped), goes in a batch of its own; the coordinator accepts WebSocket messages up to 2 MiB.
     private static final int EVENT_BATCH_BYTES = 48 * 1024;
     private static final int MAX_EVENT_LINE = 64 * 1024 * 1024;
     private static final int STDERR_TAIL_LINES = 50;

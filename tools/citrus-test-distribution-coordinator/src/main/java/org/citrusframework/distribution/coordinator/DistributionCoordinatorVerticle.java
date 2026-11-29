@@ -32,6 +32,7 @@ import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.http.HttpMethod;
 import io.vertx.core.http.HttpServer;
+import io.vertx.core.http.HttpServerOptions;
 import io.vertx.core.http.ServerWebSocket;
 import io.vertx.ext.web.Router;
 import io.vertx.ext.web.RoutingContext;
@@ -74,6 +75,9 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
     private static final Logger LOG = LoggerFactory.getLogger(DistributionCoordinatorVerticle.class);
     private static final String USAGE_INTERVAL_HEADER = "X-Citrus-Usage-Sample-Interval-Ms";
     private static final int MAX_HISTORY_TEST_KEYS = 10_000;
+    // Worker WebSocket frames and messages. A failed test's event carries up to 64 KiB of output, which JSON
+    // escaping can grow several times over.
+    private static final int MAX_WEB_SOCKET_BYTES = 2 * 1024 * 1024;
     private static final ObjectReader HISTORY_REQUEST_READER = DistributionJson.mapper()
             .readerFor(HistoricalDurationsRequest.class)
             .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
@@ -218,7 +222,10 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         router.get("/api/v1/tests/history/runs").handler(this::handleTestHistoryRuns);
         router.post("/api/v1/history/durations").handler(this::handleHistoricalDurations);
 
-        httpServer = vertx.createHttpServer().requestHandler(router);
+        httpServer = vertx.createHttpServer(new HttpServerOptions()
+                        .setMaxWebSocketFrameSize(MAX_WEB_SOCKET_BYTES)
+                        .setMaxWebSocketMessageSize(MAX_WEB_SOCKET_BYTES))
+                .requestHandler(router);
         sampleUsage().onComplete(initial -> httpServer.listen(config.port(), resolveListenHost(config))
                 .onSuccess(server -> {
                     dashboardTimerId = vertx.setPeriodic(1_000L, id -> eventHub.flushDashboardChanges());

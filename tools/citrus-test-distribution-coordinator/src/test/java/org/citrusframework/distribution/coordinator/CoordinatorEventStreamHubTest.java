@@ -27,6 +27,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import io.vertx.core.Future;
+import io.vertx.core.Promise;
 import io.vertx.core.http.HttpServerResponse;
 import org.citrusframework.distribution.store.DistributionStore;
 import org.citrusframework.distribution.store.JdbcDistributionStore;
@@ -218,6 +219,145 @@ class CoordinatorEventStreamHubTest {
         assertThat(failing.ended()).isTrue();
     }
 
+    @Test
+    void liveClientBeyondOneMiBIsDisconnected() {
+        var hub = new CoordinatorEventStreamHub(store);
+        var response = new PendingResponse();
+        hub.subscribeGlobal(0, response.mock);
+
+        for (int i = 0; i < 200; i++) {
+            publishLarge(hub);
+        }
+
+        assertThat(response.ended()).isTrue();
+        assertThat(hub.slowClientDisconnects()).isEqualTo(1);
+        assertThat(response.eventBytes()).isPositive().isLessThanOrEqualTo(SseSubscriber.MAX_UNSENT_BYTES);
+        // Later events neither reach the closed stream nor count it again.
+        int written = response.sequences().size();
+        publishLarge(hub);
+        assertThat(response.sequences()).hasSize(written);
+        assertThat(hub.slowClientDisconnects()).isEqualTo(1);
+    }
+
+    @Test
+    void catchUpBufferBeyondOneMiBDisconnects() throws Exception {
+        var replayStarted = new CountDownLatch(1);
+        var releaseReplay = new CountDownLatch(1);
+        var hub = new CoordinatorEventStreamHub(blockingReplayStore(replayStarted, releaseReplay, false));
+        hub.publish("test.progress", SESSION, null, null, Map.of());
+
+        var response = new RecordingResponse();
+        var subscriber = CompletableFuture.runAsync(() -> hub.subscribeSession(SESSION, 0, response.mock));
+        try {
+            assertThat(replayStarted.await(10, TimeUnit.SECONDS)).isTrue();
+            var publishing = CompletableFuture.runAsync(() -> {
+                for (int i = 0; i < 200; i++) {
+                    publishLarge(hub);
+                }
+            });
+            publishing.get(30, TimeUnit.SECONDS);
+            assertThat(response.ended()).isTrue();
+            assertThat(hub.slowClientDisconnects()).isEqualTo(1);
+        } finally {
+            releaseReplay.countDown();
+        }
+        subscriber.get(10, TimeUnit.SECONDS);
+        assertThat(response.sequences()).hasSize(1);
+        assertThat(hub.slowClientDisconnects()).isEqualTo(1);
+    }
+
+    @Test
+    void drainingClientStaysConnected() {
+        var hub = new CoordinatorEventStreamHub(store);
+        var response = new RecordingResponse();
+        hub.subscribeGlobal(0, response.mock);
+
+        List<Long> published = new ArrayList<>();
+        for (int i = 0; i < 520; i++) {
+            published.add(publishLarge(hub));
+        }
+
+        assertThat(response.ended()).isFalse();
+        assertThat(hub.slowClientDisconnects()).isZero();
+        assertThat(response.sequences()).containsExactlyElementsOf(published);
+        assertThat(response.frames.stream().mapToLong(SseSubscriber::utf8Length).sum()).isGreaterThan(5L * 1024 * 1024);
+    }
+
+    @Test
+    void reconnectResumesAfterLastEvent() {
+        var hub = new CoordinatorEventStreamHub(store);
+        List<Long> published = new ArrayList<>();
+        var stalled = new PendingResponse();
+        hub.subscribeGlobal(0, stalled.mock);
+        for (int i = 0; i < 200; i++) {
+            published.add(publishLarge(hub));
+        }
+        assertThat(stalled.ended()).isTrue();
+        List<Long> first = stalled.sequences();
+        long lastEventId = first.getLast();
+
+        // More events while the client is away, then it reconnects with Last-Event-ID.
+        for (int i = 0; i < 10; i++) {
+            published.add(publishLarge(hub));
+        }
+        var resumed = new RecordingResponse();
+        hub.subscribeGlobal(lastEventId, resumed.mock);
+        for (int i = 0; i < 10; i++) {
+            published.add(publishLarge(hub));
+        }
+
+        List<Long> seen = new ArrayList<>(first);
+        seen.addAll(resumed.sequences());
+        assertThat(seen).containsExactlyElementsOf(published);
+        assertThat(resumed.ended()).isFalse();
+        assertThat(hub.slowClientDisconnects()).isEqualTo(1);
+    }
+
+    @Test
+    void replayWaitsForADrainingClient() throws Exception {
+        var hub = new CoordinatorEventStreamHub(store);
+        List<Long> published = new ArrayList<>();
+        for (int i = 0; i < 300; i++) {
+            published.add(publishLarge(hub));
+        }
+        var response = new PendingResponse();
+        var drainer = CompletableFuture.runAsync(() -> {
+            while (!response.ended() && response.sequences().size() < published.size()) {
+                response.completeAll();
+                java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(2));
+            }
+            response.completeAll();
+        });
+
+        hub.subscribeGlobal(0, response.mock);
+        drainer.get(30, TimeUnit.SECONDS);
+
+        assertThat(response.ended()).isFalse();
+        assertThat(hub.slowClientDisconnects()).isZero();
+        assertThat(response.sequences()).containsExactlyElementsOf(published);
+    }
+
+    @Test
+    void replayDisconnectsAStalledClient() {
+        var hub = new CoordinatorEventStreamHub(store, java.time.Duration.ofMillis(200));
+        for (int i = 0; i < 200; i++) {
+            publishLarge(hub);
+        }
+        var response = new PendingResponse();
+
+        long started = System.nanoTime();
+        hub.subscribeGlobal(0, response.mock);
+
+        assertThat(System.nanoTime() - started).isLessThan(TimeUnit.SECONDS.toNanos(5));
+        assertThat(response.ended()).isTrue();
+        assertThat(hub.slowClientDisconnects()).isEqualTo(1);
+        assertThat(response.eventBytes()).isPositive().isLessThanOrEqualTo(SseSubscriber.MAX_UNSENT_BYTES);
+    }
+
+    private static long publishLarge(CoordinatorEventStreamHub hub) {
+        return hub.publish("test.progress", SESSION, null, null, Map.of("pad", "x".repeat(10 * 1024))).sequence();
+    }
+
     /**
      * Blocks {@code replayEvents} until released, either before the real replay (events published meanwhile are seen
      * by both the replay and the live buffer) or after it (they reach only the live buffer).
@@ -247,6 +387,63 @@ class CoordinatorEventStreamHubTest {
         replayStarted.countDown();
         if (!releaseReplay.await(10, TimeUnit.SECONDS)) {
             throw new IllegalStateException("Replay was never released");
+        }
+    }
+
+    /** A response whose writes stay pending until {@link #completeAll()}, like a client that stopped reading. */
+    private static final class PendingResponse {
+
+        private final List<String> frames = new ArrayList<>();
+        private final List<Promise<Void>> pending = new ArrayList<>();
+        private final AtomicBoolean ended = new AtomicBoolean();
+        private final HttpServerResponse mock = mock(HttpServerResponse.class, RETURNS_SELF);
+
+        PendingResponse() {
+            when(mock.write(anyString())).thenAnswer(invocation -> {
+                synchronized (frames) {
+                    if (ended.get()) {
+                        return Future.failedFuture("Response has already been ended");
+                    }
+                    frames.add(invocation.getArgument(0));
+                    Promise<Void> promise = Promise.promise();
+                    pending.add(promise);
+                    return promise.future();
+                }
+            });
+            when(mock.end()).thenAnswer(invocation -> {
+                ended.set(true);
+                return Future.succeededFuture();
+            });
+            when(mock.ended()).thenAnswer(invocation -> ended.get());
+            when(mock.closed()).thenReturn(false);
+        }
+
+        void completeAll() {
+            List<Promise<Void>> toComplete;
+            synchronized (frames) {
+                toComplete = List.copyOf(pending);
+                pending.clear();
+            }
+            toComplete.forEach(Promise::tryComplete);
+        }
+
+        boolean ended() {
+            return ended.get();
+        }
+
+        long eventBytes() {
+            synchronized (frames) {
+                return frames.stream().filter(frame -> frame.startsWith("id: ")).mapToLong(SseSubscriber::utf8Length).sum();
+            }
+        }
+
+        List<Long> sequences() {
+            synchronized (frames) {
+                return frames.stream()
+                        .filter(frame -> frame.startsWith("id: "))
+                        .map(frame -> Long.parseLong(frame.substring(4, frame.indexOf('\n'))))
+                        .toList();
+            }
         }
     }
 
