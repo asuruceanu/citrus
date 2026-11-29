@@ -19,6 +19,7 @@ package org.citrusframework.distribution.worker;
 import java.io.BufferedWriter;
 import java.io.IOException;
 import java.io.OutputStreamWriter;
+import java.io.PrintStream;
 import java.io.Writer;
 import java.net.InetAddress;
 import java.net.Socket;
@@ -31,7 +32,14 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.citrusframework.distribution.config.DistributionJson;
+import org.citrusframework.distribution.config.DistributionSettings;
+import org.citrusframework.distribution.config.DistributionSettings.OutputCaptureMode;
 import org.citrusframework.distribution.config.ForkedJvmOptions;
+import org.citrusframework.distribution.logs.TestLogWriter;
+import org.citrusframework.distribution.logs.TestOutputCapture;
+import org.citrusframework.distribution.logs.TestOutputHooks;
+import org.citrusframework.distribution.model.FailureOutput;
+import org.citrusframework.distribution.model.TestOutputState;
 import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.workspace.WorkspaceLease;
 import org.junit.platform.engine.CancellationToken;
@@ -43,12 +51,23 @@ import org.junit.platform.engine.CancellationToken;
  * authenticates with {@code HELLO <token>}, applies the partition's system properties, runs the work units with
  * {@link PartitionJUnitLauncher} streaming {@code EVENT <json>} lines, sends {@code RESULT <json>} and exits.
  * The working directory is the partition workspace, set by the parent.
+ * <p>
+ * Unless output capture is {@code NONE}, {@code System.out} and {@code System.err} are captured per test into the
+ * gzip log {@link ForkRequest#testLogFile()} (stderr is still copied to the real stderr, so the parent's crash
+ * diagnostics keep seeing it). The log is flushed after every finished test and once a second, so a JVM that dies
+ * leaves a readable partial log, and closed before the result is sent.
  */
 public final class ForkedPartitionMain {
 
     /** What the parent asks the child to run. */
     public record ForkRequest(String partitionId, String sessionId, int attempt, String authToken,
-                              Map<String, String> systemProperties, List<WorkUnitSpec> workUnits) {
+                              Map<String, String> systemProperties, List<WorkUnitSpec> workUnits,
+                              String testLogFile, String outputCapture) {
+
+        public ForkRequest(String partitionId, String sessionId, int attempt, String authToken,
+                           Map<String, String> systemProperties, List<WorkUnitSpec> workUnits) {
+            this(partitionId, sessionId, attempt, authToken, systemProperties, workUnits, null, null);
+        }
     }
 
     /** Final line sent by the child. */
@@ -58,6 +77,8 @@ public final class ForkedPartitionMain {
     static final String HELLO = "HELLO ";
     static final String EVENT = "EVENT ";
     static final String RESULT = "RESULT ";
+
+    private static final long LOG_FLUSH_INTERVAL_MS = 1_000L;
 
     /** Set before this JVM closes the socket itself, so the parent watch does not mistake that for a lost parent. */
     private static volatile boolean finishing;
@@ -74,12 +95,14 @@ public final class ForkedPartitionMain {
         Runtime.getRuntime().addShutdownHook(new Thread(ForkedPartitionMain::destroyDescendants, "citrus-dist-child-cleanup"));
         ForkRequest request = DistributionJson.fromJson(Files.readString(Path.of(args[0])), ForkRequest.class);
         int exitCode = 0;
+        ChildCapture capture = null;
         try (Socket socket = new Socket(InetAddress.getLoopbackAddress(), Integer.parseInt(args[1]));
              Writer out = new BufferedWriter(new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8))) {
             try {
                 send(out, HELLO + request.authToken());
                 haltWhenParentDisappears(socket);
                 applySystemProperties(request.systemProperties());
+                capture = ChildCapture.start(request);
 
                 AtomicInteger events = new AtomicInteger();
                 PartitionJUnitLauncher.ExecutionSummary summary = PartitionJUnitLauncher.executeWorkUnits(
@@ -87,7 +110,9 @@ public final class ForkedPartitionMain {
                         ClassLoader.getSystemClassLoader(), CancellationToken.create(), event -> {
                             events.incrementAndGet();
                             sendQuietly(out, EVENT + DistributionJson.toJson(event));
-                        });
+                        }, capture.hooks());
+                // Complete the log before the result: the parent reads it once this JVM has exited.
+                capture.close();
                 // The parent may close its end as soon as it reads the result.
                 finishing = true;
                 send(out, RESULT + DistributionJson.toJson(
@@ -97,6 +122,9 @@ public final class ForkedPartitionMain {
                 finishing = true;
             }
         } catch (Throwable t) {
+            if (capture != null) {
+                capture.close();
+            }
             t.printStackTrace();
             exitCode = 1;
         }
@@ -168,6 +196,114 @@ public final class ForkedPartitionMain {
                 System.setProperty(key, value);
             }
         });
+    }
+
+    /**
+     * Output capture of this JVM: the hooks the launcher reports tests to, and the capture (if any) behind them.
+     * Nothing here ever fails the partition: a log that cannot be written is reported on stderr and dropped.
+     */
+    static final class ChildCapture {
+        private final TestOutputHooks hooks;
+        private final TestOutputCapture capture;
+        private final Thread flusher;
+
+        private ChildCapture(TestOutputHooks hooks, TestOutputCapture capture, Thread flusher) {
+            this.hooks = hooks;
+            this.capture = capture;
+            this.flusher = flusher;
+        }
+
+        static ChildCapture start(ForkRequest request) {
+            OutputCaptureMode mode = OutputCaptureMode.ALL;
+            try {
+                mode = DistributionSettings.parseOutputCaptureMode(request.outputCapture());
+            } catch (IllegalArgumentException e) {
+                System.err.println("Citrus test distribution: " + e.getMessage() + "; capturing all test output");
+            }
+            if (mode == OutputCaptureMode.NONE) {
+                return new ChildCapture(PartitionJUnitLauncher.uncapturedOutput(TestOutputState.DISABLED), null, null);
+            }
+            if (request.testLogFile() == null || request.testLogFile().isBlank()) {
+                return new ChildCapture(TestOutputHooks.NONE, null, null);
+            }
+            PrintStream stderr = System.err;
+            try {
+                TestLogWriter writer = new TestLogWriter(Path.of(request.testLogFile()), mode,
+                        TestLogWriter.PER_ENTRY_CAP, TestLogWriter.BATCH_CAP);
+                TestOutputCapture capture = TestOutputCapture.install(writer, mode, stderr);
+                Thread flusher = new Thread(() -> {
+                    try {
+                        while (!Thread.currentThread().isInterrupted()) {
+                            Thread.sleep(LOG_FLUSH_INTERVAL_MS);
+                            writer.flush();
+                        }
+                    } catch (InterruptedException ignored) {
+                        // Capture closed.
+                    }
+                }, "citrus-dist-child-log-flush");
+                flusher.setDaemon(true);
+                flusher.start();
+                ChildCapture child = new ChildCapture(flushing(capture, writer), capture, flusher);
+                // A test calling System.exit still leaves a complete log.
+                Runtime.getRuntime().addShutdownHook(new Thread(child::close, "citrus-dist-child-log-close"));
+                return child;
+            } catch (IOException | RuntimeException e) {
+                stderr.println("Citrus test distribution: test output is not captured: " + e);
+                return new ChildCapture(TestOutputHooks.NONE, null, null);
+            }
+        }
+
+        /** Flushes the log after every finished test or class, so a crash keeps every completed entry. */
+        private static TestOutputHooks flushing(TestOutputCapture capture, TestLogWriter writer) {
+            return new TestOutputHooks() {
+                @Override
+                public void testStarted(String uniqueId, String className, String displayName) {
+                    capture.testStarted(uniqueId, className, displayName);
+                }
+
+                @Override
+                public void classStarted(String className) {
+                    capture.classStarted(className);
+                }
+
+                @Override
+                public FailureOutput testFinished(String uniqueId, boolean failed) {
+                    try {
+                        return capture.testFinished(uniqueId, failed);
+                    } finally {
+                        writer.flush();
+                    }
+                }
+
+                @Override
+                public FailureOutput classFinished(String className, boolean failed) {
+                    try {
+                        return capture.classFinished(className, failed);
+                    } finally {
+                        writer.flush();
+                    }
+                }
+            };
+        }
+
+        TestOutputHooks hooks() {
+            return hooks;
+        }
+
+        /** Restores {@code System.out}/{@code System.err} and completes the log. Idempotent. */
+        void close() {
+            if (flusher != null) {
+                flusher.interrupt();
+            }
+            if (capture == null) {
+                return;
+            }
+            try {
+                capture.close();
+            } catch (IOException | RuntimeException e) {
+                System.err.println("Citrus test distribution: test output log dropped: " + e);
+            }
+        }
     }
 
     private static synchronized void send(Writer out, String line) throws IOException {

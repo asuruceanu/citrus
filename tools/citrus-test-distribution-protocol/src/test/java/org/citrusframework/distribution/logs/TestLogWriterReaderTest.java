@@ -191,6 +191,31 @@ class TestLogWriterReaderTest {
         assertThat(spoolDir).isEmptyDirectory();
     }
 
+    @Test
+    void flushMakesWrittenOutputReadableWithoutClose() throws Exception {
+        Path log = tempDir.resolve("batch.log.gz");
+        TestLogWriter writer = new TestLogWriter(log, OutputCaptureMode.ALL,
+                TestLogWriter.PER_ENTRY_CAP, TestLogWriter.BATCH_CAP);
+        try {
+            int a = writer.open(EntryKind.TEST, "a", "C", "a()");
+            write(writer, a, false, "finished line\n");
+            writer.finish(a, false);
+            int b = writer.open(EntryKind.TEST, "b", "C", "b()");
+            write(writer, b, false, "running line\n");
+            writer.flush();
+
+            // A crashed JVM leaves the file as it is now: no gzip trailer, entry b unfinished.
+            Path copy = Files.copy(log, tempDir.resolve("crashed.log.gz"));
+            Path spoolDir = Files.createDirectory(tempDir.resolve("spool"));
+            try (TestLogReader reader = TestLogReader.index(copy, spoolDir)) {
+                assertThat(reader.test("a").orElseThrow().text(false)).isEqualTo("finished line\n");
+                assertThat(reader.test("b").orElseThrow().text(false)).isEqualTo("running line\n");
+            }
+        } finally {
+            writer.close();
+        }
+    }
+
     private static void write(TestLogWriter writer, int id, boolean stderr, String text) {
         byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
         writer.write(id, stderr, bytes, 0, bytes.length);

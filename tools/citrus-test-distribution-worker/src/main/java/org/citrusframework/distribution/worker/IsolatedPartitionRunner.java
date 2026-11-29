@@ -63,11 +63,13 @@ import java.util.stream.Stream;
 
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.ForkedJvmOptions;
+import org.citrusframework.distribution.config.DistributionSettings.OutputCaptureMode;
 import org.citrusframework.distribution.config.DistributionSettings.WorkerCwdCheckMode;
 import org.citrusframework.distribution.config.PathRewriter;
 import org.citrusframework.distribution.model.InputPreparation;
 import org.citrusframework.distribution.model.ArtifactRef;
 import org.citrusframework.distribution.model.PartitionAssignPayload;
+import org.citrusframework.distribution.model.TestOutputState;
 import org.citrusframework.distribution.model.WorkerTestEventPayload;
 import org.citrusframework.distribution.model.WorkspaceFileSet;
 import org.citrusframework.distribution.workspace.WorkspaceLease;
@@ -116,10 +118,21 @@ public final class IsolatedPartitionRunner implements PartitionRunner {
      * a worker rule (such as writing into the worker's working directory); failing tests are reported as test events.
      */
     public record PartitionExecutionResult(boolean success, String errorMessage, List<WorkspaceFileSet> outputArtifacts,
-                                           InputPreparation inputPreparation) {
+                                           InputPreparation inputPreparation, ArtifactRef testLogs,
+                                           TestOutputState outputCapture) {
+
+        public PartitionExecutionResult(boolean success, String errorMessage, List<WorkspaceFileSet> outputArtifacts,
+                                        InputPreparation inputPreparation) {
+            this(success, errorMessage, outputArtifacts, inputPreparation, null, null);
+        }
 
         public PartitionExecutionResult(boolean success, String errorMessage, List<WorkspaceFileSet> outputArtifacts) {
             this(success, errorMessage, outputArtifacts, null);
+        }
+
+        /** Copy of this result with the given test log blob and output capture state. */
+        public PartitionExecutionResult withTestOutput(ArtifactRef logs, TestOutputState capture) {
+            return new PartitionExecutionResult(success, errorMessage, outputArtifacts, inputPreparation, logs, capture);
         }
 
         public PartitionExecutionResult {
@@ -147,7 +160,8 @@ public final class IsolatedPartitionRunner implements PartitionRunner {
             CancellationToken cancellationToken,
             Consumer<WorkerTestEventPayload> eventSink) {
         if (sharedCache != null) {
-            return execute(assignment, cancellationToken, eventSink, sharedCache, sharedBlobs);
+            return execute(assignment, cancellationToken, eventSink, sharedCache, sharedBlobs)
+                    .withTestOutput(null, inProcessOutputState(assignment));
         }
         WorkerFileCache cache;
         try {
@@ -157,8 +171,18 @@ public final class IsolatedPartitionRunner implements PartitionRunner {
             return new PartitionExecutionResult(false, e.getMessage() != null ? e.getMessage() : e.getClass().getName());
         }
         try (cache; CoordinatorBlobClient blobs = new CoordinatorBlobClient(config, cache)) {
-            return execute(assignment, cancellationToken, eventSink, cache, blobs);
+            return execute(assignment, cancellationToken, eventSink, cache, blobs)
+                    .withTestOutput(null, inProcessOutputState(assignment));
         }
+    }
+
+    /**
+     * Output capture state of an in-process run: tests running inside the worker's own JVM share its
+     * {@code System.out}/{@code System.err}, so their output is never captured.
+     */
+    private static TestOutputState inProcessOutputState(PartitionAssignPayload assignment) {
+        return PartitionJUnitLauncher.outputCaptureMode(assignment.systemProperties()) == OutputCaptureMode.NONE
+                ? TestOutputState.DISABLED : TestOutputState.NOT_CAPTURED_IN_WORKER;
     }
 
     /**
@@ -218,7 +242,8 @@ public final class IsolatedPartitionRunner implements PartitionRunner {
                     partitionCl.setDefaultAssertionStatus(Boolean.parseBoolean(assertions));
                 }
                 summary = PartitionJUnitLauncher.executeWorkUnits(assignment.partitionId(), assignment.sessionId(),
-                        assignment.attempt(), assignment.workUnits(), partitionCl, cancellationToken, eventSink);
+                        assignment.attempt(), assignment.workUnits(), partitionCl, cancellationToken, eventSink,
+                        PartitionJUnitLauncher.uncapturedOutput(inProcessOutputState(assignment)));
             }
             if (!summary.success()) {
                 LOG.debug("Partition {} failed during execution: {}", assignment.partitionId(), summary.errorMessage());

@@ -66,12 +66,14 @@ import org.citrusframework.distribution.cache.BlobCacheDirectory;
 import org.citrusframework.distribution.cache.WorkspacePackager;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
+import org.citrusframework.distribution.config.DistributionSettings.OutputCaptureMode;
 import org.citrusframework.distribution.config.ForkedJvmOptions;
 import org.citrusframework.distribution.config.QuarkusWorkspace;
 import org.citrusframework.distribution.model.InputPreparation;
 import org.citrusframework.distribution.model.ArtifactKind;
 import org.citrusframework.distribution.model.ArtifactRef;
 import org.citrusframework.distribution.model.PartitionAssignPayload;
+import org.citrusframework.distribution.model.TestOutputState;
 import org.citrusframework.distribution.model.WorkerTestEventPayload;
 import org.citrusframework.distribution.model.WorkerWsMessage;
 import org.citrusframework.distribution.model.WorkspaceFileSet;
@@ -89,7 +91,10 @@ import tools.jackson.core.type.TypeReference;
  * {@code java.io.tmpdir} is a short {@code /tmp/cdtmp-*} directory on POSIX so Unix domain socket paths stay short.
  * The child authenticates on a loopback socket and streams test events; when it reports a result, files under the
  * declared outputs that are new or changed compared to after input materialization are packaged and uploaded.
- * Cancellation, a crash or a missing handshake kill the child's whole process tree; nothing is uploaded then.
+ * Cancellation, a crash or a missing handshake kill the child's whole process tree; no outputs are uploaded then.
+ * Unless output capture is {@code NONE}, the child writes its tests' output to {@code logs/test-output.gz}; once the
+ * child is gone (after a result or a crash) that log is uploaded as one blob and deleted. A log that cannot be
+ * uploaded only leaves the result without {@code testLogs}.
  */
 final class ForkedPartitionRunner implements PartitionRunner {
 
@@ -102,6 +107,7 @@ final class ForkedPartitionRunner implements PartitionRunner {
     private static final int MAX_EVENT_LINE = 64 * 1024 * 1024;
     private static final int STDERR_TAIL_LINES = 50;
     private static final long POST_RESULT_EXIT_WAIT_MS = 10_000L;
+    static final String TEST_LOG_FILE = "logs/test-output.gz";
     private static final int MAX_JAR_RESOURCE_CACHE_ENTRIES = 4_096;
     private static final String TEST_ENGINE_RESOURCE = "org/junit/platform/engine/TestEngine.class";
     private static final String CANCELLATION_TOKEN_RESOURCE = "org/junit/platform/engine/CancellationToken.class";
@@ -232,6 +238,9 @@ final class ForkedPartitionRunner implements PartitionRunner {
         }
         InputPreparation preparation = null;
         WorkerFileCache.PinLease pins = null;
+        OutputCaptureMode captureMode = PartitionJUnitLauncher.outputCaptureMode(assignment.systemProperties());
+        TestOutputState captureState = captureMode == OutputCaptureMode.NONE
+                ? TestOutputState.DISABLED : TestOutputState.CAPTURED;
         try {
             List<ArtifactRef> classpathArtifacts = assignment.classpathArtifacts() != null
                     ? assignment.classpathArtifacts() : List.of();
@@ -242,6 +251,7 @@ final class ForkedPartitionRunner implements PartitionRunner {
 
             Path workspace;
             Path ipc;
+            Path testLog = null;
             synchronized (fork.cleanupMonitor) {
                 if (jvmStopping) {
                     return cancelledResult();
@@ -253,6 +263,10 @@ final class ForkedPartitionRunner implements PartitionRunner {
                 workspace = Files.createDirectories(fork.partitionRoot.resolve("workspace"));
                 Files.createDirectories(workspace.resolve("target"));
                 ipc = createOwnerOnlyDirectory(fork.partitionRoot.resolve("ipc"));
+                if (captureMode != OutputCaptureMode.NONE) {
+                    testLog = fork.partitionRoot.resolve(TEST_LOG_FILE);
+                    Files.createDirectories(testLog.getParent());
+                }
             }
 
             // Verification and downloads may block. Only materialization can recreate paths removed by cleanup.
@@ -357,7 +371,8 @@ final class ForkedPartitionRunner implements PartitionRunner {
             IsolatedPartitionRunner.addWorkspaceLeaseTicket(properties, fork.workspace);
             properties.put(DistributionSettings.ROLE_PROPERTY, DistributionSettings.ROLE_WORKER);
             String requestJson = DistributionJson.toJson(new ForkedPartitionMain.ForkRequest(assignment.partitionId(),
-                    assignment.sessionId(), assignment.attempt(), token, properties, assignment.workUnits()));
+                    assignment.sessionId(), assignment.attempt(), token, properties, assignment.workUnits(),
+                    testLog != null ? testLog.toString() : null, captureMode.name()));
             Path argfile = ipc.resolve("classpath.argfile");
             Path request = ipc.resolve("request.json");
             Path workingDirectory;
@@ -404,13 +419,19 @@ final class ForkedPartitionRunner implements PartitionRunner {
                 return cancelledResult();
             }
             if (summary == null) {
-                return new IsolatedPartitionRunner.PartitionExecutionResult(false, crashDiagnostic(fork), List.of(), preparation);
+                String diagnostic = crashDiagnostic(fork);
+                fork.killAll();
+                // The crashed child's partial log still holds every test it flushed.
+                return new IsolatedPartitionRunner.PartitionExecutionResult(false, diagnostic, List.of(), preparation)
+                        .withTestOutput(uploadTestLog(blobs, assignment, testLog), captureState);
             }
             awaitExit(fork, POST_RESULT_EXIT_WAIT_MS);
             // Processes left behind by tests must not keep writing while outputs are hashed and packaged.
             fork.killAll();
+            ArtifactRef testLogs = uploadTestLog(blobs, assignment, testLog);
             if (!summary.success()) {
-                return new IsolatedPartitionRunner.PartitionExecutionResult(false, summary.errorMessage(), List.of(), preparation);
+                return new IsolatedPartitionRunner.PartitionExecutionResult(false, summary.errorMessage(), List.of(), preparation)
+                        .withTestOutput(testLogs, captureState);
             }
 
             List<WorkspaceFileSet> outputs = new ArrayList<>();
@@ -424,7 +445,8 @@ final class ForkedPartitionRunner implements PartitionRunner {
                 return cancelledResult();
             }
             blobs.uploadMissing(outputs.stream().map(o -> o.artifact().sha256()).toList());
-            return new IsolatedPartitionRunner.PartitionExecutionResult(true, null, outputs, preparation);
+            return new IsolatedPartitionRunner.PartitionExecutionResult(true, null, outputs, preparation)
+                    .withTestOutput(testLogs, captureState);
         } catch (Throwable t) {
             if (t instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
@@ -442,6 +464,36 @@ final class ForkedPartitionRunner implements PartitionRunner {
                     // The child's process tree is gone and the outputs are uploaded: the blobs may be evicted again.
                     pins.close();
                 }
+            }
+        }
+    }
+
+    /**
+     * Uploads the child's test log once the child is gone and deletes it. Returns {@code null} when there is no log
+     * (nothing printed, capture off) or the upload fails: a log problem never fails the partition.
+     */
+    private static ArtifactRef uploadTestLog(CoordinatorBlobClient blobs, PartitionAssignPayload assignment,
+                                             Path testLog) {
+        if (testLog == null) {
+            return null;
+        }
+        try {
+            if (!Files.isRegularFile(testLog) || Files.size(testLog) == 0) {
+                return null;
+            }
+            return blobs.uploadTestLog(assignment.sessionId(), testLog);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            LOG.warn("Partition {}: test output log not uploaded (interrupted)", assignment.partitionId());
+            return null;
+        } catch (Exception e) {
+            LOG.warn("Partition {}: test output log not uploaded: {}", assignment.partitionId(), e.toString());
+            return null;
+        } finally {
+            try {
+                Files.deleteIfExists(testLog);
+            } catch (IOException e) {
+                LOG.debug("Could not delete test output log {}", testLog, e);
             }
         }
     }

@@ -529,7 +529,8 @@ public final class DistributionWorkerClient implements AutoCloseable {
                                     ? (ForkedPartitionRunner.BatchSink) this::sendTestEvents : this::sendTestEvent);
                         PartitionCompletedPayload completed = new PartitionCompletedPayload(assign.partitionId(),
                                 assign.sessionId(), assign.attempt(), result.success(), result.errorMessage(),
-                                result.outputArtifacts(), result.inputPreparation());
+                                result.outputArtifacts(), result.inputPreparation(), result.testLogs(),
+                                result.outputCapture());
                         @SuppressWarnings("unchecked")
                         Map<String, Object> completedMap = DistributionJson.convert(completed, Map.class);
                         var durableCompletion = resultOutbox.persist(WorkerWsMessage.PARTITION_COMPLETED, completedMap);

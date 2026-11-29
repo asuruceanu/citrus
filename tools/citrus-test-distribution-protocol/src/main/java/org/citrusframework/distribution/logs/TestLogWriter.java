@@ -179,6 +179,24 @@ public final class TestLogWriter implements Closeable {
         }
     }
 
+    /**
+     * Writes everything buffered so far through to the file (a deflater sync flush), so a JVM that dies before
+     * {@link #close()} leaves a log readable up to this point. Errors are latched like those of {@link #write}.
+     */
+    public synchronized void flush() {
+        if (closed || failure != null || !hasOutput && pendingLen == 0
+                || pendingLen == 0 && uncompressed.count == uncompressedAtFlush) {
+            return;
+        }
+        try {
+            flushPending();
+            main.flush();
+            uncompressedAtFlush = uncompressed.count;
+        } catch (IOException ex) {
+            fail(ex);
+        }
+    }
+
     /** True once any output chunk was written to the log; false after a failed or empty {@link #close()}. */
     public synchronized boolean hasOutput() {
         return hasOutput;
