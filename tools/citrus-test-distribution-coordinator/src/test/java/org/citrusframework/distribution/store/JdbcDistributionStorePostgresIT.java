@@ -25,7 +25,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import org.citrusframework.distribution.model.BuildSessionRecord;
 import org.citrusframework.distribution.model.CoordinatorEvent;
@@ -38,12 +37,9 @@ import org.citrusframework.distribution.model.SubmitWorkResponse;
 import org.citrusframework.distribution.model.TestExecutionRecord;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
 import org.citrusframework.distribution.model.WorkUnitSpec;
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.testcontainers.DockerClientFactory;
-import org.testcontainers.postgresql.PostgreSQLContainer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -58,66 +54,33 @@ import static org.assertj.core.api.Assertions.tuple;
 class JdbcDistributionStorePostgresIT {
 
     private static final String SCOPE = "key:project";
-    private static final AtomicInteger DATABASES = new AtomicInteger();
-
-    private static PostgreSQLContainer postgres;
 
     @BeforeAll
     static void startPostgres() {
-        Assumptions.assumeTrue(isDockerAvailable(),
+        Assumptions.assumeTrue(PostgresTestDatabase.start(),
                 "Skipping test execution as no proper Docker environment is available on host system!");
-        postgres = new PostgreSQLContainer("postgres:16-alpine");
-        postgres.start();
-    }
-
-    @AfterAll
-    static void stopPostgres() {
-        if (postgres != null) {
-            postgres.stop();
-        }
-    }
-
-    private static boolean isDockerAvailable() {
-        try {
-            return DockerClientFactory.instance().isDockerAvailable();
-        } catch (RuntimeException e) {
-            return false;
-        }
-    }
-
-    /** Creates an empty database and returns its JDBC URL. */
-    private static String newDatabase() {
-        String name = "dist_" + DATABASES.incrementAndGet();
-        try (Connection conn = DriverManager.getConnection(postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
-             Statement stmt = conn.createStatement()) {
-            stmt.execute("CREATE DATABASE " + name);
-        } catch (SQLException e) {
-            throw new IllegalStateException("Failed to create database " + name, e);
-        }
-        return "jdbc:postgresql://" + postgres.getHost() + ":" + postgres.getMappedPort(PostgreSQLContainer.POSTGRESQL_PORT)
-                + "/" + name;
     }
 
     private static JdbcDistributionStore open(String url) {
-        var store = new JdbcDistributionStore(url, postgres.getUsername(), postgres.getPassword());
+        var store = new JdbcDistributionStore(url, PostgresTestDatabase.username(), PostgresTestDatabase.password());
         store.initialize();
         return store;
     }
 
     @Test
     void initializesTheSchemaTwiceAndCreatesThePartialHistoryIndex() throws SQLException {
-        String url = newDatabase();
+        String url = PostgresTestDatabase.newDatabaseUrl();
         try (var store = open(url)) {
             store.initialize();
         }
-        try (Connection conn = DriverManager.getConnection(url, postgres.getUsername(), postgres.getPassword());
+        try (Connection conn = DriverManager.getConnection(url, PostgresTestDatabase.username(), PostgresTestDatabase.password());
              Statement stmt = conn.createStatement();
              ResultSet rs = stmt.executeQuery(
                      "SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_dist_history_recent'")) {
             assertThat(rs.next()).isTrue();
             assertThat(rs.getString(1)).contains("work_unit_key", "session_id", "COALESCE(recorded_at", "WHERE");
         }
-        try (Connection conn = DriverManager.getConnection(url, postgres.getUsername(), postgres.getPassword());
+        try (Connection conn = DriverManager.getConnection(url, PostgresTestDatabase.username(), PostgresTestDatabase.password());
              Statement stmt = conn.createStatement();
              ResultSet rs = stmt.executeQuery("""
                      SELECT data_type FROM information_schema.columns
@@ -134,7 +97,7 @@ class JdbcDistributionStorePostgresIT {
     @Test
     void keepsScopedTimingHistorySeparateWithTheLateralQuery() {
         String key = "pkg.SharedTest";
-        try (var store = open(newDatabase())) {
+        try (var store = open(PostgresTestDatabase.newDatabaseUrl())) {
             store.saveSession(new BuildSessionRecord("first", "shared", "main", "abc123", SessionStatus.PASSED,
                     1, 2, 1, 1, 0, 0, 0, 0, 8, 8), 0, "key:example.first:shared");
             store.saveSession(new BuildSessionRecord("second", "shared", "main", "def456", SessionStatus.PASSED,
@@ -158,7 +121,7 @@ class JdbcDistributionStorePostgresIT {
     @Test
     void sumsTheLatestScopedAttemptPerSessionWithTheLateralQuery() {
         String key = "pkg.MultiMethodTest";
-        try (var store = open(newDatabase())) {
+        try (var store = open(PostgresTestDatabase.newDatabaseUrl())) {
             for (String session : List.of("sess-1", "sess-2")) {
                 store.saveSession(new BuildSessionRecord(session, "demo", "main", "abc", SessionStatus.PASSED,
                         1, 2, 0, 0, 0, 0, 0, 0, 0, 0), 0, SCOPE);
@@ -183,7 +146,7 @@ class JdbcDistributionStorePostgresIT {
 
     @Test
     void appendsRewrittenEventBatchesWithGeneratedSequencesInOrder() {
-        try (var store = open(newDatabase())) {
+        try (var store = open(PostgresTestDatabase.newDatabaseUrl())) {
             List<DistributionStore.TestEventWrite> writes = new ArrayList<>();
             for (int i = 0; i < 5; i++) {
                 var event = new CoordinatorEvent(0, "test.event", "s", "p", "w", i, Map.of("index", i));
@@ -208,7 +171,7 @@ class JdbcDistributionStorePostgresIT {
 
     @Test
     void rollsBackTheWholeRewrittenBatchWhenAResultInsertFails() {
-        try (var store = open(newDatabase())) {
+        try (var store = open(PostgresTestDatabase.newDatabaseUrl())) {
             var event = new CoordinatorEvent(0, "test.event", "s", "p", "w", 1, Map.of());
             var result = new TestExecutionRecord("id", "s", "p", "w", "key", "Test", "one",
                     TestOutcomeStatus.PASSED, 1, 1, false, null, null, List.of(), 1, "one");
@@ -225,7 +188,7 @@ class JdbcDistributionStorePostgresIT {
 
     @Test
     void persistsLendingPreferencesAcrossRestartAndDeletesThemWithTheSession() {
-        String url = newDatabase();
+        String url = PostgresTestDatabase.newDatabaseUrl();
         var request = new SubmitWorkRequest("sub", "core", List.of(), Map.of(),
                 List.of(unit("A", 1L), unit("B", 1L), unit("C", 1L)), 0, 0);
         var response = new SubmitWorkResponse("sub", 3, List.of("initial", "extra-1", "extra-2"), 0, 0);
@@ -263,7 +226,7 @@ class JdbcDistributionStorePostgresIT {
 
     @Test
     void estimatesPartitionWallTimeFromExactAndPerClassHistory() {
-        try (var store = open(newDatabase())) {
+        try (var store = open(PostgresTestDatabase.newDatabaseUrl())) {
             passedSession(store, "s1", 1_000);
             var previous = List.of(unit("A", 3_000L), unit("B", 1_000L), unit("C", 1_000L), unit("D", 1_000L));
             completedPartition(store, "p1", "s1", previous, 1_000, 61_000);
@@ -287,7 +250,7 @@ class JdbcDistributionStorePostgresIT {
 
     @Test
     void estimatesPartitionWallTimeAfterFailuresSplitsAndWithoutModuleOrWorkingDirectory() {
-        try (var store = open(newDatabase())) {
+        try (var store = open(PostgresTestDatabase.newDatabaseUrl())) {
             store.saveSession(new BuildSessionRecord("failed", "shared", "main", "abc", SessionStatus.FAILED,
                     1, 2, 2, 1, 1, 0, 0, 0, 10, 10), 0, SCOPE);
             var failedUnits = List.of(unit("F1", 1_000L), unit("F2", 1_000L));
@@ -323,7 +286,7 @@ class JdbcDistributionStorePostgresIT {
 
     @Test
     void countsDistinctTestsPerLocationWhenListingCompleteGroups() {
-        try (var store = open(newDatabase())) {
+        try (var store = open(PostgresTestDatabase.newDatabaseUrl())) {
             for (int i = 1; i <= 3; i++) {
                 store.saveSession(new BuildSessionRecord("s" + i, "demo", "main", "abc", SessionStatus.RUNNING,
                         i, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, List.of(), i == 2 ? null : "group"));
