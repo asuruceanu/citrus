@@ -1,0 +1,369 @@
+/*
+ * Copyright the original author or authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.citrusframework.distribution.store;
+
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import org.citrusframework.distribution.model.BuildSessionRecord;
+import org.citrusframework.distribution.model.CoordinatorEvent;
+import org.citrusframework.distribution.model.PartitionRecord;
+import org.citrusframework.distribution.model.PartitionState;
+import org.citrusframework.distribution.model.SessionStatus;
+import org.citrusframework.distribution.model.SessionSummary;
+import org.citrusframework.distribution.model.SubmitWorkRequest;
+import org.citrusframework.distribution.model.SubmitWorkResponse;
+import org.citrusframework.distribution.model.TestExecutionRecord;
+import org.citrusframework.distribution.model.TestOutcomeStatus;
+import org.citrusframework.distribution.model.WorkUnitSpec;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.testcontainers.DockerClientFactory;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
+
+/**
+ * Runs the PostgreSQL-specific SQL of {@link JdbcDistributionStore} against a real PostgreSQL server: the partial
+ * history index, the LATERAL scoped history query, multi-row batch inserts with generated keys, the lending
+ * preference table, the adaptive LPT wall-time query and the distinct session-list counts.
+ * Each test gets its own database. Skipped when no Docker environment is available.
+ */
+class JdbcDistributionStorePostgresIT {
+
+    private static final String SCOPE = "key:project";
+    private static final AtomicInteger DATABASES = new AtomicInteger();
+
+    private static PostgreSQLContainer postgres;
+
+    @BeforeAll
+    static void startPostgres() {
+        Assumptions.assumeTrue(isDockerAvailable(),
+                "Skipping test execution as no proper Docker environment is available on host system!");
+        postgres = new PostgreSQLContainer("postgres:16-alpine");
+        postgres.start();
+    }
+
+    @AfterAll
+    static void stopPostgres() {
+        if (postgres != null) {
+            postgres.stop();
+        }
+    }
+
+    private static boolean isDockerAvailable() {
+        try {
+            return DockerClientFactory.instance().isDockerAvailable();
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    /** Creates an empty database and returns its JDBC URL. */
+    private static String newDatabase() {
+        String name = "dist_" + DATABASES.incrementAndGet();
+        try (Connection conn = DriverManager.getConnection(postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
+             Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE DATABASE " + name);
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to create database " + name, e);
+        }
+        return "jdbc:postgresql://" + postgres.getHost() + ":" + postgres.getMappedPort(PostgreSQLContainer.POSTGRESQL_PORT)
+                + "/" + name;
+    }
+
+    private static JdbcDistributionStore open(String url) {
+        var store = new JdbcDistributionStore(url, postgres.getUsername(), postgres.getPassword());
+        store.initialize();
+        return store;
+    }
+
+    @Test
+    void initializesTheSchemaTwiceAndCreatesThePartialHistoryIndex() throws SQLException {
+        String url = newDatabase();
+        try (var store = open(url)) {
+            store.initialize();
+        }
+        try (Connection conn = DriverManager.getConnection(url, postgres.getUsername(), postgres.getPassword());
+             Statement stmt = conn.createStatement();
+             ResultSet rs = stmt.executeQuery(
+                     "SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_dist_history_recent'")) {
+            assertThat(rs.next()).isTrue();
+            assertThat(rs.getString(1)).contains("work_unit_key", "session_id", "COALESCE(recorded_at", "WHERE");
+        }
+        try (Connection conn = DriverManager.getConnection(url, postgres.getUsername(), postgres.getPassword());
+             Statement stmt = conn.createStatement();
+             ResultSet rs = stmt.executeQuery("""
+                     SELECT data_type FROM information_schema.columns
+                     WHERE table_name = 'dist_lending_preferences' AND column_name IN ('initial_partition_ids_json', 'busy_worker_ids_json')
+                     """)) {
+            List<String> types = new ArrayList<>();
+            while (rs.next()) {
+                types.add(rs.getString(1));
+            }
+            assertThat(types).containsExactly("text", "text");
+        }
+    }
+
+    @Test
+    void keepsScopedTimingHistorySeparateWithTheLateralQuery() {
+        String key = "pkg.SharedTest";
+        try (var store = open(newDatabase())) {
+            store.saveSession(new BuildSessionRecord("first", "shared", "main", "abc123", SessionStatus.PASSED,
+                    1, 2, 1, 1, 0, 0, 0, 0, 8, 8), 0, "key:example.first:shared");
+            store.saveSession(new BuildSessionRecord("second", "shared", "main", "def456", SessionStatus.PASSED,
+                    1, 2, 1, 1, 0, 0, 0, 0, 4000, 4000), 0, "key:example.second:shared");
+            saveDuration(store, key, "first", 1, TestOutcomeStatus.PASSED, 8, 1);
+            saveDuration(store, key, "second", 1, TestOutcomeStatus.PASSED, 4000, 2);
+
+            assertThat(store.findHistoricalDurationsMs(List.of(key), 10, "key:example.first:shared"))
+                    .containsEntry(key, 8L);
+            assertThat(store.findHistoricalDurationsMs(List.of(key), 10, "key:example.second:shared"))
+                    .containsEntry(key, 4000L);
+            assertThat(store.findHistoricalDurationsMs(List.of(key), 10, "name:shared")).isEmpty();
+            assertThat(store.listTestHistoryRuns("key:example.first:shared", key, key, "test", 30))
+                    .singleElement().satisfies(run -> assertThat(run.durationMs()).isEqualTo(8));
+            assertThat(store.listTestHistory(10)).extracting(h -> h.projectScope(), h -> h.avgDurationMs(), h -> h.totalRuns())
+                    .containsExactly(tuple("key:example.second:shared", 4000L, 1),
+                            tuple("key:example.first:shared", 8L, 1));
+        }
+    }
+
+    @Test
+    void sumsTheLatestScopedAttemptPerSessionWithTheLateralQuery() {
+        String key = "pkg.MultiMethodTest";
+        try (var store = open(newDatabase())) {
+            for (String session : List.of("sess-1", "sess-2")) {
+                store.saveSession(new BuildSessionRecord(session, "demo", "main", "abc", SessionStatus.PASSED,
+                        1, 2, 0, 0, 0, 0, 0, 0, 0, 0), 0, SCOPE);
+            }
+            saveDuration(store, key, "sess-1", 1, TestOutcomeStatus.FAILED, 100L, 1L);
+            saveDuration(store, key, "sess-1", 2, TestOutcomeStatus.PASSED, 400L, 2L);
+            saveDuration(store, key, "sess-1", 2, TestOutcomeStatus.PASSED, 600L, 3L);
+            saveDuration(store, key, "sess-2", 1, TestOutcomeStatus.PASSED, 700L, 4L);
+            saveDuration(store, key, "sess-2", 1, TestOutcomeStatus.PASSED, 800L, 5L);
+            saveDuration(store, key, "sess-2", 1, TestOutcomeStatus.SKIPPED, 0L, 6L);
+
+            assertThat(store.findHistoricalDurationsMs(List.of(key), 10, SCOPE)).containsEntry(key, 1_250L);
+            assertThat(store.findHistoricalDurationsMs(List.of(key), 1, SCOPE)).containsEntry(key, 1_500L);
+            assertThat(store.findHistoricalDurationsMs(List.of(key), 10, "key:other")).isEmpty();
+
+            saveDuration(store, key, "sess-2", 2, TestOutcomeStatus.PASSED, 3_000L, 5L);
+            assertThat(store.findHistoricalDurationsMs(List.of(key), 2, SCOPE)).containsEntry(key, 2_000L);
+            // The unscoped query takes the other branch and must agree.
+            assertThat(store.findHistoricalDurationsMs(List.of(key), 2)).containsEntry(key, 2_000L);
+        }
+    }
+
+    @Test
+    void appendsRewrittenEventBatchesWithGeneratedSequencesInOrder() {
+        try (var store = open(newDatabase())) {
+            List<DistributionStore.TestEventWrite> writes = new ArrayList<>();
+            for (int i = 0; i < 5; i++) {
+                var event = new CoordinatorEvent(0, "test.event", "s", "p", "w", i, Map.of("index", i));
+                TestExecutionRecord result = i == 2 ? null : new TestExecutionRecord("id-" + i, "s", "p", "w", "key",
+                        "Test", "t" + i, TestOutcomeStatus.PASSED, i, 1, false, null, null, List.of(), i, "t" + i);
+                writes.add(new DistributionStore.TestEventWrite(event, result));
+            }
+            List<Long> sequences = store.appendTestEvents("delivery-1", writes);
+            assertThat(sequences).hasSize(5).doesNotHaveDuplicates().isSorted();
+            assertThat(store.hasDelivery("delivery-1")).isTrue();
+            assertThat(store.listTestExecutions("s")).hasSize(4);
+
+            List<CoordinatorEvent> replayed = new ArrayList<>();
+            store.replayEvents("s", 0, 0, replayed::add);
+            assertThat(replayed).extracting(CoordinatorEvent::sequence).containsExactlyElementsOf(sequences);
+            assertThat(replayed).extracting(event -> String.valueOf(event.data().get("index"))).containsExactly("0", "1", "2", "3", "4");
+
+            List<Long> next = store.appendTestEvents("delivery-2", writes.subList(2, 3));
+            assertThat(next).singleElement().satisfies(sequence -> assertThat(sequence).isGreaterThan(sequences.getLast()));
+        }
+    }
+
+    @Test
+    void rollsBackTheWholeRewrittenBatchWhenAResultInsertFails() {
+        try (var store = open(newDatabase())) {
+            var event = new CoordinatorEvent(0, "test.event", "s", "p", "w", 1, Map.of());
+            var result = new TestExecutionRecord("id", "s", "p", "w", "key", "Test", "one",
+                    TestOutcomeStatus.PASSED, 1, 1, false, null, null, List.of(), 1, "one");
+            var entry = new DistributionStore.TestEventWrite(event, result);
+            assertThatThrownBy(() -> store.appendTestEvents("delivery", List.of(entry, entry)))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThat(store.hasDelivery("delivery")).isFalse();
+            assertThat(store.listTestExecutions("s")).isEmpty();
+            store.replayEvents("s", 0, 0, ignored -> { throw new AssertionError("Partial event batch"); });
+            assertThat(store.appendTestEvents("delivery", List.of(entry))).hasSize(1);
+            assertThat(store.listTestExecutions("s")).containsExactly(result);
+        }
+    }
+
+    @Test
+    void persistsLendingPreferencesAcrossRestartAndDeletesThemWithTheSession() {
+        String url = newDatabase();
+        var request = new SubmitWorkRequest("sub", "core", List.of(), Map.of(),
+                List.of(unit("A", 1L), unit("B", 1L), unit("C", 1L)), 0, 0);
+        var response = new SubmitWorkResponse("sub", 3, List.of("initial", "extra-1", "extra-2"), 0, 0);
+        var first = new DistributionStore.LendingPreference("extra-1", "s", List.of("initial"), List.of("busy-a", "busy-b"));
+        var second = new DistributionStore.LendingPreference("extra-2", "s", List.of("initial"), List.of());
+        var other = new DistributionStore.LendingPreference("other-extra", "t", List.of("other-initial"), List.of("busy-c"));
+        try (var store = open(url)) {
+            for (String session : List.of("s", "t")) {
+                store.saveSession(new BuildSessionRecord(session, "shared", "main", "abc", SessionStatus.RUNNING,
+                        1, 0, 0, 0, 0, 0, 0, 0, 0, 0), 0, SCOPE);
+            }
+            store.saveWorkSubmission(new DistributionStore.RecoverableWork("s", request, response, 1), List.of(),
+                    List.of(first, second), new CoordinatorEvent(0, "work.submitted", "s", null, null, 1, Map.of()));
+            var otherResponse = new SubmitWorkResponse("sub-t", 2, List.of("other-initial", "other-extra"), 0, 0);
+            var otherRequest = new SubmitWorkRequest("sub-t", "core", List.of(), Map.of(),
+                    List.of(unit("A", 1L), unit("B", 1L)), 0, 0);
+            store.saveWorkSubmission(new DistributionStore.RecoverableWork("t", otherRequest, otherResponse, 1), List.of(),
+                    List.of(other), new CoordinatorEvent(0, "work.submitted", "t", null, null, 1, Map.of()));
+        }
+        try (var store = open(url)) {
+            assertThat(store.listLendingPreferences("s")).containsExactlyInAnyOrder(first, second);
+            assertThat(store.listLendingPreferences("t")).containsExactly(other);
+            assertThat(store.listRecoverableWork()).extracting(DistributionStore.RecoverableWork::sessionId)
+                    .containsExactlyInAnyOrder("s", "t");
+
+            store.updateSessionStatus("s", SessionStatus.ABORTED, 2, new SessionSummary(0, 0, 0, 0, 0, 0, 0L, 0L), "done");
+            store.deleteFinishedSessions(List.of("s"));
+            assertThat(store.listLendingPreferences("s")).isEmpty();
+            assertThat(store.listLendingPreferences("t")).containsExactly(other);
+            assertThatThrownBy(() -> store.deleteFinishedSessions(List.of("t")))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThat(store.listLendingPreferences("t")).containsExactly(other);
+        }
+    }
+
+    @Test
+    void estimatesPartitionWallTimeFromExactAndPerClassHistory() {
+        try (var store = open(newDatabase())) {
+            passedSession(store, "s1", 1_000);
+            var previous = List.of(unit("A", 3_000L), unit("B", 1_000L), unit("C", 1_000L), unit("D", 1_000L));
+            completedPartition(store, "p1", "s1", previous, 1_000, 61_000);
+
+            assertThat(store.recentPartitionWallMs(SCOPE, "core", true, "target", previous.reversed())).hasValue(60_000);
+            assertThat(store.recentPartitionWallMs("key:other", "core", true, "target", previous)).isEmpty();
+            assertThat(store.recentPartitionWallMs(SCOPE, "other", true, "target", previous)).isEmpty();
+            assertThat(store.recentPartitionWallMs(SCOPE, "core", false, "target", previous)).isEmpty();
+            assertThat(store.recentPartitionWallMs(SCOPE, "core", true, "elsewhere", previous)).isEmpty();
+
+            var renamed = List.of(unit("A", 3_000L), unit("B", 1_000L), unit("C", 1_000L), unit("E", 1_000L));
+            assertThat(store.recentPartitionWallMs(SCOPE, "core", true, "target", renamed))
+                    .hasValue(30_000 + 10_000 + 10_000 + 50_000 / 3);
+            var added = new ArrayList<>(previous);
+            added.add(unit("F", 1_000L));
+            assertThat(store.recentPartitionWallMs(SCOPE, "core", true, "target", added)).hasValue(60_000 + 15_000);
+            assertThat(store.recentPartitionWallMs(SCOPE, "core", true, "target",
+                    List.of(unit("A", 3_000L), unit("X", 1_000L), unit("Y", 1_000L), unit("Z", 1_000L)))).isEmpty();
+        }
+    }
+
+    @Test
+    void estimatesPartitionWallTimeAfterFailuresSplitsAndWithoutModuleOrWorkingDirectory() {
+        try (var store = open(newDatabase())) {
+            store.saveSession(new BuildSessionRecord("failed", "shared", "main", "abc", SessionStatus.FAILED,
+                    1, 2, 2, 1, 1, 0, 0, 0, 10, 10), 0, SCOPE);
+            var failedUnits = List.of(unit("F1", 1_000L), unit("F2", 1_000L));
+            store.savePartition(new PartitionRecord("pf", "failed", "w", PartitionState.FAILED, 1, 1000,
+                    1_000, 41_000, Map.of(), failedUnits, "core", true, "target", List.of(), List.of(), List.of(), null));
+            assertThat(store.recentPartitionWallMs(SCOPE, "core", true, "target", failedUnits)).hasValue(40_000);
+
+            // A running session must not feed the estimate.
+            store.saveSession(new BuildSessionRecord("running", "shared", "main", "abc", SessionStatus.RUNNING,
+                    1, 0, 0, 0, 0, 0, 0, 0, 0, 0), 0, SCOPE);
+            var runningUnits = List.of(unit("R1", 1_000L));
+            completedPartition(store, "pr", "running", runningUnits, 1_000, 9_000);
+            assertThat(store.recentPartitionWallMs(SCOPE, "core", true, "target", runningUnits)).isEmpty();
+
+            var units = List.of(unit("A", 1_000L), unit("B", 1_000L), unit("C", 1_000L), unit("D", 1_000L));
+            for (int run = 0; run < 3; run++) {
+                String session = "split" + run;
+                passedSession(store, session, run * 100_000L + 1);
+                completedPartition(store, session + "-a", session, units.subList(0, 2), run * 100_000L + 1, run * 100_000L + 21_001);
+                completedPartition(store, session + "-b", session, units.subList(2, 4), run * 100_000L + 1, run * 100_000L + 19_001);
+            }
+            assertThat(store.recentPartitionWallMs(SCOPE, "core", true, "target", units)).hasValue(40_000);
+
+            passedSession(store, "plain", 1_000);
+            var plainUnits = List.of(unit("P1", 1_000L), unit("P2", 1_000L));
+            store.savePartition(new PartitionRecord("pp", "plain", "w", PartitionState.COMPLETED, 1, 1000,
+                    1_000, 31_000, Map.of(), plainUnits, null, false, null, List.of(), List.of(), List.of(), null));
+            assertThat(store.recentPartitionWallMs(SCOPE, null, false, null, plainUnits)).hasValue(30_000);
+            assertThat(store.recentPartitionWallMs(SCOPE, null, false, "", plainUnits)).hasValue(30_000);
+            assertThat(store.recentPartitionWallMs(SCOPE, "core", false, null, plainUnits)).isEmpty();
+        }
+    }
+
+    @Test
+    void countsDistinctTestsPerLocationWhenListingCompleteGroups() {
+        try (var store = open(newDatabase())) {
+            for (int i = 1; i <= 3; i++) {
+                store.saveSession(new BuildSessionRecord("s" + i, "demo", "main", "abc", SessionStatus.RUNNING,
+                        i, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, List.of(), i == 2 ? null : "group"));
+            }
+            saveDuration(store, "test", "s1", 1, TestOutcomeStatus.PASSED, 10, 20);
+            store.saveTestExecution(new TestExecutionRecord("local-id", "s1", "local", null, "unit", "Test",
+                    "local", TestOutcomeStatus.PASSED, 1, 1, false, null, null, List.of(), 20));
+            store.saveTestExecution(new TestExecutionRecord("retry-id", "s1", "p1", "w1", "unit", "Test",
+                    "retried", TestOutcomeStatus.FAILED, 1, 1, false, null, null, List.of(), 21));
+            store.saveTestExecution(new TestExecutionRecord("retry-id-2", "s1", "p1", "w1", "unit", "Test",
+                    "retried", TestOutcomeStatus.PASSED, 1, 2, true, null, null, List.of(), 22));
+            store.saveTestExecution(new TestExecutionRecord("both-id", "s1", "p1", "w1", "unit", "Test",
+                    "local", TestOutcomeStatus.PASSED, 1, 1, false, null, null, List.of(), 23));
+
+            assertThat(store.listSessions(1)).extracting(BuildSessionRecord::sessionId).containsExactly("s3");
+            List<BuildSessionRecord> group = store.listSessions(1, true);
+            assertThat(group).extracting(BuildSessionRecord::sessionId).containsExactly("s3", "s1");
+            assertThat(group).extracting(BuildSessionRecord::executionCounts).containsExactly(
+                    new BuildSessionRecord.ExecutionCounts(0, 0), new BuildSessionRecord.ExecutionCounts(1, 3));
+        }
+    }
+
+    private static WorkUnitSpec unit(String key, long estimate) {
+        return new WorkUnitSpec(key, key, null, null, Map.of(), estimate);
+    }
+
+    private static void passedSession(DistributionStore store, String sessionId, long startedAt) {
+        store.saveSession(new BuildSessionRecord(sessionId, "shared", "main", "abc", SessionStatus.PASSED,
+                startedAt, startedAt + 1, 0, 0, 0, 0, 0, 0, 0, 0), 0, SCOPE);
+    }
+
+    private static void completedPartition(DistributionStore store, String partitionId, String sessionId,
+                                           List<WorkUnitSpec> units, long startedAt, long finishedAt) {
+        store.savePartition(new PartitionRecord(partitionId, sessionId, "w", PartitionState.COMPLETED, 1, 1000,
+                startedAt, finishedAt, Map.of(), units, "core", true, "target", List.of(), List.of(), List.of(), null));
+    }
+
+    private static void saveDuration(JdbcDistributionStore store, String key, String session, int attempt,
+                                     TestOutcomeStatus status, long duration, long recordedAt) {
+        store.saveTestExecution(new TestExecutionRecord(UUID.randomUUID().toString(), session, "part",
+                "worker", key, key, "test", status, duration, attempt, false, null, null, List.of(), recordedAt));
+    }
+}

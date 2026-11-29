@@ -443,11 +443,12 @@ public final class DistributionWorkerClient implements AutoCloseable {
 
     private void replayPendingResults() {
         ResultJournal outbox = resultOutbox;
-        if (outbox == null || !isConnected()) {
+        // Until worker.registered arrives the coordinator's batch support is unknown.
+        if (outbox == null || !isConnected() || registeredLatch.getCount() > 0) {
             return;
         }
         try {
-            outbox.replay(message -> sendMessageSafe(message.type(), message.payload()));
+            outbox.replay(message -> sendMessageSafe(message.type(), message.payload()), supportsEventBatches);
         } catch (RuntimeException e) {
             LOG.warn("Worker {} could not replay pending test results", config.workerId(), e);
         }

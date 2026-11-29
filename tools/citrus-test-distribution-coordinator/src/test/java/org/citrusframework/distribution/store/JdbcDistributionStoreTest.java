@@ -66,8 +66,133 @@ class JdbcDistributionStoreTest {
                     1, 101, Map.of(), units, "core", true, "target", List.of(), List.of(), List.of(), null));
             assertThat(store.recentPartitionWallMs("key:project", "core", true, "target", units.reversed())).hasValue(100);
             assertThat(store.recentPartitionWallMs("key:other", "core", true, "target", units)).isEmpty();
-            assertThat(store.recentPartitionWallMs("key:project", "core", true, "target", units.subList(0, 1))).isEmpty();
+            assertThat(store.recentPartitionWallMs("key:project", "core", true, "target",
+                    List.of(unit("X", 500L), unit("Y", 500L)))).isEmpty();
         }
+    }
+
+    @Test
+    void estimatesWallTimeFromPerClassHistoryWhenAClassIsAddedOrRenamed() {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:lpt_wall_added", "SA", "")) {
+            store.initialize();
+            passedSession(store, "s1", 1_000);
+            var previous = List.of(unit("A", 3_000L), unit("B", 1_000L), unit("C", 1_000L), unit("D", 1_000L));
+            completedPartition(store, "p1", "s1", previous, 1_000, 61_000);
+
+            // One class renamed: three of four classes keep their share, the new one counts as an average class.
+            var renamed = List.of(unit("A", 3_000L), unit("B", 1_000L), unit("C", 1_000L), unit("E", 1_000L));
+            assertThat(store.recentPartitionWallMs("key:project", "core", true, "target", renamed))
+                    .hasValue(30_000 + 10_000 + 10_000 + 50_000 / 3);
+            // One class added on top of the previous selection.
+            var added = new java.util.ArrayList<>(previous);
+            added.add(unit("F", 1_000L));
+            assertThat(store.recentPartitionWallMs("key:project", "core", true, "target", added))
+                    .hasValue(60_000 + 15_000);
+            // Too little overlap to extrapolate: measure the phase in one partition again.
+            assertThat(store.recentPartitionWallMs("key:project", "core", true, "target",
+                    List.of(unit("A", 3_000L), unit("X", 1_000L), unit("Y", 1_000L), unit("Z", 1_000L)))).isEmpty();
+        }
+    }
+
+    @Test
+    void estimatesWallTimeAfterAShardFailure() {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:lpt_wall_failed", "SA", "")) {
+            store.initialize();
+            store.saveSession(new BuildSessionRecord("s1", "shared", "main", "abc", SessionStatus.FAILED,
+                    1, 2, 2, 1, 1, 0, 0, 0, 10, 10), 0, "key:project");
+            var units = List.of(unit("A", 1_000L), unit("B", 1_000L));
+            store.savePartition(new PartitionRecord("p1", "s1", "w", PartitionState.FAILED, 1, 1000,
+                    1_000, 41_000, Map.of(), units, "core", true, "target", List.of(), List.of(), List.of(), null));
+            assertThat(store.recentPartitionWallMs("key:project", "core", true, "target", units)).hasValue(40_000);
+        }
+    }
+
+    @Test
+    void prefersCompletedPartitionsOverAMoreRecentFailFastPartition() {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:lpt_wall_fail_fast", "SA", "")) {
+            store.initialize();
+            var units = List.of(unit("A", 1_000L), unit("B", 1_000L), unit("C", 1_000L));
+            // An older split run completed A and B in 40s.
+            store.saveSession(new BuildSessionRecord("old", "shared", "main", "abc", SessionStatus.FAILED,
+                    1, 3, 3, 2, 1, 0, 0, 0, 10, 10), 0, "key:project");
+            completedPartition(store, "old-a", "old", units.subList(0, 2), 1_000, 41_000);
+            // The latest run stopped after 3s on an early failure; its share is truncated.
+            store.saveSession(new BuildSessionRecord("new", "shared", "main", "abc", SessionStatus.FAILED,
+                    1, 3, 3, 0, 1, 0, 0, 0, 10, 10), 0, "key:project");
+            store.savePartition(new PartitionRecord("new-p", "new", "w", PartitionState.FAILED, 1, 1000,
+                    100_000, 103_000, Map.of(), units, "core", true, "target", List.of(), List.of(), List.of(), null));
+            // A and B come from the completed run; only C, which no completed partition ran, uses the failed share.
+            assertThat(store.recentPartitionWallMs("key:project", "core", true, "target", units))
+                    .hasValue(20_000 + 20_000 + 1_000);
+        }
+    }
+
+    @Test
+    void keepsTheSplitWidthOnceTheSerialBaselineAgesOut() {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:lpt_wall_split", "SA", "")) {
+            store.initialize();
+            var units = List.of(unit("A", 1_000L), unit("B", 1_000L), unit("C", 1_000L), unit("D", 1_000L));
+            // Only split runs remain: no partition holds the complete selection any more.
+            for (int run = 0; run < 3; run++) {
+                String session = "split" + run;
+                passedSession(store, session, run * 100_000L);
+                completedPartition(store, session + "-a", session, units.subList(0, 2), run * 100_000L, run * 100_000L + 21_000);
+                completedPartition(store, session + "-b", session, units.subList(2, 4), run * 100_000L, run * 100_000L + 19_000);
+            }
+            assertThat(store.recentPartitionWallMs("key:project", "core", true, "target", units)).hasValue(40_000);
+        }
+    }
+
+    @Test
+    void matchesHistoryOfASubmissionWithoutModuleName() {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:lpt_wall_no_module", "SA", "")) {
+            store.initialize();
+            passedSession(store, "s1", 1_000);
+            var units = List.of(unit("A", 1_000L), unit("B", 1_000L));
+            store.savePartition(new PartitionRecord("p1", "s1", "w", PartitionState.COMPLETED, 1, 1000,
+                    1_000, 31_000, Map.of(), units, null, false, null, List.of(), List.of(), List.of(), null));
+            assertThat(store.recentPartitionWallMs("key:project", null, false, null, units)).hasValue(30_000);
+            assertThat(store.recentPartitionWallMs("key:project", "core", false, null, units)).isEmpty();
+        }
+    }
+
+    @Test
+    void persistsLendingPreferencesWithTheSubmissionAndDeletesThemWithTheSession() {
+        String url = "jdbc:hsqldb:file:" + tempDir.resolve("lending") + ";shutdown=true";
+        var request = new org.citrusframework.distribution.model.SubmitWorkRequest("sub", "core", List.of(), Map.of(),
+                List.of(unit("A", 1L), unit("B", 1L)), 0, 0);
+        var response = new org.citrusframework.distribution.model.SubmitWorkResponse("sub", 2, List.of("initial", "extra"), 0, 0);
+        var preference = new DistributionStore.LendingPreference("extra", "s", List.of("initial"), List.of("busy-a", "busy-b"));
+        try (DistributionStore store = new JdbcDistributionStore(url, "SA", "")) {
+            store.initialize();
+            store.saveSession(new BuildSessionRecord("s", "shared", "main", "abc", SessionStatus.RUNNING,
+                    1, 0, 0, 0, 0, 0, 0, 0, 0, 0), 0, "key:project");
+            store.saveWorkSubmission(new DistributionStore.RecoverableWork("s", request, response, 1), List.of(),
+                    List.of(preference), new CoordinatorEvent(0, "work.submitted", "s", null, null, 1, Map.of()));
+        }
+        try (DistributionStore store = new JdbcDistributionStore(url, "SA", "")) {
+            store.initialize();
+            assertThat(store.listLendingPreferences("s")).containsExactly(preference);
+            assertThat(store.listLendingPreferences("other")).isEmpty();
+            store.updateSessionStatus("s", SessionStatus.ABORTED, 2, new SessionSummary(0, 0, 0, 0, 0, 0, 0L, 0L), "done");
+            store.deleteFinishedSessions(List.of("s"));
+            assertThat(store.listLendingPreferences("s")).isEmpty();
+        }
+    }
+
+    private static WorkUnitSpec unit(String key, long estimate) {
+        return new WorkUnitSpec(key, key, null, null, Map.of(), estimate);
+    }
+
+    private static void passedSession(DistributionStore store, String sessionId, long startedAt) {
+        store.saveSession(new BuildSessionRecord(sessionId, "shared", "main", "abc", SessionStatus.PASSED,
+                startedAt, startedAt + 1, 0, 0, 0, 0, 0, 0, 0, 0), 0, "key:project");
+    }
+
+    private static void completedPartition(DistributionStore store, String partitionId, String sessionId,
+                                           List<WorkUnitSpec> units, long startedAt, long finishedAt) {
+        store.savePartition(new PartitionRecord(partitionId, sessionId, "w", PartitionState.COMPLETED, 1, 1000,
+                startedAt, finishedAt, Map.of(), units, "core", true, "target", List.of(), List.of(), List.of(), null));
     }
 
     @Test
@@ -648,7 +773,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
-    void shouldCountRecordedExecutionsAndIncludeOlderSiblingsWhenListingCompleteGroups() {
+    void shouldCountDistinctTestsNotRetriedAttemptsAndIncludeOlderSiblingsWhenListingCompleteGroups() {
         try (JdbcDistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:split_" + System.nanoTime(), "SA", "")) {
             store.initialize();
             for (int i = 1; i <= 3; i++) {
@@ -658,11 +783,18 @@ class JdbcDistributionStoreTest {
             saveDuration(store, "test", "s1", 1, TestOutcomeStatus.PASSED, 10, 20);
             store.saveTestExecution(new TestExecutionRecord("local-id", "s1", "local", null, "unit", "Test",
                     "local", TestOutcomeStatus.PASSED, 1, 1, false, null, null, List.of(), 20));
+            store.saveTestExecution(new TestExecutionRecord("retry-id", "s1", "p1", "w1", "unit", "Test",
+                    "retried", TestOutcomeStatus.FAILED, 1, 1, false, null, null, List.of(), 21));
+            store.saveTestExecution(new TestExecutionRecord("retry-id-2", "s1", "p1", "w1", "unit", "Test",
+                    "retried", TestOutcomeStatus.PASSED, 1, 2, true, null, null, List.of(), 22));
+            // The same test also ran on a worker: it counts once per location, as in the session detail.
+            store.saveTestExecution(new TestExecutionRecord("both-id", "s1", "p1", "w1", "unit", "Test",
+                    "local", TestOutcomeStatus.PASSED, 1, 1, false, null, null, List.of(), 23));
             assertThat(store.listSessions(1)).extracting(BuildSessionRecord::sessionId).containsExactly("s3");
             List<BuildSessionRecord> group = store.listSessions(1, true);
             assertThat(group).extracting(BuildSessionRecord::sessionId).containsExactly("s3", "s1");
             assertThat(group).extracting(BuildSessionRecord::executionCounts).containsExactly(
-                    new BuildSessionRecord.ExecutionCounts(0, 0), new BuildSessionRecord.ExecutionCounts(1, 1));
+                    new BuildSessionRecord.ExecutionCounts(0, 0), new BuildSessionRecord.ExecutionCounts(1, 3));
         }
     }
 

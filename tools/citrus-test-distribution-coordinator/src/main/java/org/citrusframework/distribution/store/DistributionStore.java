@@ -151,7 +151,10 @@ public interface DistributionStore extends AutoCloseable {
     /** Duration of the latest successful grouped session for the same project and shard label. */
     OptionalLong recentShardWallMs(String historyScope, String projectName);
 
-    /** Median recent wall time when one worker executed this entire capability group. */
+    /**
+     * Estimated wall time of this entire capability group in one partition: the median recent run of exactly this
+     * group, or else an estimate from per-unit shares of recent partitions of the same phase.
+     */
     OptionalLong recentPartitionWallMs(String scope, String module, boolean fork, String workingDirectory,
                                                 List<WorkUnitSpec> group);
 
@@ -160,7 +163,29 @@ public interface DistributionStore extends AutoCloseable {
 
     void saveWorkSubmission(String sessionId, SubmitWorkResponse response);
 
-    long saveWorkSubmission(RecoverableWork work, List<PartitionRecord> partitions, CoordinatorEvent event);
+    default long saveWorkSubmission(RecoverableWork work, List<PartitionRecord> partitions, CoordinatorEvent event) {
+        return saveWorkSubmission(work, partitions, List.of(), event);
+    }
+
+    /**
+     * Placement preference of a queued extra batch. While any of the initial partitions of its submission is pending
+     * or running, the batch only goes to a fully idle worker that was busy at submission or has received another
+     * assignment since.
+     */
+    record LendingPreference(String partitionId, String sessionId, List<String> initialPartitionIds,
+                             List<String> busyWorkerIds) {
+        public LendingPreference {
+            initialPartitionIds = List.copyOf(initialPartitionIds);
+            busyWorkerIds = List.copyOf(busyWorkerIds);
+        }
+    }
+
+    /** Stores the submission, its partitions and the lending preferences of its extra batches in one transaction. */
+    long saveWorkSubmission(RecoverableWork work, List<PartitionRecord> partitions,
+                            List<LendingPreference> lendingPreferences, CoordinatorEvent event);
+
+    /** Lending preferences recorded for the session's submissions. */
+    List<LendingPreference> listLendingPreferences(String sessionId);
 
     List<RecoverableWork> listRecoverableWork();
 
