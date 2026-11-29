@@ -45,4 +45,50 @@ class WorkerResultOutboxTest {
         new ResultJournal(cache).replay(replayed::add);
         assertThat(replayed).containsExactly(completion);
     }
+
+    private static Map<String, Object> batch() {
+        return Map.of("events", java.util.List.of(
+                Map.of("partitionId", "partition", "name", "a"),
+                Map.of("partitionId", "partition", "name", "b"),
+                Map.of("partitionId", "partition", "name", "c")));
+    }
+
+    @Test
+    void shouldReplayBatchesUnchangedToABatchCapableCoordinator() {
+        var journal = new ResultJournal(cache);
+        var batch = journal.persist(WorkerWsMessage.TEST_EVENTS, batch());
+        var completion = journal.persist(WorkerWsMessage.PARTITION_COMPLETED, Map.of("partitionId", "partition"));
+        var replayed = new ArrayList<WorkerWsMessage>();
+        journal.replay(replayed::add, true);
+        assertThat(replayed).containsExactly(batch, completion);
+    }
+
+    @Test
+    void shouldSplitBatchesIntoAcknowledgeableSingleEventsForALegacyCoordinator() {
+        var journal = new ResultJournal(cache);
+        journal.persist(WorkerWsMessage.TEST_EVENTS, batch());
+        var completion = journal.persist(WorkerWsMessage.PARTITION_COMPLETED, Map.of("partitionId", "partition"));
+        var replayed = new ArrayList<WorkerWsMessage>();
+        journal.replay(replayed::add, false);
+
+        assertThat(replayed).hasSize(4);
+        assertThat(replayed.subList(0, 3)).allSatisfy(message -> assertThat(message.type()).isEqualTo(WorkerWsMessage.TEST_EVENT));
+        assertThat(replayed.subList(0, 3)).extracting(message -> message.payload().get("name")).containsExactly("a", "b", "c");
+        assertThat(replayed.get(3)).isEqualTo(completion);
+
+        // Acknowledging every single event leaves only the completion, even after a restart.
+        replayed.subList(0, 3).forEach(message -> journal.acknowledge((String) message.payload().get(WorkerWsMessage.DELIVERY_ID)));
+        var remaining = new ArrayList<WorkerWsMessage>();
+        new ResultJournal(cache).replay(remaining::add, true);
+        assertThat(remaining).containsExactly(completion);
+    }
+
+    @Test
+    void shouldKeepMalformedBatchesAsTheyAreForALegacyCoordinator() {
+        var journal = new ResultJournal(cache);
+        var malformed = journal.persist(WorkerWsMessage.TEST_EVENTS, Map.of("events", "not-a-list"));
+        var replayed = new ArrayList<WorkerWsMessage>();
+        journal.replay(replayed::add, false);
+        assertThat(replayed).containsExactly(malformed);
+    }
 }
