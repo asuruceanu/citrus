@@ -25,6 +25,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Types;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
@@ -81,6 +82,7 @@ import tools.jackson.core.type.TypeReference;
 public class JdbcDistributionStore implements DistributionStore {
 
     private static final Logger LOG = LoggerFactory.getLogger(JdbcDistributionStore.class);
+    private static final Duration EVICTION_INTERVAL = Duration.ofSeconds(30);
 
     /** SQLState of a unique violation on both PostgreSQL and HSQLDB. */
     private static final String UNIQUE_VIOLATION = "23505";
@@ -111,6 +113,8 @@ public class JdbcDistributionStore implements DistributionStore {
 
     private final String jdbcUrl;
     private final BasicDataSource dataSource;
+    /** Set when a borrow timed out, cleared by the next successful one. */
+    private volatile boolean exhausted;
     private final UpsertStatement.Dialect dialect;
     private final String upsertSessionSql;
     private final String upsertAgentPoolSql;
@@ -191,6 +195,9 @@ public class JdbcDistributionStore implements DistributionStore {
         // DBCP closes returned connections above maxIdle (8 by default), and with them their statement caches.
         this.dataSource.setMaxIdle(pool.maxTotal());
         this.dataSource.setMinIdle(pool.minIdle());
+        // DBCP opens initialSize connections when the pool starts, and only its evictor restores minIdle afterwards.
+        this.dataSource.setInitialSize(pool.minIdle());
+        this.dataSource.setDurationBetweenEvictionRuns(EVICTION_INTERVAL);
         // A finite wait turns an exhausted pool into StoreUnavailableException instead of an unbounded stall.
         this.dataSource.setMaxWait(pool.maxWait());
         // Cache prepared statements per connection. The cap bounds findModules' IN lists, which produce up to 200
@@ -206,18 +213,39 @@ public class JdbcDistributionStore implements DistributionStore {
      * {@link StoreUnavailableException}, and logs the pool's state, when none became free in time.
      */
     private Connection connection() throws SQLException {
+        // After a timeout, callers queued behind it fail at once while every connection is still taken, instead of
+        // each waiting out maxWait in turn (some of them while holding the event hub's lock).
+        if (exhausted && dataSource.getNumIdle() == 0 && dataSource.getNumActive() >= dataSource.getMaxTotal()) {
+            String message = "Database connection pool exhausted: still no free connection (active="
+                    + dataSource.getNumActive() + ", idle=0, maxTotal=" + dataSource.getMaxTotal() + ")";
+            LOG.debug(message);
+            throw new StoreUnavailableException(message, null);
+        }
         try {
-            return dataSource.getConnection();
+            Connection connection = dataSource.getConnection();
+            exhausted = false;
+            return connection;
         } catch (SQLException e) {
-            if (!(e.getCause() instanceof NoSuchElementException)) {
+            if (!isPoolExhausted(e)) {
                 throw e;
             }
+            exhausted = true;
             String message = "Database connection pool exhausted: no connection became free within "
                     + dataSource.getMaxWaitDuration().toMillis() + " ms (active=" + dataSource.getNumActive()
                     + ", idle=" + dataSource.getNumIdle() + ", maxTotal=" + dataSource.getMaxTotal() + ")";
             LOG.warn(message);
             throw new StoreUnavailableException(message, e);
         }
+    }
+
+    /**
+     * Whether a failed borrow timed out on a full pool. Commons Pool also reports a connection it could not activate
+     * or validate as a {@link NoSuchElementException}; that is a database problem, so it is rethrown as it is.
+     */
+    static boolean isPoolExhausted(SQLException e) {
+        return e.getCause() instanceof NoSuchElementException cause && cause.getMessage() != null
+                && (cause.getMessage().startsWith("Timeout waiting for idle object")
+                || cause.getMessage().startsWith("Pool exhausted"));
     }
 
     private static UpsertStatement.Column col(String name, String sqlType) {

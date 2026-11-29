@@ -386,7 +386,8 @@ so a full default pool keeps up to 3,072 (24 × 128) prepared statements in the 
 |`citrus.test.distribution.coordinator.jdbcPoolMinIdle`
 |`CITRUS_DIST_COORDINATOR_JDBC_POOL_MIN_IDLE`
 |`1`
-|Idle connections the pool keeps open. Must not exceed `jdbcPoolMaxTotal`.
+|Idle connections the pool keeps open. The pool opens them at startup, and a background check every 30 seconds
+reopens any that were closed. Must not exceed `jdbcPoolMaxTotal`.
 
 |`citrus.test.distribution.coordinator.jdbcPoolMaxWaitMs`
 |`CITRUS_DIST_COORDINATOR_JDBC_POOL_MAX_WAIT_MS`
@@ -395,7 +396,8 @@ so a full default pool keeps up to 3,072 (24 × 128) prepared statements in the 
 |===
 
 When no connection becomes free in time, the coordinator logs a `WARN` naming the active and idle connection counts.
-The call then fails without reading or writing anything:
+Until a connection is free again, later calls fail at once instead of each waiting out `jdbcPoolMaxWaitMs`.
+A call that fails this way reads or writes nothing:
 
 * REST calls answer `503 Service Unavailable` with a `Retry-After` header.
 * A worker's test result batch is not acknowledged. The worker resends it with its next heartbeat, and the delivery

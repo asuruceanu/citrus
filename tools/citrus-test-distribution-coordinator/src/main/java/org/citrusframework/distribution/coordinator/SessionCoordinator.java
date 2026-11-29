@@ -1448,6 +1448,12 @@ public final class SessionCoordinator {
                     dispatchIfEligibleAgain(arrival);
                     return;
                 }
+                // The arrival still made the worker eligible again, whether or not its batch committed.
+                try {
+                    dispatchIfEligibleAgain(arrival);
+                } catch (RuntimeException dispatchFailure) {
+                    failure.addSuppressed(dispatchFailure);
+                }
             }
             // Unacknowledged, so the worker resends the batch.
             throw failure;

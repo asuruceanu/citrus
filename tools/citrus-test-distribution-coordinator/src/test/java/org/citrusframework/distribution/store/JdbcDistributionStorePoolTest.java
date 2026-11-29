@@ -15,9 +15,11 @@
  */
 package org.citrusframework.distribution.store;
 
+import java.sql.SQLException;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -124,6 +126,63 @@ class JdbcDistributionStorePoolTest {
             }
             assertThat(store.listSessions(10)).isEmpty();
         }
+    }
+
+    @Test
+    void shouldKeepMinIdleConnectionsOpen() throws Exception {
+        var settings = new ConnectionPoolSettings(4, 3, SHORT_WAIT);
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:pool_min_idle_" + System.nanoTime(), "SA", "", settings)) {
+            store.initialize();
+            var dataSource = store.dataSource();
+            // The pool opens minIdle connections when it starts...
+            assertThat(dataSource.getNumIdle()).isGreaterThanOrEqualTo(3);
+            // ...and only the evictor tops them up again after DBCP dropped one.
+            assertThat(dataSource.getDurationBetweenEvictionRuns()).isPositive();
+        }
+    }
+
+    @Test
+    void shouldOnlyCallATimedOutBorrowAnExhaustedPool() {
+        assertThat(JdbcDistributionStore.isPoolExhausted(new SQLException("Cannot get a connection",
+                new NoSuchElementException("Timeout waiting for idle object, maxWaitDuration=PT0.2S")))).isTrue();
+        assertThat(JdbcDistributionStore.isPoolExhausted(new SQLException("Cannot get a connection",
+                new NoSuchElementException("Pool exhausted")))).isTrue();
+        // A connection that could not be activated or validated is a database problem, not a full pool.
+        assertThat(JdbcDistributionStore.isPoolExhausted(new SQLException("Cannot get a connection",
+                new NoSuchElementException("Unable to validate object")))).isFalse();
+        assertThat(JdbcDistributionStore.isPoolExhausted(new SQLException("Cannot get a connection",
+                new NoSuchElementException("Unable to activate object")))).isFalse();
+        assertThat(JdbcDistributionStore.isPoolExhausted(new SQLException("Connection refused"))).isFalse();
+    }
+
+    @Test
+    void shouldFailFastWhileThePoolStaysExhausted() throws Exception {
+        var settings = new ConnectionPoolSettings(1, 0, Duration.ofSeconds(3));
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:pool_fast_fail_" + System.nanoTime(), "SA", "", settings)) {
+            store.initialize();
+            try (var held = ConnectionHold.all(store)) {
+                assertThatThrownBy(store::listWorkers).isInstanceOf(StoreUnavailableException.class);
+                // Callers queued behind the first timeout do not each wait out maxWait again.
+                long started = System.nanoTime();
+                for (int i = 0; i < 5; i++) {
+                    assertThatThrownBy(store::listWorkers).isInstanceOf(StoreUnavailableException.class)
+                            .hasMessageContaining("exhausted");
+                }
+                assertThat(Duration.ofNanos(System.nanoTime() - started)).isLessThan(settings.maxWait());
+            }
+            // Once a connection is free again, borrowing waits normally.
+            assertThat(store.listWorkers()).isEmpty();
+        }
+    }
+
+    @Test
+    void shouldStopWalkingACyclicCauseChain() {
+        var first = new IllegalStateException("first");
+        var second = new IllegalStateException("second", first);
+        first.initCause(second);
+        assertThat(StoreUnavailableException.isCause(first)).isFalse();
+        assertThat(StoreUnavailableException.isCause(new RuntimeException(
+                new StoreUnavailableException("pool", null)))).isTrue();
     }
 
     private static void await(CountDownLatch latch) {

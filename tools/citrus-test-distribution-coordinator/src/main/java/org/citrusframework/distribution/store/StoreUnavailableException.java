@@ -15,6 +15,10 @@
  */
 package org.citrusframework.distribution.store;
 
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.Set;
+
 /**
  * Thrown by {@link JdbcDistributionStore} when no pooled connection became free within the configured wait. Nothing
  * was read or written; the call can be retried once the pool drains.
@@ -27,12 +31,10 @@ public final class StoreUnavailableException extends IllegalStateException {
 
     /** Whether {@code error} or one of its causes is a {@link StoreUnavailableException}. */
     public static boolean isCause(Throwable error) {
-        for (Throwable t = error; t != null; t = t.getCause()) {
+        Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Throwable t = error; t != null && seen.add(t); t = t.getCause()) {
             if (t instanceof StoreUnavailableException) {
                 return true;
-            }
-            if (t.getCause() == t) {
-                return false;
             }
         }
         return false;
