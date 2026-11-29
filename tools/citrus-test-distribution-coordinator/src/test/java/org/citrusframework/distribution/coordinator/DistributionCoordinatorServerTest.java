@@ -16,6 +16,8 @@
 
 package org.citrusframework.distribution.coordinator;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -30,7 +32,9 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.function.UnaryOperator;
 import java.util.stream.Stream;
 
 import org.citrusframework.distribution.cache.BlobCacheDirectory;
@@ -67,6 +71,8 @@ import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.model.WorkerRegisterPayload;
 import org.citrusframework.distribution.model.WorkerTestEventPayload;
 import org.citrusframework.distribution.model.WorkerWsMessage;
+import org.citrusframework.distribution.store.DistributionStore;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
@@ -358,6 +364,72 @@ class DistributionCoordinatorServerTest {
         return events;
     }
 
+    @Test
+    @Disabled("enabled by Task 13")
+    void shouldServeSessionDetailWhileAWorkerMessageIsBlocked() throws Exception {
+        var appendStarted = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        UnaryOperator<DistributionStore> blockAppends = delegate -> (DistributionStore) Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[] {DistributionStore.class}, (proxy, method, args) -> {
+                    if ("appendTestEvents".equals(method.getName())) {
+                        appendStarted.countDown();
+                        release.await(30, TimeUnit.SECONDS);
+                    }
+                    try {
+                        return method.invoke(delegate, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+        DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder()
+                .port(0)
+                .cacheDir(tempDir.resolve("blocked-cache"))
+                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_blocked_" + System.nanoTime()) + ";shutdown=true")
+                .build();
+
+        try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(config, blockAppends)) {
+            server.start();
+            BuildSessionResponse session = DistributionJson.fromJson(postJson(server.baseUrl() + "/api/v1/sessions",
+                    new CreateSessionRequest("citrus", "main", "abc", List.of(), 1, 1)).body(), BuildSessionResponse.class);
+            WorkUnitSpec unit = new WorkUnitSpec("org.example.SlowIT", "org.example.SlowIT", null, null, Map.of(), 1_000L);
+            ArtifactRef artifact = new ArtifactRef("test.jar", "c".repeat(64), ArtifactKind.JAR, 128L);
+            assertThat(postJson(server.baseUrl() + "/api/v1/sessions/" + session.sessionId() + "/work",
+                    new SubmitWorkRequest("sub-1", "citrus-http", List.of(artifact), Map.of(), List.of(unit), 1, 0))
+                    .statusCode()).isEqualTo(200);
+
+            WsCollector collector = new WsCollector();
+            WebSocket ws = connectWorker(server.wsUrl(), collector, new WorkerRegisterPayload("worker-slow", "host", Map.of()));
+            try {
+                assertThat(collector.nextMessage().type()).isEqualTo(WorkerWsMessage.WORKER_REGISTERED);
+                PartitionAssignPayload assign = DistributionJson.convert(collector.nextMessage().payload(), PartitionAssignPayload.class);
+                sendWs(ws, WorkerWsMessage.PARTITION_STARTED, Map.of("partitionId", assign.partitionId(), "sessionId", session.sessionId()));
+
+                @SuppressWarnings("unchecked")
+                Map<String, Object> event = DistributionJson.convert(new WorkerTestEventPayload(assign.partitionId(),
+                        session.sessionId(), assign.attempt(), unit.key(), unit.className(), "slow",
+                        TestOutcomeStatus.PASSED, 10L, null, null, List.of()), Map.class);
+                sendWs(ws, WorkerWsMessage.TEST_EVENTS, Map.of(WorkerWsMessage.DELIVERY_ID, "0000000000000000001-" + java.util.UUID.randomUUID(), "events", List.of(event)));
+                assertThat(appendStarted.await(10, TimeUnit.SECONDS)).isTrue();
+
+                var detail = httpClient.sendAsync(HttpRequest.newBuilder(
+                        URI.create(server.baseUrl() + "/api/v1/sessions/" + session.sessionId())).GET().build(),
+                        HttpResponse.BodyHandlers.ofString()).get(2, TimeUnit.SECONDS);
+                assertThat(detail.statusCode()).isEqualTo(200);
+            } finally {
+                release.countDown();
+                ws.abort();
+            }
+        }
+    }
+
+    private boolean workerMessagesApplied(DistributionCoordinatorServer server, String sessionId) throws Exception {
+        HttpResponse<String> response = httpClient.send(
+                HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/sessions/" + sessionId)).GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+        SessionDetailResponse detail = DistributionJson.fromJson(response.body(), SessionDetailResponse.class);
+        return detail.partitions().size() == 2 && detail.partitions().get(1).state() == PartitionState.COMPLETED;
+    }
+
     private DistributionCoordinatorConfig.Builder poolConfig() {
         return DistributionCoordinatorConfig.builder().port(0).cacheDir(tempDir.resolve("pool-cache"))
                 .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_pools") + ";shutdown=true");
@@ -628,6 +700,12 @@ class DistributionCoordinatorServerTest {
                             assignPayload2.attempt(), true, null, List.of()),
                     Map.class);
             sendWs(dockerWs2, WorkerWsMessage.PARTITION_COMPLETED, doneMap);
+
+            // Worker messages and REST calls no longer share one queue, so wait until the worker's messages are applied.
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (!workerMessagesApplied(server, session.sessionId()) && System.nanoTime() < deadline) {
+                Thread.sleep(20);
+            }
 
             HttpResponse<String> completeResp = postJson(
                     server.baseUrl() + "/api/v1/sessions/" + session.sessionId() + "/complete",

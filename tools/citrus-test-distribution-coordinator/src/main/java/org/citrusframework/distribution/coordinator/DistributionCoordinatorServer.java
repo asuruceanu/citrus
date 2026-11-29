@@ -18,6 +18,7 @@ package org.citrusframework.distribution.coordinator;
 
 import java.io.IOException;
 import java.util.concurrent.TimeUnit;
+import java.util.function.UnaryOperator;
 
 import io.vertx.core.Vertx;
 import org.citrusframework.distribution.cache.BlobCacheDirectory;
@@ -34,8 +35,16 @@ public final class DistributionCoordinatorServer implements AutoCloseable {
     private DistributionStore store;
     private DistributionCoordinatorVerticle verticle;
 
+    private final UnaryOperator<DistributionStore> storeDecorator;
+
     public DistributionCoordinatorServer(DistributionCoordinatorConfig config) {
+        this(config, UnaryOperator.identity());
+    }
+
+    /** Lets tests wrap the real store, for example to block a call. */
+    DistributionCoordinatorServer(DistributionCoordinatorConfig config, UnaryOperator<DistributionStore> storeDecorator) {
         this.config = config;
+        this.storeDecorator = storeDecorator;
     }
 
     public synchronized void start() {
@@ -57,8 +66,9 @@ public final class DistributionCoordinatorServer implements AutoCloseable {
             throw new IllegalStateException("Could not mark blob cache " + blobCache.getRootDir() + " as owned by the coordinator", e);
         }
 
-        store = new JdbcDistributionStore(config.jdbcUrl(), config.jdbcUsername(), config.jdbcPassword());
-        store.initialize();
+        DistributionStore jdbcStore = new JdbcDistributionStore(config.jdbcUrl(), config.jdbcUsername(), config.jdbcPassword());
+        jdbcStore.initialize();
+        store = storeDecorator.apply(jdbcStore);
         CoordinatorEventStreamHub eventHub = new CoordinatorEventStreamHub(store);
         SessionCoordinator coordinator = new SessionCoordinator(config, store, eventHub);
         coordinator.restorePendingWork();
