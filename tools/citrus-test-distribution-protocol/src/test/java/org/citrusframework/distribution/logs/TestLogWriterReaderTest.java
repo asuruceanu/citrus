@@ -1,0 +1,213 @@
+/*
+ * Copyright the original author or authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.citrusframework.distribution.logs;
+
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.Random;
+import java.util.stream.Stream;
+
+import org.citrusframework.distribution.config.DistributionSettings.OutputCaptureMode;
+import org.citrusframework.distribution.logs.TestLogFormat.EntryKind;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+class TestLogWriterReaderTest {
+
+    private static final int KIB = 1024;
+    private static final int MIB = 1024 * KIB;
+
+    @TempDir
+    Path tempDir;
+
+    @Test
+    void roundTripsTwoInterleavedTests() throws Exception {
+        Path log = tempDir.resolve("batch.log.gz");
+        try (TestLogWriter writer = new TestLogWriter(log, OutputCaptureMode.ALL,
+                TestLogWriter.PER_ENTRY_CAP, TestLogWriter.BATCH_CAP)) {
+            int a = writer.open(EntryKind.TEST, "[engine:junit]/[class:A]/[method:a()]", "A", "a()");
+            int b = writer.open(EntryKind.TEST, "[engine:junit]/[class:B]/[method:b()]", "B", "b()");
+            write(writer, a, false, "A1 line\n");
+            write(writer, b, false, "B1 line\n");
+            write(writer, a, true, "A err\n");
+            write(writer, a, false, "A2 line\n");
+            write(writer, b, false, "B2 line\n");
+            writer.finish(a, false);
+            writer.finish(b, false);
+            writer.close();
+            assertThat(writer.hasOutput()).isTrue();
+        }
+
+        try (TestLogReader reader = TestLogReader.index(log, tempDir)) {
+            TestLogReader.Entry a = reader.test("[engine:junit]/[class:A]/[method:a()]").orElseThrow();
+            assertThat(a.text(false)).isEqualTo("A1 line\nA2 line\n");
+            assertThat(a.text(true)).isEqualTo("A err\n");
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            ByteArrayOutputStream err = new ByteArrayOutputStream();
+            a.copyTo(out, err);
+            assertThat(out.toString(StandardCharsets.UTF_8)).isEqualTo("A1 line\nA2 line\n");
+            assertThat(err.toString(StandardCharsets.UTF_8)).isEqualTo("A err\n");
+            assertThat(reader.test("[engine:junit]/[class:B]/[method:b()]").orElseThrow().text(false))
+                    .isEqualTo("B1 line\nB2 line\n");
+            assertThat(reader.batchLimitReached()).isFalse();
+        }
+    }
+
+    @Test
+    void keepsHeadAndTailOfOversizedTest() throws Exception {
+        Path log = tempDir.resolve("batch.log.gz");
+        byte[] payload = asciiPayload(3 * MIB, 7);
+        try (TestLogWriter writer = new TestLogWriter(log, OutputCaptureMode.ALL, MIB, 256L * KIB,
+                TestLogWriter.BATCH_CAP)) {
+            int id = writer.open(EntryKind.TEST, "t", "C", "t()");
+            for (int off = 0; off < payload.length; off += 1000) {
+                writer.write(id, false, payload, off, Math.min(1000, payload.length - off));
+            }
+            writer.finish(id, false);
+        }
+
+        try (TestLogReader reader = TestLogReader.index(log, tempDir)) {
+            String text = reader.test("t").orElseThrow().text(false);
+            String full = new String(payload, StandardCharsets.US_ASCII);
+            String note = "[output truncated, 2097152 bytes dropped]\n";
+            assertThat(text).startsWith(full.substring(0, 768 * KIB));
+            assertThat(text).endsWith(full.substring(full.length() - 256 * KIB));
+            assertThat(text).contains(note);
+            assertThat(text).hasSize(MIB + note.length());
+        }
+    }
+
+    @Test
+    void stopsAtBatchCapAndRecordsIt() throws Exception {
+        Path log = tempDir.resolve("batch.log.gz");
+        long cap = 64L * KIB;
+        Random random = new Random(42);
+        try (TestLogWriter writer = new TestLogWriter(log, OutputCaptureMode.ALL,
+                TestLogWriter.PER_ENTRY_CAP, TestLogWriter.TAIL_BYTES, cap)) {
+            for (int t = 0; t < 4; t++) {
+                int id = writer.open(EntryKind.TEST, "t" + t, "C", "t" + t);
+                byte[] chunk = new byte[4 * KIB];
+                for (int i = 0; i < 32; i++) {
+                    random.nextBytes(chunk);
+                    writer.write(id, i % 3 == 0, chunk, 0, chunk.length);
+                }
+                writer.finish(id, false);
+            }
+        }
+
+        assertThat(Files.size(log)).isLessThanOrEqualTo(cap + 16 * KIB);
+        try (TestLogReader reader = TestLogReader.index(log, tempDir)) {
+            assertThat(reader.batchLimitReached()).isTrue();
+            assertThat(reader.test("t0")).isPresent();
+        }
+    }
+
+    @Test
+    void emptyLogDeletesFile() throws Exception {
+        Path log = tempDir.resolve("batch.log.gz");
+        TestLogWriter writer = new TestLogWriter(log, OutputCaptureMode.ALL,
+                TestLogWriter.PER_ENTRY_CAP, TestLogWriter.BATCH_CAP);
+        int id = writer.open(EntryKind.TEST, "t", "C", "t()");
+        writer.finish(id, false);
+        writer.close();
+
+        assertThat(writer.hasOutput()).isFalse();
+        assertThat(log).doesNotExist();
+        assertThat(listDir()).isEmpty();
+    }
+
+    @Test
+    void failedModeKeepsOnlyFailedTests() throws Exception {
+        Path log = tempDir.resolve("batch.log.gz");
+        try (TestLogWriter writer = new TestLogWriter(log, OutputCaptureMode.FAILED,
+                TestLogWriter.PER_ENTRY_CAP, TestLogWriter.BATCH_CAP)) {
+            int passed = writer.open(EntryKind.TEST, "passed", "C", "passed()");
+            int failed = writer.open(EntryKind.TEST, "failed", "C", "failed()");
+            write(writer, passed, false, "passing output\n");
+            write(writer, failed, false, "failing output\n");
+            write(writer, failed, true, "boom\n");
+            writer.finish(passed, false);
+            writer.finish(failed, true);
+            writer.close();
+            assertThat(writer.hasOutput()).isTrue();
+        }
+
+        assertThat(listDir()).containsExactly(log.getFileName().toString());
+        try (TestLogReader reader = TestLogReader.index(log, tempDir)) {
+            assertThat(reader.test("passed")).isEmpty();
+            TestLogReader.Entry failed = reader.test("failed").orElseThrow();
+            assertThat(failed.text(false)).isEqualTo("failing output\n");
+            assertThat(failed.text(true)).isEqualTo("boom\n");
+        }
+    }
+
+    @Test
+    void readsTruncatedLogUpToLastCompleteRecord() throws Exception {
+        Path log = tempDir.resolve("batch.log.gz");
+        byte[] first = asciiPayload(100 * KIB, 1);
+        byte[] second = asciiPayload(100 * KIB, 2);
+        try (TestLogWriter writer = new TestLogWriter(log, OutputCaptureMode.ALL,
+                TestLogWriter.PER_ENTRY_CAP, TestLogWriter.BATCH_CAP)) {
+            int a = writer.open(EntryKind.TEST, "a", "C", "a()");
+            writer.write(a, false, first, 0, first.length);
+            writer.finish(a, false);
+            int b = writer.open(EntryKind.TEST, "b", "C", "b()");
+            writer.write(b, false, second, 0, second.length);
+            writer.finish(b, false);
+        }
+
+        byte[] bytes = Files.readAllBytes(log);
+        Path cut = tempDir.resolve("cut.log.gz");
+        Files.write(cut, Arrays.copyOf(bytes, bytes.length - 100));
+
+        Path spoolDir = Files.createDirectory(tempDir.resolve("spool"));
+        try (TestLogReader reader = TestLogReader.index(cut, spoolDir)) {
+            assertThat(reader.test("a").orElseThrow().text(false))
+                    .isEqualTo(new String(first, StandardCharsets.US_ASCII));
+            if (reader.test("b").isPresent()) {
+                assertThat(new String(second, StandardCharsets.US_ASCII))
+                        .startsWith(reader.test("b").get().text(false));
+            }
+        }
+        assertThat(spoolDir).isEmptyDirectory();
+    }
+
+    private static void write(TestLogWriter writer, int id, boolean stderr, String text) {
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        writer.write(id, stderr, bytes, 0, bytes.length);
+    }
+
+    private static byte[] asciiPayload(int size, long seed) {
+        Random random = new Random(seed);
+        byte[] bytes = new byte[size];
+        for (int i = 0; i < size; i++) {
+            bytes[i] = (byte) ('a' + random.nextInt(26));
+        }
+        return bytes;
+    }
+
+    private java.util.List<String> listDir() throws Exception {
+        try (Stream<Path> files = Files.list(tempDir)) {
+            return files.map(path -> path.getFileName().toString()).toList();
+        }
+    }
+}
