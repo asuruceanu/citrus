@@ -173,6 +173,23 @@ class JdbcDistributionStorePostgresIT {
     }
 
     @Test
+    void shouldStorePartitionIdOnEvents() {
+        try (var store = open(PostgresTestDatabase.newDatabaseUrl())) {
+            store.appendEvent(new CoordinatorEvent(0, "test.event", "s", "p-1", "w", 1, Map.of()));
+            store.appendEvent(new CoordinatorEvent(0, "test.event", "s", "p-10", "w", 2, Map.of()));
+            store.appendTestEvents(null, List.of(new DistributionStore.TestEventWrite(
+                    new CoordinatorEvent(0, "test.event", "s", "p-1", "w", 3, Map.of()), null)));
+            store.appendEvent(new CoordinatorEvent(0, "session.updated", "s", null, null, 4, Map.of()));
+
+            List<CoordinatorEvent> replayed = new ArrayList<>();
+            store.replayPartitionEvents("s", "p-1", replayed::add);
+
+            assertThat(replayed).extracting(CoordinatorEvent::partitionId).containsExactly("p-1", "p-1");
+            assertThat(replayed).extracting(CoordinatorEvent::timestamp).containsExactly(1L, 3L);
+        }
+    }
+
+    @Test
     void rollsBackTheWholeRewrittenBatchWhenAResultInsertFails() {
         try (var store = open(PostgresTestDatabase.newDatabaseUrl())) {
             var event = new CoordinatorEvent(0, "test.event", "s", "p", "w", 1, Map.of());

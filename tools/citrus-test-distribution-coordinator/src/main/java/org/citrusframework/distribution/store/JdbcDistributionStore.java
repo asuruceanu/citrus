@@ -334,6 +334,7 @@ public class JdbcDistributionStore implements DistributionStore {
                 stmt.execute("SET FILES WRITE DELAY FALSE");
             }
             stmt.execute("CREATE INDEX IF NOT EXISTS idx_dist_events_session ON dist_events (session_id, sequence_id)");
+            stmt.execute("CREATE INDEX IF NOT EXISTS idx_dist_events_partition ON dist_events (session_id, partition_id, sequence_id)");
             stmt.execute("CREATE INDEX IF NOT EXISTS idx_dist_reg_keys_pool ON dist_registration_keys (pool_id)");
             stmt.execute("CREATE INDEX IF NOT EXISTS idx_dist_tests_session ON dist_test_executions (session_id)");
             stmt.execute("CREATE INDEX IF NOT EXISTS idx_dist_tests_location ON dist_test_executions (session_id, partition_id)");
@@ -394,7 +395,7 @@ public class JdbcDistributionStore implements DistributionStore {
                 "state_updated_at", "BIGINT", "warnings_json", longText));
         additions.put("dist_sessions", Map.of("failure_reason", "VARCHAR(4096)",
                 "run_group", "VARCHAR(255)", "requested_max_partition_size", "INT", "history_scope", "VARCHAR(1024)", "max_retries", "INT"));
-        additions.put("dist_events", Map.of("delivery_id", "VARCHAR(64)"));
+        additions.put("dist_events", Map.of("delivery_id", "VARCHAR(64)", "partition_id", "VARCHAR(64)"));
         additions.put("dist_work_submissions", Map.of("request_json", longText, "max_retries", "INT"));
         additions.put("dist_test_executions", Map.of("unique_id", "VARCHAR(1024)"));
         for (Map.Entry<String, Map<String, String>> table : additions.entrySet()) {
@@ -1540,11 +1541,12 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     private static long insertEvent(Connection conn, CoordinatorEvent event, String deliveryId) throws SQLException {
-        String sql = "INSERT INTO dist_events (session_id, event_json, delivery_id) VALUES (?, ?, ?)";
+        String sql = "INSERT INTO dist_events (session_id, event_json, delivery_id, partition_id) VALUES (?, ?, ?, ?)";
         try (PreparedStatement ps = conn.prepareStatement(sql, new String[] {"sequence_id"})) {
             ps.setString(1, event.sessionId());
             ps.setString(2, DistributionJson.toJson(event));
             ps.setString(3, deliveryId);
+            ps.setString(4, event.partitionId());
             ps.executeUpdate();
             try (ResultSet rs = ps.getGeneratedKeys()) {
                 if (!rs.next()) {
@@ -1585,7 +1587,7 @@ public class JdbcDistributionStore implements DistributionStore {
                     + "WHERE sequence_id > ? ORDER BY sequence_id DESC FETCH FIRST " + globalLimit + " ROWS ONLY) recent "
                     + "ORDER BY sequence_id"
                 : "SELECT sequence_id, event_json FROM dist_events WHERE sequence_id > ? AND session_id = ?"
-                    + (partitionId == null ? "" : " AND event_json LIKE ?") + " ORDER BY sequence_id";
+                    + (partitionId == null ? "" : " AND (partition_id = ? OR (partition_id IS NULL AND event_json LIKE ?))") + " ORDER BY sequence_id";
         try (Connection conn = dataSource.getConnection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             // PostgreSQL only uses a cursor with autocommit disabled.
@@ -1596,7 +1598,9 @@ public class JdbcDistributionStore implements DistributionStore {
                 ps.setString(2, sessionId);
             }
             if (partitionId != null) {
-                ps.setString(3, "%" + partitionId + "%");
+                ps.setString(3, partitionId);
+                // Events written before the partition_id column existed carry the id only inside their JSON.
+                ps.setString(4, "%" + partitionId + "%");
             }
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
@@ -1671,7 +1675,7 @@ public class JdbcDistributionStore implements DistributionStore {
     public List<Long> appendTestEvents(String deliveryId, List<TestEventWrite> events) {
         try (Connection conn = dataSource.getConnection()) {
             conn.setAutoCommit(false);
-            try (var history = conn.prepareStatement("INSERT INTO dist_events (session_id, event_json, delivery_id) VALUES (?, ?, ?)",
+            try (var history = conn.prepareStatement("INSERT INTO dist_events (session_id, event_json, delivery_id, partition_id) VALUES (?, ?, ?, ?)",
                          new String[] {"sequence_id"});
                  var results = conn.prepareStatement(INSERT_TEST)) {
                 for (int i = 0; i < events.size(); i++) {
@@ -1680,6 +1684,7 @@ public class JdbcDistributionStore implements DistributionStore {
                     history.setString(2, DistributionJson.toJson(write.event()));
                     // This receipt and every row in the envelope commit atomically.
                     history.setString(3, i == 0 ? deliveryId : null);
+                    history.setString(4, write.event().partitionId());
                     history.addBatch();
                     if (write.result() != null) {
                         bindTestInsert(results, write.result());

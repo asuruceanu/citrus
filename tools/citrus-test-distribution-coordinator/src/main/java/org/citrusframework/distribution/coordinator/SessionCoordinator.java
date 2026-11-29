@@ -181,7 +181,7 @@ public final class SessionCoordinator {
     private void restoreInFlightTests(PartitionRuntime runtime) {
         PartitionRecord partition = runtime.record;
         SessionRuntime session = getOrRehydrateSession(partition.sessionId());
-        store.replayEvents(partition.sessionId(), 0, 0, event -> {
+        store.replayPartitionEvents(partition.sessionId(), partition.partitionId(), event -> {
             if ("test.event".equals(event.type()) && partition.partitionId().equals(event.partitionId())
                     && intField(event.data(), "attempt") == partition.attempt()) {
                 WorkerTestEventPayload test = DistributionJson.convert(event.data(), WorkerTestEventPayload.class);
