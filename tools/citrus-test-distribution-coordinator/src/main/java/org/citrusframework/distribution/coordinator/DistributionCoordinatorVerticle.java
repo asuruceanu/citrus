@@ -427,7 +427,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
     private void handleSessionEvents(RoutingContext ctx) {
         String sessionId = ctx.pathParam("sessionId");
         long afterSeq = resolveAfterSequence(ctx);
-        eventHub.subscribeSession(sessionId, afterSeq, ctx.response());
+        subscribeOffEventLoop(ctx, () -> eventHub.subscribeSession(sessionId, afterSeq, ctx.response()));
     }
 
     private void handleGlobalEvents(RoutingContext ctx) {
@@ -436,7 +436,20 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
             return;
         }
         long afterSeq = resolveAfterSequence(ctx);
-        eventHub.subscribeGlobal(afterSeq, ctx.response());
+        subscribeOffEventLoop(ctx, () -> eventHub.subscribeGlobal(afterSeq, ctx.response()));
+    }
+
+    // Replaying history reads the store, so it runs on a worker. Vert.x allows writing the response from there.
+    private void subscribeOffEventLoop(RoutingContext ctx, Runnable subscribe) {
+        vertx.<Void>executeBlocking(() -> {
+            subscribe.run();
+            return null;
+        }, false).onFailure(err -> {
+            LOG.warn("Event stream subscription failed", err);
+            if (!ctx.response().ended() && !ctx.response().closed()) {
+                ctx.response().end();
+            }
+        });
     }
 
     private void handleMissingDigests(RoutingContext ctx) {
