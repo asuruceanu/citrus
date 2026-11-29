@@ -108,6 +108,26 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    void prefersCompletedPartitionsOverAMoreRecentFailFastPartition() {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:lpt_wall_fail_fast", "SA", "")) {
+            store.initialize();
+            var units = List.of(unit("A", 1_000L), unit("B", 1_000L), unit("C", 1_000L));
+            // An older split run completed A and B in 40s.
+            store.saveSession(new BuildSessionRecord("old", "shared", "main", "abc", SessionStatus.FAILED,
+                    1, 3, 3, 2, 1, 0, 0, 0, 10, 10), 0, "key:project");
+            completedPartition(store, "old-a", "old", units.subList(0, 2), 1_000, 41_000);
+            // The latest run stopped after 3s on an early failure; its share is truncated.
+            store.saveSession(new BuildSessionRecord("new", "shared", "main", "abc", SessionStatus.FAILED,
+                    1, 3, 3, 0, 1, 0, 0, 0, 10, 10), 0, "key:project");
+            store.savePartition(new PartitionRecord("new-p", "new", "w", PartitionState.FAILED, 1, 1000,
+                    100_000, 103_000, Map.of(), units, "core", true, "target", List.of(), List.of(), List.of(), null));
+            // A and B come from the completed run; only C, which no completed partition ran, uses the failed share.
+            assertThat(store.recentPartitionWallMs("key:project", "core", true, "target", units))
+                    .hasValue(20_000 + 20_000 + 1_000);
+        }
+    }
+
+    @Test
     void keepsTheSplitWidthOnceTheSerialBaselineAgesOut() {
         try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:lpt_wall_split", "SA", "")) {
             store.initialize();

@@ -1265,8 +1265,10 @@ public class JdbcDistributionStore implements DistributionStore {
      * Without one, the estimate is assembled per work unit from the latest {@value #ESTIMATE_WALL_ROWS} finished
      * partitions of the same phase, whatever the session outcome or partition split: each partition's wall time is
      * divided among its units in proportion to their estimated durations, and the most recent share of every unit is
-     * summed. Units without a share count as the average covered unit. The estimate is empty when fewer than half of
-     * the units have a share, so a mostly new phase is measured in one partition again.
+     * summed. Completed partitions take precedence: a failed partition may have stopped early, so its share of a unit
+     * is used only when no completed partition in the window ran that unit. Units without a share count as the average
+     * covered unit. The estimate is empty when fewer than half of the units have a share, so a mostly new phase is
+     * measured in one partition again.
      */
     @Override
     public OptionalLong recentPartitionWallMs(String scope, String module, boolean fork, String workingDirectory,
@@ -1288,6 +1290,7 @@ public class JdbcDistributionStore implements DistributionStore {
         var caps = group.getFirst().requiredCapabilities();
         var times = new ArrayList<Long>(3);
         Map<String, Long> shares = new HashMap<>();
+        Map<String, Long> failedShares = new HashMap<>();
         Set<String> wanted = new HashSet<>(keys);
         try (Connection conn = dataSource.getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
             int index = 1;
@@ -1314,7 +1317,9 @@ public class JdbcDistributionStore implements DistributionStore {
                         times.add(wall);
                     }
                     if (shares.size() < wanted.size()) {
-                        attributeWall(previous, wall, wanted, shares);
+                        // A failed partition may have stopped early, so its shares only fill in for completed ones.
+                        attributeWall(previous, wall, wanted,
+                                "COMPLETED".equals(rs.getString(3)) ? shares : failedShares);
                     } else if (row >= EXACT_WALL_ROWS) {
                         break;
                     }
@@ -1328,6 +1333,7 @@ public class JdbcDistributionStore implements DistributionStore {
             long middle = times.get(times.size() / 2);
             return OptionalLong.of(times.size() == 2 ? times.getFirst() + (middle - times.getFirst()) / 2 : middle);
         }
+        failedShares.forEach(shares::putIfAbsent);
         if (shares.isEmpty() || shares.size() * 2 < wanted.size()) {
             return OptionalLong.empty();
         }
