@@ -102,9 +102,64 @@ public class JdbcDistributionStore implements DistributionStore {
 
     private final String jdbcUrl;
     private final BasicDataSource dataSource;
+    private final UpsertStatement.Dialect dialect;
+    private final String upsertSessionSql;
+    private final String upsertAgentPoolSql;
+    private final String upsertUsageSampleSql;
+    private final String upsertWorkerSql;
+    private final String upsertPartitionSql;
+    private final String upsertWorkSubmissionSql;
+    private final String upsertTestExecutionSql;
 
     public JdbcDistributionStore(String jdbcUrl, String username, String password) {
         this.jdbcUrl = jdbcUrl;
+        this.dialect = UpsertStatement.Dialect.of(jdbcUrl);
+        String longText = resolveLongTextType(jdbcUrl);
+        this.upsertSessionSql = UpsertStatement.sql(dialect, "dist_sessions", List.of(col("session_id", "VARCHAR(64)")),
+                List.of(col("project_name", "VARCHAR(255)"), col("git_branch", "VARCHAR(255)"),
+                        col("git_commit", "VARCHAR(64)"), col("status", "VARCHAR(32)"), col("started_at", "BIGINT"),
+                        col("finished_at", "BIGINT"), col("total_tests", "INT"), col("passed_tests", "INT"),
+                        col("failed_tests", "INT"), col("skipped_tests", "INT"), col("total_blobs", "INT"),
+                        col("cached_blobs", "INT"), col("serial_duration_ms", "BIGINT"),
+                        col("wall_duration_ms", "BIGINT"), col("failure_reason", "VARCHAR(4096)"),
+                        UpsertStatement.Column.keepIfNull("requested_max_partition_size", "INT"),
+                        UpsertStatement.Column.keepIfNull("history_scope", "VARCHAR(1024)"),
+                        UpsertStatement.Column.keepIfNull("max_retries", "INT"),
+                        UpsertStatement.Column.keepIfNull("run_group", "VARCHAR(255)")));
+        this.upsertAgentPoolSql = UpsertStatement.sql(dialect, "dist_agent_pools", List.of(col("pool_id", "VARCHAR(64)")),
+                List.of(col("display_name", "VARCHAR(255)"), col("capabilities_json", longText),
+                        col("priority_order", "INT"), col("created_at", "BIGINT"), col("updated_at", "BIGINT")));
+        this.upsertUsageSampleSql = UpsertStatement.sql(dialect, "dist_usage_samples",
+                List.of(col("sampled_at", "BIGINT")), List.of(col("payload_json", longText)));
+        this.upsertWorkerSql = UpsertStatement.sql(dialect, "dist_workers", List.of(col("worker_id", "VARCHAR(128)")),
+                List.of(col("host", "VARCHAR(255)"), col("capabilities_json", longText), col("state", "VARCHAR(32)"),
+                        col("active_partition_id", "VARCHAR(64)"), col("last_heartbeat_at", "BIGINT"),
+                        col("registered_at", "BIGINT"), col("cache_stats_json", "VARCHAR(2048)"),
+                        col("version", "VARCHAR(64)"), col("pool_id", "VARCHAR(64)"),
+                        col("pool_display_name", "VARCHAR(255)"), col("active_test_display", "VARCHAR(512)"),
+                        col("state_updated_at", "BIGINT"), col("warnings_json", longText)));
+        this.upsertPartitionSql = UpsertStatement.sql(dialect, "dist_partitions",
+                List.of(col("partition_id", "VARCHAR(64)"), col("attempt", "INT")),
+                List.of(col("session_id", "VARCHAR(64)"), col("worker_id", "VARCHAR(128)"),
+                        col("state", "VARCHAR(32)"), col("estimated_duration_ms", "BIGINT"),
+                        col("started_at", "BIGINT"), col("finished_at", "BIGINT"),
+                        col("required_caps_json", "VARCHAR(4096)"), col("work_units_json", longText),
+                        col("module_name", "VARCHAR(255)"), col("fork_workspace", "BOOLEAN"),
+                        col("working_directory", "VARCHAR(1024)"), col("inputs_json", longText),
+                        col("outputs_json", longText), col("produced_outputs_json", longText),
+                        col("error_message", "VARCHAR(4096)"), col("input_preparation_json", longText)));
+        this.upsertWorkSubmissionSql = UpsertStatement.sql(dialect, "dist_work_submissions",
+                List.of(col("session_id", "VARCHAR(64)"), col("submission_id", "VARCHAR(128)")),
+                List.of(col("response_json", longText), col("recorded_at", "BIGINT")));
+        this.upsertTestExecutionSql = UpsertStatement.sql(dialect, "dist_test_executions",
+                List.of(col("id", "VARCHAR(64)")),
+                List.of(col("session_id", "VARCHAR(64)"), col("partition_id", "VARCHAR(64)"),
+                        col("worker_id", "VARCHAR(128)"), col("work_unit_key", "VARCHAR(512)"),
+                        col("class_name", "VARCHAR(512)"), col("test_name", "VARCHAR(512)"),
+                        col("status", "VARCHAR(32)"), col("duration_ms", "BIGINT"), col("attempt", "INT"),
+                        col("flaky", "BOOLEAN"), col("error_message", "VARCHAR(4096)"), col("stack_trace", longText),
+                        col("endpoints_json", "VARCHAR(4096)"), col("recorded_at", "BIGINT"),
+                        col("unique_id", "VARCHAR(1024)")));
         this.dataSource = new BasicDataSource();
         this.dataSource.setDriverClassLoader(JdbcDistributionStore.class.getClassLoader());
         String driverClass = resolveDriverClassName(jdbcUrl);
@@ -124,6 +179,10 @@ public class JdbcDistributionStore implements DistributionStore {
         // produce up to 200 distinct SQL texts.
         this.dataSource.setPoolPreparedStatements(true);
         this.dataSource.setMaxOpenPreparedStatements(128);
+    }
+
+    private static UpsertStatement.Column col(String name, String sqlType) {
+        return UpsertStatement.Column.of(name, sqlType);
     }
 
     BasicDataSource dataSource() {
@@ -422,66 +481,31 @@ public class JdbcDistributionStore implements DistributionStore {
         saveSession(s, Integer.valueOf(requestedMaxPartitionSize), historyScope, Integer.valueOf(maxRetries));
     }
 
-    private synchronized void saveSession(BuildSessionRecord s, Integer requestedMaxPartitionSize, String historyScope,
-                                          Integer maxRetries) {
-        String updateSql = "UPDATE dist_sessions SET project_name=?, git_branch=?, git_commit=?, status=?, " +
-                "started_at=?, finished_at=?, total_tests=?, passed_tests=?, failed_tests=?, skipped_tests=?, " +
-                "total_blobs=?, cached_blobs=?, serial_duration_ms=?, wall_duration_ms=?, failure_reason=?, " +
-                "requested_max_partition_size=COALESCE(?, requested_max_partition_size), " +
-                "history_scope=COALESCE(?, history_scope), max_retries=COALESCE(?, max_retries), run_group=COALESCE(?, run_group) WHERE session_id=?";
-        String insertSql = "INSERT INTO dist_sessions (session_id, project_name, git_branch, git_commit, status, " +
-                "started_at, finished_at, total_tests, passed_tests, failed_tests, skipped_tests, " +
-                "total_blobs, cached_blobs, serial_duration_ms, wall_duration_ms, failure_reason, requested_max_partition_size, history_scope, max_retries, run_group) " +
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
-        try (Connection conn = dataSource.getConnection()) {
-            try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
-                ps.setString(1, s.projectName());
-                ps.setString(2, s.gitBranch());
-                ps.setString(3, s.gitCommit());
-                ps.setString(4, s.status().name());
-                ps.setLong(5, s.startedAt());
-                ps.setLong(6, s.finishedAt());
-                ps.setInt(7, s.totalTests());
-                ps.setInt(8, s.passedTests());
-                ps.setInt(9, s.failedTests());
-                ps.setInt(10, s.skippedTests());
-                ps.setInt(11, s.totalBlobs());
-                ps.setInt(12, s.cachedBlobs());
-                ps.setLong(13, s.serialDurationMs());
-                ps.setLong(14, s.wallDurationMs());
-                ps.setString(15, truncate(s.failureReason(), 4096));
-                ps.setObject(16, requestedMaxPartitionSize, Types.INTEGER);
-                ps.setString(17, historyScope);
-                ps.setObject(18, maxRetries, Types.INTEGER);
-                ps.setString(19, s.runGroup());
-                ps.setString(20, s.sessionId());
-                if (ps.executeUpdate() > 0) {
-                    return;
-                }
-            }
-            try (PreparedStatement ps = conn.prepareStatement(insertSql)) {
-                ps.setString(1, s.sessionId());
-                ps.setString(2, s.projectName());
-                ps.setString(3, s.gitBranch());
-                ps.setString(4, s.gitCommit());
-                ps.setString(5, s.status().name());
-                ps.setLong(6, s.startedAt());
-                ps.setLong(7, s.finishedAt());
-                ps.setInt(8, s.totalTests());
-                ps.setInt(9, s.passedTests());
-                ps.setInt(10, s.failedTests());
-                ps.setInt(11, s.skippedTests());
-                ps.setInt(12, s.totalBlobs());
-                ps.setInt(13, s.cachedBlobs());
-                ps.setLong(14, s.serialDurationMs());
-                ps.setLong(15, s.wallDurationMs());
-                ps.setString(16, truncate(s.failureReason(), 4096));
-                ps.setObject(17, requestedMaxPartitionSize, Types.INTEGER);
-                ps.setString(18, historyScope);
-                ps.setObject(19, maxRetries, Types.INTEGER);
-                ps.setString(20, s.runGroup());
-                ps.executeUpdate();
-            }
+    private void saveSession(BuildSessionRecord s, Integer requestedMaxPartitionSize, String historyScope,
+                             Integer maxRetries) {
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(upsertSessionSql)) {
+            ps.setString(1, s.sessionId());
+            ps.setString(2, s.projectName());
+            ps.setString(3, s.gitBranch());
+            ps.setString(4, s.gitCommit());
+            ps.setString(5, s.status().name());
+            ps.setLong(6, s.startedAt());
+            ps.setLong(7, s.finishedAt());
+            ps.setInt(8, s.totalTests());
+            ps.setInt(9, s.passedTests());
+            ps.setInt(10, s.failedTests());
+            ps.setInt(11, s.skippedTests());
+            ps.setInt(12, s.totalBlobs());
+            ps.setInt(13, s.cachedBlobs());
+            ps.setLong(14, s.serialDurationMs());
+            ps.setLong(15, s.wallDurationMs());
+            ps.setString(16, truncate(s.failureReason(), 4096));
+            ps.setObject(17, requestedMaxPartitionSize, Types.INTEGER);
+            ps.setString(18, historyScope);
+            ps.setObject(19, maxRetries, Types.INTEGER);
+            ps.setString(20, s.runGroup());
+            ps.executeUpdate();
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to save build session " + s.sessionId(), e);
         }
@@ -723,11 +747,16 @@ public class JdbcDistributionStore implements DistributionStore {
 
     @Override
     public synchronized void upsertAgentPool(AgentPoolRecord pool) {
-        String update = "UPDATE dist_agent_pools SET display_name=?, capabilities_json=?, priority_order=?, "
-                + "created_at=?, updated_at=? WHERE pool_id=?";
         try (Connection conn = dataSource.getConnection()) {
-            if (writePool(conn, update, pool) == 0) {
-                insertPool(conn, pool);
+            // Parameters bind values first for the plain INSERT (POOL_COLUMNS), so bind keys-then-values here.
+            try (PreparedStatement ps = conn.prepareStatement(upsertAgentPoolSql)) {
+                ps.setString(1, pool.poolId());
+                ps.setString(2, pool.displayName());
+                ps.setString(3, DistributionJson.toJson(pool.capabilities()));
+                ps.setInt(4, pool.priorityOrder());
+                ps.setLong(5, pool.createdAt());
+                ps.setLong(6, pool.updatedAt());
+                ps.executeUpdate();
             }
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to save agent pool " + pool.poolId(), e);
@@ -935,17 +964,10 @@ public class JdbcDistributionStore implements DistributionStore {
     public synchronized void recordUsageSample(UsageSampleRecord sample, long pruneBeforeTimestamp) {
         String json = DistributionJson.toJson(sample);
         inTransaction("record usage sample", conn -> {
-            try (PreparedStatement ps = conn.prepareStatement("UPDATE dist_usage_samples SET payload_json=? WHERE sampled_at=?")) {
-                ps.setString(1, json);
-                ps.setLong(2, sample.sampledAt());
-                if (ps.executeUpdate() == 0) {
-                    try (PreparedStatement insert = conn.prepareStatement(
-                            "INSERT INTO dist_usage_samples (payload_json, sampled_at) VALUES (?, ?)")) {
-                        insert.setString(1, json);
-                        insert.setLong(2, sample.sampledAt());
-                        insert.executeUpdate();
-                    }
-                }
+            try (PreparedStatement ps = conn.prepareStatement(upsertUsageSampleSql)) {
+                ps.setLong(1, sample.sampledAt());
+                ps.setString(2, json);
+                ps.executeUpdate();
             }
             try (PreparedStatement ps = conn.prepareStatement("DELETE FROM dist_usage_samples WHERE sampled_at < ?")) {
                 ps.setLong(1, pruneBeforeTimestamp);
@@ -998,39 +1020,25 @@ public class JdbcDistributionStore implements DistributionStore {
 
     @Override
     public synchronized void upsertWorker(WorkerRecord w) {
-        String update = "UPDATE dist_workers SET host=?, capabilities_json=?, state=?, active_partition_id=?, "
-                + "last_heartbeat_at=?, registered_at=?, cache_stats_json=?, version=?, pool_id=?, pool_display_name=?, "
-                + "active_test_display=?, state_updated_at=?, warnings_json=? WHERE worker_id=?";
-        String insert = "INSERT INTO dist_workers (host, capabilities_json, state, active_partition_id, "
-                + "last_heartbeat_at, registered_at, cache_stats_json, version, pool_id, pool_display_name, "
-                + "active_test_display, state_updated_at, warnings_json, worker_id) "
-                + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
-        try (Connection conn = dataSource.getConnection()) {
-            if (writeWorker(conn, update, w) == 0) {
-                writeWorker(conn, insert, w);
-            }
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(upsertWorkerSql)) {
+            ps.setString(1, w.workerId());
+            ps.setString(2, w.host());
+            ps.setString(3, DistributionJson.toJson(w.capabilities()));
+            ps.setString(4, w.state().name());
+            ps.setString(5, w.activePartitionId());
+            ps.setLong(6, w.lastHeartbeatAt());
+            ps.setLong(7, w.registeredAt());
+            ps.setString(8, w.cacheStats() == null ? null : DistributionJson.toJson(w.cacheStats()));
+            ps.setString(9, truncateWorkerText(w.version(), 64));
+            ps.setString(10, w.poolId());
+            ps.setString(11, w.poolDisplayName());
+            ps.setString(12, truncateWorkerText(w.activeTestDisplay(), 512));
+            ps.setLong(13, w.stateUpdatedAt());
+            ps.setString(14, DistributionJson.toJson(w.warnings()));
+            ps.executeUpdate();
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to upsert worker " + w.workerId(), e);
-        }
-    }
-
-    private static int writeWorker(Connection conn, String sql, WorkerRecord worker) throws SQLException {
-        try (PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setString(1, worker.host());
-            ps.setString(2, DistributionJson.toJson(worker.capabilities()));
-            ps.setString(3, worker.state().name());
-            ps.setString(4, worker.activePartitionId());
-            ps.setLong(5, worker.lastHeartbeatAt());
-            ps.setLong(6, worker.registeredAt());
-            ps.setString(7, worker.cacheStats() == null ? null : DistributionJson.toJson(worker.cacheStats()));
-            ps.setString(8, truncateWorkerText(worker.version(), 64));
-            ps.setString(9, worker.poolId());
-            ps.setString(10, worker.poolDisplayName());
-            ps.setString(11, truncateWorkerText(worker.activeTestDisplay(), 512));
-            ps.setLong(12, worker.stateUpdatedAt());
-            ps.setString(13, DistributionJson.toJson(worker.warnings()));
-            ps.setString(14, worker.workerId());
-            return ps.executeUpdate();
         }
     }
 
@@ -1184,51 +1192,19 @@ public class JdbcDistributionStore implements DistributionStore {
         }
     }
 
-    private static void savePartition(Connection conn, PartitionRecord p) throws SQLException {
+    private void savePartition(Connection conn, PartitionRecord p) throws SQLException {
         String capsJson = truncate(DistributionJson.toJson(p.requiredCapabilities() != null ? p.requiredCapabilities() : Map.of()), 4096);
         String unitsJson = DistributionJson.toJson(p.workUnits() != null ? p.workUnits() : List.of());
         String inputsJson = DistributionJson.toJson(p.inputPaths() != null ? p.inputPaths() : List.of());
         String outputsJson = DistributionJson.toJson(p.outputPaths() != null ? p.outputPaths() : List.of());
         String preparation = p.inputPreparation() == null ? null : DistributionJson.toJson(p.inputPreparation());
         String producedJson = DistributionJson.toJson(p.producedOutputs() != null ? p.producedOutputs() : List.of());
-        String updateSql = "UPDATE dist_partitions SET session_id=?, worker_id=?, state=?, " +
-                "estimated_duration_ms=?, started_at=?, finished_at=?, required_caps_json=?, work_units_json=?, " +
-                "module_name=?, fork_workspace=?, working_directory=?, inputs_json=?, outputs_json=?, " +
-                "produced_outputs_json=?, error_message=?, input_preparation_json=? " +
-                "WHERE partition_id=? AND attempt=?";
-        String insertSql = "INSERT INTO dist_partitions (partition_id, session_id, worker_id, state, attempt, " +
-                "estimated_duration_ms, started_at, finished_at, required_caps_json, work_units_json, " +
-                "module_name, fork_workspace, working_directory, inputs_json, outputs_json, produced_outputs_json, error_message, input_preparation_json) " +
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
-        try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
-            ps.setString(1, p.sessionId());
-            ps.setString(2, p.workerId());
-            ps.setString(3, p.state().name());
-            ps.setLong(4, p.estimatedDurationMs());
-            ps.setLong(5, p.startedAt());
-            ps.setLong(6, p.finishedAt());
-            ps.setString(7, capsJson);
-            ps.setString(8, unitsJson);
-            ps.setString(9, truncate(p.moduleName(), 255));
-            ps.setBoolean(10, p.forkWorkspace());
-            ps.setString(11, truncate(p.workingDirectory(), 1024));
-            ps.setString(12, inputsJson);
-            ps.setString(13, outputsJson);
-            ps.setString(14, producedJson);
-            ps.setString(15, truncate(p.errorMessage(), 4096));
-            ps.setString(16, preparation);
-            ps.setString(17, p.partitionId());
-            ps.setInt(18, p.attempt());
-            if (ps.executeUpdate() > 0) {
-                return;
-            }
-        }
-        try (PreparedStatement ps = conn.prepareStatement(insertSql)) {
+        try (PreparedStatement ps = conn.prepareStatement(upsertPartitionSql)) {
             ps.setString(1, p.partitionId());
-            ps.setString(2, p.sessionId());
-            ps.setString(3, p.workerId());
-            ps.setString(4, p.state().name());
-            ps.setInt(5, p.attempt());
+            ps.setInt(2, p.attempt());
+            ps.setString(3, p.sessionId());
+            ps.setString(4, p.workerId());
+            ps.setString(5, p.state().name());
             ps.setLong(6, p.estimatedDurationMs());
             ps.setLong(7, p.startedAt());
             ps.setLong(8, p.finishedAt());
@@ -1419,27 +1395,13 @@ public class JdbcDistributionStore implements DistributionStore {
         String responseJson = DistributionJson.toJson(response);
         long now = System.currentTimeMillis();
         String submissionId = truncate(response.submissionId(), 128);
-        String updateSql = "UPDATE dist_work_submissions SET response_json=?, recorded_at=? " +
-                "WHERE session_id=? AND submission_id=?";
-        String insertSql = "INSERT INTO dist_work_submissions (session_id, submission_id, response_json, recorded_at) " +
-                "VALUES (?, ?, ?, ?)";
-        try (Connection conn = dataSource.getConnection()) {
-            try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
-                ps.setString(1, responseJson);
-                ps.setLong(2, now);
-                ps.setString(3, sessionId);
-                ps.setString(4, submissionId);
-                if (ps.executeUpdate() > 0) {
-                    return;
-                }
-            }
-            try (PreparedStatement ps = conn.prepareStatement(insertSql)) {
-                ps.setString(1, sessionId);
-                ps.setString(2, submissionId);
-                ps.setString(3, responseJson);
-                ps.setLong(4, now);
-                ps.executeUpdate();
-            }
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(upsertWorkSubmissionSql)) {
+            ps.setString(1, sessionId);
+            ps.setString(2, submissionId);
+            ps.setString(3, responseJson);
+            ps.setLong(4, now);
+            ps.executeUpdate();
         } catch (SQLException e) {
             throw new IllegalStateException(
                     "Failed to save work submission " + submissionId + " for session " + sessionId, e);
@@ -1658,34 +1620,25 @@ public class JdbcDistributionStore implements DistributionStore {
         }
     }
 
-    private static void saveTestExecution(Connection conn, TestExecutionRecord t) throws SQLException {
+    private void saveTestExecution(Connection conn, TestExecutionRecord t) throws SQLException {
         String endpointsJson = truncate(DistributionJson.toJson(t.endpoints() != null ? t.endpoints() : List.of()), 4096);
-        String updateSql = "UPDATE dist_test_executions SET session_id=?, partition_id=?, worker_id=?, " +
-                "work_unit_key=?, class_name=?, test_name=?, status=?, duration_ms=?, attempt=?, flaky=?, " +
-                "error_message=?, stack_trace=?, endpoints_json=?, recorded_at=?, unique_id=? WHERE id=?";
-        try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
-            ps.setString(1, t.sessionId());
-            ps.setString(2, t.partitionId());
-            ps.setString(3, t.workerId());
-            ps.setString(4, truncate(t.workUnitKey(), 512));
-            ps.setString(5, truncate(t.className(), 512));
-            ps.setString(6, truncate(t.testName(), 512));
-            ps.setString(7, t.status().name());
-            ps.setLong(8, t.durationMs());
-            ps.setInt(9, t.attempt());
-            ps.setBoolean(10, t.flaky());
-            ps.setString(11, truncate(t.errorMessage(), 4096));
-            ps.setString(12, t.stackTrace());
-            ps.setString(13, endpointsJson);
-            ps.setLong(14, t.recordedAt());
-            ps.setString(15, truncate(t.uniqueId(), 1024));
-            ps.setString(16, t.id());
-            if (ps.executeUpdate() > 0) {
-                return;
-            }
-        }
-        try (PreparedStatement ps = conn.prepareStatement(INSERT_TEST)) {
-            bindTestInsert(ps, t);
+        try (PreparedStatement ps = conn.prepareStatement(upsertTestExecutionSql)) {
+            ps.setString(1, t.id());
+            ps.setString(2, t.sessionId());
+            ps.setString(3, t.partitionId());
+            ps.setString(4, t.workerId());
+            ps.setString(5, truncate(t.workUnitKey(), 512));
+            ps.setString(6, truncate(t.className(), 512));
+            ps.setString(7, truncate(t.testName(), 512));
+            ps.setString(8, t.status().name());
+            ps.setLong(9, t.durationMs());
+            ps.setInt(10, t.attempt());
+            ps.setBoolean(11, t.flaky());
+            ps.setString(12, truncate(t.errorMessage(), 4096));
+            ps.setString(13, t.stackTrace());
+            ps.setString(14, endpointsJson);
+            ps.setLong(15, t.recordedAt());
+            ps.setString(16, truncate(t.uniqueId(), 1024));
             ps.executeUpdate();
         }
     }

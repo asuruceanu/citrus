@@ -380,6 +380,54 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    void shouldKeepSessionSettingsButOverwriteOtherColumnsWithNull() {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:upsert_session_settings", "SA", "")) {
+            store.initialize();
+            store.saveSession(new BuildSessionRecord("s", "shared", "main", "abc", SessionStatus.FAILED,
+                    1, 2, 1, 0, 1, 0, 0, 0, 5, 5, "boom", List.of(), "g"), 5, "git:x", 2);
+            store.saveSession(new BuildSessionRecord("s", "shared", "main", "abc", SessionStatus.RUNNING,
+                    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, List.of(), null));
+            assertThat(store.findRequestedMaxPartitionSize("s")).hasValue(5);
+            assertThat(store.findSessionHistoryScope("s")).hasValue("git:x");
+            assertThat(store.findSessionMaxRetries("s")).hasValue(2);
+            var session = store.findSession("s").orElseThrow();
+            assertThat(session.runGroup()).isEqualTo("g");
+            assertThat(session.failureReason()).isNull();
+            assertThat(session.status()).isEqualTo(SessionStatus.RUNNING);
+        }
+    }
+
+    @Test
+    void shouldUpsertTheSameNewWorkerConcurrently() throws Exception {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:upsert_worker_concurrent", "SA", "")) {
+            store.initialize();
+            int threads = 8;
+            var ready = new java.util.concurrent.CountDownLatch(1);
+            var executor = java.util.concurrent.Executors.newFixedThreadPool(threads);
+            try {
+                var futures = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+                for (int t = 0; t < threads; t++) {
+                    futures.add(executor.submit(() -> {
+                        ready.await();
+                        for (int i = 0; i < 50; i++) {
+                            store.upsertWorker(new WorkerRecord("same-worker", "host", Map.of(), WorkerState.IDLE,
+                                    null, i, i));
+                        }
+                        return null;
+                    }));
+                }
+                ready.countDown();
+                for (var future : futures) {
+                    future.get(60, java.util.concurrent.TimeUnit.SECONDS);
+                }
+            } finally {
+                executor.shutdownNow();
+            }
+            assertThat(store.listWorkers()).extracting(WorkerRecord::workerId).containsExactly("same-worker");
+        }
+    }
+
+    @Test
     void shouldBoundWorkerVersionOnInsert() {
         String prefix = "v".repeat(64);
         try (DistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:long_version", "SA", "")) {

@@ -38,6 +38,8 @@ import org.citrusframework.distribution.model.SubmitWorkResponse;
 import org.citrusframework.distribution.model.TestExecutionRecord;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
 import org.citrusframework.distribution.model.WorkUnitSpec;
+import org.citrusframework.distribution.model.WorkerRecord;
+import org.citrusframework.distribution.model.WorkerState;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -328,6 +330,52 @@ class JdbcDistributionStorePostgresIT {
             assertThat(readRow(conn)).containsExactly("h3", "2");
             upsert(conn, sql, "a", null, 3);
             assertThat(readRow(conn)).containsExactly(null, "3");
+        }
+    }
+
+    @Test
+    void shouldKeepSessionSettingsButOverwriteOtherColumnsWithNull() {
+        try (var store = open(PostgresTestDatabase.newDatabaseUrl())) {
+            store.saveSession(new BuildSessionRecord("s", "shared", "main", "abc", SessionStatus.FAILED,
+                    1, 2, 1, 0, 1, 0, 0, 0, 5, 5, "boom", List.of(), "g"), 5, "git:x", 2);
+            store.saveSession(new BuildSessionRecord("s", "shared", "main", "abc", SessionStatus.RUNNING,
+                    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, List.of(), null));
+            assertThat(store.findRequestedMaxPartitionSize("s")).hasValue(5);
+            assertThat(store.findSessionHistoryScope("s")).hasValue("git:x");
+            assertThat(store.findSessionMaxRetries("s")).hasValue(2);
+            var session = store.findSession("s").orElseThrow();
+            assertThat(session.runGroup()).isEqualTo("g");
+            assertThat(session.failureReason()).isNull();
+            assertThat(session.status()).isEqualTo(SessionStatus.RUNNING);
+        }
+    }
+
+    @Test
+    void shouldUpsertTheSameNewWorkerConcurrently() throws Exception {
+        try (var store = open(PostgresTestDatabase.newDatabaseUrl())) {
+            int threads = 8;
+            var ready = new java.util.concurrent.CountDownLatch(1);
+            var executor = java.util.concurrent.Executors.newFixedThreadPool(threads);
+            try {
+                var futures = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+                for (int t = 0; t < threads; t++) {
+                    futures.add(executor.submit(() -> {
+                        ready.await();
+                        for (int i = 0; i < 50; i++) {
+                            store.upsertWorker(new WorkerRecord("same-worker", "host", Map.of(), WorkerState.IDLE,
+                                    null, i, i));
+                        }
+                        return null;
+                    }));
+                }
+                ready.countDown();
+                for (var future : futures) {
+                    future.get(60, java.util.concurrent.TimeUnit.SECONDS);
+                }
+            } finally {
+                executor.shutdownNow();
+            }
+            assertThat(store.listWorkers()).extracting(WorkerRecord::workerId).containsExactly("same-worker");
         }
     }
 
