@@ -587,12 +587,14 @@ public class JdbcDistributionStore implements DistributionStore {
                 : "SELECT * FROM recent";
         String sql = "WITH recent AS (SELECT * FROM dist_sessions ORDER BY started_at DESC, session_id FETCH FIRST ? ROWS ONLY), "
                 + "selected AS (" + selected + "), "
-                + "counts AS (SELECT e.session_id, COUNT(DISTINCT " + TEST_IDENTITY + ") AS executions, "
-                + "COUNT(DISTINCT CASE WHEN e.partition_id='local' THEN " + TEST_IDENTITY + " END) AS local_count "
+                // Counted per location, like the session detail: a test that ran locally and on a worker counts in both.
+                + "counts AS (SELECT e.session_id, "
+                + "COUNT(DISTINCT CASE WHEN e.partition_id='local' THEN " + TEST_IDENTITY + " END) AS local_count, "
+                + "COUNT(DISTINCT CASE WHEN COALESCE(e.partition_id,'')<>'local' THEN " + TEST_IDENTITY + " END) AS worker_count "
                 + "FROM dist_test_executions e "
                 + "JOIN selected s ON s.session_id=e.session_id GROUP BY e.session_id) "
                 + "SELECT s.*, COALESCE(c.local_count,0) AS local_count, "
-                + "COALESCE(c.executions-c.local_count,0) AS worker_count FROM selected s "
+                + "COALESCE(c.worker_count,0) AS worker_count FROM selected s "
                 + "LEFT JOIN counts c ON c.session_id=s.session_id ORDER BY s.started_at DESC, s.session_id";
         List<BuildSessionRecord> result = new ArrayList<>();
         try (Connection conn = dataSource.getConnection();
