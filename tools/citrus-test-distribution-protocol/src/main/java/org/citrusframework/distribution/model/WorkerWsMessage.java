@@ -33,6 +33,8 @@ public record WorkerWsMessage(
     public static final String PARTITION_STARTED = "partition.started";
     public static final String RESULT_ACK = "result.ack";
     public static final String DELIVERY_ID = "deliveryId";
+    public static final String TEST_EVENTS = "test.events";
+    public static final int MAX_BATCH_EVENTS = 64;
     public static final String TEST_EVENT = "test.event";
     public static final String PARTITION_INPUTS_READY = "partition.inputs.ready";
     public static final String PARTITION_COMPLETED = "partition.completed";

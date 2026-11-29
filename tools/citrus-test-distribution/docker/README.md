@@ -200,7 +200,7 @@ describes using the images with deployment tooling and connecting a worker to an
 | `-Dcitrus.test.distribution.fallbackLocal=false` | Disables local fallback. `run-tests.sh` sets this automatically. |
 | `-Dcitrus.test.distribution.minRemoteDurationMs=0` | Disables duration-based local execution. `run-tests.sh` sets this automatically. |
 | `-Dcitrus.test.distribution.minRemoteColdUnits=0` | Disables the local shortcut based on the number of work units when duration history is missing. `run-tests.sh` sets this automatically. |
-| `-Dcitrus.test.distribution.partitionPolicy=LPT` | Opts into duration-balanced partitions. The default, `SINGLE`, creates one partition per remote Surefire or Failsafe submission. |
+| `-Dcitrus.test.distribution.partitionPolicy=LPT` | Selects the adaptive default, which uses one or several duration-balanced partitions. LPT keeps phases with declared workspace outputs in one partition. |
 | `-Dcitrus.test.distribution.maxPartitionSize=1` | With LPT, places at most one work unit in a partition. Leave the size unset for adaptive sizing under LPT. |
 | `-Djunit.platform.launcher.interceptors.enabled=true` | Enables interceptor discovery when using the Citrus distribution library directly. The Maven extension sets it automatically. |
 

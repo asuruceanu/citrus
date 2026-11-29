@@ -352,7 +352,7 @@ async function refreshAll(includeWorkers = true) {
   activityPending = false;
   try {
     const [sessions] = await Promise.all([
-      apiGet('/api/v1/sessions?limit=500'),
+      apiGet('/api/v1/sessions?limit=500&completeGroups=true'),
       includeWorkers ? loadWorkers() : Promise.resolve()
     ]);
     state.sessions = Array.isArray(sessions) ? sessions : [];
@@ -626,7 +626,7 @@ function renderTopbar() {
           </span>
           <span id="connection-tooltip" role="tooltip">
             ${state.sseConnected
-              ? 'The coordinator sends updates to this dashboard as tests run. SSE stands for server-sent events.'
+              ? 'The coordinator sends updates to this dashboard as tests run.'
               : 'While the live connection is unavailable, the dashboard checks the coordinator for updates.'}
           </span>
         </span>
@@ -647,12 +647,14 @@ function renderSidebar() {
     state.mobileMenuOpen ? 'mobile-open' : ''
   ].filter(Boolean).join(' ');
 
-  const navItem = (id, label, iconChar, badgeVal, onOpen) => html`
+  const navItem = (id, label, iconPath, badgeVal, onOpen) => html`
     <button
       data-view=${id}
       aria-current=${state.view === id ? 'page' : undefined}
       class=${`nav-btn ${state.view === id ? 'active' : ''}`}
-      title=${onOpen ? 'Show tests recovered on retry' : label}
+      aria-label=${label}
+      data-nav-label=${label}
+      title=${state.sidebarCollapsed ? undefined : onOpen ? 'Show tests recovered on retry' : label}
       onClick=${() => {
         if (onOpen) {
           onOpen();
@@ -669,7 +671,10 @@ function renderSidebar() {
       }}
     >
       <span class="nav-btn-left">
-        <span class="nav-icon">${iconChar}</span>
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+          stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d=${iconPath} />
+        </svg>
         <span class="nav-label">${label}</span>
       </span>
       ${badgeVal !== null && badgeVal !== undefined ? html`<span class="nav-badge">${badgeVal}</span>` : null}
@@ -680,14 +685,14 @@ function renderSidebar() {
     <aside class=${classes}>
       <div class="nav-group">
         <div class="nav-section-label">Observability</div>
-        ${navItem('overview', 'Overview', '◈', null)}
-        ${navItem('sessions', 'Build Sessions', '▤', state.sessions.length)}
-        ${navItem('session-detail', 'Session Waterfall', '⇶', state.sessionDetail ? state.sessionDetail.session.status : null)}
-        ${navItem('usage', 'Historical Usage', '◴', null)}
+        ${navItem('overview', 'Overview', 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z', null)}
+        ${navItem('sessions', 'Build Sessions', 'M4 4h16v16H4z M8 9h8 M8 15h8', state.sessions.length)}
+        ${navItem('session-detail', 'Session Waterfall', 'M3 4v16h18 M6 7h6 M10 11h7 M15 15h5', state.sessionDetail ? state.sessionDetail.session.status : null)}
+        ${navItem('usage', 'Historical Usage', 'M12 3a9 9 0 1 0 9 9h-9z M15 3.5a8 8 0 0 1 5.5 5.5H15z', null)}
         <div class="nav-section-label" style="margin-top:10px">Infrastructure & Quality</div>
-        ${navItem('workers', 'Workers', '⚙', `${activeWorkers}/${state.workers.length}`)}
-        ${navItem('pools', 'Worker Pools', '▦', null)}
-        ${navItem('history', 'Test History & Flakiness', '⚡',
+        ${navItem('workers', 'Workers', 'M3 4h18v6H3z M3 14h18v6H3z M6.5 7h1 M6.5 17h1', `${activeWorkers}/${state.workers.length}`)}
+        ${navItem('pools', 'Worker Pools', 'M8 3h8v5H8z M12 8v4 M6 16v-4h12v4 M3 16h6v5H3z M15 16h6v5h-6z', null)}
+        ${navItem('history', 'Test History & Flakiness', 'M3 12h4l3-8 4 16 3-8h4',
           flakyCount > 0 ? `${flakyCount} flaky` : (lastHistoryLoadAt ? state.history.length : null), flakyCount > 0 ? openFlakyHistory : null)}
       </div>
 
@@ -860,16 +865,127 @@ function renderOverview() {
   `;
 }
 
-async function deleteDashboardRecord(collection, id, message) {
-  if (!window.confirm(message)) return;
-  try {
-    await apiDelete(`/api/v1/${collection}/${encodeURIComponent(id)}`);
-  } catch (err) {
-    if (err.status !== 404) {
-      window.alert(err.status === 409 ? 'This record is active and cannot be deleted.' : `Could not delete ${id}: ${err.message}`);
+function trashIcon() {
+  return html`<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+        stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M4 7h16m-11 0V4h6v3M6.5 7l1 13h9l1-13M10 10.5v6m4-6v6"/>
+      </svg>`;
+}
+
+const deleteTargets = {
+  worker: {
+    title: 'Delete offline worker?',
+    detail: 'This worker will be removed from the worker list.',
+    conflict: 'The worker is online. Wait for it to go offline before deleting it.',
+    path: id => `/api/v1/workers/${encodeURIComponent(id)}`
+  },
+  session: {
+    title: 'Delete session?',
+    detail: 'This session and its test results will be permanently deleted.',
+    conflict: 'Wait for the session to finish before deleting it.',
+    path: id => `/api/v1/sessions/${encodeURIComponent(id)}`
+  },
+  group: {
+    title: 'Delete shard group?',
+    detail: 'All sessions in this group and their test results will be permanently deleted.',
+    conflict: 'Wait for every shard to finish before deleting this group.',
+    path: id => `/api/v1/run-groups?name=${encodeURIComponent(id)}`
+  }
+};
+
+function deleteRecordButton(type, id, running = false) {
+  const label = 'Delete ' + type;
+  const focusId = `delete-${type}-${id}`;
+  return html`<button class="record-delete" type="button" disabled=${running}
+    aria-label=${label + ' ' + id} data-focus-id=${focusId}
+    title=${running ? 'Wait for all shards to finish' : label}
+    onClick=${event => {
+      event.stopPropagation();
+      openDeleteDialog(type, id, focusId, label);
+    }}>${trashIcon()}</button>`;
+}
+
+function openDeleteDialog(type, id, focusId, action) {
+  const target = deleteTargets[type];
+  const dialog = html`<dialog class="record-delete-dialog" aria-labelledby="delete-title" aria-describedby="delete-target delete-detail">
+    <div class="delete-content">
+      <header class="delete-heading">
+        <span class="delete-emblem">${trashIcon()}</span>
+        <h2 id="delete-title">${target.title}</h2>
+      </header>
+      <p id="delete-detail" aria-live="polite">${type === 'group' ? 'Counting shards and test results…' : target.detail}</p>
+      <div id="delete-target" class="delete-target mono">${id}</div>
+      <p role="alert" hidden></p>
+    </div>
+    <div class="delete-actions">
+      <button class="btn" type="button" autofocus onClick=${() => dialog.close()}>Cancel</button>
+      <button class="btn btn-danger" type="button" disabled=${type === 'group'} onClick=${confirmDeletion}>${action}</button>
+    </div>
+  </dialog>`;
+  let pending = false;
+  let preview;
+  async function loadGroupPreview() {
+    const detail = dialog.querySelector('#delete-detail');
+    const confirm = dialog.querySelector('.btn-danger');
+    confirm.disabled = true;
+    try {
+      preview = await apiGet(target.path(id));
+      const { shardCount, resultCount, running } = preview;
+      if (!shardCount || running) {
+        detail.textContent = running ? target.conflict : 'This shard group has already been deleted.';
+        return;
+      }
+      detail.textContent = `This will permanently delete ${shardCount.toLocaleString()} ${shardCount === 1 ? 'shard' : 'shards'} and ${resultCount.toLocaleString()} test ${resultCount === 1 ? 'result' : 'results'}.`;
+      confirm.disabled = false;
+    } catch {
+      detail.textContent = 'Could not load the deletion counts. Close this dialog and try again.';
     }
   }
-  await refreshAll();
+  async function confirmDeletion() {
+    if (pending) return;
+    pending = true;
+    const buttons = dialog.querySelectorAll('button');
+    const error = dialog.querySelector('[role="alert"]');
+    error.hidden = true;
+    buttons.forEach(button => { button.disabled = true; });
+    buttons[1].textContent = 'Deleting…';
+    try {
+      const counts = type === 'group' ? `&expectedCounts=${preview.shardCount}:${preview.resultCount}` : '';
+      await apiDelete(target.path(id) + counts);
+    } catch (err) {
+      if (err.status !== 404) {
+        pending = false;
+        error.textContent = err.status === 409 ? target.conflict : `Deletion failed. ${err.message}`;
+        error.hidden = false;
+        buttons.forEach(button => { button.disabled = false; });
+        buttons[1].textContent = action;
+        buttons[0].focus();
+        if (type === 'group' && err.status === 412) {
+          error.textContent = 'This group changed. Review the updated counts before deleting.';
+          await loadGroupPreview();
+        }
+        return;
+      }
+    }
+    if (type === 'group') state.expandedRunGroups.delete(id);
+    try {
+      await refreshAll();
+    } finally {
+      // The record is already deleted; a failed refresh must not leave the dialog locked.
+      pending = false;
+      dialog.close();
+    }
+  }
+  dialog.addEventListener('cancel', event => { if (pending) event.preventDefault(); });
+  dialog.addEventListener('close', () => {
+    dialog.remove();
+    const trigger = document.querySelector(`[data-focus-id="${CSS.escape(focusId)}"]`);
+    const searchId = type === 'worker' ? 'workers-search' : 'sessions-search';
+    (trigger || document.querySelector(`[data-focus-id="${searchId}"]`))?.focus();
+  }, { once: true });
+  document.body.append(dialog);
+  dialog.showModal();
+  if (type === 'group') loadGroupPreview();
 }
 
 // Preserve newest-first order and paginate whole groups, so a shard stays with its siblings.
@@ -891,11 +1007,19 @@ function groupSessions(sessions) {
   return rows;
 }
 
+function renderLocationCounts(counts) {
+  return counts?.local > 0 ? html`<div class="kpi-meta">Executions · ${counts.local.toLocaleString()} local · ${counts.workers.toLocaleString()} on workers</div>` : null;
+}
+
 function renderRunGroup(group, showActions) {
   const expanded = state.expandedRunGroups.has(group.runGroup);
   const shards = group.shards;
   const counts = new Map();
   for (const shard of shards) counts.set(shard.status, (counts.get(shard.status) || 0) + 1);
+  const locations = shards.every(s => s.executionCounts) ? shards.reduce((sum, s) => ({
+    local: sum.local + s.executionCounts.local,
+    workers: sum.workers + s.executionCounts.workers
+  }), { local: 0, workers: 0 }) : null;
   const tests = shards.reduce((sum, shard) => sum + shard.totalTests, 0);
   const startedAt = Math.min(...shards.map(s => s.startedAt));
   const finishedAt = counts.has('RUNNING') ? Date.now() : Math.max(...shards.map(s => s.finishedAt));
@@ -920,11 +1044,11 @@ function renderRunGroup(group, showActions) {
     <td><div class="shard-status-list">${[...counts].map(([status, count]) => html`
       <span class=${'badge badge-' + status.toLowerCase()}>${count} ${status.toLowerCase()}</span>
     `)}</div></td>
-    <td><strong>${tests.toLocaleString()}</strong></td>
+    <td><strong>${tests.toLocaleString()}</strong>${renderLocationCounts(locations)}</td>
     <td>—</td>
     <td class="mono">${formatDuration(Math.max(0, finishedAt - startedAt))}</td>
     <td>${formatAgo(startedAt)}</td>
-    ${showActions ? html`<td></td>` : null}
+    ${showActions ? html`<td>${deleteRecordButton('group', group.runGroup, counts.has('RUNNING'))}</td>` : null}
   </tr>`;
 }
 
@@ -947,8 +1071,9 @@ function renderSessionsTable(rows, showActions = false) {
             ${showActions ? html`<th>Actions</th>` : null}
           </tr>
         </thead>
-        <tbody>
-          ${rows.flatMap(row => row.shards && state.expandedRunGroups.has(row.runGroup) ? [row, ...row.shards] : [row]).map(s => {
+        ${rows.map(row => html`<tbody class=${row.shards ? 'shard-group' : undefined}
+            aria-label=${row.shards ? row.runGroup : undefined}>
+          ${(row.shards && state.expandedRunGroups.has(row.runGroup) ? [row, ...row.shards] : [row]).map(s => {
             if (s.shards) return renderRunGroup(s, showActions);
             const total = Math.max(1, s.totalTests || (s.passedTests + s.failedTests + s.skippedTests));
             const passPct = Math.round(((s.passedTests || 0) / total) * 100);
@@ -992,6 +1117,7 @@ function renderSessionsTable(rows, showActions = false) {
                     <span class="progress-seg-fail" style=${`width:${failPct}%`}></span>
                     <span class="progress-seg-skip" style=${`width:${skipPct}%`}></span>
                   </div>
+                  ${renderLocationCounts(s.executionCounts)}
                 </td>
                 <td class="mono">${cachePct}</td>
                 <td>
@@ -999,15 +1125,11 @@ function renderSessionsTable(rows, showActions = false) {
                   ${speedup ? html` <span class="speedup-badge">${speedup}</span>` : null}
                 </td>
                 <td style="color:var(--text-muted);font-size:12.5px">${formatAgo(s.startedAt)}</td>
-                ${showActions ? html`<td>${s.status !== 'RUNNING' ? html`
-                  <button class="btn btn-sm btn-danger" type="button" onClick=${event => {
-                    event.stopPropagation();
-                    deleteDashboardRecord('sessions', s.sessionId, `Delete ${s.sessionId} and its test results?`);
-                  }}>Delete</button>` : null}</td>` : null}
+                ${showActions ? html`<td>${s.status !== 'RUNNING' ? deleteRecordButton('session', s.sessionId) : null}</td>` : null}
               </tr>
             `;
           })}
-        </tbody>
+        </tbody>`)}
       </table>
     </div>
   `;
@@ -1787,6 +1909,13 @@ function renderSessionDetail() {
           <div class="kpi-value">${session.passedTests}</div>
           <div class="kpi-meta">of ${session.totalTests} total tests</div>
         </div>
+        <div class="kpi-card accent-blue">
+          <div class="kpi-label">Test executions by location</div>
+          <div class="execution-counts">
+            <span><strong>${localCount.toLocaleString()}</strong> local (Maven host)</span>
+            <span><strong>${(tests.length - localCount).toLocaleString()}</strong> on workers</span>
+          </div>
+        </div>
         <div class="kpi-card accent-rose">
           <div class="kpi-label">Failed Tests</div>
           <div class="kpi-value">${session.failedTests}</div>
@@ -1838,8 +1967,11 @@ function renderSessionDetail() {
             </div>
             <div class="card-body" id="worker-waterfall" data-scroll-key="expanded-waterfall">
               ${localCount > 0 ? html`<div class="local-results-row">
-                <span class="local-results-summary"><strong>Maven host</strong><span>${localCount} local test execution${localCount === 1 ? '' : 's'}</span></span>
-                <button class="btn btn-sm" onClick=${() => {
+                <div class="local-results-summary">
+                  <h3>Local execution</h3>
+                  <p><strong>${localCount.toLocaleString()}</strong> test${localCount === 1 ? '' : 's'} run on the Maven host</p>
+                </div>
+                <button class="btn local-results-link" type="button" data-focus-id="view-local-results" onClick=${() => {
                   state.localTestsSession = session.sessionId;
                   state.testQuery = '';
                   state.testStatusFilter = 'ALL';
@@ -2134,8 +2266,7 @@ function renderWorkerRow(w, now) {
             ${active.length ? html`<div><strong>Partitions</strong> <span class="mono">${active.join(', ')}</span></div>` : null}
             <div class="worker-tags">${visibleCapabilities(w.capabilities).map(([k, v]) => html`<span class="tag mono">${k}=${v}</span>`)}</div>
             ${warningList(w).map(warning => renderWorkerWarning(warning, now))}
-            ${w.state === 'OFFLINE' ? html`<button class="btn btn-sm btn-danger" type="button" onClick=${() =>
-              deleteDashboardRecord('workers', w.workerId, `Delete offline worker ${w.workerId} from the worker list?`)}>Delete</button>` : null}
+            ${w.state === 'OFFLINE' ? deleteRecordButton('worker', w.workerId) : null}
           </div>
           ${renderWorkerCacheTelemetry(w)}
         </div>

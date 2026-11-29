@@ -97,11 +97,21 @@ public final class CoordinatorEventStreamHub {
         return event;
     }
 
-    synchronized void publishSubmission(RecoverableWork work, List<PartitionRecord> partitions, Map<String, Object> data) {
+    synchronized void publishTestEvents(String deliveryId, List<DistributionStore.TestEventWrite> writes) {
+        List<Long> sequences = store.appendTestEvents(deliveryId, writes);
+        for (int i = 0; i < writes.size(); i++) {
+            var event = writes.get(i).event();
+            broadcastEvent(new CoordinatorEvent(sequences.get(i), event.type(), event.sessionId(), event.partitionId(),
+                    event.workerId(), event.timestamp(), event.data()));
+        }
+    }
+
+    synchronized long publishSubmission(RecoverableWork work, List<PartitionRecord> partitions, Map<String, Object> data) {
         long timestamp = System.currentTimeMillis();
         var event = new CoordinatorEvent(0, "work.submitted", work.sessionId(), null, null, timestamp, data);
         long sequence = store.saveWorkSubmission(work, partitions, event);
         broadcastEvent(new CoordinatorEvent(sequence, event.type(), event.sessionId(), null, null, timestamp, data));
+        return sequence;
     }
 
     synchronized void finishSession(String type, String sessionId, long finishedAt, SessionStatus status,

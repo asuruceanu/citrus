@@ -22,6 +22,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.PriorityQueue;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.function.ToIntFunction;
@@ -38,9 +39,6 @@ import org.citrusframework.distribution.model.WorkUnitSpec;
  *     longest historical duration first and each is placed in the least loaded partition that still has room.
  *     Each group starts with {@code ceil(n / maxPartitionSize)} partitions, which optional duration and wave
  *     limits can consolidate.</li>
- *     <li>{@link PartitionPolicy#SINGLE}: all units in exactly one partition, in submission order, requiring the
- *     union of their capabilities. Values for one key must be equal ignoring case; different thresholds such as
- *     {@code >=2048} and {@code >=4096} count as a conflict rather than being merged.</li>
  * </ul>
  */
 public class LptPartitionScheduler {
@@ -56,9 +54,6 @@ public class LptPartitionScheduler {
 
     /**
      * Schedules {@code units} with the given {@code policy} ({@code null} means {@link PartitionPolicy#LPT}).
-     *
-     * @throws IllegalArgumentException under {@link PartitionPolicy#SINGLE} when two units require different values
-     *                                  for the same capability key
      */
     public List<PartitionRecord> schedule(
             String sessionId,
@@ -86,21 +81,38 @@ public class LptPartitionScheduler {
             int maxWavesPerWorker,
             ToIntFunction<Map<String, String>> eligibleWorkerCounter) {
 
+        return schedule(sessionId, units, historicalDurationsMs, defaultDurationMs, maxPartitionSize, policy,
+                minPartitionDurationMs, maxWavesPerWorker, eligibleWorkerCounter, null);
+    }
+
+    /** A positive measured width supplies the worker limit for adaptive LPT packing. Zero leaves the ordinary sizing rules in effect. */
+    public List<PartitionRecord> schedule(String sessionId, List<WorkUnitSpec> units, Map<String, Long> historicalDurationsMs,
+            long defaultDurationMs, int maxPartitionSize, PartitionPolicy policy, long minPartitionDurationMs,
+            int maxWavesPerWorker, ToIntFunction<Map<String, String>> eligibleWorkerCounter,
+            ToIntFunction<List<WorkUnitSpec>> measuredWidth) {
         if (units == null || units.isEmpty()) {
             return List.of();
         }
 
+        List<WorkUnitSpec> enriched = resolveDurations(units, historicalDurationsMs, defaultDurationMs);
+        return lptPartitions(sessionId, enriched, Math.max(1, maxPartitionSize), minPartitionDurationMs,
+                maxWavesPerWorker, eligibleWorkerCounter, policy == PartitionPolicy.AVAILABLE_WORKERS, measuredWidth);
+    }
+
+    /** Keep shared output files in one workspace, in submission order. */
+    public List<PartitionRecord> scheduleSharedOutputs(String sessionId, List<WorkUnitSpec> units,
+            Map<String, Long> history, long defaultDurationMs) {
+        return units.isEmpty() ? List.of()
+                : List.of(singlePartition(sessionId, resolveDurations(units, history, defaultDurationMs)));
+    }
+
+    private static List<WorkUnitSpec> resolveDurations(List<WorkUnitSpec> units, Map<String, Long> historicalDurationsMs,
+            long defaultDurationMs) {
         long fallbackDuration = Math.max(1L, defaultDurationMs);
         Map<String, Long> history = historicalDurationsMs != null ? historicalDurationsMs : Map.of();
-        List<WorkUnitSpec> enriched = units.stream()
+        return units.stream()
                 .map(unit -> withResolvedDuration(unit, history, fallbackDuration))
                 .toList();
-
-        if (policy == PartitionPolicy.SINGLE) {
-            return List.of(singlePartition(sessionId, enriched));
-        }
-        return lptPartitions(sessionId, enriched, Math.max(1, maxPartitionSize), minPartitionDurationMs,
-                maxWavesPerWorker, eligibleWorkerCounter);
     }
 
     private static WorkUnitSpec withResolvedDuration(WorkUnitSpec raw, Map<String, Long> history, long fallbackDuration) {
@@ -118,7 +130,7 @@ public class LptPartitionScheduler {
                 raw.dynamicSourceName(),
                 normalizedCaps,
                 resolvedDuration,
-                raw.enclosingClassNames()
+                raw.enclosingClassNames(), raw.isolated()
         );
     }
 
@@ -128,7 +140,7 @@ public class LptPartitionScheduler {
             for (Map.Entry<String, String> required : unit.requiredCapabilities().entrySet()) {
                 String existing = capabilities.putIfAbsent(required.getKey(), required.getValue());
                 if (existing != null && !existing.equalsIgnoreCase(required.getValue())) {
-                    throw new IllegalArgumentException("partitionPolicy=SINGLE cannot co-schedule work units requiring "
+                    throw new IllegalArgumentException("A shared output workspace cannot co-schedule work units requiring "
                             + "different values for capability '" + required.getKey() + "': '" + existing + "' and '"
                             + required.getValue() + "' (" + unit.key() + ")");
                 }
@@ -141,7 +153,7 @@ public class LptPartitionScheduler {
 
     private static List<PartitionRecord> lptPartitions(String sessionId, List<WorkUnitSpec> units, int capSize,
             long minPartitionDurationMs, int maxWavesPerWorker,
-            ToIntFunction<Map<String, String>> eligibleWorkerCounter) {
+            ToIntFunction<Map<String, String>> eligibleWorkerCounter, boolean spread, ToIntFunction<List<WorkUnitSpec>> measuredWidth) {
         Map<Map<String, String>, List<WorkUnitSpec>> byCapabilities = new LinkedHashMap<>();
         for (WorkUnitSpec unit : units) {
             byCapabilities.computeIfAbsent(unit.requiredCapabilities(), k -> new ArrayList<>()).add(unit);
@@ -149,24 +161,49 @@ public class LptPartitionScheduler {
 
         List<PartitionRecord> partitions = new ArrayList<>();
         for (Map.Entry<Map<String, String>, List<WorkUnitSpec>> group : byCapabilities.entrySet()) {
-            List<WorkUnitSpec> groupUnits = group.getValue();
+            List<WorkUnitSpec> submitted = group.getValue();
+            int width = !spread && minPartitionDurationMs > 0 && submitted.size() > 1 && measuredWidth != null
+                    ? measuredWidth.applyAsInt(submitted) : 0;
+            if (width == 1) {
+                partitions.add(singlePartition(sessionId, submitted));
+                continue;
+            }
+            List<WorkUnitSpec> groupUnits = width > 1 ? new ArrayList<>(submitted) : submitted;
             groupUnits.sort(Comparator.comparingLong(WorkUnitSpec::estimatedDurationMs).reversed()
                     .thenComparing(WorkUnitSpec::key));
 
             int maxBinsFromSize = Math.ceilDiv(groupUnits.size(), capSize);
             int binCount = maxBinsFromSize;
-            if (minPartitionDurationMs > 0) {
+            if (spread) {
+                int available = eligibleWorkerCounter == null ? 0 : eligibleWorkerCounter.applyAsInt(group.getKey());
+                binCount = Math.max(maxBinsFromSize, Math.min(available, groupUnits.size()));
+            } else if (minPartitionDurationMs > 0) {
                 binCount = limitBinsByDuration(groupUnits, binCount, minPartitionDurationMs);
             }
-            if (maxWavesPerWorker > 0 && eligibleWorkerCounter != null) {
+            if (!spread && maxWavesPerWorker > 0 && eligibleWorkerCounter != null) {
                 int eligibleWorkers = eligibleWorkerCounter.applyAsInt(group.getKey());
                 if (eligibleWorkers > 0) {
                     binCount = (int) Math.min(binCount, (long) eligibleWorkers * maxWavesPerWorker);
                 }
             }
 
-            boolean packedAdaptively = binCount < maxBinsFromSize;
+            if (width > 0) {
+                // An indivisible slow class alone cannot justify starting another fork.
+                long otherWorkMs = groupUnits.stream().skip(1).mapToLong(WorkUnitSpec::estimatedDurationMs)
+                        .reduce(0L, LptPartitionScheduler::addDurations);
+                int workerLimit = Math.min(groupUnits.size(), width);
+                binCount = 1 + (int) Math.min(workerLimit - 1, otherWorkMs / minPartitionDurationMs);
+                if (binCount == 1) {
+                    partitions.add(singlePartition(sessionId, submitted));
+                    continue;
+                }
+            }
+            boolean packedAdaptively = spread || binCount < maxBinsFromSize;
             int effectiveCapSize = packedAdaptively ? Math.ceilDiv(groupUnits.size(), binCount) : capSize;
+            if (width > 0) {
+                // Adaptive limits govern elapsed time. A slow class can occupy a bin by itself.
+                effectiveCapSize = groupUnits.size();
+            }
             // Prefer an empty bin on a tie when packing adaptively, so zero-duration units use all planned bins.
             List<List<WorkUnitSpec>> bins = new ArrayList<>();
             long[] binDurations = new long[binCount];
@@ -178,7 +215,7 @@ public class LptPartitionScheduler {
                 for (int i = 0; i < binCount; i++) {
                     List<WorkUnitSpec> bin = bins.get(i);
                     if (bin.size() < effectiveCapSize && (target < 0 || binDurations[i] < binDurations[target]
-                            || (packedAdaptively && binDurations[i] == binDurations[target]
+                            || ((packedAdaptively || width > 0) && binDurations[i] == binDurations[target]
                             && bin.isEmpty() && !bins.get(target).isEmpty()))) {
                         target = i;
                     }
@@ -213,6 +250,38 @@ public class LptPartitionScheduler {
     }
 
     /** Adds two non-negative durations while keeping the projected partition duration representable. */
+    /** Borrow idle capacity only when LPT predicts enough wall-time savings to pay for the extra forks. */
+    public static int borrowedWidth(List<WorkUnitSpec> units, int fairWidth, int limit, long wallMs, long forkBudgetMs) {
+        limit = Math.min(units.size(), limit);
+        if (limit <= fairWidth) {
+            return fairWidth;
+        }
+        long[] weights = units.stream().mapToLong(WorkUnitSpec::estimatedDurationMs).sorted().toArray();
+        double total = java.util.Arrays.stream(weights).asDoubleStream().sum();
+        int best = fairWidth;
+        double bestCost = Double.POSITIVE_INFINITY;
+        if (total > 0) {
+            for (int width = fairWidth; width <= limit; width++) {
+                var loads = new PriorityQueue<Long>(width);
+                for (int i = 0; i < width; i++) {
+                    loads.add(0L);
+                }
+                long longest = 0;
+                for (int i = weights.length - 1; i >= 0; i--) {
+                    long load = addDurations(loads.remove(), weights[i]);
+                    loads.add(load);
+                    longest = Math.max(longest, load);
+                }
+                double cost = wallMs * (longest / total) + (double) (width - fairWidth) * forkBudgetMs;
+                if (cost < bestCost) {
+                    best = width;
+                    bestCost = cost;
+                }
+            }
+        }
+        return best;
+    }
+
     private static long addDurations(long left, long right) {
         return left > Long.MAX_VALUE - right ? Long.MAX_VALUE : left + right;
     }

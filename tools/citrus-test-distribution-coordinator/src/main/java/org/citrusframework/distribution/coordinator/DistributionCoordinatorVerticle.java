@@ -141,6 +141,13 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         router.get("/api/v1/sessions/:sessionId").handler(this::handleGetSession);
         router.delete("/api/v1/sessions/:sessionId").handler(ctx -> deleteRecord(ctx,
                 () -> coordinator.deleteSession(ctx.pathParam("sessionId")), "Only finished sessions can be deleted"));
+        router.get("/api/v1/run-groups").handler(ctx ->
+                vertx.executeBlocking(() -> coordinator.previewRunGroup(ctx.request().getParam("name")))
+                        .onSuccess(p -> writeJson(ctx, 200, Map.of("shardCount", p.shardCount(),
+                                "resultCount", p.resultCount(), "running", p.running())))
+                        .onFailure(err -> writeError(ctx, err)));
+        router.delete("/api/v1/run-groups").handler(ctx -> deleteRecord(ctx,
+                () -> coordinator.deleteRunGroup(ctx.request().getParam("name"), ctx.request().getParam("expectedCounts")), "A shard in this group is still running"));
         router.delete("/api/v1/workers/:workerId").handler(ctx -> deleteRecord(ctx,
                 () -> coordinator.deleteWorker(ctx.pathParam("workerId")), "Only offline workers can be deleted"));
         router.post("/api/v1/sessions/:sessionId/work").handler(this::handleSubmitWork);
@@ -333,6 +340,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
             switch (result) {
                 case DELETED -> writeJson(ctx, 200, Map.of("deleted", true));
                 case MISSING -> writeJson(ctx, 404, Map.of("error", "Record not found"));
+                case CHANGED -> writeJson(ctx, 412, Map.of("error", "Shard group counts changed"));
                 case ACTIVE -> writeJson(ctx, 409, Map.of("error", activeMessage));
             }
         }).onFailure(err -> writeError(ctx, err));
@@ -348,7 +356,8 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
 
     private void handleListSessions(RoutingContext ctx) {
         int limit = parseIntParam(ctx.request().getParam("limit"), 50);
-        vertx.executeBlocking(() -> coordinator.listSessions(limit))
+        boolean completeGroups = Boolean.parseBoolean(ctx.request().getParam("completeGroups"));
+        vertx.executeBlocking(() -> coordinator.listSessions(limit, completeGroups))
                 .onSuccess(list -> writeJson(ctx, 200, list))
                 .onFailure(err -> writeError(ctx, err));
     }

@@ -26,6 +26,7 @@ import java.util.UUID;
 
 import org.citrusframework.distribution.model.AgentPoolRecord;
 import org.citrusframework.distribution.model.BuildSessionRecord;
+import org.citrusframework.distribution.model.CoordinatorEvent;
 import org.citrusframework.distribution.model.PartitionRecord;
 import org.citrusframework.distribution.model.PartitionState;
 import org.citrusframework.distribution.model.RegistrationKeyRecord;
@@ -52,6 +53,40 @@ class JdbcDistributionStoreTest {
 
     @TempDir
     Path tempDir;
+
+    @Test
+    void calibratesWallTimeOnlyForTheSameCompleteWorkSelection() {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:lpt_wall", "SA", "")) {
+            store.initialize();
+            store.saveSession(new BuildSessionRecord("s", "shared", "main", "abc", SessionStatus.PASSED,
+                    1, 2, 2, 2, 0, 0, 0, 0, 10, 10), 0, "key:project");
+            var units = List.of(new WorkUnitSpec("A", "A", null, null, Map.of(), 500L),
+                    new WorkUnitSpec("B", "B", null, null, Map.of(), 500L));
+            store.savePartition(new PartitionRecord("p", "s", "w", PartitionState.COMPLETED, 1, 1000,
+                    1, 101, Map.of(), units, "core", true, "target", List.of(), List.of(), List.of(), null));
+            assertThat(store.recentPartitionWallMs("key:project", "core", true, "target", units.reversed())).hasValue(100);
+            assertThat(store.recentPartitionWallMs("key:other", "core", true, "target", units)).isEmpty();
+            assertThat(store.recentPartitionWallMs("key:project", "core", true, "target", units.subList(0, 1))).isEmpty();
+        }
+    }
+
+    @Test
+    void rollsBackBatchReceiptAndEventsWhenAResultInsertFails() {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:event_batch_rollback", "SA", "")) {
+            store.initialize();
+            var event = new CoordinatorEvent(0, "test.event", "s", "p", "w", 1, Map.of());
+            var result = new TestExecutionRecord("id", "s", "p", "w", "key", "Test", "one",
+                    TestOutcomeStatus.PASSED, 1, 1, false, null, null, List.of(), 1, "one");
+            var entry = new DistributionStore.TestEventWrite(event, result);
+            assertThatThrownBy(() -> store.appendTestEvents("delivery", List.of(entry, entry)))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThat(store.hasDelivery("delivery")).isFalse();
+            assertThat(store.listTestExecutions("s")).isEmpty();
+            store.replayEvents("s", 0, 0, ignored -> { throw new AssertionError("Partial event batch"); });
+            assertThat(store.appendTestEvents("delivery", List.of(entry))).hasSize(1);
+            assertThat(store.listTestExecutions("s")).containsExactly(result);
+        }
+    }
 
     @Test
     void shouldPersistPoolEditsAndPrioritiesAndDeleteOnlyTheOwnedKeys() {
@@ -609,6 +644,25 @@ class JdbcDistributionStoreTest {
                     5L, 1, false, null, null, List.of(), 10L, uid));
             assertThat(store.listTestExecutions("s1")).singleElement()
                     .satisfies(e -> assertThat(e.uniqueId()).isEqualTo(uid));
+        }
+    }
+
+    @Test
+    void shouldCountRecordedExecutionsAndIncludeOlderSiblingsWhenListingCompleteGroups() {
+        try (JdbcDistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:split_" + System.nanoTime(), "SA", "")) {
+            store.initialize();
+            for (int i = 1; i <= 3; i++) {
+                store.saveSession(new BuildSessionRecord("s" + i, "demo", "main", "abc", SessionStatus.RUNNING,
+                        i, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, List.of(), i == 2 ? null : "group"));
+            }
+            saveDuration(store, "test", "s1", 1, TestOutcomeStatus.PASSED, 10, 20);
+            store.saveTestExecution(new TestExecutionRecord("local-id", "s1", "local", null, "unit", "Test",
+                    "local", TestOutcomeStatus.PASSED, 1, 1, false, null, null, List.of(), 20));
+            assertThat(store.listSessions(1)).extracting(BuildSessionRecord::sessionId).containsExactly("s3");
+            List<BuildSessionRecord> group = store.listSessions(1, true);
+            assertThat(group).extracting(BuildSessionRecord::sessionId).containsExactly("s3", "s1");
+            assertThat(group).extracting(BuildSessionRecord::executionCounts).containsExactly(
+                    new BuildSessionRecord.ExecutionCounts(0, 0), new BuildSessionRecord.ExecutionCounts(1, 1));
         }
     }
 

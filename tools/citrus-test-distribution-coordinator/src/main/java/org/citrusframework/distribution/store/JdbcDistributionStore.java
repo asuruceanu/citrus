@@ -35,6 +35,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.PriorityQueue;
 import java.util.function.Consumer;
 
@@ -105,6 +106,10 @@ public class JdbcDistributionStore implements DistributionStore {
             this.dataSource.setDriverClassName(driverClass);
         }
         this.dataSource.setUrl(jdbcUrl);
+        if ("org.postgresql.Driver".equals(driverClass)) {
+            // Send compatible JDBC insert batches as multi-row inserts. URL options take precedence.
+            this.dataSource.addConnectionProperty("reWriteBatchedInserts", "true");
+        }
         this.dataSource.setUsername(username != null ? username : "SA");
         this.dataSource.setPassword(password != null ? password : "");
         this.dataSource.setMinIdle(1);
@@ -251,7 +256,16 @@ public class JdbcDistributionStore implements DistributionStore {
             stmt.execute("CREATE INDEX IF NOT EXISTS idx_dist_events_session ON dist_events (session_id, sequence_id)");
             stmt.execute("CREATE INDEX IF NOT EXISTS idx_dist_reg_keys_pool ON dist_registration_keys (pool_id)");
             stmt.execute("CREATE INDEX IF NOT EXISTS idx_dist_tests_session ON dist_test_executions (session_id)");
+            stmt.execute("CREATE INDEX IF NOT EXISTS idx_dist_tests_location ON dist_test_executions (session_id, partition_id)");
             stmt.execute("CREATE INDEX IF NOT EXISTS idx_dist_tests_unit ON dist_test_executions (work_unit_key)");
+            if ("org.postgresql.Driver".equals(resolveDriverClassName(jdbcUrl))) {
+                stmt.execute("""
+                        CREATE INDEX IF NOT EXISTS idx_dist_history_recent ON dist_test_executions
+                        (work_unit_key, session_id, COALESCE(recorded_at, 0) DESC)
+                        WHERE status IN ('PASSED', 'FAILED') OR (partition_id = 'local' AND status = 'SKIPPED')
+                        """);
+            }
+            stmt.execute("CREATE INDEX IF NOT EXISTS idx_dist_parts_module_finished ON dist_partitions (module_name, finished_at)");
             stmt.execute("CREATE INDEX IF NOT EXISTS idx_dist_parts_session ON dist_partitions (session_id)");
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to initialize distribution schema on " + jdbcUrl, e);
@@ -550,7 +564,7 @@ public class JdbcDistributionStore implements DistributionStore {
             ps.setString(1, sessionId);
             try (ResultSet rs = ps.executeQuery()) {
                 if (rs.next()) {
-                    BuildSessionRecord session = mapSession(rs);
+                    BuildSessionRecord session = mapSession(rs, null);
                     return Optional.of(session.withModules(
                             findModules(conn, List.of(session.sessionId())).getOrDefault(session.sessionId(), List.of())));
                 }
@@ -562,17 +576,27 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     @Override
-    public List<BuildSessionRecord> listSessions(int limit) {
-        String sql = "SELECT session_id, project_name, git_branch, git_commit, status, started_at, finished_at, " +
-                "total_tests, passed_tests, failed_tests, skipped_tests, total_blobs, cached_blobs, " +
-                "serial_duration_ms, wall_duration_ms, failure_reason, run_group FROM dist_sessions ORDER BY started_at DESC";
+    public List<BuildSessionRecord> listSessions(int limit, boolean completeGroups) {
+        String selected = completeGroups
+                ? "SELECT s.* FROM dist_sessions s WHERE s.session_id IN (SELECT session_id FROM recent) "
+                    + "OR s.run_group IN (SELECT run_group FROM recent WHERE run_group IS NOT NULL)"
+                : "SELECT * FROM recent";
+        String sql = "WITH recent AS (SELECT * FROM dist_sessions ORDER BY started_at DESC, session_id FETCH FIRST ? ROWS ONLY), "
+                + "selected AS (" + selected + "), "
+                + "counts AS (SELECT e.session_id, COUNT(*) AS executions, "
+                + "COUNT(CASE WHEN e.partition_id='local' THEN 1 END) AS local_count FROM dist_test_executions e "
+                + "JOIN selected s ON s.session_id=e.session_id GROUP BY e.session_id) "
+                + "SELECT s.*, COALESCE(c.local_count,0) AS local_count, "
+                + "COALESCE(c.executions-c.local_count,0) AS worker_count FROM selected s "
+                + "LEFT JOIN counts c ON c.session_id=s.session_id ORDER BY s.started_at DESC, s.session_id";
         List<BuildSessionRecord> result = new ArrayList<>();
         try (Connection conn = dataSource.getConnection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setMaxRows(Math.max(1, limit));
+            ps.setInt(1, Math.max(1, limit));
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    result.add(mapSession(rs));
+                    result.add(mapSession(rs, new BuildSessionRecord.ExecutionCounts(
+                            rs.getLong("local_count"), rs.getLong("worker_count"))));
                 }
             }
             Map<String, List<String>> modules = findModules(conn, result.stream().map(BuildSessionRecord::sessionId).toList());
@@ -990,20 +1014,46 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     @Override
-    public void deleteFinishedSession(String sessionId) {
-        inTransaction("delete session " + sessionId, conn -> {
+    public Map<String, RunGroupMember> findRunGroupMembers(String runGroup) {
+        String sql = """
+                SELECT s.session_id, s.status, COUNT(t.session_id)
+                FROM dist_sessions s LEFT JOIN dist_test_executions t ON t.session_id = s.session_id
+                WHERE s.run_group = ? GROUP BY s.session_id, s.status
+                """;
+        try (Connection conn = dataSource.getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, runGroup);
+            Map<String, RunGroupMember> members = new LinkedHashMap<>();
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    members.put(rs.getString(1), new RunGroupMember(SessionStatus.valueOf(rs.getString(2)), rs.getLong(3)));
+                }
+            }
+            return members;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot read shard group", e);
+        }
+    }
+
+    @Override
+    public void deleteFinishedSessions(List<String> sessionIds) {
+        inTransaction("delete finished sessions", conn -> {
             try (PreparedStatement ps = conn.prepareStatement(
                     "DELETE FROM dist_sessions WHERE session_id=? AND status IN ('PASSED','FAILED','ABORTED')")) {
-                ps.setString(1, sessionId);
-                if (ps.executeUpdate() != 1) {
-                    throw new IllegalStateException("Session is missing or still running");
+                for (String id : sessionIds) {
+                    ps.setString(1, id);
+                    if (ps.executeUpdate() != 1) {
+                        throw new IllegalStateException("Session is missing or still running");
+                    }
                 }
             }
             for (String table : List.of("dist_work_submissions", "dist_partitions", "dist_test_executions",
                     "dist_session_changes", "dist_events")) {
                 try (PreparedStatement ps = conn.prepareStatement("DELETE FROM " + table + " WHERE session_id=?")) {
-                    ps.setString(1, sessionId);
-                    ps.executeUpdate();
+                    for (String id : sessionIds) {
+                        ps.setString(1, id);
+                        ps.addBatch();
+                    }
+                    ps.executeBatch();
                 }
             }
         });
@@ -1168,6 +1218,70 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     @Override
+    public OptionalLong recentShardWallMs(String historyScope, String projectName) {
+        String sql = """
+                SELECT wall_duration_ms FROM dist_sessions
+                WHERE history_scope = ? AND project_name = ? AND run_group IS NOT NULL
+                  AND status = 'PASSED' AND wall_duration_ms > 0
+                ORDER BY finished_at DESC, session_id FETCH FIRST 1 ROW ONLY
+                """;
+        try (Connection conn = dataSource.getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, historyScope);
+            ps.setString(2, projectName);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? OptionalLong.of(rs.getLong(1)) : OptionalLong.empty();
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot read previous shard duration", e);
+        }
+    }
+
+    @Override
+    public OptionalLong recentPartitionWallMs(String scope, String module, boolean fork, String workingDirectory,
+                                              List<WorkUnitSpec> group) {
+        if (group.isEmpty()) {
+            return OptionalLong.empty();
+        }
+        String sql = """
+                SELECT p.work_units_json, p.finished_at - p.started_at AS wall_ms
+                FROM dist_partitions p JOIN dist_sessions s ON p.session_id = s.session_id
+                WHERE p.module_name = ? AND p.fork_workspace = ? AND p.working_directory = ?
+                  AND COALESCE(s.history_scope, CONCAT('name:', s.project_name)) = ?
+                  AND s.status = 'PASSED' AND p.state = 'COMPLETED' AND p.attempt = 1
+                  AND p.started_at > 0 AND p.finished_at > p.started_at
+                ORDER BY p.finished_at DESC, p.partition_id
+                FETCH FIRST 128 ROWS ONLY
+                """;
+        var keys = group.stream().map(WorkUnitSpec::key).sorted().toList();
+        var caps = group.getFirst().requiredCapabilities();
+        var times = new ArrayList<Long>(3);
+        try (Connection conn = dataSource.getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, module);
+            ps.setBoolean(2, fork);
+            ps.setString(3, workingDirectory == null ? "" : workingDirectory);
+            ps.setString(4, scope);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (times.size() < 3 && rs.next()) {
+                    var previous = DistributionJson.fromJson(rs.getString(1), WORK_UNITS_TYPE);
+                    if (previous != null && previous.size() == keys.size()
+                            && previous.stream().allMatch(u -> Objects.equals(caps, u.requiredCapabilities()))
+                            && previous.stream().map(WorkUnitSpec::key).sorted().toList().equals(keys)) {
+                        times.add(rs.getLong(2));
+                    }
+                }
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot read recent partition wall times for " + module, e);
+        }
+        times.sort(Long::compare);
+        if (times.isEmpty()) {
+            return OptionalLong.empty();
+        }
+        long middle = times.get(times.size() / 2);
+        return OptionalLong.of(times.size() == 2 ? times.getFirst() + (middle - times.getFirst()) / 2 : middle);
+    }
+
+    @Override
     public List<PartitionRecord> listPartitions(String sessionId) {
         String sql = "SELECT partition_id, session_id, worker_id, state, attempt, estimated_duration_ms, " +
                 "started_at, finished_at, required_caps_json, work_units_json, module_name, fork_workspace, " +
@@ -1257,9 +1371,10 @@ public class JdbcDistributionStore implements DistributionStore {
         try (Connection conn = dataSource.getConnection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             conn.setAutoCommit(false);
+            long sequence = insertEvent(conn, event, null);
             ps.setString(1, work.sessionId());
             ps.setString(2, work.response().submissionId());
-            ps.setString(3, DistributionJson.toJson(work.response()));
+            ps.setString(3, DistributionJson.toJson(work.response().withAfterSequence(sequence)));
             ps.setLong(4, System.currentTimeMillis());
             ps.setString(5, DistributionJson.toJson(work.request()));
             ps.setInt(6, work.maxRetries());
@@ -1267,7 +1382,6 @@ public class JdbcDistributionStore implements DistributionStore {
             for (PartitionRecord partition : partitions) {
                 savePartition(conn, partition);
             }
-            long sequence = insertEvent(conn, event, null);
             conn.commit();
             return sequence;
         } catch (SQLException e) {
@@ -1341,7 +1455,7 @@ public class JdbcDistributionStore implements DistributionStore {
 
     private static long insertEvent(Connection conn, CoordinatorEvent event, String deliveryId) throws SQLException {
         String sql = "INSERT INTO dist_events (session_id, event_json, delivery_id) VALUES (?, ?, ?)";
-        try (PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
+        try (PreparedStatement ps = conn.prepareStatement(sql, new String[] {"sequence_id"})) {
             ps.setString(1, event.sessionId());
             ps.setString(2, DistributionJson.toJson(event));
             ps.setString(3, deliveryId);
@@ -1425,9 +1539,6 @@ public class JdbcDistributionStore implements DistributionStore {
         String updateSql = "UPDATE dist_test_executions SET session_id=?, partition_id=?, worker_id=?, " +
                 "work_unit_key=?, class_name=?, test_name=?, status=?, duration_ms=?, attempt=?, flaky=?, " +
                 "error_message=?, stack_trace=?, endpoints_json=?, recorded_at=?, unique_id=? WHERE id=?";
-        String insertSql = "INSERT INTO dist_test_executions (id, session_id, partition_id, worker_id, " +
-                "work_unit_key, class_name, test_name, status, duration_ms, attempt, flaky, error_message, " +
-                "stack_trace, endpoints_json, recorded_at, unique_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
         try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
             ps.setString(1, t.sessionId());
             ps.setString(2, t.partitionId());
@@ -1449,24 +1560,76 @@ public class JdbcDistributionStore implements DistributionStore {
                 return;
             }
         }
-        try (PreparedStatement ps = conn.prepareStatement(insertSql)) {
-            ps.setString(1, t.id());
-            ps.setString(2, t.sessionId());
-            ps.setString(3, t.partitionId());
-            ps.setString(4, t.workerId());
-            ps.setString(5, truncate(t.workUnitKey(), 512));
-            ps.setString(6, truncate(t.className(), 512));
-            ps.setString(7, truncate(t.testName(), 512));
-            ps.setString(8, t.status().name());
-            ps.setLong(9, t.durationMs());
-            ps.setInt(10, t.attempt());
-            ps.setBoolean(11, t.flaky());
-            ps.setString(12, truncate(t.errorMessage(), 4096));
-            ps.setString(13, t.stackTrace());
-            ps.setString(14, endpointsJson);
-            ps.setLong(15, t.recordedAt());
-            ps.setString(16, truncate(t.uniqueId(), 1024));
+        try (PreparedStatement ps = conn.prepareStatement(INSERT_TEST)) {
+            bindTestInsert(ps, t);
             ps.executeUpdate();
+        }
+    }
+
+    private static final String INSERT_TEST = "INSERT INTO dist_test_executions (id, session_id, partition_id, worker_id, " +
+                "work_unit_key, class_name, test_name, status, duration_ms, attempt, flaky, error_message, " +
+                "stack_trace, endpoints_json, recorded_at, unique_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+
+    private static void bindTestInsert(PreparedStatement ps, TestExecutionRecord t) throws SQLException {
+        String endpointsJson = truncate(DistributionJson.toJson(t.endpoints() != null ? t.endpoints() : List.of()), 4096);
+        ps.setString(1, t.id());
+        ps.setString(2, t.sessionId());
+        ps.setString(3, t.partitionId());
+        ps.setString(4, t.workerId());
+        ps.setString(5, truncate(t.workUnitKey(), 512));
+        ps.setString(6, truncate(t.className(), 512));
+        ps.setString(7, truncate(t.testName(), 512));
+        ps.setString(8, t.status().name());
+        ps.setLong(9, t.durationMs());
+        ps.setInt(10, t.attempt());
+        ps.setBoolean(11, t.flaky());
+        ps.setString(12, truncate(t.errorMessage(), 4096));
+        ps.setString(13, t.stackTrace());
+        ps.setString(14, endpointsJson);
+        ps.setLong(15, t.recordedAt());
+        ps.setString(16, truncate(t.uniqueId(), 1024));
+    }
+
+    @Override
+    public List<Long> appendTestEvents(String deliveryId, List<TestEventWrite> events) {
+        try (Connection conn = dataSource.getConnection()) {
+            conn.setAutoCommit(false);
+            try (var history = conn.prepareStatement("INSERT INTO dist_events (session_id, event_json, delivery_id) VALUES (?, ?, ?)",
+                         new String[] {"sequence_id"});
+                 var results = conn.prepareStatement(INSERT_TEST)) {
+                for (int i = 0; i < events.size(); i++) {
+                    var write = events.get(i);
+                    history.setString(1, write.event().sessionId());
+                    history.setString(2, DistributionJson.toJson(write.event()));
+                    // This receipt and every row in the envelope commit atomically.
+                    history.setString(3, i == 0 ? deliveryId : null);
+                    history.addBatch();
+                    if (write.result() != null) {
+                        bindTestInsert(results, write.result());
+                        results.addBatch();
+                    }
+                }
+                history.executeBatch();
+                List<Long> sequences = new ArrayList<>();
+                try (var keys = history.getGeneratedKeys()) {
+                    while (keys.next()) {
+                        sequences.add(keys.getLong(1));
+                    }
+                }
+                if (sequences.size() != events.size()) {
+                    throw new SQLException("Missing sequence numbers for test event batch");
+                }
+                if (events.stream().anyMatch(write -> write.result() != null)) {
+                    results.executeBatch();
+                }
+                conn.commit();
+                return sequences;
+            } catch (SQLException | RuntimeException failure) {
+                conn.rollback();
+                throw failure;
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to persist test event batch", e);
         }
     }
 
@@ -1518,10 +1681,24 @@ public class JdbcDistributionStore implements DistributionStore {
         Map<String, Long> durations = new LinkedHashMap<>();
         // Page by the last recorded row's timestamp, an upper bound on the selected observation's timestamp.
         // Group remote rows by attempt and keep local and sessionless rows separate.
-        String sql = """
-                WITH candidates AS (
-                    SELECT candidate_kind, candidate_id, upper_at
-                    FROM (
+        // In scoped PostgreSQL history, one index probe per session gives its upper bound.
+        // Blank legacy session IDs still represent independent observations, one per result.
+        String candidates = historyScope != null && "org.postgresql.Driver".equals(resolveDriverClassName(jdbcUrl))
+                ? """
+                        SELECT CASE WHEN TRIM(s.session_id) = '' THEN 0 ELSE 1 END AS candidate_kind,
+                               CASE WHEN TRIM(s.session_id) = '' THEN e.id ELSE s.session_id END AS candidate_id,
+                               e.upper_at
+                        FROM dist_sessions s
+                        CROSS JOIN LATERAL (
+                            SELECT id, COALESCE(recorded_at, 0) AS upper_at
+                            FROM dist_test_executions
+                            WHERE work_unit_key = ? AND session_id = s.session_id
+                              AND (status IN ('PASSED', 'FAILED') OR (partition_id = 'local' AND status = 'SKIPPED'))
+                            ORDER BY COALESCE(recorded_at, 0) DESC
+                            LIMIT CASE WHEN TRIM(s.session_id) = '' THEN NULL ELSE 1 END
+                        ) e
+                        WHERE (CAST(? AS VARCHAR(1024)) IS NULL OR COALESCE(s.history_scope, CONCAT('name:', s.project_name)) = ?)
+                        """ : """
                         SELECT CASE WHEN TRIM(COALESCE(session_id, '')) = '' THEN 0 ELSE 1 END AS candidate_kind,
                                CASE WHEN TRIM(COALESCE(session_id, '')) = '' THEN id ELSE session_id END AS candidate_id,
                                MAX(COALESCE(recorded_at, 0)) AS upper_at
@@ -1533,6 +1710,12 @@ public class JdbcDistributionStore implements DistributionStore {
                           AND (status IN ('PASSED', 'FAILED') OR (partition_id = 'local' AND status = 'SKIPPED'))
                         GROUP BY CASE WHEN TRIM(COALESCE(session_id, '')) = '' THEN 0 ELSE 1 END,
                                  CASE WHEN TRIM(COALESCE(session_id, '')) = '' THEN id ELSE session_id END
+                        """;
+        String sql = """
+                WITH candidates AS (
+                    SELECT candidate_kind, candidate_id, upper_at
+                    FROM (
+                        %s
                     ) AS runs
                     WHERE ? = 0 OR upper_at < ?
                        OR (upper_at = ? AND (candidate_kind > ? OR (candidate_kind = ? AND candidate_id > ?)))
@@ -1557,7 +1740,7 @@ public class JdbcDistributionStore implements DistributionStore {
                          CASE WHEN e.partition_id = 'local' OR c.candidate_kind = 0 THEN e.id END
                 ORDER BY c.upper_at DESC, c.candidate_kind, c.candidate_id,
                          last_recorded_at ASC NULLS FIRST, run_attempt, row_id
-                """;
+                """.formatted(candidates);
         try (Connection conn = dataSource.getConnection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             for (String key : workUnitKeys) {
@@ -1566,7 +1749,7 @@ public class JdbcDistributionStore implements DistributionStore {
                 // On equal timestamps, an unread candidate could still win the session ID tie-break.
                 do {
                     page = collectHistoryPage(ps, key, historyScope, page.lastCandidate(), recent, runLimit);
-                } while (page.candidateCount() == HISTORY_PAGE_SIZE
+                } while (page.candidateCount() == Math.min(runLimit, HISTORY_PAGE_SIZE)
                         && (recent.size() < runLimit || page.lastCandidate().upperAt() >= recent.element().recordedAt()));
                 if (!recent.isEmpty()) {
                     BigDecimal sum = BigDecimal.ZERO;
@@ -1597,7 +1780,7 @@ public class JdbcDistributionStore implements DistributionStore {
         ps.setInt(7, candidateKind);
         ps.setInt(8, candidateKind);
         ps.setString(9, after == null ? "" : after.id());
-        ps.setInt(10, HISTORY_PAGE_SIZE);
+        ps.setInt(10, Math.min(runLimit, HISTORY_PAGE_SIZE));
         ps.setString(11, key);
 
         int count = 0;
@@ -1891,7 +2074,7 @@ public class JdbcDistributionStore implements DistributionStore {
         return modules;
     }
 
-    private static BuildSessionRecord mapSession(ResultSet rs) throws SQLException {
+    private static BuildSessionRecord mapSession(ResultSet rs, BuildSessionRecord.ExecutionCounts counts) throws SQLException {
         return new BuildSessionRecord(
                 rs.getString("session_id"),
                 rs.getString("project_name"),
@@ -1908,7 +2091,7 @@ public class JdbcDistributionStore implements DistributionStore {
                 rs.getInt("cached_blobs"),
                 rs.getLong("serial_duration_ms"),
                 rs.getLong("wall_duration_ms"),
-                rs.getString("failure_reason"), List.of(), rs.getString("run_group")
+                rs.getString("failure_reason"), List.of(), rs.getString("run_group"), counts
         );
     }
 

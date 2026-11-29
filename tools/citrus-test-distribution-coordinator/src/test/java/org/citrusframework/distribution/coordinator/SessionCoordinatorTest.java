@@ -115,6 +115,133 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void lptSharesWorkersAmongRunningShardsAndReleasesCapacityWhenAShardFinishes() {
+        var units = IntStream.range(0, 4).mapToObj(i -> new WorkUnitSpec("K" + i, "K" + i, null, null, Map.of("os", "linux"), 10_000L)).toList();
+        store.saveSession(new BuildSessionRecord("history", "sample", "main", "abc", SessionStatus.PASSED,
+                1, 40_001, 4, 4, 0, 0, 0, 0, 40_000, 40_000), 0, "name:sample");
+        store.savePartition(new PartitionRecord("previous", "history", "first", PartitionState.COMPLETED, 1,
+                100_000, 1, 100_001, Map.of(), units, "module", false, "", List.of(), List.of(), List.of(), null));
+        var workers = IntStream.range(0, 4).mapToObj(i -> register("w" + i, "w" + i, Map.of("os", "linux"))).toList();
+        var request = new CreateSessionRequest("sample", "main", "abc", List.of(), 0, 0, List.of(), null, "shards");
+        var first = coordinator.createSession(request).sessionId();
+        var sibling = coordinator.createSession(request).sessionId();
+        var work = new SubmitWorkRequest("first", "module", List.of(), Map.of(), units, 0, 0);
+        coordinator.submitWork(first, work);
+        assertThat(store.listPartitions(first)).hasSize(2);
+        for (var worker : workers) {
+            for (var assignment : worker.assignments()) {
+                worker.complete(assignment, assignment.attempt(), List.of());
+            }
+        }
+        coordinator.completeSession(first, new CompleteSessionRequest(0, 0, 0, 0L));
+        coordinator.submitWork(sibling, work);
+        assertThat(store.listPartitions(sibling)).hasSize(4);
+
+        for (var worker : workers) {
+            for (var assignment : worker.assignments()) {
+                if (sibling.equals(assignment.sessionId())) {
+                    worker.complete(assignment, assignment.attempt(), List.of());
+                }
+            }
+        }
+        coordinator.completeSession(sibling, new CompleteSessionRequest(0, 0, 0, 0L));
+        for (String label : List.of("short", "long")) {
+            long duration = label.equals("short") ? 80_000 : 400_000;
+            store.saveSession(new BuildSessionRecord("previous-" + label, label, "main", "abc",
+                    SessionStatus.PASSED, 1, 1 + duration, 4, 4, 0, 0, 0, 0, duration, duration,
+                    null, List.of(), "previous-group"), 0, "name:" + label);
+        }
+        var balanced = IntStream.range(0, 12).mapToObj(i ->
+                new WorkUnitSpec("U" + i, "U" + i, null, null, Map.of("os", "linux"), 10_000L)).toList();
+        store.savePartition(new PartitionRecord("previous-short-phase", "previous-short", "first",
+                PartitionState.COMPLETED, 1, 80_000, 1, 80_001, Map.of(), balanced, "phase", false,
+                "", List.of(), List.of(), List.of(), null));
+        String shortShard = coordinator.createSession(new CreateSessionRequest("short", "main", "abc",
+                List.of(), 0, 0, List.of(), null, "next-group")).sessionId();
+        coordinator.createSession(new CreateSessionRequest("long", "main", "abc",
+                List.of(), 0, 0, List.of(), null, "next-group"));
+        register("other", "other", Map.of("os", "windows"));
+        String unrelated = newSession(1);
+        coordinator.submitWork(unrelated, new SubmitWorkRequest("windows-only", "windows", List.of(), Map.of(),
+                List.of(new WorkUnitSpec("W", "W", null, null, Map.of("os", "windows"), 100)), 0, 0));
+        coordinator.submitWork(shortShard, new SubmitWorkRequest("submission", "phase", List.of(), Map.of(), balanced, 0, 0));
+        assertThat(store.listPartitions(shortShard)).hasSize(2);
+
+        // Two workers are occupied when this measured phase arrives. The other two start it.
+        var borrowing = coordinator.createSession(new CreateSessionRequest("sample", "main", "abc",
+                List.of(), 0, 0)).sessionId();
+        coordinator.submitWork(borrowing, work);
+        var batches = store.listPartitions(borrowing);
+        assertThat(batches).flatExtracting(PartitionRecord::workUnits).extracting(WorkUnitSpec::key)
+                .containsExactlyInAnyOrderElementsOf(units.stream().map(WorkUnitSpec::key).toList());
+        assertThat(batches).filteredOn(p -> p.state() == PartitionState.ASSIGNED).hasSize(2);
+        assertThat(batches).anyMatch(p -> p.state() == PartitionState.PENDING);
+        var lender = workers.stream().filter(worker -> shortShard.equals(worker.lastAssignment().sessionId()))
+                .findFirst().orElseThrow();
+        var finished = lender.lastAssignment();
+        lender.complete(finished, finished.attempt(), List.of());
+        assertThat(lender.lastAssignment().sessionId()).isEqualTo(borrowing);
+        assertThat(store.listPartitions(borrowing)).filteredOn(p -> p.state() == PartitionState.ASSIGNED).hasSize(3);
+    }
+
+    @Test
+    void readsSubmissionHistoryWithoutHoldingTheCoordinatorMonitor() {
+        var owner = new java.util.concurrent.atomic.AtomicReference<SessionCoordinator>();
+        var lockedReads = new CopyOnWriteArrayList<String>();
+        var reads = new CopyOnWriteArrayList<String>();
+        JdbcDistributionStore observing = new JdbcDistributionStore("jdbc:hsqldb:mem:unlocked_" + System.nanoTime(), "SA", "") {
+            @Override
+            public Map<String, Long> findHistoricalDurationsMs(java.util.Collection<String> keys, int recentLimit,
+                                                               String historyScope) {
+                record("durations");
+                return super.findHistoricalDurationsMs(keys, recentLimit, historyScope);
+            }
+
+            @Override
+            public java.util.OptionalLong recentPartitionWallMs(String scope, String module, boolean fork,
+                                                                String workingDirectory, List<WorkUnitSpec> group) {
+                record("wall");
+                return super.recentPartitionWallMs(scope, module, fork, workingDirectory, group);
+            }
+
+            private void record(String read) {
+                reads.add(read);
+                if (owner.get() != null && Thread.holdsLock(owner.get())) {
+                    lockedReads.add(read);
+                }
+            }
+        };
+        observing.initialize();
+        owner.set(new SessionCoordinator(DistributionCoordinatorConfig.builder().cacheDir(tempDir.resolve("unlocked"))
+                        .minPartitionDurationMs(5_000).build(),
+                observing, new CoordinatorEventStreamHub(observing)));
+        String session = owner.get().createSession(new CreateSessionRequest("unlocked", "main", "abc", List.of(), 0, 0)).sessionId();
+        var units = IntStream.range(0, 4).mapToObj(i ->
+                new WorkUnitSpec("H" + i, "H" + i, null, null, Map.of(), 30_000L)).toList();
+
+        owner.get().submitWork(session, new SubmitWorkRequest("history", "phase", List.of(), Map.of(), units, 0, 0));
+
+        assertThat(reads).contains("durations", "wall");
+        assertThat(lockedReads).isEmpty();
+        assertThat(observing.listPartitions(session)).flatExtracting(PartitionRecord::workUnits).hasSize(4);
+    }
+
+    @Test
+    void lptKeepsAnUnmeasuredPhaseTogetherInSubmissionOrder() {
+        var session = coordinator.createSession(new CreateSessionRequest("cold", "main", "abc", List.of(), 0, 0)).sessionId();
+        register("first", "first", Map.of());
+        register("second", "second", Map.of());
+        var units = IntStream.range(0, 20).mapToObj(i -> {
+            var name = "Cold" + i;
+            return new WorkUnitSpec(name, name, null, null, Map.of(), 30_000L + i);
+        }).toArray(WorkUnitSpec[]::new);
+        submit(session, "cold", List.of(), List.of(), false, units);
+        assertThat(store.listPartitions(session)).singleElement().satisfies(p ->
+                assertThat(p.workUnits()).extracting(WorkUnitSpec::key)
+                        .containsExactlyElementsOf(java.util.Arrays.stream(units).map(WorkUnitSpec::key).toList()));
+    }
+
+    @Test
     void shouldHonorExplicitPositiveSessionMaxPartitionSizeWithoutAdaptivePacking() {
         assertFastUnitsScheduled(2, List.of(), 6, 3);
     }
@@ -161,6 +288,9 @@ class SessionCoordinatorTest {
         var config = DistributionCoordinatorConfig.builder().defaultMaxPartitionSize(1).build();
         String sessionId;
         PartitionAssignPayload interrupted;
+        assertThat(DistributionJson.fromJson(
+                "{\"submissionId\":\"legacy\",\"partitionsCreated\":0,\"partitionIds\":[],\"cachedBlobs\":0,\"uploadedBlobs\":0}",
+                org.citrusframework.distribution.model.SubmitWorkResponse.class).afterSequence()).isZero();
         SubmitWorkRequest request = new SubmitWorkRequest("stable-submission", "module", List.of(),
                 Map.of("test.setting", "durable"), List.of(unit("pkg.First"), unit("pkg.Second")), 0, 0);
         try (var running = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
@@ -168,7 +298,10 @@ class SessionCoordinatorTest {
             coordinator = new SessionCoordinator(config, running, new CoordinatorEventStreamHub(running));
             sessionId = coordinator.createSession(new CreateSessionRequest("citrus", "main", "abc", List.of(), 1, 2))
                     .sessionId();
-            coordinator.submitWork(sessionId, request);
+            var initial = coordinator.submitWork(sessionId, request);
+            assertThat(initial.afterSequence()).isPositive();
+            assertThat(coordinator.submitWork(sessionId, request)).isEqualTo(initial);
+            assertThat(running.findWorkSubmission(sessionId, request.submissionId())).contains(initial);
             Worker worker = register("old-connection", "worker-a", Map.of());
             interrupted = worker.lastAssignment();
             assertThat(running.listPartitions(sessionId)).extracting(PartitionRecord::state)
@@ -211,6 +344,48 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void acknowledgesBatchesThatCanNeverBeRecordedWithoutStoringThem() {
+        String session = newSession(1);
+        submit(session, "work", List.of(), List.of(), false, unit("pkg.Test"));
+        Worker worker = register("connection", "worker-a", Map.of());
+        var assignment = worker.lastAssignment();
+        worker.send("test.events", Map.of("events", List.of(), WorkerWsMessage.DELIVERY_ID,
+                "0000000000000000001-00000000-0000-0000-0000-000000000011"));
+        var mixed = List.of(
+                new WorkerTestEventPayload(assignment.partitionId(), session, assignment.attempt(), "key", "pkg.Test",
+                        "one", TestOutcomeStatus.PASSED, 5L, null, null, List.of()),
+                new WorkerTestEventPayload("other-partition", session, assignment.attempt(), "key", "pkg.Test",
+                        "two", TestOutcomeStatus.PASSED, 5L, null, null, List.of()));
+        worker.send("test.events", Map.of("events", mixed, WorkerWsMessage.DELIVERY_ID,
+                "0000000000000000001-00000000-0000-0000-0000-000000000012"));
+
+        assertThat(worker.messagesOfType(WorkerWsMessage.RESULT_ACK)).hasSize(2);
+        assertThat(store.listTestExecutions(session)).isEmpty();
+    }
+
+    @Test
+    void recordsAndAcknowledgesRetriedBatchExactlyOnce() {
+        String session = newSession(1);
+        submit(session, "work", List.of(), List.of(), false, unit("pkg.Test"));
+        Worker worker = register("connection", "worker-a", Map.of());
+        var assignment = worker.lastAssignment();
+        var events = List.of("one", "two").stream().map(name -> new WorkerTestEventPayload(
+                assignment.partitionId(), session, assignment.attempt(), "key", "pkg.Test", name,
+                TestOutcomeStatus.PASSED, 5L, null, null, List.of())).toList();
+        var envelope = Map.of("events", events, WorkerWsMessage.DELIVERY_ID,
+                "0000000000000000001-00000000-0000-0000-0000-000000000001");
+        worker.send("test.events", envelope);
+        worker.send("test.events", envelope);
+        assertThat(worker.messagesOfType(WorkerWsMessage.RESULT_ACK)).hasSize(2);
+        assertThat(store.listTestExecutions(session)).extracting(row -> row.testName())
+                .containsExactlyInAnyOrder("one", "two");
+        List<CoordinatorEvent> history = new java.util.ArrayList<>();
+        store.replayEvents(session, 0, 0, history::add);
+        assertThat(history.stream().filter(event -> event.type().equals("test.event")))
+                .extracting(event -> event.data().get("testName")).containsExactly("one", "two");
+    }
+
+    @Test
     void shouldStoreRepeatedLocalJournalDeliveryOnce() {
         String sessionId = coordinator.createSession(new CreateSessionRequest("citrus", "main", "abc", List.of(), 0, 1))
                 .sessionId();
@@ -228,7 +403,30 @@ class SessionCoordinatorTest {
 
     @Test
     void shouldPreservePartitionSizeCapForDeclaredOutputs() {
-        assertFastUnitsScheduled(0, List.of("target/docs"), 12, 2);
+        assertFastUnitsScheduled(6, List.of("target/docs"), 12, 2);
+    }
+
+    @Test
+    void availableWorkersUsesOnlyDistinctIdleMatchingWorkers() {
+        Map<String, String> docker = Map.of("docker", "true");
+        register("busy", "busy", docker);
+        var unit = new WorkUnitSpec("busy", "Busy", null, null, docker, 100L);
+        submit(newSession(0), "busy", List.of(), List.of(), false, unit);
+
+        register("first", "first", docker);
+        register("duplicate", "first", docker);
+        register("second", "second", docker);
+        register("incompatible", "other", Map.of());
+        String session = coordinator.createSession(
+                new CreateSessionRequest("citrus", "main", "abc", List.of(), 0, 0)).sessionId();
+        var units = IntStream.range(0, 24)
+                .mapToObj(i -> new WorkUnitSpec("unit" + i, "Class" + i, null, null, docker, 100L))
+                .toList();
+        coordinator.submitWork(session, new SubmitWorkRequest("available", "module", List.of(), Map.of(),
+                units, 0, 0, List.of(), List.of(), false, PartitionPolicy.AVAILABLE_WORKERS, "target"));
+
+        assertThat(store.listPartitions(session)).hasSize(2)
+                .allSatisfy(partition -> assertThat(partition.workUnits()).hasSize(12));
     }
 
     @Test
@@ -619,17 +817,21 @@ class SessionCoordinatorTest {
         coordinator.registerWorker("spare", spareRegistration, spare.received::add);
         var b = register("b", "worker-b", Map.of());
         var session = newSession(1);
-        submit(session, "two", List.of(), List.of(), false, unit("A"), unit("B"));
+        var isolated = new WorkUnitSpec("A", "A", null, null, Map.of(), 100, List.of(), true);
+        submit(session, "two", List.of(), List.of(), false, isolated, new WorkUnitSpec("B", "B", null, null, Map.of(), 100, List.of(), true));
         assertThat(a.assignments()).hasSize(1);
         assertThat(b.assignments()).hasSize(1);
         assertThat(spare.assignments()).isEmpty();
 
+        submit(session, "isolated", List.of(), List.of(), false,
+                new WorkUnitSpec("Z", "Z", null, null, Map.of(), 100, List.of(), true));
+        assertThat(spare.assignments()).isEmpty();
         submit(session, "more", List.of(), List.of(), false, unit("C"), unit("D"));
         assertThat(spare.assignments()).hasSize(1);
         var duplicate = new Worker("spare-reconnect");
         coordinator.registerWorker(duplicate.connectionId, spareRegistration, duplicate.received::add);
         assertThat(duplicate.assignments()).isEmpty();
-        assertThat(store.listPartitions(session)).filteredOn(p -> p.state() == PartitionState.PENDING).hasSize(1);
+        assertThat(store.listPartitions(session)).filteredOn(p -> p.state() == PartitionState.PENDING).hasSize(2);
         assertThat(coordinator.listWorkers()).filteredOn(w -> w.workerId().equals("worker-a")).singleElement()
                 .satisfies(w -> {
                     assertThat(w.connectedSlots()).isEqualTo(2);
@@ -704,17 +906,29 @@ class SessionCoordinatorTest {
     }
 
     @Test
-    void shouldScheduleSinglePolicyAndRejectConflictsWithoutSideEffects() {
-        String sessionId = newSession(1);
+    void shouldScheduleSharedOutputsAndRejectConflictsWithoutSideEffects() {
+        String sessionId = coordinator.createSession(new CreateSessionRequest(
+                "citrus", "main", "abc", List.of(), 0, 1)).sessionId();
         coordinator.submitWork(sessionId, new SubmitWorkRequest("sub-single", "m", List.of(), Map.of(),
-                List.of(unit("a.A"), unit("b.B"), unit("c.C")), 0, 0, List.of(), List.of(), false, PartitionPolicy.SINGLE));
+                List.of(unit("a.A"), unit("b.B"), unit("c.C")), 0, 0, List.of(), List.of("target/shared"), false, PartitionPolicy.LPT));
         assertThat(store.listPartitions(sessionId)).singleElement()
                 .satisfies(p -> assertThat(p.workUnits()).hasSize(3));
+
+        String spreadSession = coordinator.createSession(new CreateSessionRequest(
+                "spread", "main", "abc", List.of(), 0, 1)).sessionId();
+        for (int i = 0; i < 3; i++) {
+            register("output-" + i, "output-" + i, Map.of(DistributionSettings.WORKSPACE_CAPABILITY_KEY, "true"));
+        }
+        coordinator.submitWork(spreadSession, new SubmitWorkRequest("spread-shared", "m", List.of(), Map.of(),
+                List.of(unit("x.X"), unit("y.Y")), 0, 0, List.of(), List.of("target/shared"),
+                false, PartitionPolicy.AVAILABLE_WORKERS));
+        assertThat(store.listPartitions(spreadSession)).singleElement()
+                .satisfies(p -> assertThat(p.workUnits()).hasSize(2));
 
         SubmitWorkRequest conflicting = new SubmitWorkRequest("sub-conflict", "m", List.of(), Map.of(),
                 List.of(new WorkUnitSpec("x", "pkg.X", null, null, Map.of("os", "linux"), 0L),
                         new WorkUnitSpec("y", "pkg.Y", null, null, Map.of("os", "windows"), 0L)),
-                3, 4, List.of(), List.of(), false, PartitionPolicy.SINGLE);
+                3, 4, List.of(), List.of("target/shared"), false, PartitionPolicy.LPT);
         assertThatThrownBy(() -> coordinator.submitWork(sessionId, conflicting))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("os");
@@ -1007,6 +1221,32 @@ class SessionCoordinatorTest {
                 .extracting(TestExecutionRecord::testName, TestExecutionRecord::attempt)
                 .containsExactlyInAnyOrder(tuple("alpha", 2), tuple("beta", 1));
         assertThat(coordinator.findHistoricalDurations(List.of(testClass), 1)).containsEntry(testClass, 1_000L);
+    }
+
+    @Test
+    void deletesTheWholeRunGroupOnlyAfterEveryShardFinishes() {
+        String group = "sample / main #42";
+        var request = new CreateSessionRequest("build", "main", "abc", List.of(), 0, 0, List.of(), null, group);
+        String first = coordinator.createSession(request).sessionId();
+        String second = coordinator.createSession(request).sessionId();
+        String other = newSession(0);
+        coordinator.abortSession(first, "finished");
+        assertThat(coordinator.deleteRunGroup(group, null)).isEqualTo(SessionCoordinator.Deletion.ACTIVE);
+        assertThat(store.findSession(first)).isPresent();
+        coordinator.abortSession(second, "finished");
+        assertThat(coordinator.previewRunGroup(group).resultCount()).isZero();
+        store.saveTestExecution(new TestExecutionRecord("example", first, "p", "w", "k", "Example", "test",
+                TestOutcomeStatus.PASSED, 5, 1, false, null, null, List.of(), 1, "test"));
+        var preview = coordinator.previewRunGroup(group);
+        assertThat(preview.shardCount()).isEqualTo(2);
+        assertThat(preview.resultCount()).isEqualTo(1);
+        assertThat(coordinator.deleteRunGroup(group, "2:0")).isEqualTo(SessionCoordinator.Deletion.CHANGED);
+        assertThat(store.findSession(first)).isPresent();
+        assertThat(coordinator.deleteRunGroup(group, "2:1")).isEqualTo(SessionCoordinator.Deletion.DELETED);
+        assertThat(store.findSession(first)).isEmpty();
+        assertThat(store.findSession(second)).isEmpty();
+        assertThat(store.findSession(other)).isPresent();
+        assertThat(coordinator.deleteRunGroup(group, null)).isEqualTo(SessionCoordinator.Deletion.MISSING);
     }
 
     @Test

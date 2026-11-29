@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -41,11 +42,13 @@ import org.citrusframework.distribution.model.ArtifactRef;
 import org.citrusframework.distribution.model.BuildSessionRecord;
 import org.citrusframework.distribution.model.BuildSessionResponse;
 import org.citrusframework.distribution.model.CompleteSessionRequest;
+import org.citrusframework.distribution.model.CoordinatorEvent;
 import org.citrusframework.distribution.model.CreateSessionRequest;
 import org.citrusframework.distribution.model.GeneratedRegistrationKey;
 import org.citrusframework.distribution.model.HistoricalUsageResponse;
 import org.citrusframework.distribution.model.PartitionAssignPayload;
 import org.citrusframework.distribution.model.PartitionCompletedPayload;
+import org.citrusframework.distribution.model.PartitionPolicy;
 import org.citrusframework.distribution.model.PartitionRecord;
 import org.citrusframework.distribution.model.PartitionState;
 import org.citrusframework.distribution.model.RegistrationKeyRecord;
@@ -190,16 +193,60 @@ public final class SessionCoordinator {
         return new BuildSessionResponse(sessionId, SessionStatus.RUNNING);
     }
 
-    public synchronized SubmitWorkResponse submitWork(String sessionId, SubmitWorkRequest request) {
+    /**
+     * Records a submission and schedules its partitions. History reads run between two short critical sections so
+     * that worker messages, dispatch and lease sweeps are not blocked while the store scans previous partitions.
+     */
+    public SubmitWorkResponse submitWork(String sessionId, SubmitWorkRequest request) {
+        List<WorkUnitSpec> units;
+        String historyScope;
+        boolean measureWidth;
+        synchronized (this) {
+            SessionRuntime session = requireSession(sessionId);
+            Optional<SubmitWorkResponse> persisted = store.findWorkSubmission(sessionId, request.submissionId());
+            if (persisted.isPresent()) {
+                return persisted.get();
+            }
+            units = submittedUnits(request);
+            historyScope = session.historyScope;
+            measureWidth = session.requestedMaxPartitionSize <= 0 && request.outputPaths().isEmpty()
+                    && request.partitionPolicy() == PartitionPolicy.LPT && config.minPartitionDurationMs() > 0;
+        }
+
+        Map<String, Long> historicalDurations = store.findHistoricalDurationsMs(
+                units.stream().map(WorkUnitSpec::key).toList(), 10, historyScope);
+        Map<Map<String, String>, OptionalLong> measuredWalls = new HashMap<>();
+        if (measureWidth) {
+            Map<Map<String, String>, List<WorkUnitSpec>> groups = new LinkedHashMap<>();
+            units.forEach(unit -> groups.computeIfAbsent(unit.requiredCapabilities(), k -> new ArrayList<>()).add(unit));
+            groups.forEach((capabilities, group) -> {
+                if (group.size() > 1) {
+                    measuredWalls.put(capabilities, store.recentPartitionWallMs(historyScope, request.moduleName(),
+                            request.forkWorkspace(), request.workingDirectory(), group));
+                }
+            });
+        }
+
+        synchronized (this) {
+            SessionRuntime session = requireSession(sessionId);
+            // A concurrent retry of the same submission may have been recorded while history was read.
+            Optional<SubmitWorkResponse> persisted = store.findWorkSubmission(sessionId, request.submissionId());
+            if (persisted.isPresent()) {
+                return persisted.get();
+            }
+            return scheduleSubmission(sessionId, session, request, units, historicalDurations, measuredWalls);
+        }
+    }
+
+    private SessionRuntime requireSession(String sessionId) {
         SessionRuntime session = getOrRehydrateSession(sessionId);
         if (session == null) {
             throw new IllegalArgumentException("Unknown sessionId: " + sessionId);
         }
-        Optional<SubmitWorkResponse> persisted = store.findWorkSubmission(sessionId, request.submissionId());
-        if (persisted.isPresent()) {
-            return persisted.get();
-        }
+        return session;
+    }
 
+    private static List<WorkUnitSpec> submittedUnits(SubmitWorkRequest request) {
         // Pre-workspace workers cannot materialize inputs, return outputs or expand the workspace token that hosts
         // put into forwarded system properties.
         boolean needsWorkspace = request.forkWorkspace()
@@ -211,22 +258,43 @@ public final class SessionCoordinator {
         if (needsWorkspace) {
             units = units.stream().map(SessionCoordinator::requireWorkspaceCapability).toList();
         }
-        List<String> keys = units.stream().map(WorkUnitSpec::key).toList();
-        Map<String, Long> historicalDurations = store.findHistoricalDurationsMs(keys, 10, session.historyScope);
+        return units;
+    }
 
+    private SubmitWorkResponse scheduleSubmission(String sessionId, SessionRuntime session, SubmitWorkRequest request,
+            List<WorkUnitSpec> units, Map<String, Long> historicalDurations,
+            Map<Map<String, String>, OptionalLong> measuredWalls) {
         boolean adaptive = session.requestedMaxPartitionSize <= 0 && request.outputPaths().isEmpty();
 
-        // Schedule before touching any state: an invalid SINGLE submission must leave no trace.
-        List<PartitionRecord> scheduled = scheduler.schedule(
+        boolean spread = request.partitionPolicy() == PartitionPolicy.AVAILABLE_WORKERS;
+        int partitionSize = spread && session.requestedMaxPartitionSize <= 0
+                ? Integer.MAX_VALUE : session.maxPartitionSize;
+
+        Map<Map<String, String>, Integer> initialWidths = new HashMap<>();
+        Set<String> busyWorkers = new HashSet<>();
+        for (WorkerConnection conn : workers.values()) {
+            if (slotOccupied(conn)) {
+                busyWorkers.add(conn.workerId);
+            }
+        }
+
+        // Validate shared workspace requirements before recording the submission.
+        List<PartitionRecord> scheduled = session.requestedMaxPartitionSize <= 0 && !request.outputPaths().isEmpty()
+                ? scheduler.scheduleSharedOutputs(sessionId, units, historicalDurations, config.defaultDurationMs())
+                : scheduler.schedule(
                 sessionId,
                 units,
                 historicalDurations,
                 config.defaultDurationMs(),
-                session.maxPartitionSize,
+                partitionSize,
                 request.partitionPolicy(),
                 adaptive ? config.minPartitionDurationMs() : 0L,
                 adaptive ? config.maxWavesPerWorker() : 0,
-                this::countEligibleOnlineWorkers);
+                spread ? this::countAvailableWorkers : this::countEligibleOnlineWorkers,
+                adaptive && request.partitionPolicy() == PartitionPolicy.LPT && config.minPartitionDurationMs() > 0
+                        ? group -> measuredLptWidth(session,
+                        measuredWalls.getOrDefault(group.getFirst().requiredCapabilities(), OptionalLong.empty()),
+                        group, initialWidths, busyWorkers) : null);
 
         session.cachedBlobs += Math.max(0, request.cachedBlobs());
         session.uploadedBlobs += Math.max(0, request.uploadedBlobs());
@@ -262,6 +330,15 @@ public final class SessionCoordinator {
             runtimes.add(runtime);
             partitionIds.add(enriched.partitionId());
         }
+        for (var entry : initialWidths.entrySet()) {
+            var group = runtimes.stream().filter(runtime ->
+                    entry.getKey().equals(runtime.record.requiredCapabilities())).toList();
+            int initial = entry.getValue();
+            if (initial < group.size()) {
+                Loan loan = new Loan(assignmentSequence, busyWorkers, group.subList(0, initial));
+                group.subList(initial, group.size()).forEach(runtime -> runtime.loan = loan);
+            }
+        }
         SubmitWorkResponse response = new SubmitWorkResponse(
                 request.submissionId(),
                 scheduled.size(),
@@ -269,7 +346,7 @@ public final class SessionCoordinator {
                 request.cachedBlobs(),
                 request.uploadedBlobs()
         );
-        eventHub.publishSubmission(new RecoverableWork(sessionId, request, response, session.maxRetries),
+        long cursor = eventHub.publishSubmission(new RecoverableWork(sessionId, request, response, session.maxRetries),
                 runtimes.stream().map(runtime -> runtime.record).toList(), Map.of(
                         "moduleName", request.moduleName() != null ? request.moduleName() : "",
                         "partitionsCreated", scheduled.size(),
@@ -283,7 +360,7 @@ public final class SessionCoordinator {
         refreshRunningSessionSummary(session);
 
         dispatchPendingPartitions();
-        return response;
+        return response.withAfterSequence(cursor);
     }
 
     public synchronized int reportLocalTests(String sessionId, ReportLocalTestsRequest request) {
@@ -577,7 +654,11 @@ public final class SessionCoordinator {
         return store.listSessions(limit);
     }
 
-    enum Deletion { DELETED, MISSING, ACTIVE }
+    public List<BuildSessionRecord> listSessions(int limit, boolean completeGroups) {
+        return store.listSessions(limit, completeGroups);
+    }
+
+    enum Deletion { DELETED, MISSING, ACTIVE, CHANGED }
 
     synchronized Deletion deleteSession(String sessionId) {
         var session = store.findSession(sessionId);
@@ -587,10 +668,48 @@ public final class SessionCoordinator {
         if (session.get().status() == SessionStatus.RUNNING) {
             return Deletion.ACTIVE;
         }
-        store.deleteFinishedSession(sessionId);
+        store.deleteFinishedSessions(List.of(sessionId));
         sessions.remove(sessionId);
         partitions.values().removeIf(p -> sessionId.equals(p.record.sessionId()));
         eventHub.publish("session.deleted", null, null, null, Map.of("sessionId", sessionId));
+        return Deletion.DELETED;
+    }
+
+    record RunGroupPreview(int shardCount, long resultCount, boolean running) {
+        static RunGroupPreview from(Map<String, DistributionStore.RunGroupMember> members) {
+            return new RunGroupPreview(members.size(),
+                    members.values().stream().mapToLong(DistributionStore.RunGroupMember::results).sum(),
+                    members.values().stream().anyMatch(m -> m.status() == SessionStatus.RUNNING));
+        }
+    }
+
+    private Map<String, DistributionStore.RunGroupMember> runGroupMembers(String runGroup) {
+        if (runGroup == null || runGroup.isBlank()) {
+            throw new IllegalArgumentException("A shard group name is required");
+        }
+        return store.findRunGroupMembers(runGroup);
+    }
+
+    RunGroupPreview previewRunGroup(String runGroup) {
+        return RunGroupPreview.from(runGroupMembers(runGroup));
+    }
+
+    synchronized Deletion deleteRunGroup(String runGroup, String expectedCounts) {
+        var members = runGroupMembers(runGroup);
+        if (members.isEmpty()) {
+            return Deletion.MISSING;
+        }
+        var preview = RunGroupPreview.from(members);
+        if (preview.running()) {
+            return Deletion.ACTIVE;
+        }
+        if (expectedCounts != null && !expectedCounts.equals(preview.shardCount() + ":" + preview.resultCount())) {
+            return Deletion.CHANGED;
+        }
+        store.deleteFinishedSessions(List.copyOf(members.keySet()));
+        members.keySet().forEach(sessions::remove);
+        partitions.values().removeIf(p -> members.containsKey(p.record.sessionId()));
+        eventHub.publish("session.deleted", null, null, null, Map.of("runGroup", runGroup));
         return Deletion.DELETED;
     }
 
@@ -877,8 +996,8 @@ public final class SessionCoordinator {
             handleWorkerDisconnect(connectionId);
             throw e;
         }
-        Map<String, Object> acknowledgement = pool == null ? Map.of("workerId", workerId)
-                : Map.of("workerId", workerId, "poolId", pool.poolId());
+        Map<String, Object> acknowledgement = pool == null ? Map.of("workerId", workerId, WorkerWsMessage.TEST_EVENTS, true)
+                : Map.of("workerId", workerId, "poolId", pool.poolId(), WorkerWsMessage.TEST_EVENTS, true);
         sender.accept(new WorkerWsMessage(WorkerWsMessage.WORKER_REGISTERED, acknowledgement));
         eventHub.publish("worker.registered", null, null, workerId, Map.of("host", conn.host,
                 "capabilities", conn.capabilities));
@@ -1047,17 +1166,14 @@ public final class SessionCoordinator {
                     }
                 }
             }
-            case WorkerWsMessage.TEST_EVENT -> handleTestEvent(conn, message.payload());
+            case WorkerWsMessage.TEST_EVENT, WorkerWsMessage.TEST_EVENTS -> handleTestEvents(conn, message);
             case WorkerWsMessage.PARTITION_COMPLETED -> handleCompletion(conn, message.payload());
             default -> LOG.debug("Ignoring unknown worker message type {}", message.type());
         }
     }
 
-    private void handleTestEvent(WorkerConnection conn, Map<String, Object> payload) {
-        WorkerTestEventPayload evt = DistributionJson.convert(payload, WorkerTestEventPayload.class);
-        if (evt == null || evt.status() == null) {
-            return;
-        }
+    private void handleTestEvents(WorkerConnection conn, WorkerWsMessage message) {
+        Map<String, Object> payload = message.payload();
         String deliveryId = stringField(payload, WorkerWsMessage.DELIVERY_ID);
         if (deliveryId != null) {
             if (!validDeliveryId(deliveryId)) {
@@ -1067,6 +1183,30 @@ public final class SessionCoordinator {
                 acknowledgeResult(conn, deliveryId);
                 return;
             }
+        }
+        List<WorkerTestEventPayload> events;
+        if (WorkerWsMessage.TEST_EVENTS.equals(message.type())) {
+            if (deliveryId == null) {
+                return;
+            }
+            if (!(payload.get("events") instanceof List<?> entries)
+                    || entries.isEmpty() || entries.size() > WorkerWsMessage.MAX_BATCH_EVENTS) {
+                rejectTestEvents(conn, deliveryId, "empty, malformed or larger than "
+                        + WorkerWsMessage.MAX_BATCH_EVENTS + " events");
+                return;
+            }
+            events = entries.stream().map(entry -> DistributionJson.convert(entry, WorkerTestEventPayload.class)).toList();
+        } else {
+            events = List.of(DistributionJson.convert(payload, WorkerTestEventPayload.class));
+        }
+        var evt = events.getFirst();
+        if (evt == null || events.stream().anyMatch(event -> event == null || event.status() == null
+                || !Objects.equals(evt.partitionId(), event.partitionId()) || evt.attempt() != event.attempt()
+                || !Objects.equals(evt.sessionId(), event.sessionId()))) {
+            if (deliveryId != null) {
+                rejectTestEvents(conn, deliveryId, "events without a status or for more than one partition attempt");
+            }
+            return;
         }
         PartitionRuntime runtime = partitions.get(evt.partitionId());
         boolean live = acceptsAttempt(runtime, conn, evt.attempt());
@@ -1086,39 +1226,54 @@ public final class SessionCoordinator {
         }
         boolean running = live || store.findSession(record.sessionId()).map(s -> s.status() == SessionStatus.RUNNING).orElse(false);
         SessionRuntime session = running ? getOrRehydrateSession(record.sessionId()) : null;
-        String testKey = session != null ? session.testKey(evt.workUnitKey(), evt.className(), evt.testName(), evt.uniqueId())
-                : TestExecutionIdentity.key(evt.workUnitKey(), evt.className(), evt.testName(), evt.uniqueId());
-        TestExecutionRecord result = null;
-        if (evt.status() == TestOutcomeStatus.STARTED) {
-            if (live) {
-                runtime.inFlightTestKeys.add(testKey);
+        var writes = new ArrayList<DistributionStore.TestEventWrite>(events.size());
+        var keys = new ArrayList<String>(events.size());
+        for (var event : events) {
+            String key = session != null ? session.testKey(event.workUnitKey(), event.className(), event.testName(), event.uniqueId())
+                    : TestExecutionIdentity.key(event.workUnitKey(), event.className(), event.testName(), event.uniqueId());
+            keys.add(key);
+            TestExecutionRecord result = null;
+            if (event.status() != TestOutcomeStatus.STARTED) {
+                boolean flaky = record.attempt() > 1 && event.status() == TestOutcomeStatus.PASSED
+                        && session != null && session.failedOrInterruptedTests.contains(key);
+                String id = deliveryId == null ? UUID.randomUUID().toString() : deliveryId;
+                if (events.size() > 1) {
+                    id += "-" + writes.size();
+                }
+                result = new TestExecutionRecord(id, record.sessionId(), record.partitionId(), conn.workerId,
+                        event.workUnitKey(), event.className(), event.testName(), event.status(), event.durationMs(),
+                        record.attempt(), flaky, event.errorMessage(), event.stackTrace(),
+                        event.endpoints() == null ? List.of() : event.endpoints(), now(), event.uniqueId());
             }
-        } else {
-            if (live) {
-                runtime.inFlightTestKeys.remove(testKey);
-            }
-            boolean flaky = record.attempt() > 1 && evt.status() == TestOutcomeStatus.PASSED
-                    && session != null && session.failedOrInterruptedTests.contains(testKey);
-            result = new TestExecutionRecord(deliveryId == null ? UUID.randomUUID().toString() : deliveryId,
-                    record.sessionId(), record.partitionId(), conn.workerId, evt.workUnitKey(), evt.className(),
-                    evt.testName(), evt.status(), evt.durationMs(), record.attempt(), flaky, evt.errorMessage(),
-                    evt.stackTrace(), evt.endpoints() == null ? List.of() : evt.endpoints(), now(), evt.uniqueId());
+            @SuppressWarnings("unchecked")
+            Map<String, Object> data = DistributionJson.convert(event, Map.class);
+            data.put("sessionId", record.sessionId());
+            data.put("partitionId", record.partitionId());
+            var entry = new CoordinatorEvent(0, WorkerWsMessage.TEST_EVENT, record.sessionId(), record.partitionId(),
+                    conn.workerId, now(), data);
+            writes.add(new DistributionStore.TestEventWrite(entry, result));
         }
-        @SuppressWarnings("unchecked")
-        Map<String, Object> data = DistributionJson.convert(evt, Map.class);
-        data.put("sessionId", record.sessionId());
-        data.put("partitionId", record.partitionId());
-        eventHub.publish("test.event", record.sessionId(), record.partitionId(), conn.workerId, data, deliveryId, result, List.of());
-        // Replay only acknowledges the journal entry. Apply both in-memory changes before either status write can fail.
-        if (live) {
-            if (evt.status() == TestOutcomeStatus.STARTED) {
-                conn.activeTests.putLast(testKey, testDisplay(evt));
-            } else {
-                conn.activeTests.remove(testKey);
+        eventHub.publishTestEvents(deliveryId, writes);
+        boolean summaryChanged = false;
+        for (int i = 0; i < events.size(); i++) {
+            var event = events.get(i);
+            String key = keys.get(i);
+            if (live) {
+                if (event.status() == TestOutcomeStatus.STARTED) {
+                    runtime.inFlightTestKeys.add(key);
+                    conn.activeTests.putLast(key, testDisplay(event));
+                } else {
+                    runtime.inFlightTestKeys.remove(key);
+                    conn.activeTests.remove(key);
+                }
+            }
+            var result = writes.get(i).result();
+            if (result != null && session != null) {
+                session.recordExecution(result);
+                summaryChanged = true;
             }
         }
-        if (result != null && session != null) {
-            session.recordExecution(result);
+        if (summaryChanged) {
             refreshRunningSessionSummary(session);
         }
         if (live) {
@@ -1127,6 +1282,16 @@ public final class SessionCoordinator {
         if (deliveryId != null) {
             acknowledgeResult(conn, deliveryId);
         }
+    }
+
+    /**
+     * Acknowledges a delivery that can never be recorded so the worker drops it from its journal instead of resending
+     * it on every reconnect.
+     */
+    private void rejectTestEvents(WorkerConnection conn, String deliveryId, String reason) {
+        LOG.warn("Rejecting test event delivery {} from worker {} (connection {}): {}", deliveryId, conn.workerId,
+                conn.connectionId, reason);
+        acknowledgeResult(conn, deliveryId);
     }
 
     private static String testDisplay(WorkerTestEventPayload event) {
@@ -1335,14 +1500,15 @@ public final class SessionCoordinator {
     private void dispatchPendingPartitions() {
         List<PartitionRuntime> pending = partitions.values().stream()
                 .filter(p -> p.record.state() == PartitionState.PENDING)
-                .sorted((a, b) -> Long.compare(b.record.estimatedDurationMs(), a.record.estimatedDurationMs()))
+                .sorted(Comparator.comparing((PartitionRuntime p) -> p.loan != null)
+                        .thenComparing(Comparator.comparingLong((PartitionRuntime p) -> p.record.estimatedDurationMs()).reversed()))
                 .toList();
 
         for (PartitionRuntime pr : pending) {
             if (pr.lastAssignedWorkerId != null) {
                 pr.earlierAttemptWorkerIds.add(pr.lastAssignedWorkerId);
             }
-            WorkerConnection matchingWorker = findIdleMatchingWorker(pr.record.requiredCapabilities(),
+            WorkerConnection matchingWorker = findIdleMatchingWorker(pr,
                     pr.earlierAttemptWorkerIds);
             if (matchingWorker == null) {
                 continue;
@@ -1461,7 +1627,7 @@ public final class SessionCoordinator {
         }
         capabilities.put(DistributionSettings.WORKSPACE_CAPABILITY_KEY, "true");
         return new WorkUnitSpec(unit.key(), unit.className(), unit.methodName(), unit.dynamicSourceName(),
-                capabilities, unit.estimatedDurationMs(), unit.enclosingClassNames());
+                capabilities, unit.estimatedDurationMs(), unit.enclosingClassNames(), unit.isolated());
     }
 
     private boolean eligible(WorkerConnection conn, Map<String, String> requirements, long now) {
@@ -1475,18 +1641,113 @@ public final class SessionCoordinator {
                 && CapabilityMatcher.matches(requirements, conn.capabilities);
     }
 
+    private int measuredLptWidth(SessionRuntime session, OptionalLong wall, List<WorkUnitSpec> group,
+            Map<Map<String, String>, Integer> initialWidths, Set<String> busyWorkers) {
+        if (wall.isEmpty()) {
+            // Keep the first run together to measure this phase before adding JVM forks.
+            return 1;
+        }
+        var requirements = group.getFirst().requiredCapabilities();
+        int free = countAvailableWorkers(requirements);
+        long wallMs = wall.getAsLong();
+        long minDuration = config.minPartitionDurationMs();
+        int useful = (int) Math.max(1L, Math.min(free, wallMs / minDuration));
+        String runGroup = session.record.runGroup();
+        if (runGroup == null || useful == 1) {
+            return planLoanBatches(group, useful, wallMs, initialWidths, busyWorkers);
+        }
+        var siblings = sessions.values().stream()
+                .filter(other -> other != session && other.record.status() == SessionStatus.RUNNING
+                        && runGroup.equals(other.record.runGroup())).toList();
+        if (siblings.isEmpty()) {
+            return planLoanBatches(group, useful, wallMs, initialWidths, busyWorkers);
+        }
+
+        // Shards already using a slot have their reservation. Keep one opportunity for every other sibling.
+        Set<String> served = new HashSet<>();
+        for (WorkerConnection worker : workers.values()) {
+            PartitionRuntime active = worker.activePartitionId == null ? null : partitions.get(worker.activePartitionId);
+            if (active != null) {
+                served.add(active.record.sessionId());
+            }
+        }
+        int reserved = (int) siblings.stream().filter(other -> !served.contains(other.record.sessionId())).count();
+        int fair = Math.max(1, Math.min(useful, countEligibleOnlineWorkers(requirements) / (1 + siblings.size())));
+        int limit = Math.min(useful, Math.max(fair, free - reserved));
+        // The pool is shared even when a sibling is between Maven phases. A shorter shard may
+        // borrow capacity, but leave the longer shards room for their next submissions.
+        if (limit > fair) {
+            long timestamp = now();
+            long remaining = estimatedRemainingMs(session, timestamp);
+            if (remaining > 0) {
+                double groupRemaining = remaining;
+                long longestSibling = 0;
+                for (SessionRuntime sibling : siblings) {
+                    long other = estimatedRemainingMs(sibling, timestamp);
+                    groupRemaining += other > 0 ? other : remaining;
+                    longestSibling = Math.max(longestSibling, other);
+                }
+                if (longestSibling > remaining && longestSibling - remaining > minDuration) {
+                    int capacity = countEligibleOnlineWorkers(requirements);
+                    int share = (int) Math.ceil(capacity * (remaining / groupRemaining));
+                    limit = Math.min(limit, Math.max(fair, share));
+                }
+            }
+        }
+        int initial = LptPartitionScheduler.borrowedWidth(group, fair, limit, wallMs, minDuration);
+        return planLoanBatches(group, initial, wallMs, initialWidths, busyWorkers);
+    }
+
+    private int planLoanBatches(List<WorkUnitSpec> group, int initial, long wallMs,
+            Map<Map<String, String>, Integer> initialWidths, Set<String> busyWorkers) {
+        if (busyWorkers.isEmpty()) {
+            return initial;
+        }
+        var requirements = group.getFirst().requiredCapabilities();
+        long timestamp = now();
+        int eligibleLenders = (int) workers.values().stream()
+                .filter(conn -> busyWorkers.contains(conn.workerId) && eligible(conn, requirements, timestamp))
+                .map(conn -> conn.workerId).distinct().count();
+        int limit = Math.min(countEligibleOnlineWorkers(requirements), initial + eligibleLenders);
+        int planned = LptPartitionScheduler.borrowedWidth(group, initial, limit, wallMs, config.minPartitionDurationMs());
+        if (planned > initial) {
+            initialWidths.put(requirements, initial);
+        }
+        return planned;
+    }
+
+    private long estimatedRemainingMs(SessionRuntime session, long timestamp) {
+        if (session.previousShardWallMs < 0) {
+            session.previousShardWallMs = store.recentShardWallMs(session.historyScope, session.record.projectName()).orElse(0);
+        }
+        if (session.previousShardWallMs == 0) {
+            return 0;
+        }
+        return Math.max(1L, session.previousShardWallMs - Math.max(0L, timestamp - session.record.startedAt()));
+    }
+
     private int countEligibleOnlineWorkers(Map<String, String> requirements) {
         long now = now();
         return (int) workers.values().stream().filter(conn -> eligible(conn, requirements, now))
                 .map(conn -> conn.workerId).distinct().count();
     }
 
-    private WorkerConnection findIdleMatchingWorker(Map<String, String> requirements, Set<String> preferAvoiding) {
+    private int countAvailableWorkers(Map<String, String> requirements) {
+        long now = now();
+        return (int) workers.values().stream().filter(conn -> available(conn, requirements, now))
+                .map(conn -> conn.workerId).distinct().count();
+    }
+
+    private boolean available(WorkerConnection conn, Map<String, String> requirements, long now) {
+        return conn.state == WorkerState.IDLE && conn.activePartitionId == null
+                && eligible(conn, requirements, now) && slotAvailable(conn, requirements, now);
+    }
+
+    private WorkerConnection findIdleMatchingWorker(PartitionRuntime partition, Set<String> preferAvoiding) {
         long now = now();
         return workers.values().stream()
-                .filter(conn -> conn.state == WorkerState.IDLE && conn.activePartitionId == null)
-                .filter(conn -> eligible(conn, requirements, now))
-                .filter(conn -> slotAvailable(conn, requirements, now))
+                .filter(conn -> available(conn, partition.record.requiredCapabilities(), now))
+                .filter(conn -> canPlace(partition, conn))
                 .min(Comparator.comparing((WorkerConnection conn) -> connectionsByWorker.get(conn.workerId)
                                 .stream().anyMatch(SessionCoordinator::slotOccupied))
                         .thenComparingInt(conn -> conn.pool == null
@@ -1497,6 +1758,29 @@ public final class SessionCoordinator {
                         .thenComparing(conn -> conn.connectionId))
                 .orElse(null);
     }
+
+    private boolean canPlace(PartitionRuntime partition, WorkerConnection candidate) {
+        var siblings = connectionsByWorker.get(candidate.workerId);
+        if (partition.isolated && siblings.stream().filter(SessionCoordinator::slotOccupied).anyMatch(conn -> {
+            String id = conn.activePartitionId != null ? conn.activePartitionId : conn.cancelledPartitionId;
+            var active = partitions.get(id);
+            return active == null || active.isolated;
+        })) {
+            return false;
+        }
+        // Extra batches can use a worker released after submission. Never take an overflow
+        // slot speculatively or race an initial batch from another shard for its reserved worker.
+        if (partition.loan != null && partition.loan.initial.stream().anyMatch(initial ->
+                initial.record.state() == PartitionState.PENDING || initial.record.state() == PartitionState.ASSIGNED
+                        || initial.record.state() == PartitionState.RUNNING)) {
+            return siblings.stream().noneMatch(SessionCoordinator::slotOccupied)
+                    && (partition.loan.busyAtSubmission.contains(candidate.workerId)
+                        || candidate.lastAssignedAt > partition.loan.sequence);
+        }
+        return true;
+    }
+
+    private record Loan(long sequence, Set<String> busyAtSubmission, List<PartitionRuntime> initial) {}
 
     private static boolean slotOccupied(WorkerConnection conn) {
         return conn.activePartitionId != null || conn.cancelledPartitionId != null;
@@ -1586,35 +1870,11 @@ public final class SessionCoordinator {
         if (session == null || session.record.status() != SessionStatus.RUNNING) {
             return;
         }
-        int passed = 0;
-        int failed = 0;
-        int skipped = 0;
-        long serialMs = 0L;
-        for (TestExecutionRecord exec : session.latestExecutionsByTest.values()) {
-            serialMs += Math.max(0L, exec.durationMs());
-            if (exec.status() == TestOutcomeStatus.PASSED) {
-                passed++;
-            } else if (exec.status() == TestOutcomeStatus.FAILED) {
-                failed++;
-            } else if (exec.status() == TestOutcomeStatus.SKIPPED) {
-                skipped++;
-            }
-        }
-        int executedTests = passed + failed + skipped;
-        int totalTests = Math.max(session.submittedUnitCount, executedTests);
-        int totalBlobs = session.cachedBlobs + session.uploadedBlobs;
+        int executedTests = session.passed + session.failed + session.skipped;
         SessionSummary summary = new SessionSummary(
-                totalTests,
-                passed,
-                failed,
-                skipped,
-                totalBlobs,
-                session.cachedBlobs,
-                serialMs,
-                0L
-        );
+                Math.max(session.submittedUnitCount, executedTests), session.passed, session.failed, session.skipped,
+                session.cachedBlobs + session.uploadedBlobs, session.cachedBlobs, session.serialDurationMs, 0L);
         store.updateSessionStatus(session.record.sessionId(), SessionStatus.RUNNING, 0L, summary);
-        session.record = store.findSession(session.record.sessionId()).orElse(session.record);
     }
 
     private static SessionSummary computeSessionSummary(SessionRuntime session, CompleteSessionRequest request, long finishedAt) {
@@ -1744,7 +2004,7 @@ public final class SessionCoordinator {
     }
 
     private static final class SessionRuntime {
-        private BuildSessionRecord record;
+        private final BuildSessionRecord record;
         private final int maxPartitionSize;
         private final int maxRetries;
         private final int requestedMaxPartitionSize;
@@ -1756,8 +2016,13 @@ public final class SessionCoordinator {
         private final Set<String> locallyExecutedWorkUnitKeys = new HashSet<>();
         private int cachedBlobs;
         private int uploadedBlobs;
+        private long previousShardWallMs = -1;
         private int submittedUnitCount;
         private int reportedLocalTestCount;
+        private int passed;
+        private int failed;
+        private int skipped;
+        private long serialDurationMs;
 
         private SessionRuntime(BuildSessionRecord record, int maxPartitionSize, int maxRetries,
                                int requestedMaxPartitionSize, String historyScope) {
@@ -1789,12 +2054,28 @@ public final class SessionCoordinator {
             if (previous == null
                     || exec.attempt() > previous.attempt()
                     || (exec.attempt() == previous.attempt() && exec.recordedAt() >= previous.recordedAt())) {
+                if (previous != null) {
+                    adjustTotals(previous, -1);
+                }
                 latestExecutionsByTest.put(key, exec);
+                adjustTotals(exec, 1);
+            }
+        }
+
+        private void adjustTotals(TestExecutionRecord result, int delta) {
+            serialDurationMs += delta * Math.max(0L, result.durationMs());
+            switch (result.status()) {
+                case PASSED -> passed += delta;
+                case FAILED -> failed += delta;
+                case SKIPPED -> skipped += delta;
+                case STARTED -> { }
             }
         }
     }
 
     private static final class PartitionRuntime {
+        private final boolean isolated;
+        private Loan loan;
         private PartitionRecord record;
         private InputPreparation inputPreparation;
         private final String moduleName;
@@ -1819,6 +2100,7 @@ public final class SessionCoordinator {
 
         private PartitionRuntime(PartitionRecord record, SubmitWorkRequest request, int maxRetries) {
             this.record = record;
+            this.isolated = record.workUnits().stream().anyMatch(WorkUnitSpec::isolated);
             this.inputPreparation = record.inputPreparation();
             this.moduleName = record.moduleName();
             this.classpathArtifacts = request.classpathArtifacts() == null ? List.of() : List.copyOf(request.classpathArtifacts());

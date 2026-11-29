@@ -20,8 +20,9 @@ package org.citrusframework.distribution.model;
  * Controls how the coordinator splits submitted work units into partitions.
  */
 public enum PartitionPolicy {
-    /** Longest-processing-time-first bin packing across multiple partitions (default). */
+    /** Adaptive longest-processing-time-first packing into one or more partitions (default). */
+    @com.fasterxml.jackson.annotation.JsonAlias("SINGLE")
     LPT,
-    /** All submitted work units are co-scheduled into exactly one partition. */
-    SINGLE
+    /** Balance work over the distinct workers available at submission time. */
+    AVAILABLE_WORKERS
 }

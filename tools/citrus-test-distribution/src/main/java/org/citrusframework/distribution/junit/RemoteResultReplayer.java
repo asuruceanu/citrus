@@ -56,7 +56,7 @@ final class RemoteResultReplayer {
     private final Set<String> finishedContainers = new HashSet<>();
     private final Set<String> startedTests = new HashSet<>();
     private Map<String, List<TestIdentifier>> testsByClass;
-    private final Map<String, Map<Integer, List<WorkerTestEventPayload>>> pending = new HashMap<>();
+    private final Map<String, Map<Integer, BufferedAttempt>> pending = new HashMap<>();
     /** Work unit key to test class, and the number of unreported units per class; empty when unknown. */
     private final Map<String, String> classByUnitKey = new HashMap<>();
     private final Map<String, Integer> remainingUnitsByClass = new HashMap<>();
@@ -65,7 +65,8 @@ final class RemoteResultReplayer {
      * in them); a class closes only once this is zero.
      */
     private final Map<String, Integer> pendingNestedByClass = new HashMap<>();
-    private Map<String, TestIdentifier> classContainers;
+    private final Map<String, TestIdentifier> classContainers = new HashMap<>();
+    private final Map<UniqueId, TestIdentifier> discovered = new HashMap<>();
 
     RemoteResultReplayer(TestPlan plan, List<TestExecutionListener> listeners) {
         this(plan, listeners, List.of());
@@ -79,6 +80,16 @@ final class RemoteResultReplayer {
                          java.util.Collection<org.citrusframework.distribution.model.WorkUnitSpec> expectedUnits) {
         this.plan = plan;
         this.listeners = listeners;
+        // Runtime invocations are absent from discovery. A miss is routine for repeated tests.
+        Deque<TestIdentifier> queue = new ArrayDeque<>(plan.getRoots());
+        while (!queue.isEmpty()) {
+            TestIdentifier id = queue.remove();
+            discovered.put(id.getUniqueIdObject(), id);
+            if (id.isContainer() && id.getSource().orElse(null) instanceof ClassSource source) {
+                classContainers.putIfAbsent(source.getClassName(), id);
+            }
+            queue.addAll(plan.getChildren(id));
+        }
         for (org.citrusframework.distribution.model.WorkUnitSpec unit : expectedUnits) {
             if (classByUnitKey.putIfAbsent(unit.key(), unit.className()) == null) {
                 remainingUnitsByClass.merge(unit.className(), 1, Integer::sum);
@@ -93,10 +104,28 @@ final class RemoteResultReplayer {
         }
     }
 
+    private record RemoteTest(String uniqueId, String className, String testName, String workUnitKey) {
+        static RemoteTest of(WorkerTestEventPayload event) {
+            return new RemoteTest(event.uniqueId(), event.className(), event.testName(), event.workUnitKey());
+        }
+    }
+
+    private final class BufferedAttempt {
+        private final List<WorkerTestEventPayload> events = new ArrayList<>();
+        private final Map<RemoteTest, TestIdentifier> identifiers = new HashMap<>();
+
+        void add(WorkerTestEventPayload event) {
+            events.add(event);
+            // Resolve against the discovery plan while the worker is running. Listener callbacks
+            // still wait for a committed attempt, so abandoned attempts remain invisible to Surefire.
+            identifiers.computeIfAbsent(RemoteTest.of(event), ignored -> resolve(event));
+        }
+    }
+
     /** Holds a remote event until its partition attempt completes; see {@link #complete} and {@link #abandon}. */
     synchronized void buffer(WorkerTestEventPayload payload) {
         pending.computeIfAbsent(String.valueOf(payload.partitionId()), k -> new HashMap<>())
-                .computeIfAbsent(payload.attempt(), k -> new ArrayList<>())
+                .computeIfAbsent(payload.attempt(), k -> new BufferedAttempt())
                 .add(payload);
     }
 
@@ -116,9 +145,12 @@ final class RemoteResultReplayer {
      */
     synchronized List<WorkerTestEventPayload> complete(String partitionId, int attempt,
                                                        java.util.Collection<String> completedUnitKeys) {
-        Map<Integer, List<WorkerTestEventPayload>> attempts = pending.remove(String.valueOf(partitionId));
-        List<WorkerTestEventPayload> events = attempts != null ? attempts.getOrDefault(attempt, List.of()) : List.of();
-        events.forEach(this::replay);
+        Map<Integer, BufferedAttempt> attempts = pending.remove(String.valueOf(partitionId));
+        BufferedAttempt completed = attempts == null ? null : attempts.get(attempt);
+        List<WorkerTestEventPayload> events = completed == null ? List.of() : completed.events;
+        for (WorkerTestEventPayload event : events) {
+            replay(event, completed.identifiers.get(RemoteTest.of(event)));
+        }
         unitsDone(completedUnitKeys);
         return events;
     }
@@ -194,7 +226,7 @@ final class RemoteResultReplayer {
     }
 
     private TestIdentifier resolveLocal(TestIdentifier local) {
-        UniqueId uniqueId = UniqueId.parse(local.getUniqueId());
+        UniqueId uniqueId = local.getUniqueIdObject();
         Optional<TestIdentifier> inPlan = findInPlan(uniqueId);
         if (inPlan.isPresent()) {
             return inPlan.get();
@@ -277,8 +309,7 @@ final class RemoteResultReplayer {
         pending.remove(String.valueOf(partitionId));
     }
 
-    private void replay(WorkerTestEventPayload payload) {
-        TestIdentifier id = resolve(payload);
+    private void replay(WorkerTestEventPayload payload, TestIdentifier id) {
         startAncestors(id);
 
         if (id.isContainer()) {
@@ -354,7 +385,7 @@ final class RemoteResultReplayer {
     private void startAncestors(TestIdentifier id) {
         List<TestIdentifier> chain = new ArrayList<>();
         Optional<TestIdentifier> parent = parentInPlan(id);
-        while (parent.isPresent()) {
+        while (parent.isPresent() && !startedContainers.contains(parent.get().getUniqueId())) {
             chain.add(0, parent.get());
             parent = plan.getParent(parent.get());
         }
@@ -403,12 +434,12 @@ final class RemoteResultReplayer {
             parent = findClassContainer(className);
         }
         UniqueId id = uniqueId != null ? uniqueId
-                : parent.map(p -> UniqueId.parse(p.getUniqueId()))
+                : parent.map(TestIdentifier::getUniqueIdObject)
                         .orElseGet(() -> UniqueId.forEngine("junit-jupiter").append("class", className))
                         .append("remote-test", testName);
         SyntheticDescriptor descriptor = new SyntheticDescriptor(id, testName, ClassSource.from(className),
                 org.junit.platform.engine.TestDescriptor.Type.TEST);
-        parent.ifPresent(p -> descriptor.setParent(new SyntheticDescriptor(UniqueId.parse(p.getUniqueId()),
+        parent.ifPresent(p -> descriptor.setParent(new SyntheticDescriptor(p.getUniqueIdObject(),
                 p.getDisplayName(), p.getSource().orElse(null), org.junit.platform.engine.TestDescriptor.Type.CONTAINER)));
         return TestIdentifier.from(descriptor);
     }
@@ -428,18 +459,6 @@ final class RemoteResultReplayer {
     }
 
     private Optional<TestIdentifier> findClassContainer(String className) {
-        if (classContainers == null) {
-            // One pass over the plan; the first (outermost) container of a class wins, as in a breadth-first search.
-            classContainers = new HashMap<>();
-            Deque<TestIdentifier> queue = new ArrayDeque<>(plan.getRoots());
-            while (!queue.isEmpty()) {
-                TestIdentifier id = queue.poll();
-                if (id.isContainer() && id.getSource().orElse(null) instanceof ClassSource cs) {
-                    classContainers.putIfAbsent(cs.getClassName(), id);
-                }
-                queue.addAll(plan.getChildren(id));
-            }
-        }
         return Optional.ofNullable(classContainers.get(className));
     }
 
@@ -459,11 +478,7 @@ final class RemoteResultReplayer {
     }
 
     private Optional<TestIdentifier> findInPlan(UniqueId uniqueId) {
-        try {
-            return Optional.of(plan.getTestIdentifier(uniqueId));
-        } catch (RuntimeException notInPlan) {
-            return Optional.empty();
-        }
+        return Optional.ofNullable(discovered.get(uniqueId));
     }
 
     private static UniqueId parseUniqueId(String value) {

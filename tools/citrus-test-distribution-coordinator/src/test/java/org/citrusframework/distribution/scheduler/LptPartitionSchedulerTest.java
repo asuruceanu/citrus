@@ -33,6 +33,51 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class LptPartitionSchedulerTest {
 
     @Test
+    void calibratedWidthBalancesDurationWithoutImposingEqualClassCounts() {
+        var work = new ArrayList<>(units("short", 11, Map.of(), 100));
+        work.add(new WorkUnitSpec("slow", "Slow", null, null, Map.of(), 1100));
+        var result = new LptPartitionScheduler().schedule("s", work, Map.of(), 100, 2, PartitionPolicy.LPT,
+                100L, 2, caps -> 8, group -> 2);
+        assertThat(result).extracting(PartitionRecord::estimatedDurationMs).containsExactly(1100L, 1100L);
+        assertThat(result).extracting(p -> p.workUnits().size()).containsExactlyInAnyOrder(1, 11);
+    }
+
+    @Test
+    void measuredWallTimeCanSplitAFewHeavyClassesWhenEnoughIndependentWorkExists() {
+        var scheduler = new LptPartitionScheduler();
+        var work = units("test", 3, Map.of(), 20_000);
+        var parallel = scheduler.schedule("s", work, Map.of(), 100, 10, PartitionPolicy.LPT,
+                5000, 2, caps -> 8, group -> 8);
+        assertThat(parallel).hasSize(3);
+        assertThat(LptPartitionScheduler.borrowedWidth(work, 1, 8, 60_000, 5_000)).isEqualTo(3);
+        assertThat(LptPartitionScheduler.borrowedWidth(work, 1, 2, 60_000, 5_000)).isEqualTo(2);
+        assertThat(LptPartitionScheduler.borrowedWidth(work, 1, 3, 6_000, 5_000)).isEqualTo(1);
+        var oneHeavy = new ArrayList<>(units("short", 2, Map.of(), 100));
+        oneHeavy.add(new WorkUnitSpec("slow", "Slow", null, null, Map.of(), 20_000));
+        assertThat(LptPartitionScheduler.borrowedWidth(oneHeavy, 1, 3, 20_200, 5_000)).isEqualTo(1);
+        assertThat(scheduler.schedule("s", oneHeavy, Map.of(), 100, 10, PartitionPolicy.LPT,
+                5000, 2, caps -> 8, group -> 4)).hasSize(1);
+    }
+
+    @Test
+    void spreadsIndependentWorkAcrossAvailableWorkers() {
+        List<WorkUnitSpec> units = IntStream.range(0, 10)
+                .mapToObj(i -> new WorkUnitSpec("key" + i, "C" + i, null, null, Map.of(), 0L))
+                .toList();
+        var scheduler = new LptPartitionScheduler();
+        var policy = PartitionPolicy.AVAILABLE_WORKERS;
+        var partitions = scheduler.schedule("session", units, Map.of(), 100, 100, policy, 5000, 2, caps -> 6);
+
+        assertThat(partitions).hasSize(6);
+        assertThat(partitions).extracting(p -> p.workUnits().size()).containsExactly(2, 2, 2, 2, 1, 1);
+        assertThat(partitions).flatExtracting(PartitionRecord::workUnits).containsExactlyInAnyOrderElementsOf(units.stream()
+                .map(u -> new WorkUnitSpec(u.key(), u.className(), null, null, Map.of(), 100L)).toList());
+        assertThat(scheduler.schedule("session", units, Map.of(), 100, 100, policy, 0, 0, caps -> 0)).hasSize(1);
+        assertThat(scheduler.schedule("session", units, Map.of(), 100, 100, policy, 0, 0, caps -> 20)).hasSize(10);
+        assertThat(scheduler.schedule("session", units, Map.of(), 100, 2, policy, 0, 0, caps -> 1)).hasSize(5);
+    }
+
+    @Test
     void shouldOrderSlowestWorkUnitsFirstAndRespectMaxPartitionSize() {
         List<WorkUnitSpec> units = List.of(
                 new WorkUnitSpec("Fast1IT", "com.example.Fast1IT", null, null, Map.of(), 0L),
@@ -183,10 +228,8 @@ class LptPartitionSchedulerTest {
         List<WorkUnitSpec> units = units("Slow", 2, Map.of(), Long.MAX_VALUE);
         LptPartitionScheduler scheduler = new LptPartitionScheduler();
 
-        for (PartitionPolicy policy : List.of(PartitionPolicy.LPT, PartitionPolicy.SINGLE)) {
-            assertThat(scheduler.schedule("s1", units, Map.of(), 1_000L, 2, policy))
-                    .extracting(PartitionRecord::estimatedDurationMs).containsExactly(Long.MAX_VALUE);
-        }
+        assertThat(scheduler.schedule("s1", units, Map.of(), 1_000L, 2, PartitionPolicy.LPT))
+                .extracting(PartitionRecord::estimatedDurationMs).containsExactly(Long.MAX_VALUE);
     }
 
     @Test
@@ -214,13 +257,13 @@ class LptPartitionSchedulerTest {
     }
 
     @Test
-    void shouldCoScheduleAllUnitsUnderSinglePolicyAndRejectConflictingCapabilities() {
+    void shouldCoScheduleSharedOutputsAndRejectConflictingCapabilities() {
         LptPartitionScheduler scheduler = new LptPartitionScheduler();
         List<WorkUnitSpec> units = IntStream.range(0, 25)
                 .mapToObj(i -> new WorkUnitSpec("u" + i, "pkg.Test" + i, "m", null,
                         i % 2 == 0 ? Map.of("os", "linux") : Map.of("docker", "true"), 0L))
                 .toList();
-        List<PartitionRecord> single = scheduler.schedule("s1", units, Map.of("u3", 700L), 1000L, 5, PartitionPolicy.SINGLE);
+        List<PartitionRecord> single = scheduler.scheduleSharedOutputs("s1", units, Map.of("u3", 700L), 1000L);
         assertThat(single).hasSize(1);
         assertThat(single.getFirst().workUnits()).hasSize(25);
         assertThat(single.getFirst().workUnits()).extracting(WorkUnitSpec::key)
@@ -236,14 +279,14 @@ class LptPartitionSchedulerTest {
         List<WorkUnitSpec> conflicting = List.of(
                 new WorkUnitSpec("u1", "pkg.A", "m", null, Map.of("os", "linux"), 0L),
                 new WorkUnitSpec("u2", "pkg.B", "m", null, Map.of("os", "windows"), 0L));
-        assertThatThrownBy(() -> scheduler.schedule("s1", conflicting, Map.of(), 1000L, 5, PartitionPolicy.SINGLE))
+        assertThatThrownBy(() -> scheduler.scheduleSharedOutputs("s1", conflicting, Map.of(), 1000L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("os");
 
         List<WorkUnitSpec> differentCase = List.of(
                 new WorkUnitSpec("u1", "pkg.A", "m", null, Map.of("os", "Linux"), 0L),
                 new WorkUnitSpec("u2", "pkg.B", "m", null, Map.of("os", "linux"), 0L));
-        assertThat(scheduler.schedule("s1", differentCase, Map.of(), 1000L, 5, PartitionPolicy.SINGLE))
+        assertThat(scheduler.scheduleSharedOutputs("s1", differentCase, Map.of(), 1000L))
                 .as("capability values match case-insensitively, like CapabilityMatcher")
                 .hasSize(1);
     }
@@ -255,6 +298,6 @@ class LptPartitionSchedulerTest {
                 new WorkUnitSpec("a", "pkg.A", null, null, Map.of(), 100L),
                 new WorkUnitSpec("b", "pkg.B", null, null, Map.of(), 100L));
         assertThat(scheduler.schedule("s1", units, Map.of(), 1000L, 1, null)).hasSize(2);
-        assertThat(scheduler.schedule("s1", List.of(), Map.of(), 1000L, 1, PartitionPolicy.SINGLE)).isEmpty();
+        assertThat(scheduler.schedule("s1", List.of(), Map.of(), 1000L, 1, PartitionPolicy.LPT)).isEmpty();
     }
 }

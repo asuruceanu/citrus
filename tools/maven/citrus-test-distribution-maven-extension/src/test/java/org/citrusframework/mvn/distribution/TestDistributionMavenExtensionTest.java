@@ -41,6 +41,8 @@ import org.citrusframework.distribution.model.SessionStatus;
 import org.codehaus.plexus.util.xml.Xpp3Dom;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.mockito.Mockito;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -54,7 +56,9 @@ class TestDistributionMavenExtensionTest {
     @Test
     void shouldBeNoOpWhenDisabled() throws Exception {
         MavenProject project = createSampleProject("module-a", tempDir.resolve("module-a"));
-        MavenSession session = mockSession(List.of(project), new Properties());
+        Properties disabled = new Properties();
+        disabled.setProperty(DistributionSettings.ENABLED_PROPERTY, "false");
+        MavenSession session = mockSession(List.of(project), disabled);
 
         TestDistributionLifecycleParticipant participant = new TestDistributionLifecycleParticipant();
         participant.afterProjectsRead(session);
@@ -115,6 +119,7 @@ class TestDistributionMavenExtensionTest {
     }
 
     @Test
+    @ResourceLock(Resources.SYSTEM_PROPERTIES)
     void shouldOmitMaxPartitionSizeWhenUnsetAndPropagateMinRemoteThresholds() throws Exception {
         AtomicReference<CreateSessionRequest> created = new AtomicReference<>();
         HttpServer coordinator = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -145,6 +150,9 @@ class TestDistributionMavenExtensionTest {
         MavenSession session = mockSession(List.of(project), userProps);
         when(session.getAllProjects()).thenReturn(List.of(root, project));
         TestDistributionLifecycleParticipant participant = new TestDistributionLifecycleParticipant();
+        // Exercise the root POM fallback even when the outer build supplies a JVM override.
+        String coldKey = DistributionSettings.MIN_REMOTE_COLD_UNITS_PROPERTY;
+        String outerColdUnits = System.clearProperty(coldKey);
         try {
             participant.afterProjectsRead(session);
 
@@ -159,6 +167,9 @@ class TestDistributionMavenExtensionTest {
                 assertThat(value(properties, DistributionSettings.MIN_REMOTE_COLD_UNITS_PROPERTY)).isEqualTo("2");
             }
         } finally {
+            if (outerColdUnits != null) {
+                System.setProperty(coldKey, outerColdUnits);
+            }
             participant.afterSessionEnd(session);
             coordinator.stop(0);
         }
@@ -426,7 +437,7 @@ class TestDistributionMavenExtensionTest {
         project.getProperties().setProperty(DistributionSettings.FORK_PROPERTY, "true");
         Map<String, String> env = Map.of(
                 DistributionSettings.OUTPUTS_ENV, "target/from-env",
-                DistributionSettings.PARTITION_POLICY_ENV, "single");
+                DistributionSettings.PARTITION_POLICY_ENV, "available_workers");
 
         Properties cli = new Properties();
         cli.setProperty(DistributionSettings.INPUTS_PROPERTY, "pom.xml");
@@ -434,7 +445,7 @@ class TestDistributionMavenExtensionTest {
         assertThat(value(sysProps, DistributionSettings.INPUTS_PROPERTY)).as("CLI replaces, never merges").isEqualTo("pom.xml");
         assertThat(value(sysProps, DistributionSettings.OUTPUTS_PROPERTY)).as("module beats env").isEqualTo("target/docs");
         assertThat(value(sysProps, DistributionSettings.FORK_PROPERTY)).isEqualTo("true");
-        assertThat(value(sysProps, DistributionSettings.PARTITION_POLICY_PROPERTY)).as("env when nothing else").isEqualTo("SINGLE");
+        assertThat(value(sysProps, DistributionSettings.PARTITION_POLICY_PROPERTY)).as("env when nothing else").isEqualTo("AVAILABLE_WORKERS");
 
         Properties clear = new Properties();
         clear.setProperty(DistributionSettings.INPUTS_PROPERTY, "");
@@ -531,12 +542,12 @@ class TestDistributionMavenExtensionTest {
         Properties cli = new Properties();
         cli.setProperty(DistributionSettings.INPUTS_PROPERTY, "");
         cli.setProperty(DistributionSettings.FORK_PROPERTY, "");
-        cli.setProperty(DistributionSettings.PARTITION_POLICY_PROPERTY, "single");
+        cli.setProperty(DistributionSettings.PARTITION_POLICY_PROPERTY, "available_workers");
         resolve(createSampleProject("cli-a", tempDir.resolve("cli-a")), cli, Map.of(DistributionSettings.INPUTS_ENV, "x"));
         // Surefire copies session user properties into the test JVM after systemPropertyVariables.
         assertThat(cli.getProperty(DistributionSettings.INPUTS_PROPERTY)).isEqualTo("none");
         assertThat(cli.getProperty(DistributionSettings.FORK_PROPERTY)).isEqualTo("false");
-        assertThat(cli.getProperty(DistributionSettings.PARTITION_POLICY_PROPERTY)).isEqualTo("SINGLE");
+        assertThat(cli.getProperty(DistributionSettings.PARTITION_POLICY_PROPERTY)).isEqualTo("AVAILABLE_WORKERS");
         assertThat(cli).doesNotContainKey(DistributionSettings.OUTPUTS_PROPERTY);
 
         Xpp3Dom second = resolve(createSampleProject("cli-b", tempDir.resolve("cli-b")), cli, Map.of());
