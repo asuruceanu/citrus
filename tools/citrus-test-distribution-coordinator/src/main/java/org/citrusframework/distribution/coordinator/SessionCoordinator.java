@@ -675,7 +675,7 @@ public final class SessionCoordinator {
         return peak[0];
     }
 
-    public synchronized Optional<SessionDetailResponse> getSessionDetail(String sessionId) {
+    public Optional<SessionDetailResponse> getSessionDetail(String sessionId) {
         return store.findSession(sessionId).map(session -> {
             List<WorkspaceChange> changes = store.findWorkspaceChanges(sessionId);
             return new SessionDetailResponse(session, changes.stream().map(WorkspaceChange::path).toList(),
@@ -785,16 +785,20 @@ public final class SessionCoordinator {
         return Deletion.DELETED;
     }
 
-    public synchronized List<WorkerRecord> listWorkers() {
-        return store.listWorkers().stream().map(worker -> {
-            var connections = connectionsByWorker.get(worker.workerId());
-            if (connections == null) {
-                return worker;
-            }
-            int slots = (int) connections.stream().map(conn -> conn.overflowSlot).distinct().count();
-            var active = connections.stream().map(conn -> conn.activePartitionId).filter(Objects::nonNull).toList();
-            return worker.withSlots(slots, active);
-        }).toList();
+    public List<WorkerRecord> listWorkers() {
+        // Store read happens outside the coordinator monitor; only the in-memory merge holds it.
+        List<WorkerRecord> stored = store.listWorkers();
+        synchronized (this) {
+            return stored.stream().map(worker -> {
+                var connections = connectionsByWorker.get(worker.workerId());
+                if (connections == null) {
+                    return worker;
+                }
+                int slots = (int) connections.stream().map(conn -> conn.overflowSlot).distinct().count();
+                var active = connections.stream().map(conn -> conn.activePartitionId).filter(Objects::nonNull).toList();
+                return worker.withSlots(slots, active);
+            }).toList();
+        }
     }
 
     public List<TestHistorySummary> listTestHistory(int limit) {
@@ -823,17 +827,21 @@ public final class SessionCoordinator {
         return store.findHistoricalDurationsMs(keys, recentLimit, historyScope);
     }
 
-    public synchronized UsageSampleRecord sampleUsageNow() {
-        var snapshot = new UsageSampleBuilder(pools.ordered());
-        for (var connections : connectionsByWorker.values()) {
-            WorkerConnection worker = displayedWorker(connections);
-            snapshot.addWorker(worker.pool, worker.capabilities, worker.utilized());
+    public UsageSampleRecord sampleUsageNow() {
+        long now;
+        UsageSampleRecord sample;
+        synchronized (this) {
+            var snapshot = new UsageSampleBuilder(pools.ordered());
+            for (var connections : connectionsByWorker.values()) {
+                WorkerConnection worker = displayedWorker(connections);
+                snapshot.addWorker(worker.pool, worker.capabilities, worker.utilized());
+            }
+            for (PartitionRuntime partition : partitions.values()) {
+                snapshot.addPartition(partition.record);
+            }
+            now = now();
+            sample = snapshot.build(now);
         }
-        for (PartitionRuntime partition : partitions.values()) {
-            snapshot.addPartition(partition.record);
-        }
-        long now = now();
-        var sample = snapshot.build(now);
         store.recordUsageSample(sample, now - config.usageRetentionMs());
         return sample;
     }
@@ -860,11 +868,21 @@ public final class SessionCoordinator {
         return pools.ordered().stream().map(this::summarize).toList();
     }
 
-    public synchronized Optional<AgentPoolDetail> getAgentPoolDetail(String poolId) {
-        return Optional.ofNullable(pools.get(poolId)).map(pool -> {
-            var keys = keyMetadata(poolId);
-            return new AgentPoolDetail(summarize(pool, keys), keys);
-        });
+    public Optional<AgentPoolDetail> getAgentPoolDetail(String poolId) {
+        AgentPoolSummary live;
+        synchronized (this) {
+            AgentPoolRecord pool = pools.get(poolId);
+            if (pool == null) {
+                return Optional.empty();
+            }
+            // Connection counts come from in-memory state; key counts are filled in after the store read.
+            live = summarize(pool, List.of());
+        }
+        var keys = keyMetadata(poolId);
+        int activeKeys = (int) keys.stream().filter(k -> k.revokedAt() == null).count();
+        var summary = new AgentPoolSummary(live.poolId(), live.displayName(), live.capabilities(), live.priorityOrder(),
+                live.connectedWorkers(), live.busyWorkers(), live.idleWorkers(), activeKeys, live.createdAt(), live.updatedAt());
+        return Optional.of(new AgentPoolDetail(summary, keys));
     }
 
     private AgentPoolSummary summarize(AgentPoolRecord pool) {
@@ -975,8 +993,12 @@ public final class SessionCoordinator {
         return store.listRegistrationKeys(poolId).stream().map(StoredRegistrationKey::metadata).toList();
     }
 
-    public synchronized Optional<List<RegistrationKeyRecord>> listRegistrationKeys(String poolId) {
-        return Optional.ofNullable(pools.get(poolId)).map(p -> keyMetadata(p.poolId()));
+    public Optional<List<RegistrationKeyRecord>> listRegistrationKeys(String poolId) {
+        AgentPoolRecord pool;
+        synchronized (this) {
+            pool = pools.get(poolId);
+        }
+        return Optional.ofNullable(pool).map(p -> keyMetadata(p.poolId()));
     }
 
     public synchronized Optional<RegistrationKeyRecord> revokeRegistrationKey(String poolId, String keyId) {

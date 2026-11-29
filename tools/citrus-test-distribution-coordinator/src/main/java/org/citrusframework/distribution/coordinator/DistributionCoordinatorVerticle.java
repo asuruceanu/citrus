@@ -578,7 +578,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
             ws.closeHandler(v -> connectionQueue.submit(() -> {
                 coordinator.handleWorkerDisconnect(connectionId);
                 return null;
-            }));
+            }).onFailure(err -> LOG.warn("Error handling worker WebSocket close", err)));
             ws.exceptionHandler(err -> LOG.debug("Worker WebSocket error ({}): {}", connectionId, err.getMessage()));
         }).onFailure(err -> LOG.warn("Failed to upgrade worker WebSocket", err));
     }

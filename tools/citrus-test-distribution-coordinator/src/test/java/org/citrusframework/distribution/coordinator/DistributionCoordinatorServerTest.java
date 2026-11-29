@@ -72,7 +72,6 @@ import org.citrusframework.distribution.model.WorkerRegisterPayload;
 import org.citrusframework.distribution.model.WorkerTestEventPayload;
 import org.citrusframework.distribution.model.WorkerWsMessage;
 import org.citrusframework.distribution.store.DistributionStore;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
@@ -365,7 +364,6 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
-    @Disabled("enabled by Task 13")
     void shouldServeSessionDetailWhileAWorkerMessageIsBlocked() throws Exception {
         var appendStarted = new CountDownLatch(1);
         var release = new CountDownLatch(1);
@@ -706,6 +704,8 @@ class DistributionCoordinatorServerTest {
             while (!workerMessagesApplied(server, session.sessionId()) && System.nanoTime() < deadline) {
                 Thread.sleep(20);
             }
+            assertThat(workerMessagesApplied(server, session.sessionId()))
+                    .as("worker messages (partition 2 COMPLETED) applied within 10s").isTrue();
 
             HttpResponse<String> completeResp = postJson(
                     server.baseUrl() + "/api/v1/sessions/" + session.sessionId() + "/complete",
