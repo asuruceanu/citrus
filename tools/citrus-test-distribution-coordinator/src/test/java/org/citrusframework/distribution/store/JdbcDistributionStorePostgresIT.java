@@ -18,6 +18,7 @@ package org.citrusframework.distribution.store;
 
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -306,6 +307,47 @@ class JdbcDistributionStorePostgresIT {
             assertThat(group).extracting(BuildSessionRecord::sessionId).containsExactly("s3", "s1");
             assertThat(group).extracting(BuildSessionRecord::executionCounts).containsExactly(
                     new BuildSessionRecord.ExecutionCounts(0, 0), new BuildSessionRecord.ExecutionCounts(1, 3));
+        }
+    }
+
+    @Test
+    void upsertBuilderRunsOnPostgres() throws SQLException {
+        var keys = List.of(UpsertStatement.Column.of("id", "VARCHAR(64)"));
+        var values = List.of(UpsertStatement.Column.of("host", "VARCHAR(255)"),
+                UpsertStatement.Column.keepIfNull("n", "INT"));
+        String sql = UpsertStatement.sql(UpsertStatement.Dialect.of(PostgresTestDatabase.newDatabaseUrl()), "t", keys, values);
+        try (Connection conn = DriverManager.getConnection(PostgresTestDatabase.newDatabaseUrl(),
+                PostgresTestDatabase.username(), PostgresTestDatabase.password())) {
+            try (Statement stmt = conn.createStatement()) {
+                stmt.execute("CREATE TABLE t (id VARCHAR(64) PRIMARY KEY, host VARCHAR(255), n INT)");
+            }
+            upsert(conn, sql, "a", "h1", 1);
+            upsert(conn, sql, "a", "h2", 2);
+            assertThat(readRow(conn)).containsExactly("h2", "2");
+            upsert(conn, sql, "a", "h3", null);
+            assertThat(readRow(conn)).containsExactly("h3", "2");
+            upsert(conn, sql, "a", null, 3);
+            assertThat(readRow(conn)).containsExactly(null, "3");
+        }
+    }
+
+    private static void upsert(Connection conn, String sql, String id, String host, Integer n) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, id);
+            ps.setString(2, host);
+            ps.setObject(3, n, java.sql.Types.INTEGER);
+            ps.executeUpdate();
+        }
+    }
+
+    private static List<String> readRow(Connection conn) throws SQLException {
+        try (Statement stmt = conn.createStatement(); ResultSet rs = stmt.executeQuery("SELECT host, n FROM t")) {
+            assertThat(rs.next()).isTrue();
+            List<String> row = new ArrayList<>();
+            row.add(rs.getString(1));
+            row.add(rs.getString(2));
+            assertThat(rs.next()).isFalse();
+            return row;
         }
     }
 
