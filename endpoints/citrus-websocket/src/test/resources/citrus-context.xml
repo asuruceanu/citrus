@@ -17,6 +17,16 @@
     <citrus:variable name="project.name" value="Citrus WebSocket Integration Testing"/>
   </citrus:global-variables>
 
+  <!-- Expose dynamically bound server ports as test variables, e.g. ${echoHttpServer.port} -->
+  <bean class="org.citrusframework.websocket.integration.ExposeServerPortsBeforeTest">
+    <constructor-arg>
+      <list>
+        <ref bean="echoHttpServer"/>
+        <ref bean="echoHttpServer2"/>
+      </list>
+    </constructor-arg>
+  </bean>
+
   <!-- Test Listeners -->
   <bean class="org.citrusframework.report.MessageTracingTestListener"/>
 
