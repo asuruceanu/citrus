@@ -285,8 +285,8 @@ class DistributionSettingsAndPathRewriterTest {
         assertThat(DistributionSettings.parsePartitionPolicy(null)).isEqualTo(PartitionPolicy.LPT);
         assertThat(DistributionSettings.parsePartitionPolicy(" ")).isEqualTo(PartitionPolicy.LPT);
         assertThat(DistributionSettings.parsePartitionPolicy("lpt")).isEqualTo(PartitionPolicy.LPT);
-        assertThatThrownBy(() -> DistributionSettings.parsePartitionPolicy("SINGLE"))
-                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(DistributionSettings.parsePartitionPolicy("SINGLE")).as("deprecated alias").isEqualTo(PartitionPolicy.LPT);
+        assertThat(DistributionSettings.parsePartitionPolicy(" single ")).as("deprecated alias").isEqualTo(PartitionPolicy.LPT);
         assertThat(DistributionJson.fromJson("\"SINGLE\"", PartitionPolicy.class)).isEqualTo(PartitionPolicy.LPT);
         assertThatThrownBy(() -> DistributionSettings.parsePartitionPolicy("ROUND_ROBIN"))
                 .isInstanceOf(IllegalArgumentException.class)

@@ -39,6 +39,11 @@ import org.citrusframework.distribution.scheduler.CapabilityMatcher;
  */
 public final class DistributionSettings {
 
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(DistributionSettings.class);
+
+    /** Former default partition policy, now an alias of {@link PartitionPolicy#LPT}. */
+    private static final String DEPRECATED_SINGLE_POLICY = "SINGLE";
+
     public static final String ENABLED_PROPERTY = "citrus.test.distribution.enabled";
     public static final String ENABLED_ENV = "CITRUS_DIST_ENABLED";
 
@@ -335,11 +340,17 @@ public final class DistributionSettings {
     }
 
     /**
-     * Parses the partition policy; {@code null}/blank yields {@link PartitionPolicy#LPT}.
+     * Parses the partition policy; {@code null}/blank yields {@link PartitionPolicy#LPT}. The former {@code SINGLE}
+     * default is accepted as a deprecated alias of {@link PartitionPolicy#LPT} and logs a warning.
      *
      * @throws IllegalArgumentException for an unknown policy
      */
     public static PartitionPolicy parsePartitionPolicy(String rawValue) {
+        if (rawValue != null && DEPRECATED_SINGLE_POLICY.equalsIgnoreCase(rawValue.trim())) {
+            LOG.warn("{}={} is deprecated and now selects LPT, which keeps a phase in one partition unless history "
+                    + "shows that splitting it finishes sooner", PARTITION_POLICY_PROPERTY, rawValue.trim());
+            return PartitionPolicy.LPT;
+        }
         return parseEnum(rawValue == null || NONE_SENTINEL.equalsIgnoreCase(rawValue.trim()) ? null : rawValue,
                 PartitionPolicy.class, PartitionPolicy.LPT, PARTITION_POLICY_PROPERTY);
     }
