@@ -216,6 +216,53 @@ class TestLogWriterReaderTest {
         }
     }
 
+    @Test
+    void interruptedWritersKeepTheLog() throws Exception {
+        for (OutputCaptureMode mode : new OutputCaptureMode[] {OutputCaptureMode.ALL, OutputCaptureMode.FAILED}) {
+            Path log = tempDir.resolve("interrupted-" + mode + ".log.gz");
+            TestLogWriter writer = new TestLogWriter(log, mode, TestLogWriter.PER_ENTRY_CAP, TestLogWriter.BATCH_CAP);
+            java.util.concurrent.atomic.AtomicReference<Throwable> error = new java.util.concurrent.atomic.AtomicReference<>();
+            Thread interrupted = new Thread(() -> {
+                Thread.currentThread().interrupt();
+                try {
+                    int a = writer.open(EntryKind.TEST, "a", "C", "a()");
+                    // More than one chunk, so data reaches the file while the interrupt flag is set.
+                    write(writer, a, false, "interrupted line\n" + "x".repeat(64 * KIB) + "\n");
+                    writer.flush();
+                    writer.finish(a, true);
+                    writer.flush();
+                } catch (Throwable t) {
+                    error.set(t);
+                }
+            });
+            interrupted.start();
+            interrupted.join();
+            assertThat(error.get()).isNull();
+            writer.close();
+
+            assertThat(writer.hasOutput()).as(mode.name()).isTrue();
+            Path spoolDir = Files.createDirectories(tempDir.resolve("spool-" + mode));
+            try (TestLogReader reader = TestLogReader.index(log, spoolDir)) {
+                assertThat(reader.test("a").orElseThrow().text(false)).as(mode.name()).startsWith("interrupted line\n");
+            }
+        }
+    }
+
+    @Test
+    void logWithoutOutputNeverReachesTheDisk() throws Exception {
+        Path log = tempDir.resolve("batch.log.gz");
+        TestLogWriter writer = new TestLogWriter(log, OutputCaptureMode.ALL,
+                TestLogWriter.PER_ENTRY_CAP, TestLogWriter.BATCH_CAP);
+        int a = writer.open(EntryKind.TEST, "a", "C", "a()");
+        writer.flush();
+        // A JVM dying now must not leave a header-only gzip behind.
+        assertThat(log).doesNotExist();
+        writer.finish(a, false);
+        writer.close();
+        assertThat(log).doesNotExist();
+        assertThat(writer.hasOutput()).isFalse();
+    }
+
     private static void write(TestLogWriter writer, int id, boolean stderr, String text) {
         byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
         writer.write(id, stderr, bytes, 0, bytes.length);

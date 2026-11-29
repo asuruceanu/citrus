@@ -94,28 +94,30 @@ public final class PartitionJUnitLauncher {
      * always say why they carry no output.
      */
     static TestOutputHooks uncapturedOutput(TestOutputState state) {
-        FailureOutput output = FailureOutput.of(state);
-        return new TestOutputHooks() {
-            @Override
-            public void testStarted(String uniqueId, String className, String displayName) {
-                // nothing to capture
-            }
+        return new UncapturedOutputHooks(FailureOutput.of(state));
+    }
 
-            @Override
-            public void classStarted(String className) {
-                // nothing to capture
-            }
+    /** See {@link #uncapturedOutput(TestOutputState)}; {@code output} also goes on failed engine-level containers. */
+    private record UncapturedOutputHooks(FailureOutput output) implements TestOutputHooks {
+        @Override
+        public void testStarted(String uniqueId, String className, String displayName) {
+            // nothing to capture
+        }
 
-            @Override
-            public FailureOutput testFinished(String uniqueId, boolean failed) {
-                return failed ? output : null;
-            }
+        @Override
+        public void classStarted(String className) {
+            // nothing to capture
+        }
 
-            @Override
-            public FailureOutput classFinished(String className, boolean failed) {
-                return failed ? output : null;
-            }
-        };
+        @Override
+        public FailureOutput testFinished(String uniqueId, boolean failed) {
+            return failed ? output : null;
+        }
+
+        @Override
+        public FailureOutput classFinished(String className, boolean failed) {
+            return failed ? output : null;
+        }
     }
 
     /**
@@ -625,8 +627,14 @@ public final class PartitionJUnitLauncher {
             Throwable throwable = result.getThrowable().orElse(null);
             boolean failed = result.getStatus() == TestExecutionResult.Status.FAILED;
             if (!testIdentifier.isTest()) {
-                FailureOutput output = testIdentifier.getSource().orElse(null) instanceof ClassSource cs
-                        ? finishOutput(() -> hooks.classFinished(cs.getClassName(), failed)) : null;
+                FailureOutput output;
+                if (testIdentifier.getSource().orElse(null) instanceof ClassSource cs) {
+                    output = finishOutput(() -> hooks.classFinished(cs.getClassName(), failed));
+                } else {
+                    // Engine-level containers have no entry of their own: their output, if captured, is in the
+                    // log's partition entry. Only a fixed "not captured" state can be stated honestly here.
+                    output = hooks instanceof UncapturedOutputHooks uncaptured ? uncaptured.output() : null;
+                }
                 if (failed) {
                     markReported(testIdentifier);
                     eventSink.accept(events.event(testIdentifier, TestOutcomeStatus.FAILED, 0L,

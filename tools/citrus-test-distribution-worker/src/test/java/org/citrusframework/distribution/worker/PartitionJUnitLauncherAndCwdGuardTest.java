@@ -281,6 +281,14 @@ class PartitionJUnitLauncherAndCwdGuardTest {
                     assertThat(e.errorMessage()).contains("discovery");
                 });
 
+        List<WorkerTestEventPayload> uncaptured = new CopyOnWriteArrayList<>();
+        PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1,
+                List.of(unit(OverloadedFixture.class, "named(java.lang.String)")),
+                getClass().getClassLoader(), CancellationToken.create(), uncaptured::add,
+                PartitionJUnitLauncher.uncapturedOutput(TestOutputState.DISABLED));
+        assertThat(finished(uncaptured)).as("an engine-level failure states why it carries no output")
+                .singleElement().satisfies(e -> assertThat(e.output()).isEqualTo(FailureOutput.of(TestOutputState.DISABLED)));
+
         List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
         PartitionJUnitLauncher.ExecutionSummary disabled = PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1,
                 List.of(unit(DisabledFixture.class, null)), getClass().getClassLoader(), CancellationToken.create(), events::add);

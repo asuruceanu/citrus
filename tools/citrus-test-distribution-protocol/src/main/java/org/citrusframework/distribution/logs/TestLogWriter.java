@@ -18,10 +18,12 @@ package org.citrusframework.distribution.logs;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.EOFException;
+import java.io.FileOutputStream;
 import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -50,6 +52,10 @@ import org.citrusframework.distribution.logs.TestLogFormat.EntryKind;
  * <p>
  * All methods are thread-safe. I/O errors never propagate from {@link #open}, {@link #write} or
  * {@link #finish}: the writer stops capturing, and {@link #close()} deletes the log and rethrows the error.
+ * <p>
+ * The file is created only once the first output chunk is written, so a JVM that dies without printing anything
+ * leaves no log. Files are written with {@link FileOutputStream}, which ignores thread interrupts: a test thread
+ * interrupted by a timeout can still print without breaking the log.
  */
 public final class TestLogWriter implements Closeable {
 
@@ -67,6 +73,7 @@ public final class TestLogWriter implements Closeable {
     private final int maxTailSegments;
     private final long batchCap;
 
+    private final DeferredFileOutputStream fileOut;
     private final CountingOutputStream compressed;
     private final CountingOutputStream uncompressed;
     private final DataOutputStream main;
@@ -106,7 +113,8 @@ public final class TestLogWriter implements Closeable {
         this.maxTailSegments = (int) Math.max(1, Math.min(Integer.MAX_VALUE, tailBytes / 64));
         this.batchCap = batchCap;
 
-        OutputStream fileOut = Files.newOutputStream(file);
+        DeferredFileOutputStream fileOut = new DeferredFileOutputStream(file);
+        this.fileOut = fileOut;
         try {
             this.compressed = new CountingOutputStream(fileOut);
             GZIPOutputStream gzip = new GZIPOutputStream(compressed, CHUNK, true) {
@@ -380,6 +388,7 @@ public final class TestLogWriter implements Closeable {
         main.writeInt(len);
         main.write(b, off, len);
         hasOutput = true;
+        fileOut.open();
     }
 
     private void writeGap(Entry e) throws IOException {
@@ -409,7 +418,7 @@ public final class TestLogWriter implements Closeable {
         if (e.spool == null) {
             Path dir = file.toAbsolutePath().getParent();
             e.spoolFile = Files.createTempFile(dir, file.getFileName() + ".", ".spool");
-            e.spool = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(e.spoolFile), CHUNK));
+            e.spool = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(e.spoolFile.toFile()), CHUNK));
         }
         e.spool.writeBoolean(stderr);
         e.spool.writeInt(len);
@@ -518,6 +527,61 @@ public final class TestLogWriter implements Closeable {
         private Segment(boolean stderr, byte[] buf) {
             this.stderr = stderr;
             this.buf = buf;
+        }
+    }
+
+    /**
+     * Holds what is written in memory until {@link #open()}, then creates the file and writes through. Before that
+     * only the gzip header can arrive here: everything else stays in the buffered and deflater streams above until
+     * a flush, and the writer opens this stream as soon as the first chunk is written.
+     */
+    private static final class DeferredFileOutputStream extends OutputStream {
+        private final Path file;
+        private ByteArrayOutputStream pending = new ByteArrayOutputStream(64);
+        private FileOutputStream out;
+
+        private DeferredFileOutputStream(Path file) {
+            this.file = file;
+        }
+
+        void open() throws IOException {
+            if (out == null) {
+                out = new FileOutputStream(file.toFile());
+                pending.writeTo(out);
+                pending = null;
+            }
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            if (out != null) {
+                out.write(b);
+            } else {
+                pending.write(b);
+            }
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            if (out != null) {
+                out.write(b, off, len);
+            } else {
+                pending.write(b, off, len);
+            }
+        }
+
+        @Override
+        public void flush() throws IOException {
+            if (out != null) {
+                out.flush();
+            }
+        }
+
+        @Override
+        public void close() throws IOException {
+            if (out != null) {
+                out.close();
+            }
         }
     }
 

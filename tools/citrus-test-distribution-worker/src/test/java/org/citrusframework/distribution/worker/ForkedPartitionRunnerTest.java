@@ -409,6 +409,14 @@ class ForkedPartitionRunnerTest {
         }
     }
 
+    /** Dies without printing anything. */
+    public static class SilentHaltFixture {
+        @Test
+        void halts() {
+            Runtime.getRuntime().halt(1);
+        }
+    }
+
     public static class CrashingFixture {
         @Test
         void exitAbruptly() {
@@ -954,6 +962,56 @@ class ForkedPartitionRunnerTest {
                 assertThat(reader.test(uniqueId(events, "a_printsBeforeCrash()")).orElseThrow().text(false))
                         .contains("before-crash");
             }
+        }
+    }
+
+    @Test
+    void noUploadWhenCrashedChildPrintedNothing() throws Exception {
+        try (StubCoordinator coordinator = new StubCoordinator(201)) {
+            DistributionWorkerConfig config = workerConfig(tempDir.resolve("worker-cache"), coordinator.url());
+            BlobCacheDirectory cache = new BlobCacheDirectory(config.cacheDir());
+
+            IsolatedPartitionRunner.PartitionExecutionResult result = new ForkedPartitionRunner(config).execute(
+                    assignment(cache, Map.of(), List.of(), List.of(), unit(SilentHaltFixture.class, "halts")),
+                    CancellationToken.create(), e -> { });
+
+            assertThat(result.success()).isFalse();
+            assertThat(result.errorMessage()).contains("exited with code 1");
+            assertThat(coordinator.puts).as("no header-only log uploaded").isEmpty();
+            assertThat(result.testLogs()).isNull();
+        }
+    }
+
+    @Test
+    void childWithoutCaptureStillReportsWhyFailedTestsHaveNoOutput() {
+        ForkedPartitionMain.ChildCapture capture = ForkedPartitionMain.ChildCapture.start(new ForkedPartitionMain.ForkRequest(
+                "p", "s", 1, "token", Map.of(), List.of(), null, "ALL"));
+        try {
+            assertThat(capture.hooks().testFinished("[test:x]", true))
+                    .isEqualTo(org.citrusframework.distribution.model.FailureOutput.of(TestOutputState.DISABLED));
+            assertThat(capture.hooks().testFinished("[test:x]", false)).isNull();
+        } finally {
+            capture.close();
+        }
+    }
+
+    @Test
+    void childCaptureKeepsTheLogWhenClosedByAnInterruptedThread() throws Exception {
+        Path log = tempDir.resolve("logs/test-output.gz");
+        Files.createDirectories(log.getParent());
+        ForkedPartitionMain.ChildCapture capture = ForkedPartitionMain.ChildCapture.start(new ForkedPartitionMain.ForkRequest(
+                "p", "s", 1, "token", Map.of(), List.of(), log.toString(), "ALL"));
+        try {
+            capture.hooks().testStarted("[test:interrupted]", "C", "t()");
+            System.out.println("captured-while-interrupted");
+            Thread.currentThread().interrupt();
+            capture.hooks().testFinished("[test:interrupted]", false);
+        } finally {
+            capture.close();
+            assertThat(Thread.interrupted()).as("interrupt flag kept").isTrue();
+        }
+        try (TestLogReader reader = TestLogReader.index(log, Files.createDirectories(tempDir.resolve("spool")))) {
+            assertThat(reader.test("[test:interrupted]").orElseThrow().text(false)).contains("captured-while-interrupted");
         }
     }
 

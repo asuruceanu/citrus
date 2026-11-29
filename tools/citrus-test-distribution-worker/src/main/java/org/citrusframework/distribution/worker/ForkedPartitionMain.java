@@ -30,6 +30,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.LockSupport;
 
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
@@ -205,9 +206,9 @@ public final class ForkedPartitionMain {
     static final class ChildCapture {
         private final TestOutputHooks hooks;
         private final TestOutputCapture capture;
-        private final Thread flusher;
+        private final LogFlusher flusher;
 
-        private ChildCapture(TestOutputHooks hooks, TestOutputCapture capture, Thread flusher) {
+        private ChildCapture(TestOutputHooks hooks, TestOutputCapture capture, LogFlusher flusher) {
             this.hooks = hooks;
             this.capture = capture;
             this.flusher = flusher;
@@ -224,24 +225,14 @@ public final class ForkedPartitionMain {
                 return new ChildCapture(PartitionJUnitLauncher.uncapturedOutput(TestOutputState.DISABLED), null, null);
             }
             if (request.testLogFile() == null || request.testLogFile().isBlank()) {
-                return new ChildCapture(TestOutputHooks.NONE, null, null);
+                return notCaptured();
             }
             PrintStream stderr = System.err;
             try {
                 TestLogWriter writer = new TestLogWriter(Path.of(request.testLogFile()), mode,
                         TestLogWriter.PER_ENTRY_CAP, TestLogWriter.BATCH_CAP);
                 TestOutputCapture capture = TestOutputCapture.install(writer, mode, stderr);
-                Thread flusher = new Thread(() -> {
-                    try {
-                        while (!Thread.currentThread().isInterrupted()) {
-                            Thread.sleep(LOG_FLUSH_INTERVAL_MS);
-                            writer.flush();
-                        }
-                    } catch (InterruptedException ignored) {
-                        // Capture closed.
-                    }
-                }, "citrus-dist-child-log-flush");
-                flusher.setDaemon(true);
+                LogFlusher flusher = new LogFlusher(writer);
                 flusher.start();
                 ChildCapture child = new ChildCapture(flushing(capture, writer), capture, flusher);
                 // A test calling System.exit still leaves a complete log.
@@ -249,8 +240,13 @@ public final class ForkedPartitionMain {
                 return child;
             } catch (IOException | RuntimeException e) {
                 stderr.println("Citrus test distribution: test output is not captured: " + e);
-                return new ChildCapture(TestOutputHooks.NONE, null, null);
+                return notCaptured();
             }
+        }
+
+        /** No capture although one was asked for: failed tests still say that their output is not available. */
+        private static ChildCapture notCaptured() {
+            return new ChildCapture(PartitionJUnitLauncher.uncapturedOutput(TestOutputState.DISABLED), null, null);
         }
 
         /** Flushes the log after every finished test or class, so a crash keeps every completed entry. */
@@ -290,10 +286,13 @@ public final class ForkedPartitionMain {
             return hooks;
         }
 
-        /** Restores {@code System.out}/{@code System.err} and completes the log. Idempotent. */
+        /**
+         * Stops the flusher, then restores {@code System.out}/{@code System.err} and completes the log. Idempotent.
+         * The flusher is never interrupted: an interrupt during a file write could close the log's channel.
+         */
         void close() {
             if (flusher != null) {
-                flusher.interrupt();
+                flusher.shutdown();
             }
             if (capture == null) {
                 return;
@@ -302,6 +301,44 @@ public final class ForkedPartitionMain {
                 capture.close();
             } catch (IOException | RuntimeException e) {
                 System.err.println("Citrus test distribution: test output log dropped: " + e);
+            }
+        }
+    }
+
+    /** Flushes the log once a second until {@link #shutdown()}; stopped by a flag and unpark, never by interrupt. */
+    private static final class LogFlusher extends Thread {
+        private final TestLogWriter writer;
+        private volatile boolean stopped;
+
+        private LogFlusher(TestLogWriter writer) {
+            super("citrus-dist-child-log-flush");
+            this.writer = writer;
+            setDaemon(true);
+        }
+
+        @Override
+        public void run() {
+            while (!stopped) {
+                // Someone else's interrupt must not turn the park into a busy loop.
+                Thread.interrupted();
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(LOG_FLUSH_INTERVAL_MS));
+                if (!stopped) {
+                    writer.flush();
+                }
+            }
+        }
+
+        void shutdown() {
+            stopped = true;
+            LockSupport.unpark(this);
+            if (this == Thread.currentThread()) {
+                return;
+            }
+            try {
+                join(5_000L);
+            } catch (InterruptedException e) {
+                // Closing goes on: writes after close are no-ops, and the log's files ignore interrupts.
+                Thread.currentThread().interrupt();
             }
         }
     }
