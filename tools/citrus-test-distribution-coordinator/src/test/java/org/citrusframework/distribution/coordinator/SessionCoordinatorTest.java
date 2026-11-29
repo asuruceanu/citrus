@@ -115,6 +115,25 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void lptKeepsSplittingWhenOnlySplitRunsOfAChangedSelectionRemainInHistory() {
+        var units = IntStream.range(0, 4).mapToObj(i -> new WorkUnitSpec("K" + i, "K" + i, null, null, Map.of("os", "linux"), 10_000L)).toList();
+        store.saveSession(new BuildSessionRecord("history", "sample", "main", "abc", SessionStatus.FAILED,
+                1, 50_001, 4, 3, 1, 0, 0, 0, 100_000, 50_000), 0, "name:sample");
+        store.savePartition(new PartitionRecord("previous-a", "history", "first", PartitionState.COMPLETED, 1,
+                50_000, 1, 50_001, Map.of(), units.subList(0, 2), "module", false, "", List.of(), List.of(), List.of(), null));
+        store.savePartition(new PartitionRecord("previous-b", "history", "second", PartitionState.FAILED, 1,
+                50_000, 1, 50_001, Map.of(), units.subList(2, 4), "module", false, "", List.of(), List.of(), List.of(), null));
+        IntStream.range(0, 4).forEach(i -> register("w" + i, "w" + i, Map.of("os", "linux")));
+        var renamed = new java.util.ArrayList<>(units.subList(0, 3));
+        renamed.add(new WorkUnitSpec("K4", "K4", null, null, Map.of("os", "linux"), 10_000L));
+
+        var session = coordinator.createSession(new CreateSessionRequest("sample", "main", "abc", List.of(), 0, 0)).sessionId();
+        coordinator.submitWork(session, new SubmitWorkRequest("first", "module", List.of(), Map.of(), renamed, 0, 0));
+
+        assertThat(store.listPartitions(session)).hasSizeGreaterThan(1);
+    }
+
+    @Test
     void lptSharesWorkersAmongRunningShardsAndReleasesCapacityWhenAShardFinishes() {
         var units = IntStream.range(0, 4).mapToObj(i -> new WorkUnitSpec("K" + i, "K" + i, null, null, Map.of("os", "linux"), 10_000L)).toList();
         store.saveSession(new BuildSessionRecord("history", "sample", "main", "abc", SessionStatus.PASSED,
@@ -182,6 +201,54 @@ class SessionCoordinatorTest {
         lender.complete(finished, finished.attempt(), List.of());
         assertThat(lender.lastAssignment().sessionId()).isEqualTo(borrowing);
         assertThat(store.listPartitions(borrowing)).filteredOn(p -> p.state() == PartitionState.ASSIGNED).hasSize(3);
+    }
+
+    @Test
+    void keepsLendingPreferencesOfQueuedBatchesAcrossACoordinatorRestart() {
+        String jdbcUrl = "jdbc:hsqldb:file:" + tempDir.resolve("lending/store") + ";shutdown=true";
+        var config = DistributionCoordinatorConfig.builder().cacheDir(tempDir.resolve("lending-cache"))
+                .minPartitionDurationMs(5_000).build();
+        var units = IntStream.range(0, 4).mapToObj(i -> new WorkUnitSpec("L" + i, "L" + i, null, null, Map.of(), 10_000L)).toList();
+        String lending;
+        String extra;
+        try (var running = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+            running.initialize();
+            coordinator = new SessionCoordinator(config, running, new CoordinatorEventStreamHub(running));
+            running.saveSession(new BuildSessionRecord("history", "lending", "main", "abc", SessionStatus.PASSED,
+                    1, 40_001, 4, 4, 0, 0, 0, 0, 40_000, 40_000), 0, "name:lending");
+            running.savePartition(new PartitionRecord("previous", "history", "w", PartitionState.COMPLETED, 1,
+                    40_000, 1, 40_001, Map.of(), units, "phase", false, "", List.of(), List.of(), List.of(), null));
+            String other = coordinator.createSession(new CreateSessionRequest("other", "main", "abc", List.of(), 0, 1)).sessionId();
+            register("busy-connection", "busy", Map.of());
+            coordinator.submitWork(other, new SubmitWorkRequest("other", "other", List.of(), Map.of(), List.of(unit("pkg.OtherIT")), 0, 0));
+            register("idle-connection", "idle", Map.of());
+
+            lending = coordinator.createSession(new CreateSessionRequest("lending", "main", "abc", List.of(), 0, 1)).sessionId();
+            coordinator.submitWork(lending, new SubmitWorkRequest("phase", "phase", List.of(), Map.of(), units, 0, 0));
+            var batches = running.listPartitions(lending);
+            assertThat(batches).extracting(PartitionRecord::state)
+                    .containsExactlyInAnyOrder(PartitionState.ASSIGNED, PartitionState.PENDING);
+            extra = batches.stream().filter(p -> p.state() == PartitionState.PENDING).findFirst().orElseThrow().partitionId();
+            assertThat(running.listLendingPreferences(lending)).singleElement().satisfies(preference -> {
+                assertThat(preference.partitionId()).isEqualTo(extra);
+                assertThat(preference.busyWorkerIds()).containsExactly("busy");
+            });
+            coordinator.abortSession(other, "finished");
+        }
+
+        try (var restarted = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+            restarted.initialize();
+            coordinator = new SessionCoordinator(config, restarted, new CoordinatorEventStreamHub(restarted));
+            coordinator.restorePendingWork();
+            Worker first = register("first-connection", "first", Map.of());
+            assertThat(first.lastAssignment().partitionId()).isNotEqualTo(extra);
+            // The initial batch runs again, so a worker that was idle at submission does not take the extra batch.
+            Worker fresh = register("fresh-connection", "fresh", Map.of());
+            assertThat(fresh.assignments()).isEmpty();
+            Worker lender = register("busy-again", "busy", Map.of());
+            assertThat(lender.lastAssignment().partitionId()).isEqualTo(extra);
+            assertThat(lender.lastAssignment().sessionId()).isEqualTo(lending);
+        }
     }
 
     @Test
@@ -1247,6 +1314,55 @@ class SessionCoordinatorTest {
         assertThat(store.findSession(second)).isEmpty();
         assertThat(store.findSession(other)).isPresent();
         assertThat(coordinator.deleteRunGroup(group, null)).isEqualTo(SessionCoordinator.Deletion.MISSING);
+    }
+
+    @Test
+    void deletingAShardGroupDoesNotBlockOtherCoordinatorCalls() throws Exception {
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var slowStore = new JdbcDistributionStore("jdbc:hsqldb:mem:slow_delete_" + System.nanoTime(), "SA", "") {
+            @Override
+            public void deleteFinishedSessions(List<String> sessionIds) {
+                entered.countDown();
+                try {
+                    release.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                super.deleteFinishedSessions(sessionIds);
+            }
+        };
+        slowStore.initialize();
+        var slow = new SessionCoordinator(DistributionCoordinatorConfig.builder()
+                .cacheDir(tempDir.resolve("slow-cache")).clock(fixtureClock::get).leaseTimeoutMs(LEASE_MS).build(),
+                slowStore, new CoordinatorEventStreamHub(slowStore));
+        String group = "sample / main #43";
+        var request = new CreateSessionRequest("build", "main", "abc", List.of(), 0, 0, List.of(), null, group);
+        String finished = slow.createSession(request).sessionId();
+        slow.abortSession(finished, "finished");
+
+        var deletion = java.util.concurrent.CompletableFuture.supplyAsync(() -> slow.deleteRunGroup(group, null));
+        String added;
+        try {
+            assertThat(entered.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            // Other builds, including a new shard of the same group, use the coordinator while rows are deleted.
+            added = java.util.concurrent.CompletableFuture.supplyAsync(() -> slow.createSession(request).sessionId())
+                    .get(5, java.util.concurrent.TimeUnit.SECONDS);
+            assertThat(java.util.concurrent.CompletableFuture.supplyAsync(slow::listAgentPools)
+                    .get(5, java.util.concurrent.TimeUnit.SECONDS)).isEmpty();
+            // The shard being deleted takes no new work and is not deleted twice.
+            assertThatThrownBy(() -> slow.submitWork(finished, new SubmitWorkRequest("late", "module", List.of(),
+                    Map.of(), List.of(unit("pkg.LateIT")), 0, 0))).isInstanceOf(IllegalArgumentException.class);
+            assertThat(slow.deleteSession(finished)).isEqualTo(SessionCoordinator.Deletion.CHANGED);
+            assertThat(deletion).isNotDone();
+        } finally {
+            release.countDown();
+        }
+        assertThat(deletion.get(10, java.util.concurrent.TimeUnit.SECONDS)).isEqualTo(SessionCoordinator.Deletion.DELETED);
+        assertThat(slowStore.findSession(finished)).isEmpty();
+        assertThat(slowStore.findSession(added)).isPresent();
+        assertThat(slow.getSessionDetail(added)).isPresent();
+        slowStore.close();
     }
 
     @Test
