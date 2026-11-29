@@ -21,6 +21,7 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.Reader;
 import java.io.UncheckedIOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
@@ -72,6 +73,7 @@ import org.citrusframework.distribution.model.ArtifactKind;
 import org.citrusframework.distribution.model.ArtifactRef;
 import org.citrusframework.distribution.model.PartitionAssignPayload;
 import org.citrusframework.distribution.model.WorkerTestEventPayload;
+import org.citrusframework.distribution.model.WorkerWsMessage;
 import org.citrusframework.distribution.model.WorkspaceFileSet;
 import org.junit.platform.engine.CancellationToken;
 import org.slf4j.Logger;
@@ -94,6 +96,9 @@ final class ForkedPartitionRunner implements PartitionRunner {
     private static final Logger LOG = LoggerFactory.getLogger(ForkedPartitionRunner.class);
 
     private static final int MAX_HELLO_LINE = 1024 * 1024;
+    private static final long EVENT_BATCH_WAIT_NANOS = TimeUnit.MILLISECONDS.toNanos(2);
+    // Leave headroom for the delivery envelope under the default 64 KiB WebSocket frame limit.
+    private static final int EVENT_BATCH_BYTES = 48 * 1024;
     private static final int MAX_EVENT_LINE = 64 * 1024 * 1024;
     private static final int STDERR_TAIL_LINES = 50;
     private static final long POST_RESULT_EXIT_WAIT_MS = 10_000L;
@@ -742,6 +747,15 @@ final class ForkedPartitionRunner implements PartitionRunner {
         return child.start();
     }
 
+    interface BatchSink extends Consumer<WorkerTestEventPayload> {
+        void send(List<WorkerTestEventPayload> events);
+
+        @Override
+        default void accept(WorkerTestEventPayload event) {
+            send(List.of(event));
+        }
+    }
+
     /**
      * Accepts connections until the child authenticates or the handshake times out, then reads events until the
      * result line. Returns {@code null} when the child never reports a result.
@@ -756,16 +770,50 @@ final class ForkedPartitionRunner implements PartitionRunner {
         if (authenticated == null) {
             return null;
         }
-        try (Socket child = authenticated.socket(); BufferedReader reader = authenticated.reader()) {
+        try (Socket child = authenticated.socket()) {
+            ProtocolReader reader = authenticated.reader();
             child.setSoTimeout(0);
-            String line;
-            while ((line = readLine(reader, MAX_EVENT_LINE)) != null) {
-                if (line.startsWith(ForkedPartitionMain.EVENT)) {
-                    eventSink.accept(DistributionJson.fromJson(line.substring(ForkedPartitionMain.EVENT.length()),
-                            WorkerTestEventPayload.class));
-                } else if (line.startsWith(ForkedPartitionMain.RESULT)) {
-                    return DistributionJson.fromJson(line.substring(ForkedPartitionMain.RESULT.length()),
-                            ForkedPartitionMain.ForkedExecutionSummary.class);
+            var pending = new ArrayList<WorkerTestEventPayload>();
+            int pendingBytes = 0;
+            long flushDeadline = 0;
+            boolean firstEvent = true;
+            try {
+                String line;
+                while ((line = reader.readLine(MAX_EVENT_LINE)) != null) {
+                    if (line.startsWith(ForkedPartitionMain.EVENT)) {
+                        var event = DistributionJson.fromJson(line.substring(ForkedPartitionMain.EVENT.length()),
+                                WorkerTestEventPayload.class);
+                        if (eventSink instanceof BatchSink sink) {
+                            int eventBytes = line.getBytes(StandardCharsets.UTF_8).length;
+                            if (!pending.isEmpty() && pendingBytes + eventBytes > EVENT_BATCH_BYTES) {
+                                sink.send(List.copyOf(pending));
+                                pending.clear();
+                                pendingBytes = 0;
+                            }
+                            if (pending.isEmpty()) {
+                                flushDeadline = System.nanoTime() + EVENT_BATCH_WAIT_NANOS;
+                            }
+                            pending.add(event);
+                            pendingBytes += eventBytes;
+                            if (firstEvent || pending.size() == WorkerWsMessage.MAX_BATCH_EVENTS
+                                    || pendingBytes >= EVENT_BATCH_BYTES || !reader.moreBefore(flushDeadline)) {
+                                var ready = List.copyOf(pending);
+                                pending.clear();
+                                pendingBytes = 0;
+                                sink.send(ready);
+                                firstEvent = false;
+                            }
+                        } else {
+                            eventSink.accept(event);
+                        }
+                    } else if (line.startsWith(ForkedPartitionMain.RESULT)) {
+                        return DistributionJson.fromJson(line.substring(ForkedPartitionMain.RESULT.length()),
+                                ForkedPartitionMain.ForkedExecutionSummary.class);
+                    }
+                }
+            } finally {
+                if (!pending.isEmpty()) {
+                    ((BatchSink) eventSink).send(List.copyOf(pending));
                 }
             }
         } catch (IOException e) {
@@ -802,8 +850,8 @@ final class ForkedPartitionRunner implements PartitionRunner {
             try {
                 long remaining = Math.max(1L, deadline - System.currentTimeMillis());
                 socket.setSoTimeout((int) Math.min(5_000L, remaining));
-                BufferedReader reader = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
-                String hello = readLine(reader, MAX_HELLO_LINE);
+                ProtocolReader reader = new ProtocolReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+                String hello = reader.readLine(MAX_HELLO_LINE);
                 if ((ForkedPartitionMain.HELLO + token).equals(hello)) {
                     return new AuthenticatedChild(socket, reader);
                 }
@@ -816,23 +864,64 @@ final class ForkedPartitionRunner implements PartitionRunner {
         return null;
     }
 
-    /**
-     * Reads one line of at most {@code maxChars} characters, or {@code null} at end of stream.
-     */
-    private static String readLine(BufferedReader reader, int maxChars) throws IOException {
-        StringBuilder line = new StringBuilder();
-        int c;
-        while ((c = reader.read()) != -1) {
-            if (c == '\n') {
-                return line.toString();
-            }
-            if (line.length() >= maxChars) {
-                throw new IOException("Line from forked partition JVM exceeds " + maxChars + " characters");
-            }
-            line.append((char) c);
+    /** Reads newline-delimited fork messages in blocks while enforcing the per-message character limit. */
+    static final class ProtocolReader {
+        private final Reader input;
+        private final char[] buffer = new char[8192];
+        private int position;
+        private int limit;
+
+        ProtocolReader(Reader input) {
+            this.input = input;
         }
-        // An unterminated final line is a truncated message: treat it as end of stream.
-        return null;
+
+        boolean ready() throws IOException {
+            return position < limit || input.ready();
+        }
+
+        // The child often writes the next event just after the previous read drained the socket.
+        // Give that burst one bounded opportunity to arrive before journaling a partial batch.
+        boolean moreBefore(long deadline) throws IOException {
+            if (ready()) {
+                return true;
+            }
+            long remaining = deadline - System.nanoTime();
+            if (remaining > 0) {
+                java.util.concurrent.locks.LockSupport.parkNanos(remaining);
+            }
+            return ready();
+        }
+
+        String readLine(int maxChars) throws IOException {
+            StringBuilder prefix = null;
+            while (true) {
+                if (position >= limit) {
+                    limit = input.read(buffer);
+                    position = 0;
+                    if (limit < 0) {
+                        // An unterminated final line is a truncated message.
+                        return null;
+                    }
+                }
+                int start = position;
+                while (position < limit && buffer[position] != '\n') {
+                    position++;
+                }
+                int length = position - start;
+                if (length > maxChars - (prefix == null ? 0 : prefix.length())) {
+                    throw new IOException("Line from forked partition JVM exceeds " + maxChars + " characters");
+                }
+                if (position < limit) {
+                    position++;
+                    return prefix == null ? new String(buffer, start, length)
+                            : prefix.append(buffer, start, length).toString();
+                }
+                if (prefix == null) {
+                    prefix = new StringBuilder(length);
+                }
+                prefix.append(buffer, start, length);
+            }
+        }
     }
 
     private static Thread drain(InputStream stream, ActiveFork fork, String name) {
@@ -950,7 +1039,7 @@ final class ForkedPartitionRunner implements PartitionRunner {
      * The authenticated child connection. The reader used for the handshake must keep being used: it may already
      * have buffered the lines that follow.
      */
-    private record AuthenticatedChild(Socket socket, BufferedReader reader) {
+    private record AuthenticatedChild(Socket socket, ProtocolReader reader) {
     }
 
     /**

@@ -282,14 +282,16 @@ class DistributionSettingsAndPathRewriterTest {
 
     @Test
     void shouldParseEnumSettingsStrictlyWithDefaults() {
-        assertThat(DistributionSettings.parsePartitionPolicy(null)).isEqualTo(PartitionPolicy.SINGLE);
-        assertThat(DistributionSettings.parsePartitionPolicy(" ")).isEqualTo(PartitionPolicy.SINGLE);
+        assertThat(DistributionSettings.parsePartitionPolicy(null)).isEqualTo(PartitionPolicy.LPT);
+        assertThat(DistributionSettings.parsePartitionPolicy(" ")).isEqualTo(PartitionPolicy.LPT);
         assertThat(DistributionSettings.parsePartitionPolicy("lpt")).isEqualTo(PartitionPolicy.LPT);
-        assertThat(DistributionSettings.parsePartitionPolicy(" single ")).isEqualTo(PartitionPolicy.SINGLE);
+        assertThatThrownBy(() -> DistributionSettings.parsePartitionPolicy("SINGLE"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(DistributionJson.fromJson("\"SINGLE\"", PartitionPolicy.class)).isEqualTo(PartitionPolicy.LPT);
         assertThatThrownBy(() -> DistributionSettings.parsePartitionPolicy("ROUND_ROBIN"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining(DistributionSettings.PARTITION_POLICY_PROPERTY)
-                .hasMessageContaining("LPT, SINGLE");
+                .hasMessageContaining("LPT, AVAILABLE_WORKERS");
 
         assertThat(DistributionSettings.parseWorkerForkMode("")).isEqualTo(DistributionSettings.WorkerForkMode.ALWAYS);
         assertThat(DistributionSettings.parseWorkerForkMode(null)).isEqualTo(DistributionSettings.WorkerForkMode.ALWAYS);
@@ -361,7 +363,7 @@ class DistributionSettingsAndPathRewriterTest {
     void shouldRoundTripWorkspaceFieldsAndKeepLegacyConstructors() {
         ArtifactRef blob = new ArtifactRef("index.html", "abc123", ArtifactKind.REGULAR_FILE, 42L);
         SubmitWorkRequest req = new SubmitWorkRequest("s1", "m1", List.of(), Map.of(), List.of(), 0, 0,
-                List.of(new WorkspaceFileSet("src/test/resources", blob)), List.of("target/docs"), true, PartitionPolicy.SINGLE);
+                List.of(new WorkspaceFileSet("src/test/resources", blob)), List.of("target/docs"), true, PartitionPolicy.LPT);
         SubmitWorkRequest copy = DistributionJson.fromJson(DistributionJson.toJson(req), SubmitWorkRequest.class);
         assertThat(copy).isEqualTo(req);
 

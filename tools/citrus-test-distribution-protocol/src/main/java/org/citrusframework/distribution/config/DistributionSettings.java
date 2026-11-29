@@ -335,12 +335,13 @@ public final class DistributionSettings {
     }
 
     /**
-     * Parses the partition policy; {@code null}/blank yields {@link PartitionPolicy#SINGLE}.
+     * Parses the partition policy; {@code null}/blank yields {@link PartitionPolicy#LPT}.
      *
      * @throws IllegalArgumentException for an unknown policy
      */
     public static PartitionPolicy parsePartitionPolicy(String rawValue) {
-        return parseEnum(rawValue, PartitionPolicy.class, PartitionPolicy.SINGLE, PARTITION_POLICY_PROPERTY);
+        return parseEnum(rawValue == null || NONE_SENTINEL.equalsIgnoreCase(rawValue.trim()) ? null : rawValue,
+                PartitionPolicy.class, PartitionPolicy.LPT, PARTITION_POLICY_PROPERTY);
     }
 
     /**

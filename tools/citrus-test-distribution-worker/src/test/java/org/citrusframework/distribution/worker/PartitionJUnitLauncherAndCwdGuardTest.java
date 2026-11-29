@@ -401,7 +401,10 @@ class PartitionJUnitLauncherAndCwdGuardTest {
         DistributionWorkerConfig defaults = DistributionWorkerConfig.builder().cacheDir(tempDir).build();
         assertThat(defaults.forkMode()).isEqualTo(WorkerForkMode.ALWAYS);
         assertThat(defaults.cwdCheckMode()).isEqualTo(WorkerCwdCheckMode.FAIL);
-        assertThat(defaults.forkJvmArgs()).isEmpty();
+        // The worker can supply child JVM options through its launch environment.
+        String configuredArgs = DistributionSettings.getString(DistributionSettings.WORKER_FORK_JVM_ARGS_PROPERTY,
+                DistributionSettings.WORKER_FORK_JVM_ARGS_ENV, null);
+        assertThat(defaults.forkJvmArgs()).isEqualTo(DistributionSettings.parseForkJvmArgs(configuredArgs));
         assertThat(defaults.capabilities()).containsEntry(DistributionSettings.WORKSPACE_CAPABILITY_KEY, "true");
 
         DistributionWorkerConfig custom = DistributionWorkerConfig.builder()

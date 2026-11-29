@@ -25,7 +25,8 @@ public record WorkUnitSpec(
         String dynamicSourceName,
         Map<String, String> requiredCapabilities,
         long estimatedDurationMs,
-        java.util.List<String> enclosingClassNames
+        java.util.List<String> enclosingClassNames,
+        Boolean isolated
 ) {
 
     /**
@@ -34,7 +35,15 @@ public record WorkUnitSpec(
      * worker selects it the same way (JUnit {@code selectNestedClass}) and reports the same unique ids.
      */
     public WorkUnitSpec {
+        isolated = Boolean.TRUE.equals(isolated);
         enclosingClassNames = enclosingClassNames != null ? java.util.List.copyOf(enclosingClassNames) : java.util.List.of();
+    }
+
+    public WorkUnitSpec(String key, String className, String methodName, String dynamicSourceName,
+                        Map<String, String> requiredCapabilities, long estimatedDurationMs,
+                        java.util.List<String> enclosingClassNames) {
+        this(key, className, methodName, dynamicSourceName, requiredCapabilities, estimatedDurationMs,
+                enclosingClassNames, false);
     }
 
     public WorkUnitSpec(String key, String className, String methodName, String dynamicSourceName,

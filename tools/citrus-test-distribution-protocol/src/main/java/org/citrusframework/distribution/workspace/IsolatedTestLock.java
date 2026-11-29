@@ -56,10 +56,7 @@ public final class IsolatedTestLock implements AutoCloseable {
                                            BooleanSupplier cancelled) throws IOException, InterruptedException {
         checkCancellation(cancelled);
         if (JVM_LOCK.isHeldByCurrentThread()
-                || units.stream()
-                        .flatMap(unit -> Stream.concat(Stream.of(unit.className()), unit.enclosingClassNames().stream()))
-                        .distinct()
-                        .noneMatch(name -> isIsolated(name, loader))) {
+                || units.stream().noneMatch(unit -> requiresIsolation(unit, loader))) {
             return null;
         }
 
@@ -97,6 +94,11 @@ public final class IsolatedTestLock implements AutoCloseable {
         if (cancelled.getAsBoolean()) {
             throw new CancellationException("Partition cancelled while waiting for isolated tests");
         }
+    }
+
+    public static boolean requiresIsolation(WorkUnitSpec unit, ClassLoader loader) {
+        return Stream.concat(Stream.of(unit.className()), unit.enclosingClassNames().stream())
+                .anyMatch(name -> isIsolated(name, loader));
     }
 
     private static boolean isIsolated(String className, ClassLoader loader) {

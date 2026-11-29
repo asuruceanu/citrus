@@ -311,7 +311,8 @@ class DistributionCoordinatorServerTest {
             try {
                 var acknowledgement = collector.nextMessage();
                 assertThat(acknowledgement.type()).isEqualTo(WorkerWsMessage.WORKER_REGISTERED);
-                assertThat(acknowledgement.payload()).containsExactlyInAnyOrderEntriesOf(Map.of("workerId", "worker", "poolId", poolId));
+                assertThat(acknowledgement.payload()).containsExactlyInAnyOrderEntriesOf(
+                        Map.of("workerId", "worker", "poolId", poolId, WorkerWsMessage.TEST_EVENTS, true));
                 var stream = httpClient.send(HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/events/stream"))
                         .build(), HttpResponse.BodyHandlers.ofLines());
                 assertThat(stream.statusCode()).isEqualTo(200);
@@ -673,7 +674,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
-    void shouldRejectConflictingCapabilitiesUnderSinglePolicyWithBadRequest() throws Exception {
+    void shouldRejectConflictingCapabilitiesForSharedOutputsWithBadRequest() throws Exception {
         DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder()
                 .port(0)
                 .cacheDir(tempDir.resolve("single-cache"))
@@ -683,12 +684,12 @@ class DistributionCoordinatorServerTest {
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(config)) {
             server.start();
             BuildSessionResponse session = DistributionJson.fromJson(postJson(server.baseUrl() + "/api/v1/sessions",
-                    new CreateSessionRequest("citrus", "main", "abc", List.of(), 5, 1)).body(), BuildSessionResponse.class);
+                    new CreateSessionRequest("citrus", "main", "abc", List.of(), 0, 1)).body(), BuildSessionResponse.class);
 
             SubmitWorkRequest conflicting = new SubmitWorkRequest("sub-single", "citrus-http", List.of(), Map.of(),
                     List.of(new WorkUnitSpec("u1", "pkg.A", "m", null, Map.of("os", "linux"), 0L),
                             new WorkUnitSpec("u2", "pkg.B", "m", null, Map.of("os", "windows"), 0L)),
-                    0, 0, List.of(), List.of(), false, PartitionPolicy.SINGLE);
+                    0, 0, List.of(), List.of("target/shared"), false, PartitionPolicy.LPT);
             HttpResponse<String> response = postJson(
                     server.baseUrl() + "/api/v1/sessions/" + session.sessionId() + "/work", conflicting);
 

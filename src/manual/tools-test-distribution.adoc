@@ -160,7 +160,7 @@ The coordinator (`citrus-test-distribution-coordinator`) runs an embedded Vert.x
 |Property / environment variable |Description |Default
 
 |`citrus.test.distribution.coordinator.minPartitionDurationMs` / `CITRUS_DIST_COORDINATOR_MIN_PARTITION_DURATION_MS`
-|Target minimum estimated duration of an adaptive LPT partition in milliseconds. Set to `0` to disable the duration target.
+|Target minimum estimated duration of an adaptive LPT partition in milliseconds. In a shard group, LPT can borrow spare workers when historical timings predict that the shorter execution pays for the extra forks. It reserves capacity for sibling shards waiting for a worker. When another shard has more estimated time remaining, borrowing is limited by the submitting shard’s share of the group’s remaining time. The estimate uses elapsed session time and the latest successful grouped run with the same history scope and project name. Set to `0` to disable the duration target.
 |`5000`
 
 |`citrus.test.distribution.coordinator.maxWavesPerWorker` / `CITRUS_DIST_COORDINATOR_MAX_WAVES_PER_WORKER`
@@ -173,6 +173,23 @@ The coordinator (`citrus-test-distribution-coordinator`) runs an embedded Vert.x
 |===
 
 Adaptive sizing applies to LPT submissions that do not declare workspace outputs and leave `maxPartitionSize` unset.
+For a matching set of work units previously run in one partition, LPT uses the median of up to three recent successful
+first-attempt wall times to choose how many eligible workers to use at submission. The lookup checks the latest 128
+completed partitions for the same project, module, fork mode and working directory. Each additional partition needs
+enough independent work outside the longest class to justify a fork. LPT assigns the longest estimated classes
+first to the lightest partition. Without a matching whole-partition observation, adaptive LPT keeps each compatible group in submission order
+in one partition to measure its elapsed time. For shards sharing a run group, the coordinator divides the matching
+worker pool among the active shards before allocating extra partitions. As shards finish, their share becomes available. An explicit partition-size cap or a disabled duration target uses the
+configured size and wave limits.
+
+When other workers are busy, LPT can leave additional batches of independent classes in the queue if their predicted
+savings cover the cost of another fork. A worker released by another shard can take a pending batch while the first
+batches are still running. Each class belongs to one planned batch. Running forks keep their original selections,
+and submissions declaring shared outputs retain their existing placement rules.
+
+The Maven host also marks work that requires the worker's JUnit isolation lock. When a partition needs that lock,
+the coordinator avoids assigning it to another slot on a worker already running an isolated partition.
+The worker still enforces isolation during execution.
 
 === Recovering a distributed run after a process crash
 
@@ -184,6 +201,11 @@ under the original policy, and the previous attempts remain visible in the sessi
 Use a persistent cache directory for each worker and keep the same worker identity when restarting it. The worker writes
 test events and partition completions to its on-disk journal and removes them after the coordinator acknowledges them.
 The coordinator keeps a record of accepted delivery IDs, so repeating a delivery does not create another test result.
+When the coordinator advertises batch support, the worker groups events already available from a forked test JVM.
+It sends the first event immediately. If the input pauses during a burst, the worker waits up to two milliseconds
+for additional events before sending a partial batch. Full batches are sent immediately. The coordinator commits each batch in one JDBC
+transaction, preserving the order of the individual events for reports and live subscribers. A worker reconnecting
+after a lost acknowledgment can replay the whole batch using its original delivery ID.
 
 If Maven or its test JVM exits abruptly, use the same checkout, Maven goals, selectors, and options, and add the existing
 running session ID from the log or dashboard:
@@ -768,10 +790,10 @@ marker `?` is not allowed here.
 inputs or outputs implies a forked JVM.
 |`false`
 |`citrus.test.distribution.partitionPolicy`
-|`SINGLE` groups all remote work units from one Surefire or Failsafe submission into one partition. Unit tests and integration tests submit separately.
-Select `LPT` to distribute a submission across partitions by estimated duration. Under `SINGLE`, tests requiring
-different values for the same capability are rejected.
-|`SINGLE`
+|LPT chooses one or more partitions for each Surefire or Failsafe submission. Unit tests and integration tests
+submit separately. LPT keeps a phase declaring workspace outputs in one partition so a single worker owns the
+files unless the build specifies a maximum partition size. Select `AVAILABLE_WORKERS` to spread work over the matching workers available at submission.
+|`LPT`
 |`citrus.test.distribution.skip`
 |`true` keeps the module's tests local, exactly as without Test Distribution. Set it to `false` on the command
 line to override a module's skip setting for an opt-in run. The value is taken from the command line, then the

@@ -18,6 +18,7 @@ package org.citrusframework.distribution.worker;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.StringReader;
 import java.lang.reflect.Field;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -62,11 +63,26 @@ import org.junit.platform.engine.CancellationToken;
 import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatNoException;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class ForkedPartitionRunnerTest {
 
     @TempDir
     Path tempDir;
+
+    @Test
+    void readsCompleteProtocolLinesAcrossBufferBoundariesAndEnforcesTheirLimit() throws Exception {
+        String full = "x".repeat(8192);
+        var reader = new ForkedPartitionRunner.ProtocolReader(
+                new StringReader(full + "\nshort\n\ntruncated"));
+        assertThat(reader.readLine(full.length())).isEqualTo(full);
+        assertThat(reader.ready()).isTrue();
+        assertThat(reader.readLine(5)).isEqualTo("short");
+        assertThat(reader.readLine(0)).isEmpty();
+        assertThat(reader.readLine(10)).isNull();
+        var oversized = new ForkedPartitionRunner.ProtocolReader(new StringReader(full + "x\n"));
+        assertThatThrownBy(() -> oversized.readLine(full.length())).isInstanceOf(IOException.class);
+    }
 
     /** Runs in the child JVM; plain JUnit so the child needs no assertion library. */
     public static class WorkspaceFixture {

@@ -49,7 +49,7 @@ public final class SurefirePluginMutator {
         INPUTS(DistributionSettings.INPUTS_PROPERTY, DistributionSettings.INPUTS_ENV, DistributionSettings.NONE_SENTINEL),
         OUTPUTS(DistributionSettings.OUTPUTS_PROPERTY, DistributionSettings.OUTPUTS_ENV, DistributionSettings.NONE_SENTINEL),
         FORK(DistributionSettings.FORK_PROPERTY, DistributionSettings.FORK_ENV, "false"),
-        PARTITION_POLICY(DistributionSettings.PARTITION_POLICY_PROPERTY, DistributionSettings.PARTITION_POLICY_ENV, DistributionSettings.parsePartitionPolicy(null).name());
+        PARTITION_POLICY(DistributionSettings.PARTITION_POLICY_PROPERTY, DistributionSettings.PARTITION_POLICY_ENV, DistributionSettings.NONE_SENTINEL);
 
         private final String property;
         private final String env;
@@ -97,7 +97,7 @@ public final class SurefirePluginMutator {
      * &gt; explicit {@code <systemPropertyVariables>} value (blank or unexpanded {@code ${...}} ignored) &gt; module
      * property (blank ignored) &gt; {@code CITRUS_DIST_*} environment variable &gt; unset. A winning empty or
      * {@code none} value clears the setting. The resolved value is always written explicitly ({@code none} for cleared
-     * lists, the default for fork and policy), and nothing is written when no tier defines the setting.
+     * lists and policy, and false for fork), and nothing is written when no tier defines the setting.
      *
      * @throws IllegalArgumentException for an invalid fork or partition policy value
      */

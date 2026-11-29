@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.function.Consumer;
 
 import org.citrusframework.distribution.model.AgentPoolRecord;
@@ -37,6 +38,7 @@ import org.citrusframework.distribution.model.TestHistoryRun;
 import org.citrusframework.distribution.model.TestHistorySummary;
 import org.citrusframework.distribution.model.UsageSampleRecord;
 import org.citrusframework.distribution.model.WorkerRecord;
+import org.citrusframework.distribution.model.WorkUnitSpec;
 
 /**
  * Persistence contract for distributed build sessions, worker registrations, partitions,
@@ -83,7 +85,11 @@ public interface DistributionStore extends AutoCloseable {
 
     Optional<BuildSessionRecord> findSession(String sessionId);
 
-    List<BuildSessionRecord> listSessions(int limit);
+    default List<BuildSessionRecord> listSessions(int limit) {
+        return listSessions(limit, false);
+    }
+
+    List<BuildSessionRecord> listSessions(int limit, boolean completeGroups);
 
     default void saveChangedFiles(String sessionId, List<String> changedFiles) {
         saveChangedFiles(sessionId, changedFiles, List.of());
@@ -128,7 +134,11 @@ public interface DistributionStore extends AutoCloseable {
 
     void upsertWorker(WorkerRecord worker);
 
-    void deleteFinishedSession(String sessionId);
+    record RunGroupMember(SessionStatus status, long results) {}
+
+    Map<String, RunGroupMember> findRunGroupMembers(String runGroup);
+
+    void deleteFinishedSessions(List<String> sessionIds);
 
     boolean deleteOfflineWorker(String workerId);
 
@@ -137,6 +147,13 @@ public interface DistributionStore extends AutoCloseable {
     void savePartition(PartitionRecord partition);
 
     List<PartitionRecord> listPartitions(String sessionId);
+
+    /** Duration of the latest successful grouped session for the same project and shard label. */
+    OptionalLong recentShardWallMs(String historyScope, String projectName);
+
+    /** Median recent wall time when one worker executed this entire capability group. */
+    OptionalLong recentPartitionWallMs(String scope, String module, boolean fork, String workingDirectory,
+                                                List<WorkUnitSpec> group);
 
     record RecoverableWork(String sessionId, SubmitWorkRequest request, SubmitWorkResponse response, int maxRetries) {
     }
@@ -154,6 +171,10 @@ public interface DistributionStore extends AutoCloseable {
     }
 
     long appendEvent(CoordinatorEvent event, String deliveryId, TestExecutionRecord result, List<PartitionRecord> partitions);
+
+    record TestEventWrite(CoordinatorEvent event, TestExecutionRecord result) {}
+
+    List<Long> appendTestEvents(String deliveryId, List<TestEventWrite> events);
 
     boolean hasDelivery(String deliveryId);
 

@@ -51,6 +51,7 @@ import org.citrusframework.distribution.model.PartitionPolicy;
 import org.citrusframework.distribution.model.SubmitWorkRequest;
 import org.citrusframework.distribution.model.SubmitWorkResponse;
 import org.citrusframework.distribution.model.WorkUnitSpec;
+import org.citrusframework.distribution.workspace.IsolatedTestLock;
 import org.citrusframework.distribution.model.WorkerTestEventPayload;
 import org.citrusframework.distribution.model.WorkspaceFileSet;
 import org.citrusframework.distribution.workspace.WorkspaceLease;
@@ -325,7 +326,7 @@ public class DistributedLauncher implements Launcher {
                     if (!pendingPartitions.isEmpty()) {
                         client.streamSessionEvents(
                                 sessionId,
-                                0L,
+                                submitted.afterSequence(),
                                 DistributionSettings.getSessionTimeoutMs(),
                                 event -> handleCoordinatorEvent(event, replayer, reportWriter, submittedPartitions,
                                         pendingPartitions, lostUnits, unitsByKey, outcomes, client));
@@ -603,7 +604,7 @@ public class DistributedLauncher implements Launcher {
         Map<String, String> capabilities = new LinkedHashMap<>(unit.requiredCapabilities());
         capabilities.put(capability, "true");
         return new WorkUnitSpec(unit.key(), unit.className(), unit.methodName(), unit.dynamicSourceName(), capabilities,
-                unit.estimatedDurationMs(), unit.enclosingClassNames());
+                unit.estimatedDurationMs(), unit.enclosingClassNames(), unit.isolated());
     }
 
     private static WorkUnitSpec requireJava(WorkUnitSpec unit, TestJvmClasspath.JavaRelease release,
@@ -614,7 +615,8 @@ public class DistributedLauncher implements Launcher {
             capabilities.put(ForkedJvmOptions.LAYOUT_CAPABILITY, "true");
         }
         return new WorkUnitSpec(unit.key(), unit.className(), unit.methodName(), unit.dynamicSourceName(), capabilities,
-                unit.estimatedDurationMs(), unit.enclosingClassNames());
+                unit.estimatedDurationMs(), unit.enclosingClassNames(),
+                IsolatedTestLock.requiresIsolation(unit, Thread.currentThread().getContextClassLoader()));
     }
 
     private static PackagedClasspath packageCurrentClasspath(List<Path> classpath,

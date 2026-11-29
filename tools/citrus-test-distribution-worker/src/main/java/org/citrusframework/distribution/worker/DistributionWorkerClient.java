@@ -23,6 +23,7 @@ import java.net.http.WebSocket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -46,6 +47,7 @@ import org.citrusframework.distribution.model.WorkerHeartbeatPayload;
 import org.citrusframework.distribution.model.WorkerRegisterPayload;
 import org.citrusframework.distribution.model.WorkerRejectedPayload;
 import org.citrusframework.distribution.model.WorkerRenewPayload;
+import org.citrusframework.distribution.model.WorkerTestEventPayload;
 import org.citrusframework.distribution.model.WorkerWsMessage;
 import org.junit.platform.engine.CancellationToken;
 import org.slf4j.Logger;
@@ -78,6 +80,7 @@ public final class DistributionWorkerClient implements AutoCloseable {
     // Guarded by this client's monitor from the handshake through the end of the connection.
     private WorkerWsListener connection;
     private ScheduledFuture<?> renewal;
+    private volatile boolean supportsEventBatches;
     private volatile ResultJournal resultOutbox;
     private final ActiveAssignmentTracker assignments = new ActiveAssignmentTracker();
     private volatile CountDownLatch registeredLatch = new CountDownLatch(1);
@@ -450,12 +453,32 @@ public final class DistributionWorkerClient implements AutoCloseable {
         }
     }
 
+    private void sendTestEvent(WorkerTestEventPayload event) {
+        @SuppressWarnings("unchecked")
+        Map<String, Object> data = DistributionJson.convert(event, Map.class);
+        sendDurable(WorkerWsMessage.TEST_EVENT, data);
+    }
+
+    private void sendTestEvents(List<WorkerTestEventPayload> events) {
+        if (events.size() == 1) {
+            sendTestEvent(events.getFirst());
+        } else {
+            sendDurable(WorkerWsMessage.TEST_EVENTS, Map.of("events", events));
+        }
+    }
+
+    private void sendDurable(String type, Map<String, Object> data) {
+        var message = resultOutbox.persist(type, data);
+        sendMessageSafe(message.type(), message.payload());
+    }
+
     private synchronized void handleWsMessage(WebSocket ws, WorkerWsMessage message) {
         if (ws != activeWebSocket.get() || message == null || message.type() == null) {
             return;
         }
         switch (message.type()) {
             case WorkerWsMessage.WORKER_REGISTERED -> {
+                supportsEventBatches = Boolean.TRUE.equals(message.payload().get(WorkerWsMessage.TEST_EVENTS));
                 if (!closed.get() && registeredLatch.getCount() > 0) {
                     if (requiresPoolConfirmation()) {
                         long interval = config.registrationRenewalIntervalMs();
@@ -501,12 +524,8 @@ public final class DistributionWorkerClient implements AutoCloseable {
                                 "attempt", assign.attempt()));
                         IsolatedPartitionRunner.PartitionExecutionResult result = token.isCancellationRequested()
                                 ? new IsolatedPartitionRunner.PartitionExecutionResult(false, "Partition cancelled before it started")
-                                : runner.execute(assign, token, event -> {
-                                    @SuppressWarnings("unchecked")
-                                    Map<String, Object> eventMap = DistributionJson.convert(event, Map.class);
-                                    var messageToSend = resultOutbox.persist(WorkerWsMessage.TEST_EVENT, eventMap);
-                                    sendMessageSafe(messageToSend.type(), messageToSend.payload());
-                                });
+                                : runner.execute(assign, token, supportsEventBatches
+                                    ? (ForkedPartitionRunner.BatchSink) this::sendTestEvents : this::sendTestEvent);
                         PartitionCompletedPayload completed = new PartitionCompletedPayload(assign.partitionId(),
                                 assign.sessionId(), assign.attempt(), result.success(), result.errorMessage(),
                                 result.outputArtifacts(), result.inputPreparation());
