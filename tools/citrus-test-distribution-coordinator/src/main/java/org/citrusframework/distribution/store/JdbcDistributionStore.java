@@ -1756,16 +1756,47 @@ public class JdbcDistributionStore implements DistributionStore {
     @Override
     public Map<String, Long> findHistoricalDurationsMs(Collection<String> workUnitKeys, int recentLimit,
                                                        String historyScope) {
+        return findHistoricalDurationsMsPerKey(workUnitKeys, recentLimit, historyScope);
+    }
+
+    /**
+     * Reads the history of one work unit key after another, page by page. The portable path, and the reference that
+     * every faster path must agree with.
+     */
+    Map<String, Long> findHistoricalDurationsMsPerKey(Collection<String> workUnitKeys, int recentLimit,
+                                                      String historyScope) {
         if (workUnitKeys == null || workUnitKeys.isEmpty()) {
             return Map.of();
         }
         int runLimit = Math.max(1, recentLimit);
         Map<String, Long> durations = new LinkedHashMap<>();
-        // Page by the last recorded row's timestamp, an upper bound on the selected observation's timestamp.
-        // Group remote rows by attempt and keep local and sessionless rows separate.
-        // In scoped PostgreSQL history, one index probe per session gives its upper bound.
-        // Blank legacy session IDs still represent independent observations, one per result.
-        String candidates = historyScope != null && "org.postgresql.Driver".equals(resolveDriverClassName(jdbcUrl))
+        boolean lateral = historyScope != null && "org.postgresql.Driver".equals(resolveDriverClassName(jdbcUrl));
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(perKeyHistorySql(lateral))) {
+            for (String key : workUnitKeys) {
+                PriorityQueue<DurationObservation> recent = new PriorityQueue<>(HISTORY_ORDER.reversed());
+                HistoryPage page = applyHistoryPage(collectHistoryPage(ps, key, historyScope, null, runLimit),
+                        key, recent, runLimit, Math.min(runLimit, HISTORY_PAGE_SIZE));
+                collectRemainingHistory(ps, key, historyScope, page, recent, runLimit);
+                averageDuration(recent).ifPresent(average -> durations.put(key, average));
+            }
+            return durations;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to query historical durations", e);
+        }
+    }
+
+    /**
+     * Page by the last recorded row's timestamp, an upper bound on the selected observation's timestamp.
+     * Group remote rows by attempt and keep local and sessionless rows separate.
+     * In scoped PostgreSQL history, one index probe per session gives its upper bound.
+     * Blank legacy session IDs still represent independent observations, one per result.
+     *
+     * @param lateral whether to use the scoped PostgreSQL form
+     * @param keyExpression the SQL expression for the work unit key, a parameter or a column
+     */
+    private static String historyCandidatesSql(boolean lateral, String keyExpression) {
+        return lateral
                 ? """
                         SELECT CASE WHEN TRIM(s.session_id) = '' THEN 0 ELSE 1 END AS candidate_kind,
                                CASE WHEN TRIM(s.session_id) = '' THEN e.id ELSE s.session_id END AS candidate_id,
@@ -1774,26 +1805,64 @@ public class JdbcDistributionStore implements DistributionStore {
                         CROSS JOIN LATERAL (
                             SELECT id, COALESCE(recorded_at, 0) AS upper_at
                             FROM dist_test_executions
-                            WHERE work_unit_key = ? AND session_id = s.session_id
+                            WHERE work_unit_key = %1$s AND session_id = s.session_id
                               AND (status IN ('PASSED', 'FAILED') OR (partition_id = 'local' AND status = 'SKIPPED'))
                             ORDER BY COALESCE(recorded_at, 0) DESC
                             LIMIT CASE WHEN TRIM(s.session_id) = '' THEN NULL ELSE 1 END
                         ) e
                         WHERE (CAST(? AS VARCHAR(1024)) IS NULL OR COALESCE(s.history_scope, CONCAT('name:', s.project_name)) = ?)
-                        """ : """
+                        """.formatted(keyExpression) : """
                         SELECT CASE WHEN TRIM(COALESCE(session_id, '')) = '' THEN 0 ELSE 1 END AS candidate_kind,
                                CASE WHEN TRIM(COALESCE(session_id, '')) = '' THEN id ELSE session_id END AS candidate_id,
                                MAX(COALESCE(recorded_at, 0)) AS upper_at
                         FROM dist_test_executions
-                        WHERE work_unit_key = ?
+                        WHERE work_unit_key = %1$s
                           AND (CAST(? AS VARCHAR(1024)) IS NULL OR session_id IN (
                               SELECT session_id FROM dist_sessions
                               WHERE COALESCE(history_scope, CONCAT('name:', project_name)) = ?))
                           AND (status IN ('PASSED', 'FAILED') OR (partition_id = 'local' AND status = 'SKIPPED'))
                         GROUP BY CASE WHEN TRIM(COALESCE(session_id, '')) = '' THEN 0 ELSE 1 END,
                                  CASE WHEN TRIM(COALESCE(session_id, '')) = '' THEN id ELSE session_id END
-                        """;
-        String sql = """
+                        """.formatted(keyExpression);
+    }
+
+    /**
+     * The rows of the candidates in {@code c}, grouped by attempt, with local and sessionless rows kept separate.
+     * Each branch filters on the key: kind 0 joins on the result id, kind 1 on the session id.
+     */
+    private static String historyDetailSql(String candidates, String keyExpression) {
+        return """
+                SELECT c.candidate_id, c.candidate_kind, c.upper_at, COALESCE(e.attempt, 1) AS run_attempt,
+                       CASE WHEN e.partition_id = 'local' OR c.candidate_kind = 0 THEN e.id END AS row_id,
+                       MAX(CASE WHEN e.partition_id = 'local' THEN 1 ELSE 0 END) AS local_run,
+                       MAX(CASE WHEN e.partition_id = 'local' THEN e.unique_id END) AS unique_id,
+                       MAX(CASE WHEN e.partition_id = 'local' THEN e.class_name END) AS class_name,
+                       MAX(CASE WHEN e.partition_id = 'local' THEN e.test_name END) AS test_name,
+                       MAX(CASE WHEN e.status IN ('PASSED', 'FAILED') THEN 1 ELSE 0 END) AS timed_result,
+                       SUM(CASE WHEN e.duration_ms > 0 THEN CAST(e.duration_ms AS DECIMAL(38, 0)) ELSE 0 END) AS total_ms,
+                       MAX(e.recorded_at) AS last_recorded_at
+                FROM %1$s c
+                JOIN (
+                    SELECT 0 AS candidate_kind, id AS candidate_id, id, session_id, partition_id, status, attempt,
+                           unique_id, class_name, test_name, duration_ms, recorded_at
+                    FROM dist_test_executions
+                    WHERE work_unit_key = %2$s
+                      AND (status IN ('PASSED', 'FAILED') OR (partition_id = 'local' AND status = 'SKIPPED'))
+                    UNION ALL
+                    SELECT 1 AS candidate_kind, session_id AS candidate_id, id, session_id, partition_id, status, attempt,
+                           unique_id, class_name, test_name, duration_ms, recorded_at
+                    FROM dist_test_executions
+                    WHERE work_unit_key = %2$s
+                      AND (status IN ('PASSED', 'FAILED') OR (partition_id = 'local' AND status = 'SKIPPED'))
+                ) e ON e.candidate_kind = c.candidate_kind AND e.candidate_id = c.candidate_id
+                GROUP BY c.candidate_id, c.candidate_kind, c.upper_at, COALESCE(e.attempt, 1),
+                         CASE WHEN e.partition_id = 'local' OR c.candidate_kind = 0 THEN e.id END
+                """.formatted(candidates, keyExpression);
+    }
+
+    /** One page of one key's history after a cursor; see {@link #collectHistoryPage} for its parameters. */
+    private static String perKeyHistorySql(boolean lateral) {
+        return """
                 WITH candidates AS (
                     SELECT candidate_kind, candidate_id, upper_at
                     FROM (
@@ -1804,62 +1873,38 @@ public class JdbcDistributionStore implements DistributionStore {
                     ORDER BY upper_at DESC, candidate_kind, candidate_id
                     FETCH FIRST ? ROWS ONLY
                 )
-                SELECT c.candidate_id, c.candidate_kind, c.upper_at, COALESCE(e.attempt, 1) AS run_attempt,
-                       CASE WHEN e.partition_id = 'local' OR c.candidate_kind = 0 THEN e.id END AS row_id,
-                       MAX(CASE WHEN e.partition_id = 'local' THEN 1 ELSE 0 END) AS local_run,
-                       MAX(CASE WHEN e.partition_id = 'local' THEN e.unique_id END) AS unique_id,
-                       MAX(CASE WHEN e.partition_id = 'local' THEN e.class_name END) AS class_name,
-                       MAX(CASE WHEN e.partition_id = 'local' THEN e.test_name END) AS test_name,
-                       MAX(CASE WHEN e.status IN ('PASSED', 'FAILED') THEN 1 ELSE 0 END) AS timed_result,
-                       SUM(CASE WHEN e.duration_ms > 0 THEN CAST(e.duration_ms AS DECIMAL(38, 0)) ELSE 0 END) AS total_ms,
-                       MAX(e.recorded_at) AS last_recorded_at
-                FROM candidates c
-                JOIN (
-                    SELECT 0 AS candidate_kind, id AS candidate_id, id, session_id, partition_id, status, attempt,
-                           unique_id, class_name, test_name, duration_ms, recorded_at
-                    FROM dist_test_executions
-                    WHERE work_unit_key = ?
-                      AND (status IN ('PASSED', 'FAILED') OR (partition_id = 'local' AND status = 'SKIPPED'))
-                    UNION ALL
-                    SELECT 1 AS candidate_kind, session_id AS candidate_id, id, session_id, partition_id, status, attempt,
-                           unique_id, class_name, test_name, duration_ms, recorded_at
-                    FROM dist_test_executions
-                    WHERE work_unit_key = ?
-                      AND (status IN ('PASSED', 'FAILED') OR (partition_id = 'local' AND status = 'SKIPPED'))
-                ) e ON e.candidate_kind = c.candidate_kind AND e.candidate_id = c.candidate_id
-                GROUP BY c.candidate_id, c.candidate_kind, c.upper_at, COALESCE(e.attempt, 1),
-                         CASE WHEN e.partition_id = 'local' OR c.candidate_kind = 0 THEN e.id END
+                %s
                 ORDER BY c.upper_at DESC, c.candidate_kind, c.candidate_id,
                          last_recorded_at ASC NULLS FIRST, run_attempt, row_id
-                """.formatted(candidates);
-        try (Connection conn = dataSource.getConnection();
-             PreparedStatement ps = conn.prepareStatement(sql)) {
-            for (String key : workUnitKeys) {
-                PriorityQueue<DurationObservation> recent = new PriorityQueue<>(HISTORY_ORDER.reversed());
-                HistoryPage page = new HistoryPage(null, 0);
-                // On equal timestamps, an unread candidate could still win the session ID tie-break.
-                do {
-                    page = collectHistoryPage(ps, key, historyScope, page.lastCandidate(), recent, runLimit);
-                } while (page.candidateCount() == Math.min(runLimit, HISTORY_PAGE_SIZE)
-                        && (recent.size() < runLimit || page.lastCandidate().upperAt() >= recent.element().recordedAt()));
-                if (!recent.isEmpty()) {
-                    BigDecimal sum = BigDecimal.ZERO;
-                    for (DurationObservation observation : recent) {
-                        sum = sum.add(observation.duration().max(BigDecimal.ONE));
-                    }
-                    BigDecimal average = sum.divide(BigDecimal.valueOf(recent.size()), 0, RoundingMode.HALF_UP);
-                    durations.put(key, average.min(BigDecimal.valueOf(Long.MAX_VALUE)).longValueExact());
-                }
-            }
-            return durations;
-        } catch (SQLException e) {
-            throw new IllegalStateException("Failed to query historical durations", e);
+                """.formatted(historyCandidatesSql(lateral, "?"), historyDetailSql("candidates", "?"));
+    }
+
+    /** Reads further pages of one key while an unread candidate could still change the selection. */
+    private static void collectRemainingHistory(PreparedStatement ps, String key, String historyScope, HistoryPage page,
+                                                PriorityQueue<DurationObservation> recent, int runLimit)
+            throws SQLException {
+        // On equal timestamps, an unread candidate could still win the session ID tie-break.
+        while (page.candidateCount() == page.pageSize()
+                && (recent.size() < runLimit || page.lastCandidate().upperAt() >= recent.element().recordedAt())) {
+            page = applyHistoryPage(collectHistoryPage(ps, key, historyScope, page.lastCandidate(), runLimit),
+                    key, recent, runLimit, Math.min(runLimit, HISTORY_PAGE_SIZE));
         }
     }
 
-    private static HistoryPage collectHistoryPage(PreparedStatement ps, String key, String historyScope,
-                                                  HistoryCursor after, PriorityQueue<DurationObservation> recent,
-                                                  int runLimit) throws SQLException {
+    private static Optional<Long> averageDuration(Collection<DurationObservation> recent) {
+        if (recent.isEmpty()) {
+            return Optional.empty();
+        }
+        BigDecimal sum = BigDecimal.ZERO;
+        for (DurationObservation observation : recent) {
+            sum = sum.add(observation.duration().max(BigDecimal.ONE));
+        }
+        BigDecimal average = sum.divide(BigDecimal.valueOf(recent.size()), 0, RoundingMode.HALF_UP);
+        return Optional.of(average.min(BigDecimal.valueOf(Long.MAX_VALUE)).longValueExact());
+    }
+
+    private static List<HistoryRow> collectHistoryPage(PreparedStatement ps, String key, String historyScope,
+                                                       HistoryCursor after, int runLimit) throws SQLException {
         long upperAt = after == null ? 0 : after.upperAt();
         int candidateKind = after == null ? LEGACY_HISTORY_ROW : after.kind();
         ps.setString(1, key);
@@ -1876,39 +1921,60 @@ public class JdbcDistributionStore implements DistributionStore {
         ps.setString(11, key);
         ps.setString(12, key);
 
+        List<HistoryRow> rows = new ArrayList<>();
+        try (ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                rows.add(readHistoryRow(rs));
+            }
+        }
+        return rows;
+    }
+
+    private static HistoryRow readHistoryRow(ResultSet rs) throws SQLException {
+        return new HistoryRow(rs.getString("candidate_id"), rs.getInt("candidate_kind"), rs.getLong("upper_at"),
+                rs.getInt("run_attempt"), rs.getInt("local_run") == 1, rs.getString("unique_id"),
+                rs.getString("class_name"), rs.getString("test_name"), rs.getInt("timed_result") == 1,
+                rs.getBigDecimal("total_ms"), rs.getLong("last_recorded_at"));
+    }
+
+    /**
+     * Applies one page of one key's history, rows in query order, to the recent observations.
+     *
+     * @param pageSize the candidate limit the page was read with
+     */
+    private static HistoryPage applyHistoryPage(List<HistoryRow> rows, String key,
+                                                PriorityQueue<DurationObservation> recent, int runLimit, int pageSize) {
         int count = 0;
         HistoryCursor cursor = null;
         SessionDurationHistory session = null;
-        try (ResultSet rs = ps.executeQuery()) {
-            while (rs.next()) {
-                String id = rs.getString("candidate_id");
-                int kind = rs.getInt("candidate_kind");
-                if (cursor == null || kind != cursor.kind() || !id.equals(cursor.id())) {
-                    retainSessionObservation(recent, runLimit, session);
-                    cursor = new HistoryCursor(id, kind, rs.getLong("upper_at"));
-                    count++;
-                    session = kind == LEGACY_HISTORY_ROW ? null : new SessionDurationHistory(id);
+        for (HistoryRow row : rows) {
+            String id = row.candidateId();
+            int kind = row.candidateKind();
+            if (cursor == null || kind != cursor.kind() || !id.equals(cursor.id())) {
+                retainSessionObservation(recent, runLimit, session);
+                cursor = new HistoryCursor(id, kind, row.upperAt());
+                count++;
+                session = kind == LEGACY_HISTORY_ROW ? null : new SessionDurationHistory(id);
+            }
+            long recordedAt = row.lastRecordedAt();
+            BigDecimal duration = row.totalMs();
+            boolean timed = row.timed();
+            if (session == null) {
+                if (timed) {
+                    retainObservation(recent, runLimit, new DurationObservation(id, duration, recordedAt, kind));
                 }
-                long recordedAt = rs.getLong("last_recorded_at");
-                BigDecimal duration = rs.getBigDecimal("total_ms");
-                boolean timed = rs.getInt("timed_result") == 1;
-                if (session == null) {
-                    if (timed) {
-                        retainObservation(recent, runLimit, new DurationObservation(id, duration, recordedAt, kind));
-                    }
+            } else {
+                int attempt = row.runAttempt();
+                if (row.localRun()) {
+                    session.addLocal(key, row.className(), row.testName(), row.uniqueId(),
+                            new LocalTestDuration(attempt, timed, duration, recordedAt));
                 } else {
-                    int attempt = rs.getInt("run_attempt");
-                    if (rs.getInt("local_run") == 1) {
-                        session.addLocal(key, rs.getString("class_name"), rs.getString("test_name"),
-                                rs.getString("unique_id"), new LocalTestDuration(attempt, timed, duration, recordedAt));
-                    } else {
-                        session.addRemote(attempt, duration, recordedAt);
-                    }
+                    session.addRemote(attempt, duration, recordedAt);
                 }
             }
         }
         retainSessionObservation(recent, runLimit, session);
-        return new HistoryPage(cursor, count);
+        return new HistoryPage(cursor, count, pageSize);
     }
 
     private static void retainSessionObservation(PriorityQueue<DurationObservation> recent, int runLimit,
@@ -1931,7 +1997,13 @@ public class JdbcDistributionStore implements DistributionStore {
     private record HistoryCursor(String id, int kind, long upperAt) {
     }
 
-    private record HistoryPage(HistoryCursor lastCandidate, int candidateCount) {
+    /** @param pageSize the candidate limit the page was read with; a full page may have a successor */
+    private record HistoryPage(HistoryCursor lastCandidate, int candidateCount, int pageSize) {
+    }
+
+    private record HistoryRow(String candidateId, int candidateKind, long upperAt, int runAttempt, boolean localRun,
+                              String uniqueId, String className, String testName, boolean timed, BigDecimal totalMs,
+                              long lastRecordedAt) {
     }
 
     private record DurationObservation(String id, BigDecimal duration, long recordedAt, int candidateKind) {
