@@ -2422,6 +2422,23 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void shouldForgetWrittenWorkerRowsSoEphemeralWorkersDoNotAccumulate() {
+        useControlledClock(false);
+        for (int i = 0; i < 20; i++) {
+            join("ephemeral-" + i, null, null, JDK);
+            coordinator.handleWorkerDisconnect("ephemeral-" + i);
+        }
+        join("still-connected", null, null, JDK);
+        coordinator.flushWritesForTest();
+
+        // Every submitted row is in the store now, so nothing is kept in memory; live workers still show.
+        assertThat(coordinator.unwrittenWorkerRowCount()).isZero();
+        assertThat(coordinator.listWorkers()).hasSize(21)
+                .filteredOn(worker -> worker.state() != WorkerState.OFFLINE)
+                .extracting(WorkerRecord::workerId).containsExactly("still-connected");
+    }
+
+    @Test
     void shouldListTheLatestWorkerStateBeforeItIsWritten() {
         try (var gated = useGatedStore()) {
             join("first", null, null, JDK);

@@ -16,6 +16,7 @@
 
 package org.citrusframework.distribution.coordinator;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -26,6 +27,7 @@ import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 class LatestValueWriterTest {
 
@@ -170,6 +172,61 @@ class LatestValueWriterTest {
         writer.close();
         assertThat(written).containsExactly("last");
         assertThat(writer.pending()).isEmpty();
+    }
+
+    @Test
+    void survivesAnErrorThrownByTheWriteFunction() {
+        List<String> attempts = new CopyOnWriteArrayList<>();
+        List<String> written = new CopyOnWriteArrayList<>();
+        try (var writer = new LatestValueWriter<String>("error-test", (key, value) -> {
+            attempts.add(value);
+            if (attempts.size() == 1) {
+                throw new AssertionError("Simulated error");
+            }
+            written.add(value);
+        })) {
+            writer.submit("key", "value");
+            assertTimeoutPreemptively(Duration.ofSeconds(10), () -> { writer.flush(); });
+            assertThat(written).containsExactly("value");
+            writer.submit("key", "next");
+            assertTimeoutPreemptively(Duration.ofSeconds(10), () -> { writer.flush(); });
+            assertThat(written).containsExactly("value", "next");
+        }
+    }
+
+    @Test
+    void flushOnAStoppedWriterThrowsInsteadOfWaiting() {
+        var writer = new LatestValueWriter<String>("stopped-test", (key, value) -> {
+            throw new IllegalStateException("Simulated failure");
+        });
+        writer.submit("key", "value");
+        writer.close();
+        assertThat(writer.pending()).containsEntry("key", "value");
+        assertTimeoutPreemptively(Duration.ofSeconds(5), () -> {
+            assertThatThrownBy(writer::flush).isInstanceOf(IllegalStateException.class).hasMessageContaining("stopped");
+        });
+        assertTimeoutPreemptively(Duration.ofSeconds(5), () -> {
+            assertThatThrownBy(() -> writer.flush("key")).isInstanceOf(IllegalStateException.class);
+        });
+    }
+
+    @Test
+    void flushOfOneKeyIgnoresAnotherKeyThatKeepsFailing() {
+        List<String> written = new CopyOnWriteArrayList<>();
+        try (var writer = new LatestValueWriter<String>("key-flush-test", (key, value) -> {
+            if (key.equals("bad")) {
+                throw new IllegalStateException("Simulated failure");
+            }
+            written.add(key + "=" + value);
+        })) {
+            writer.submit("bad", "x");
+            writer.submit("good", "y");
+            assertTimeoutPreemptively(Duration.ofSeconds(10), () -> { writer.flush("good"); });
+            assertThat(written).containsExactly("good=y");
+            assertThat(writer.pending()).containsOnlyKeys("bad");
+            assertThatThrownBy(writer::flush).isInstanceOf(IllegalStateException.class).hasMessageContaining("bad");
+            writer.discard("bad");
+        }
     }
 
     private static void await(CountDownLatch latch) {

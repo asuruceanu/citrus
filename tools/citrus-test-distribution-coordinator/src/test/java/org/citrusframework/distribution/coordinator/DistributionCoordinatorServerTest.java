@@ -338,8 +338,11 @@ class DistributionCoordinatorServerTest {
                     assertThat(collector.closeReason).doesNotContain(key.secretKey(), hash);
                     assertThat(api("DELETE", pool, null).statusCode()).isEqualTo(200);
                     var events = delivered.get(5, TimeUnit.SECONDS);
+                    // worker.updated is published by the coordinator's background status writer, so only its presence
+                    // is guaranteed, not its position among the events published under the coordinator lock.
                     assertThat(events).extracting(CoordinatorEvent::type).containsSubsequence("pool.updated",
-                            "worker.registered", "worker.updated", "pool.updated", "worker.rejected", "pool.deleted");
+                            "worker.registered", "pool.updated", "worker.rejected", "pool.deleted");
+                    assertThat(events).extracting(CoordinatorEvent::type).contains("worker.updated");
                     assertThat(events).filteredOn(event -> event.type().equals("worker.rejected")).singleElement()
                             .satisfies(event -> assertThat(event.data()).containsEntry("code", "REVOKED_REGISTRATION_KEY"));
                     assertThat(DistributionJson.toJson(events)).doesNotContain(key.secretKey(), hash, "secretKey", "keyHash");
@@ -350,13 +353,18 @@ class DistributionCoordinatorServerTest {
         }
     }
 
+    /** Collects until both pool.deleted and the asynchronously published worker.updated have arrived. */
     private static List<CoordinatorEvent> collectUntilPoolDeleted(Stream<String> lines) {
         var events = new ArrayList<CoordinatorEvent>();
         var data = lines.filter(line -> line.startsWith("data: ")).iterator();
+        boolean poolDeleted = false;
+        boolean workerUpdated = false;
         while (data.hasNext()) {
             var event = DistributionJson.fromJson(data.next().substring("data: ".length()), CoordinatorEvent.class);
             events.add(event);
-            if ("pool.deleted".equals(event.type())) {
+            poolDeleted |= "pool.deleted".equals(event.type());
+            workerUpdated |= "worker.updated".equals(event.type());
+            if (poolDeleted && workerUpdated) {
                 break;
             }
         }

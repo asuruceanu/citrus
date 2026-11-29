@@ -24,6 +24,7 @@ import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 import java.util.function.BinaryOperator;
+import java.util.function.Predicate;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -47,6 +48,7 @@ final class LatestValueWriter<V> implements AutoCloseable {
     /** Failed attempts a {@link #flush()} tolerates for one value before it gives up. */
     static final int FLUSH_ATTEMPTS = 3;
     private static final long CLOSE_TIMEOUT_MS = 10_000L;
+    private static final long FLUSH_POLL_MS = 100L;
 
     private final String name;
     private final BiConsumer<String, V> write;
@@ -113,12 +115,27 @@ final class LatestValueWriter<V> implements AutoCloseable {
 
     /**
      * Returns once every value submitted before the call is written or replaced by a newer submission. Throws if a
-     * value fails {@value #FLUSH_ATTEMPTS} more times while this flush waits; the value stays pending.
+     * value fails {@value #FLUSH_ATTEMPTS} more times while this flush waits (the value stays pending), or if the
+     * writer thread has stopped with values still pending.
      */
     void flush() {
+        flush(key -> true);
+    }
+
+    /** Like {@link #flush()}, but waits only for the value pending for {@code key}; other keys may keep failing. */
+    void flush(String key) {
+        flush(key::equals);
+    }
+
+    private void flush(Predicate<String> keys) {
         lock.lock();
         try {
-            Map<String, Entry<V>> awaited = new HashMap<>(pending);
+            Map<String, Entry<V>> awaited = new HashMap<>();
+            pending.forEach((key, entry) -> {
+                if (keys.test(key)) {
+                    awaited.put(key, entry);
+                }
+            });
             Map<String, Integer> failuresAtStart = new HashMap<>();
             awaited.forEach((key, entry) -> failuresAtStart.put(key, entry.failures));
             flushers++;
@@ -134,8 +151,15 @@ final class LatestValueWriter<V> implements AutoCloseable {
                             throw new IllegalStateException("Writer " + name + " could not write the value for " + e.getKey());
                         }
                     }
-                    changed.awaitUninterruptibly();
+                    if (!thread.isAlive()) {
+                        throw new IllegalStateException("Writer " + name + " has stopped with values still pending");
+                    }
+                    // Bounded, so a writer thread that died without signalling cannot block this caller forever.
+                    changed.awaitNanos(TimeUnit.MILLISECONDS.toNanos(FLUSH_POLL_MS));
                 }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Interrupted while flushing writer " + name, e);
             } finally {
                 flushers--;
             }
@@ -156,7 +180,10 @@ final class LatestValueWriter<V> implements AutoCloseable {
         }
     }
 
-    /** Writes what is pending, then stops the thread. Later submissions are ignored. */
+    /**
+     * Writes what is pending, then stops the thread. Later submissions are ignored. Values that could not be written
+     * stay in {@link #pending()}, and a later flush reports them instead of waiting.
+     */
     @Override
     public void close() {
         lock.lock();
@@ -175,7 +202,6 @@ final class LatestValueWriter<V> implements AutoCloseable {
         lock.lock();
         try {
             closed = true;
-            pending.clear();
             changed.signalAll();
         } finally {
             lock.unlock();
@@ -188,19 +214,36 @@ final class LatestValueWriter<V> implements AutoCloseable {
     }
 
     private void run() {
+        try {
+            drain();
+        } finally {
+            lock.lock();
+            try {
+                // Wakes flushers so they notice the thread is gone.
+                changed.signalAll();
+            } finally {
+                lock.unlock();
+            }
+        }
+    }
+
+    private void drain() {
         while (true) {
             String key;
             Entry<V> entry;
             lock.lock();
             try {
                 Map.Entry<String, Entry<V>> next;
-                while ((next = nextDue()) == null) {
+                while (true) {
                     if (closed) {
                         return;
                     }
+                    if ((next = nextDue()) != null) {
+                        break;
+                    }
                     long wait = nextRetryDelay();
                     if (wait < 0) {
-                        changed.awaitUninterruptibly();
+                        changed.await();
                     } else {
                         changed.await(wait, TimeUnit.MILLISECONDS);
                     }
@@ -208,16 +251,17 @@ final class LatestValueWriter<V> implements AutoCloseable {
                 key = next.getKey();
                 entry = next.getValue();
             } catch (InterruptedException e) {
-                // Only close() stops this thread; keep draining.
+                // Only close() stops this thread; re-check the closed flag and keep draining otherwise.
                 continue;
             } finally {
                 lock.unlock();
             }
 
-            RuntimeException failure = null;
+            Throwable failure = null;
             try {
                 write.accept(key, entry.value);
-            } catch (RuntimeException e) {
+            } catch (Throwable e) {
+                // Any failure, Errors included, counts as a failed attempt: the thread must survive to retry.
                 failure = e;
             }
 

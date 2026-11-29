@@ -117,11 +117,13 @@ public final class SessionCoordinator {
     private final LatestValueWriter<WorkerUpdate> workerWriter;
     private final LatestValueWriter<SessionSummary> summaryWriter;
     /**
-     * The newest worker row submitted for each worker (guarded by this). It is what the store would hold if writes
-     * were synchronous, so readers overlay it on the stored rows and never see a row older than the coordinator's.
+     * The newest worker row submitted for each worker and not yet written. It is what the store would hold if writes
+     * were synchronous. Put under this monitor before submitting; the writer removes exactly the row it wrote, without
+     * this monitor. Readers snapshot it before reading the store and prefer the snapshot, so they never see a row
+     * older than the coordinator's state at the snapshot: a row missing from the snapshot was already written.
      */
-    private final Map<String, WorkerRecord> latestWorkerRows = new HashMap<>();
-    /** The newest running summary submitted for each running session. Removed when the session finishes. */
+    private final Map<String, WorkerRecord> latestWorkerRows = new ConcurrentHashMap<>();
+    /** The newest running summary per session not yet written; handled like {@link #latestWorkerRows}. */
     private final Map<String, SessionSummary> latestRunningSummaries = new ConcurrentHashMap<>();
 
     public SessionCoordinator(DistributionCoordinatorConfig config, DistributionStore store, CoordinatorEventStreamHub eventHub) {
@@ -141,6 +143,8 @@ public final class SessionCoordinator {
         if (update.publish()) {
             eventHub.publish("worker.updated", null, row.activePartitionId(), workerId, Map.of("state", row.state().name()));
         }
+        // Readers now find this row in the store. A newer row submitted meanwhile is a different value and stays.
+        latestWorkerRows.remove(workerId, row);
     }
 
     /** Runs on the writer thread. Must not take this coordinator's monitor. */
@@ -148,6 +152,12 @@ public final class SessionCoordinator {
         if (!store.updateRunningSessionSummary(sessionId, summary)) {
             LOG.debug("Skipped the running summary of session {}: it is no longer running", sessionId);
         }
+        latestRunningSummaries.remove(sessionId, summary);
+    }
+
+    /** Worker rows submitted but not yet written; for tests that check the overlay does not grow with churn. */
+    int unwrittenWorkerRowCount() {
+        return latestWorkerRows.size();
     }
 
     /** Writes the pending worker rows and running summaries, then stops the writers. Call before closing the store. */
@@ -591,7 +601,8 @@ public final class SessionCoordinator {
             for (WorkerConnection wc : workers.values()) {
                 liveWorkerIds.add(wc.workerId);
             }
-            for (WorkerRecord wr : currentWorkerRows(store.listWorkers())) {
+            Map<String, WorkerRecord> unwritten = Map.copyOf(latestWorkerRows);
+            for (WorkerRecord wr : currentWorkerRows(unwritten, store.listWorkers())) {
                 if (wr.state() == WorkerState.BUSY
                         && wr.activePartitionId() != null
                         && abortedPartitionIds.contains(wr.activePartitionId())
@@ -726,7 +737,8 @@ public final class SessionCoordinator {
     }
 
     public Optional<SessionDetailResponse> getSessionDetail(String sessionId) {
-        return store.findSession(sessionId).map(this::withLatestRunningSummary).map(session -> {
+        SessionSummary unwritten = latestRunningSummaries.get(sessionId);
+        return store.findSession(sessionId).map(session -> withRunningSummary(session, unwritten)).map(session -> {
             List<WorkspaceChange> changes = store.findWorkspaceChanges(sessionId);
             return new SessionDetailResponse(session, changes.stream().map(WorkspaceChange::path).toList(),
                     store.listPartitions(sessionId), store.listTestExecutions(sessionId), changes);
@@ -738,17 +750,17 @@ public final class SessionCoordinator {
     }
 
     public List<BuildSessionRecord> listSessions(int limit, boolean completeGroups) {
-        return store.listSessions(limit, completeGroups).stream().map(this::withLatestRunningSummary).toList();
+        Map<String, SessionSummary> unwritten = Map.copyOf(latestRunningSummaries);
+        return store.listSessions(limit, completeGroups).stream()
+                .map(session -> withRunningSummary(session, unwritten.get(session.sessionId()))).toList();
     }
 
     /**
-     * Overlays the newest running summary not yet written. The overlay is read after the row, and a summary is
-     * recorded before it is submitted, so it is never older than the stored one.
+     * Overlays a running summary not yet written, taken before the row was read. A summary missing from that snapshot
+     * was already written, so the result is never older than the coordinator's state at the snapshot.
      */
-    private BuildSessionRecord withLatestRunningSummary(BuildSessionRecord session) {
-        SessionSummary summary = session.status() == SessionStatus.RUNNING
-                ? latestRunningSummaries.get(session.sessionId()) : null;
-        if (summary == null) {
+    private static BuildSessionRecord withRunningSummary(BuildSessionRecord session, SessionSummary summary) {
+        if (summary == null || session.status() != SessionStatus.RUNNING) {
             return session;
         }
         return new BuildSessionRecord(session.sessionId(), session.projectName(), session.gitBranch(),
@@ -845,7 +857,7 @@ public final class SessionCoordinator {
             return Deletion.ACTIVE;
         }
         // Submissions happen only under this monitor, so after the flush no status write can recreate the row.
-        workerWriter.flush();
+        workerWriter.flush(workerId);
         if (!store.deleteOfflineWorker(workerId)) {
             return store.listWorkers().stream().anyMatch(worker -> workerId.equals(worker.workerId()))
                     ? Deletion.ACTIVE : Deletion.MISSING;
@@ -856,10 +868,11 @@ public final class SessionCoordinator {
     }
 
     public List<WorkerRecord> listWorkers() {
-        // Store read happens outside the coordinator monitor; only the in-memory merge holds it.
+        // Snapshot the unwritten rows before reading the store; see latestWorkerRows. Store I/O stays outside the monitor.
+        Map<String, WorkerRecord> unwritten = Map.copyOf(latestWorkerRows);
         List<WorkerRecord> stored = store.listWorkers();
         synchronized (this) {
-            return currentWorkerRows(stored).stream().map(worker -> {
+            return currentWorkerRows(unwritten, stored).stream().map(worker -> {
                 var connections = connectionsByWorker.get(worker.workerId());
                 if (connections == null) {
                     return worker;
@@ -872,14 +885,13 @@ public final class SessionCoordinator {
     }
 
     /**
-     * Overlays the newest submitted worker rows on stored rows, adding workers not written yet. Call under this
-     * monitor, after reading {@code stored}: every row the store returned was submitted no later than the row in
-     * {@link #latestWorkerRows}, so the overlay is never older than the store.
+     * Overlays unwritten worker rows, snapshot from {@link #latestWorkerRows} before {@code stored} was read, on the
+     * stored rows, adding workers not written yet.
      */
-    private List<WorkerRecord> currentWorkerRows(List<WorkerRecord> stored) {
+    private static List<WorkerRecord> currentWorkerRows(Map<String, WorkerRecord> unwritten, List<WorkerRecord> stored) {
         Map<String, WorkerRecord> rows = new LinkedHashMap<>();
         stored.forEach(row -> rows.put(row.workerId(), row));
-        rows.putAll(latestWorkerRows);
+        rows.putAll(unwritten);
         List<WorkerRecord> merged = new ArrayList<>(rows.values());
         merged.sort(Comparator.comparingLong(WorkerRecord::registeredAt));
         return merged;
