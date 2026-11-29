@@ -639,6 +639,35 @@ class JdbcDistributionStorePostgresIT {
     }
 
     @Test
+    void shouldKeepTestsWhoseRunsHaveNoRecordedTime() throws Exception {
+        String jdbcUrl = PostgresTestDatabase.newDatabaseUrl();
+        try (JdbcDistributionStore store = open(jdbcUrl)) {
+            // Legacy rows without a recorded_at, inserted directly so that the store's binding is bypassed.
+            try (Connection conn = DriverManager.getConnection(jdbcUrl, PostgresTestDatabase.username(), PostgresTestDatabase.password());
+                 Statement stmt = conn.createStatement()) {
+                stmt.execute("INSERT INTO dist_test_executions (id, session_id, partition_id, worker_id, work_unit_key, "
+                        + "class_name, test_name, status, duration_ms, attempt, flaky) VALUES "
+                        + "('n-1', 's', 'p', 'w', 'legacy', 'a.Legacy', 't()', 'FAILED', 100, 1, FALSE), "
+                        + "('n-2', 's', 'p', 'w', 'legacy', 'a.Legacy', 't()', 'FAILED', 300, 2, FALSE)");
+            }
+            store.saveTestExecution(new TestExecutionRecord("r-1", "s", "p", "w", "recent", "a.Recent", "t()",
+                    TestOutcomeStatus.FAILED, 50L, 1, false, null, null, List.of(), 5_000L));
+
+            List<TestHistorySummary> history = store.listTestHistory(10);
+
+            assertThat(history).extracting(TestHistorySummary::workUnitKey).containsExactly("legacy", "recent");
+            assertThat(history.get(0)).satisfies(h -> {
+                assertThat(h.lastStatus()).isEqualTo(TestOutcomeStatus.PASSED);
+                assertThat(h.totalRuns()).isEqualTo(2);
+                assertThat(h.failedRuns()).isEqualTo(2);
+                assertThat(h.avgDurationMs()).isEqualTo(200L);
+                assertThat(h.maxDurationMs()).isEqualTo(300L);
+            });
+            assertThat(history.get(1).lastStatus()).isEqualTo(TestOutcomeStatus.FAILED);
+        }
+    }
+
+    @Test
     void picksTheLatestStatusByAttemptThenIdOnRecordedAtTies() {
         try (var store = open(PostgresTestDatabase.newDatabaseUrl())) {
             store.saveTestExecution(new TestExecutionRecord("x-1", "s", "part", "worker", "byAttempt", "a.T", "t()",

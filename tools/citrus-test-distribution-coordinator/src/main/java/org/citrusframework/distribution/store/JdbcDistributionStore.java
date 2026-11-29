@@ -2162,7 +2162,7 @@ public class JdbcDistributionStore implements DistributionStore {
                 )
                 SELECT t.project_scope, t.project_name, t.work_unit_key, t.class_name, t.test_name,
                        t.avg_ms, t.max_ms, t.total_runs, t.passed_runs, t.failed_runs, t.flaky_runs, e.status
-                FROM top_tests t JOIN scoped_tests e ON e.project_scope = t.project_scope
+                FROM top_tests t LEFT JOIN scoped_tests e ON e.project_scope = t.project_scope
                     AND COALESCE(e.work_unit_key, '') = COALESCE(t.work_unit_key, '')
                     AND COALESCE(e.class_name, '') = COALESCE(t.class_name, '')
                     AND COALESCE(e.test_name, '') = COALESCE(t.test_name, '') AND e.recorded_at = t.last_at
