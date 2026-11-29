@@ -37,6 +37,7 @@ import org.citrusframework.distribution.model.SessionSummary;
 import org.citrusframework.distribution.model.SubmitWorkRequest;
 import org.citrusframework.distribution.model.SubmitWorkResponse;
 import org.citrusframework.distribution.model.TestExecutionRecord;
+import org.citrusframework.distribution.model.TestHistorySummary;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
 import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.model.WorkerRecord;
@@ -635,6 +636,23 @@ class JdbcDistributionStorePostgresIT {
                                            List<WorkUnitSpec> units, long startedAt, long finishedAt) {
         store.savePartition(new PartitionRecord(partitionId, sessionId, "w", PartitionState.COMPLETED, 1, 1000,
                 startedAt, finishedAt, Map.of(), units, "core", true, "target", List.of(), List.of(), List.of(), null));
+    }
+
+    @Test
+    void picksTheLatestStatusByAttemptThenIdOnRecordedAtTies() {
+        try (var store = open(PostgresTestDatabase.newDatabaseUrl())) {
+            store.saveTestExecution(new TestExecutionRecord("x-1", "s", "part", "worker", "byAttempt", "a.T", "t()",
+                    TestOutcomeStatus.FAILED, 10, 1, false, null, null, List.of(), 5_000L));
+            store.saveTestExecution(new TestExecutionRecord("x-2", "s", "part", "worker", "byAttempt", "a.T", "t()",
+                    TestOutcomeStatus.PASSED, 10, 2, false, null, null, List.of(), 5_000L));
+            store.saveTestExecution(new TestExecutionRecord("a", "s", "part", "worker", "byId", "a.T", "t()",
+                    TestOutcomeStatus.FAILED, 10, 1, false, null, null, List.of(), 5_000L));
+            store.saveTestExecution(new TestExecutionRecord("b", "s", "part", "worker", "byId", "a.T", "t()",
+                    TestOutcomeStatus.PASSED, 10, 1, false, null, null, List.of(), 5_000L));
+
+            assertThat(store.listTestHistory(10)).hasSize(2)
+                    .extracting(TestHistorySummary::lastStatus).containsOnly(TestOutcomeStatus.PASSED);
+        }
     }
 
     private static void saveDuration(JdbcDistributionStore store, String key, String session, int attempt,

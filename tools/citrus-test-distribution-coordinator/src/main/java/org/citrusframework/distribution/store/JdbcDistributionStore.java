@@ -2141,47 +2141,50 @@ public class JdbcDistributionStore implements DistributionStore {
 
     @Override
     public List<TestHistorySummary> listTestHistory(int limit) {
-        String scoped = """
+        // The slowest groups are cut off inside the CTE, so the latest status is only read for those. The group
+        // columns make the cut deterministic when averages tie. Rows of one group sharing the newest recorded_at
+        // arrive ordered by attempt, then id, and the last one wins.
+        String sql = """
                 WITH scoped_tests AS (
                     SELECT e.*, s.project_name,
                            COALESCE(s.history_scope, CONCAT('name:', COALESCE(s.project_name, ''))) AS project_scope
                     FROM dist_test_executions e LEFT JOIN dist_sessions s ON e.session_id = s.session_id
-                )
-                """;
-        String sql = scoped + """
-                SELECT project_scope, MAX(project_name) AS project_name, work_unit_key, class_name, test_name,
-                       AVG(duration_ms) AS avg_ms, MAX(duration_ms) AS max_ms, COUNT(*) AS total_runs,
-                       SUM(CASE WHEN status='PASSED' THEN 1 ELSE 0 END) AS passed_runs,
-                       SUM(CASE WHEN status='FAILED' THEN 1 ELSE 0 END) AS failed_runs,
-                       SUM(CASE WHEN flaky=TRUE THEN 1 ELSE 0 END) AS flaky_runs
-                FROM scoped_tests GROUP BY project_scope, work_unit_key, class_name, test_name ORDER BY avg_ms DESC
-                """;
-        // Find the latest outcome per project and test in one ordered pass.
-        String latestStatusSql = scoped + """
-                SELECT e.project_scope, e.work_unit_key, e.class_name, e.test_name, e.status
-                FROM scoped_tests e JOIN (
-                    SELECT project_scope, work_unit_key, class_name, test_name, MAX(recorded_at) AS last_at
+                ), top_tests AS (
+                    SELECT project_scope, MAX(project_name) AS project_name, work_unit_key, class_name, test_name,
+                           AVG(duration_ms) AS avg_ms, MAX(duration_ms) AS max_ms, COUNT(*) AS total_runs,
+                           SUM(CASE WHEN status='PASSED' THEN 1 ELSE 0 END) AS passed_runs,
+                           SUM(CASE WHEN status='FAILED' THEN 1 ELSE 0 END) AS failed_runs,
+                           SUM(CASE WHEN flaky=TRUE THEN 1 ELSE 0 END) AS flaky_runs,
+                           MAX(recorded_at) AS last_at
                     FROM scoped_tests GROUP BY project_scope, work_unit_key, class_name, test_name
-                ) m ON e.project_scope = m.project_scope
-                    AND COALESCE(e.work_unit_key, '') = COALESCE(m.work_unit_key, '')
-                    AND COALESCE(e.class_name, '') = COALESCE(m.class_name, '')
-                    AND COALESCE(e.test_name, '') = COALESCE(m.test_name, '') AND e.recorded_at = m.last_at
-                ORDER BY e.attempt, e.id
+                    ORDER BY avg_ms DESC, project_scope, work_unit_key, class_name, test_name
+                    FETCH FIRST ? ROWS ONLY
+                )
+                SELECT t.project_scope, t.project_name, t.work_unit_key, t.class_name, t.test_name,
+                       t.avg_ms, t.max_ms, t.total_runs, t.passed_runs, t.failed_runs, t.flaky_runs, e.status
+                FROM top_tests t JOIN scoped_tests e ON e.project_scope = t.project_scope
+                    AND COALESCE(e.work_unit_key, '') = COALESCE(t.work_unit_key, '')
+                    AND COALESCE(e.class_name, '') = COALESCE(t.class_name, '')
+                    AND COALESCE(e.test_name, '') = COALESCE(t.test_name, '') AND e.recorded_at = t.last_at
+                ORDER BY t.avg_ms DESC, t.project_scope, t.work_unit_key, t.class_name, t.test_name, e.attempt, e.id
                 """;
-        List<TestHistorySummary> history = new ArrayList<>();
+        Map<String, TestHistorySummary> history = new java.util.LinkedHashMap<>();
         try (Connection conn = dataSource.getConnection();
-             PreparedStatement ps = conn.prepareStatement(sql);
-             PreparedStatement latestPs = conn.prepareStatement(latestStatusSql)) {
-            ps.setMaxRows(Math.max(1, limit));
-            List<String[]> keys = new ArrayList<>();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setInt(1, Math.max(1, limit));
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
                     String key = rs.getString("work_unit_key");
                     String className = rs.getString("class_name");
                     String testName = rs.getString("test_name");
                     String scope = rs.getString("project_scope");
-                    keys.add(new String[] {scope, key, className, testName});
-                    history.add(new TestHistorySummary(
+                    String rawStatus = rs.getString("status");
+                    String groupKey = historyKey(scope, key, className, testName);
+                    TestHistorySummary previous = history.get(groupKey);
+                    TestOutcomeStatus status = rawStatus != null && !rawStatus.isBlank()
+                            ? TestOutcomeStatus.valueOf(rawStatus)
+                            : previous != null ? previous.lastStatus() : TestOutcomeStatus.PASSED;
+                    history.put(groupKey, new TestHistorySummary(
                             key,
                             className,
                             testName,
@@ -2191,37 +2194,13 @@ public class JdbcDistributionStore implements DistributionStore {
                             rs.getInt("passed_runs"),
                             rs.getInt("failed_runs"),
                             rs.getInt("flaky_runs"),
-                            TestOutcomeStatus.PASSED,
+                            status,
                             scope,
                             rs.getString("project_name")
                     ));
                 }
             }
-            Map<String, TestOutcomeStatus> latest = new java.util.HashMap<>();
-            java.util.Set<String> wanted = new java.util.HashSet<>();
-            for (String[] k : keys) {
-                wanted.add(historyKey(k[0], k[1], k[2], k[3]));
-            }
-            latestPs.setFetchSize(2_000);
-            try (ResultSet lrs = latestPs.executeQuery()) {
-                while (lrs.next()) {
-                    String k = historyKey(lrs.getString(1), lrs.getString(2), lrs.getString(3), lrs.getString(4));
-                    String rawStatus = lrs.getString(5);
-                    if (wanted.contains(k) && rawStatus != null && !rawStatus.isBlank()) {
-                        latest.put(k, TestOutcomeStatus.valueOf(rawStatus));
-                    }
-                }
-            }
-            for (int i = 0; i < history.size(); i++) {
-                TestHistorySummary h = history.get(i);
-                TestOutcomeStatus status = latest.get(historyKey(h.projectScope(), h.workUnitKey(), h.className(), h.testName()));
-                if (status != null && status != h.lastStatus()) {
-                    history.set(i, new TestHistorySummary(h.workUnitKey(), h.className(), h.testName(),
-                            h.avgDurationMs(), h.maxDurationMs(), h.totalRuns(), h.passedRuns(), h.failedRuns(),
-                            h.flakyRuns(), status, h.projectScope(), h.projectName()));
-                }
-            }
-            return history;
+            return new ArrayList<>(history.values());
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to query test history", e);
         }

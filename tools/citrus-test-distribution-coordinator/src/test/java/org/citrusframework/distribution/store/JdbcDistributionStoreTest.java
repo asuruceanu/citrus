@@ -1010,6 +1010,59 @@ class JdbcDistributionStoreTest {
                     .satisfies(h -> assertThat(h.lastStatus()).isEqualTo(TestOutcomeStatus.FAILED));
             assertThat(history).filteredOn(h -> h.workUnitKey().equals("u11")).singleElement()
                     .satisfies(h -> assertThat(h.lastStatus()).isEqualTo(TestOutcomeStatus.PASSED));
+
+            long startedAt = System.nanoTime();
+            List<TestHistorySummary> slowest = store.listTestHistory(10);
+            long elapsedMs = java.time.Duration.ofNanos(System.nanoTime() - startedAt).toMillis();
+            assertThat(slowest).hasSize(10);
+            assertThat(elapsedMs).isLessThan(500L);
+        }
+    }
+
+    @Test
+    void shouldPickLatestStatusByAttemptThenIdOnRecordedAtTies() {
+        try (JdbcDistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:ties_" + System.nanoTime(), "SA", "")) {
+            store.initialize();
+            // Same recorded_at: the higher attempt wins.
+            store.saveTestExecution(new TestExecutionRecord("x-1", "s", "p", "w", "byAttempt", "a.T", "t()",
+                    TestOutcomeStatus.FAILED, 10L, 1, false, null, null, List.of(), 5_000L));
+            store.saveTestExecution(new TestExecutionRecord("x-2", "s", "p", "w", "byAttempt", "a.T", "t()",
+                    TestOutcomeStatus.PASSED, 10L, 2, false, null, null, List.of(), 5_000L));
+            // Same recorded_at and attempt: the higher id wins.
+            store.saveTestExecution(new TestExecutionRecord("a", "s", "p", "w", "byId", "a.T", "t()",
+                    TestOutcomeStatus.FAILED, 10L, 1, false, null, null, List.of(), 5_000L));
+            store.saveTestExecution(new TestExecutionRecord("b", "s", "p", "w", "byId", "a.T", "t()",
+                    TestOutcomeStatus.PASSED, 10L, 1, false, null, null, List.of(), 5_000L));
+
+            List<TestHistorySummary> history = store.listTestHistory(10);
+
+            assertThat(history).hasSize(2);
+            assertThat(history).extracting(TestHistorySummary::lastStatus)
+                    .containsOnly(TestOutcomeStatus.PASSED);
+        }
+    }
+
+    @Test
+    void shouldReturnOnlyTheSlowestTestsWithTheirLatestStatus() {
+        try (JdbcDistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:slowest_" + System.nanoTime(), "SA", "")) {
+            store.initialize();
+            for (int t = 0; t < 50; t++) {
+                // Average duration is 100 + t; the first run fails, the last run passes, except for every 5th test.
+                store.saveTestExecution(new TestExecutionRecord("e1-" + t, "s", "p", "w", "u" + t, "a.T" + t, "t()",
+                        t % 5 == 0 ? TestOutcomeStatus.PASSED : TestOutcomeStatus.FAILED, 90L + t, 1, false,
+                        null, null, List.of(), 1_000L));
+                store.saveTestExecution(new TestExecutionRecord("e2-" + t, "s", "p", "w", "u" + t, "a.T" + t, "t()",
+                        t % 5 == 0 ? TestOutcomeStatus.FAILED : TestOutcomeStatus.PASSED, 110L + t, 1, false,
+                        null, null, List.of(), 2_000L));
+            }
+
+            List<TestHistorySummary> history = store.listTestHistory(5);
+
+            assertThat(history).extracting(TestHistorySummary::workUnitKey)
+                    .containsExactly("u49", "u48", "u47", "u46", "u45");
+            assertThat(history).extracting(TestHistorySummary::lastStatus)
+                    .containsExactly(TestOutcomeStatus.PASSED, TestOutcomeStatus.PASSED, TestOutcomeStatus.PASSED,
+                            TestOutcomeStatus.PASSED, TestOutcomeStatus.FAILED);
         }
     }
 
