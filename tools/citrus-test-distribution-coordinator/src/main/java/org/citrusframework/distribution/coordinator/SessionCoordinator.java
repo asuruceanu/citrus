@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -192,16 +193,60 @@ public final class SessionCoordinator {
         return new BuildSessionResponse(sessionId, SessionStatus.RUNNING);
     }
 
-    public synchronized SubmitWorkResponse submitWork(String sessionId, SubmitWorkRequest request) {
+    /**
+     * Records a submission and schedules its partitions. History reads run between two short critical sections so
+     * that worker messages, dispatch and lease sweeps are not blocked while the store scans previous partitions.
+     */
+    public SubmitWorkResponse submitWork(String sessionId, SubmitWorkRequest request) {
+        List<WorkUnitSpec> units;
+        String historyScope;
+        boolean measureWidth;
+        synchronized (this) {
+            SessionRuntime session = requireSession(sessionId);
+            Optional<SubmitWorkResponse> persisted = store.findWorkSubmission(sessionId, request.submissionId());
+            if (persisted.isPresent()) {
+                return persisted.get();
+            }
+            units = submittedUnits(request);
+            historyScope = session.historyScope;
+            measureWidth = session.requestedMaxPartitionSize <= 0 && request.outputPaths().isEmpty()
+                    && request.partitionPolicy() == PartitionPolicy.LPT && config.minPartitionDurationMs() > 0;
+        }
+
+        Map<String, Long> historicalDurations = store.findHistoricalDurationsMs(
+                units.stream().map(WorkUnitSpec::key).toList(), 10, historyScope);
+        Map<Map<String, String>, OptionalLong> measuredWalls = new HashMap<>();
+        if (measureWidth) {
+            Map<Map<String, String>, List<WorkUnitSpec>> groups = new LinkedHashMap<>();
+            units.forEach(unit -> groups.computeIfAbsent(unit.requiredCapabilities(), k -> new ArrayList<>()).add(unit));
+            groups.forEach((capabilities, group) -> {
+                if (group.size() > 1) {
+                    measuredWalls.put(capabilities, store.recentPartitionWallMs(historyScope, request.moduleName(),
+                            request.forkWorkspace(), request.workingDirectory(), group));
+                }
+            });
+        }
+
+        synchronized (this) {
+            SessionRuntime session = requireSession(sessionId);
+            // A concurrent retry of the same submission may have been recorded while history was read.
+            Optional<SubmitWorkResponse> persisted = store.findWorkSubmission(sessionId, request.submissionId());
+            if (persisted.isPresent()) {
+                return persisted.get();
+            }
+            return scheduleSubmission(sessionId, session, request, units, historicalDurations, measuredWalls);
+        }
+    }
+
+    private SessionRuntime requireSession(String sessionId) {
         SessionRuntime session = getOrRehydrateSession(sessionId);
         if (session == null) {
             throw new IllegalArgumentException("Unknown sessionId: " + sessionId);
         }
-        Optional<SubmitWorkResponse> persisted = store.findWorkSubmission(sessionId, request.submissionId());
-        if (persisted.isPresent()) {
-            return persisted.get();
-        }
+        return session;
+    }
 
+    private static List<WorkUnitSpec> submittedUnits(SubmitWorkRequest request) {
         // Pre-workspace workers cannot materialize inputs, return outputs or expand the workspace token that hosts
         // put into forwarded system properties.
         boolean needsWorkspace = request.forkWorkspace()
@@ -213,9 +258,12 @@ public final class SessionCoordinator {
         if (needsWorkspace) {
             units = units.stream().map(SessionCoordinator::requireWorkspaceCapability).toList();
         }
-        List<String> keys = units.stream().map(WorkUnitSpec::key).toList();
-        Map<String, Long> historicalDurations = store.findHistoricalDurationsMs(keys, 10, session.historyScope);
+        return units;
+    }
 
+    private SubmitWorkResponse scheduleSubmission(String sessionId, SessionRuntime session, SubmitWorkRequest request,
+            List<WorkUnitSpec> units, Map<String, Long> historicalDurations,
+            Map<Map<String, String>, OptionalLong> measuredWalls) {
         boolean adaptive = session.requestedMaxPartitionSize <= 0 && request.outputPaths().isEmpty();
 
         boolean spread = request.partitionPolicy() == PartitionPolicy.AVAILABLE_WORKERS;
@@ -244,7 +292,9 @@ public final class SessionCoordinator {
                 adaptive ? config.maxWavesPerWorker() : 0,
                 spread ? this::countAvailableWorkers : this::countEligibleOnlineWorkers,
                 adaptive && request.partitionPolicy() == PartitionPolicy.LPT && config.minPartitionDurationMs() > 0
-                        ? group -> measuredLptWidth(session, request, group, initialWidths, busyWorkers) : null);
+                        ? group -> measuredLptWidth(session,
+                        measuredWalls.getOrDefault(group.getFirst().requiredCapabilities(), OptionalLong.empty()),
+                        group, initialWidths, busyWorkers) : null);
 
         session.cachedBlobs += Math.max(0, request.cachedBlobs());
         session.uploadedBlobs += Math.max(0, request.uploadedBlobs());
@@ -1136,8 +1186,13 @@ public final class SessionCoordinator {
         }
         List<WorkerTestEventPayload> events;
         if (WorkerWsMessage.TEST_EVENTS.equals(message.type())) {
-            if (deliveryId == null || !(payload.get("events") instanceof List<?> entries)
+            if (deliveryId == null) {
+                return;
+            }
+            if (!(payload.get("events") instanceof List<?> entries)
                     || entries.isEmpty() || entries.size() > WorkerWsMessage.MAX_BATCH_EVENTS) {
+                rejectTestEvents(conn, deliveryId, "empty, malformed or larger than "
+                        + WorkerWsMessage.MAX_BATCH_EVENTS + " events");
                 return;
             }
             events = entries.stream().map(entry -> DistributionJson.convert(entry, WorkerTestEventPayload.class)).toList();
@@ -1148,6 +1203,9 @@ public final class SessionCoordinator {
         if (evt == null || events.stream().anyMatch(event -> event == null || event.status() == null
                 || !Objects.equals(evt.partitionId(), event.partitionId()) || evt.attempt() != event.attempt()
                 || !Objects.equals(evt.sessionId(), event.sessionId()))) {
+            if (deliveryId != null) {
+                rejectTestEvents(conn, deliveryId, "events without a status or for more than one partition attempt");
+            }
             return;
         }
         PartitionRuntime runtime = partitions.get(evt.partitionId());
@@ -1224,6 +1282,16 @@ public final class SessionCoordinator {
         if (deliveryId != null) {
             acknowledgeResult(conn, deliveryId);
         }
+    }
+
+    /**
+     * Acknowledges a delivery that can never be recorded so the worker drops it from its journal instead of resending
+     * it on every reconnect.
+     */
+    private void rejectTestEvents(WorkerConnection conn, String deliveryId, String reason) {
+        LOG.warn("Rejecting test event delivery {} from worker {} (connection {}): {}", deliveryId, conn.workerId,
+                conn.connectionId, reason);
+        acknowledgeResult(conn, deliveryId);
     }
 
     private static String testDisplay(WorkerTestEventPayload event) {
@@ -1573,10 +1641,8 @@ public final class SessionCoordinator {
                 && CapabilityMatcher.matches(requirements, conn.capabilities);
     }
 
-    private int measuredLptWidth(SessionRuntime session, SubmitWorkRequest request, List<WorkUnitSpec> group,
+    private int measuredLptWidth(SessionRuntime session, OptionalLong wall, List<WorkUnitSpec> group,
             Map<Map<String, String>, Integer> initialWidths, Set<String> busyWorkers) {
-        var wall = store.recentPartitionWallMs(session.historyScope, request.moduleName(), request.forkWorkspace(),
-                request.workingDirectory(), group);
         if (wall.isEmpty()) {
             // Keep the first run together to measure this phase before adding JVM forks.
             return 1;

@@ -185,6 +185,48 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void readsSubmissionHistoryWithoutHoldingTheCoordinatorMonitor() {
+        var owner = new java.util.concurrent.atomic.AtomicReference<SessionCoordinator>();
+        var lockedReads = new CopyOnWriteArrayList<String>();
+        var reads = new CopyOnWriteArrayList<String>();
+        JdbcDistributionStore observing = new JdbcDistributionStore("jdbc:hsqldb:mem:unlocked_" + System.nanoTime(), "SA", "") {
+            @Override
+            public Map<String, Long> findHistoricalDurationsMs(java.util.Collection<String> keys, int recentLimit,
+                                                               String historyScope) {
+                record("durations");
+                return super.findHistoricalDurationsMs(keys, recentLimit, historyScope);
+            }
+
+            @Override
+            public java.util.OptionalLong recentPartitionWallMs(String scope, String module, boolean fork,
+                                                                String workingDirectory, List<WorkUnitSpec> group) {
+                record("wall");
+                return super.recentPartitionWallMs(scope, module, fork, workingDirectory, group);
+            }
+
+            private void record(String read) {
+                reads.add(read);
+                if (owner.get() != null && Thread.holdsLock(owner.get())) {
+                    lockedReads.add(read);
+                }
+            }
+        };
+        observing.initialize();
+        owner.set(new SessionCoordinator(DistributionCoordinatorConfig.builder().cacheDir(tempDir.resolve("unlocked"))
+                        .minPartitionDurationMs(5_000).build(),
+                observing, new CoordinatorEventStreamHub(observing)));
+        String session = owner.get().createSession(new CreateSessionRequest("unlocked", "main", "abc", List.of(), 0, 0)).sessionId();
+        var units = IntStream.range(0, 4).mapToObj(i ->
+                new WorkUnitSpec("H" + i, "H" + i, null, null, Map.of(), 30_000L)).toList();
+
+        owner.get().submitWork(session, new SubmitWorkRequest("history", "phase", List.of(), Map.of(), units, 0, 0));
+
+        assertThat(reads).contains("durations", "wall");
+        assertThat(lockedReads).isEmpty();
+        assertThat(observing.listPartitions(session)).flatExtracting(PartitionRecord::workUnits).hasSize(4);
+    }
+
+    @Test
     void lptKeepsAnUnmeasuredPhaseTogetherInSubmissionOrder() {
         var session = coordinator.createSession(new CreateSessionRequest("cold", "main", "abc", List.of(), 0, 0)).sessionId();
         register("first", "first", Map.of());
@@ -299,6 +341,26 @@ class SessionCoordinatorTest {
                     .contains("session.created", "work.submitted", "partition.requeued", "session.completed");
             assertThat(events).extracting(CoordinatorEvent::sequence).doesNotHaveDuplicates().isSorted();
         }
+    }
+
+    @Test
+    void acknowledgesBatchesThatCanNeverBeRecordedWithoutStoringThem() {
+        String session = newSession(1);
+        submit(session, "work", List.of(), List.of(), false, unit("pkg.Test"));
+        Worker worker = register("connection", "worker-a", Map.of());
+        var assignment = worker.lastAssignment();
+        worker.send("test.events", Map.of("events", List.of(), WorkerWsMessage.DELIVERY_ID,
+                "0000000000000000001-00000000-0000-0000-0000-000000000011"));
+        var mixed = List.of(
+                new WorkerTestEventPayload(assignment.partitionId(), session, assignment.attempt(), "key", "pkg.Test",
+                        "one", TestOutcomeStatus.PASSED, 5L, null, null, List.of()),
+                new WorkerTestEventPayload("other-partition", session, assignment.attempt(), "key", "pkg.Test",
+                        "two", TestOutcomeStatus.PASSED, 5L, null, null, List.of()));
+        worker.send("test.events", Map.of("events", mixed, WorkerWsMessage.DELIVERY_ID,
+                "0000000000000000001-00000000-0000-0000-0000-000000000012"));
+
+        assertThat(worker.messagesOfType(WorkerWsMessage.RESULT_ACK)).hasSize(2);
+        assertThat(store.listTestExecutions(session)).isEmpty();
     }
 
     @Test
