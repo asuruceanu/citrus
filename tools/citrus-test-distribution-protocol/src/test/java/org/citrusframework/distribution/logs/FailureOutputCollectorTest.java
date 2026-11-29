@@ -25,6 +25,7 @@ import org.citrusframework.distribution.model.TestOutputState;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class FailureOutputCollectorTest {
 
@@ -76,13 +77,35 @@ class FailureOutputCollectorTest {
 
     @Test
     void tinyAlternatingWritesStayBounded() {
-        FailureOutputCollector c = new FailureOutputCollector(16, 16);
-        for (int i = 0; i < 100_000; i++) {
-            write(c, i % 2 == 0, "x");
+        FailureOutputCollector c = new FailureOutputCollector(32768, 32768);
+        int total = 1024 * 1024 + 7;
+        for (int i = 0; i < total; i++) {
+            byte[] b = {(byte) ('a' + i % 26)};
+            c.write(i % 2 == 1, b, 0, 1);
+            assertThat(c.runCount()).isLessThanOrEqualTo(32768 + 32768 + 1);
         }
         FailureOutput out = c.toFailureOutput();
-        assertThat(out.keptBytes()).isEqualTo(32);
-        assertThat(out.chunks()).hasSize(33);
+        assertThat(out.totalBytes()).isEqualTo(total);
+        assertThat(out.keptBytes()).isEqualTo(65536);
+        assertThat(out.truncated()).isTrue();
+        List<OutputChunk> chunks = out.chunks();
+        assertThat(chunks).hasSize(65536 + 1);
+        assertThat(chunks.get(0)).isEqualTo(OutputChunk.out("a"));
+        assertThat(chunks.get(1)).isEqualTo(OutputChunk.err("b"));
+        assertThat(chunks.get(32768).isGap()).isTrue();
+        assertThat(chunks.get(32768).droppedBytes()).isEqualTo((long) total - 65536);
+        int firstTail = total - 32768;
+        assertThat(chunks.get(32769).stream()).isEqualTo(firstTail % 2 == 1 ? OutputChunk.ERR : OutputChunk.OUT);
+        assertThat(chunks.get(65536).text()).isEqualTo(String.valueOf((char) ('a' + (total - 1) % 26)));
+    }
+
+    @Test
+    void rejectsInvalidArguments() {
+        assertThatThrownBy(() -> new FailureOutputCollector(0, 1)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new FailureOutputCollector(1, 0)).isInstanceOf(IllegalArgumentException.class);
+        FailureOutputCollector c = new FailureOutputCollector(4, 4);
+        assertThatThrownBy(() -> c.write(false, new byte[2], 1, 5)).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThat(c.toFailureOutput().state()).isEqualTo(TestOutputState.EMPTY);
     }
 
     @Test

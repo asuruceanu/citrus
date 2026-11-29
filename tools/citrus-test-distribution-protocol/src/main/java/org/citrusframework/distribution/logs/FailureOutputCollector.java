@@ -17,8 +17,12 @@
 package org.citrusframework.distribution.logs;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Deque;
 import java.util.List;
+import java.util.Objects;
 
 import org.citrusframework.distribution.model.FailureOutput;
 import org.citrusframework.distribution.model.OutputChunk;
@@ -30,8 +34,6 @@ import org.citrusframework.distribution.model.TestOutputState;
  * several threads may write for one test.
  */
 public class FailureOutputCollector {
-
-    private static final int COMPACT_THRESHOLD = 1024;
 
     /** A byte range [start, end) of the whole output that was written to one stream. */
     private static final class Run {
@@ -52,32 +54,46 @@ public class FailureOutputCollector {
     private int headLen;
     private byte[] ring;
     private long total;
-    private final List<Run> runs = new ArrayList<>();
+    /** Runs starting inside the head; stops growing once the head is full (at most headBytes entries). */
+    private final List<Run> headRuns = new ArrayList<>();
+    /** Runs starting after the head; popped from the front as the tail ring overwrites them. */
+    private final Deque<Run> tailRuns = new ArrayDeque<>();
 
     public FailureOutputCollector(int headBytes, int tailBytes) {
-        this.headBytes = Math.max(0, headBytes);
-        this.tailBytes = Math.max(0, tailBytes);
+        if (headBytes < 1 || tailBytes < 1) {
+            throw new IllegalArgumentException("headBytes and tailBytes must be at least 1");
+        }
+        this.headBytes = headBytes;
+        this.tailBytes = tailBytes;
     }
 
     public synchronized void write(boolean stderr, byte[] b, int off, int len) {
-        if (len <= 0) {
+        Objects.checkFromIndexSize(off, len, b.length);
+        if (len == 0) {
             return;
         }
-        Run last = runs.isEmpty() ? null : runs.get(runs.size() - 1);
+        Run last = !tailRuns.isEmpty() ? tailRuns.peekLast()
+                : headRuns.isEmpty() ? null : headRuns.get(headRuns.size() - 1);
         if (last != null && last.stderr == stderr) {
             last.end = total + len;
         } else {
-            runs.add(new Run(stderr, total, total + len));
-            if (runs.size() > COMPACT_THRESHOLD) {
-                compactRuns(total + len);
+            Run run = new Run(stderr, total, total + len);
+            if (total < headBytes) {
+                headRuns.add(run);
+            } else {
+                tailRuns.addLast(run);
             }
+        }
+        long tailStart = total + len - tailBytes;
+        while (!tailRuns.isEmpty() && tailRuns.peekFirst().end <= tailStart) {
+            tailRuns.pollFirst();
         }
 
         int i = 0;
         if (headLen < headBytes) {
             int n = Math.min(len, headBytes - headLen);
             if (head.length < headLen + n) {
-                head = java.util.Arrays.copyOf(head, Math.min(headBytes, Math.max(headLen + n, head.length * 2)));
+                head = Arrays.copyOf(head, Math.min(headBytes, Math.max(headLen + n, head.length * 2)));
             }
             System.arraycopy(b, off, head, headLen, n);
             headLen += n;
@@ -95,10 +111,9 @@ public class FailureOutputCollector {
         total += len;
     }
 
-    /** Drops runs that lie entirely in the discarded middle so tiny alternating writes stay bounded. */
-    private void compactRuns(long newTotal) {
-        long tailStart = newTotal - tailBytes;
-        runs.removeIf(r -> r.start >= headBytes && r.end <= tailStart);
+    /** Number of stream runs currently tracked; bounded by headBytes + tailBytes + 1. */
+    synchronized int runCount() {
+        return headRuns.size() + tailRuns.size();
     }
 
     public synchronized FailureOutput toFailureOutput() {
@@ -113,13 +128,13 @@ public class FailureOutputCollector {
         StringBuilder current = null;
         Boolean currentErr = null;
         boolean gapDone = dropped == 0;
-        for (Run r : runs) {
+        List<Run> all = new ArrayList<>(headRuns.size() + tailRuns.size());
+        all.addAll(headRuns);
+        all.addAll(tailRuns);
+        for (Run r : all) {
             for (int part = 0; part < 2; part++) {
                 long from = part == 0 ? r.start : Math.max(r.start, tailStart);
                 long to = part == 0 ? Math.min(r.end, headLen) : r.end;
-                if (part == 1 && tailCount == 0) {
-                    break;
-                }
                 if (to <= from) {
                     continue;
                 }
