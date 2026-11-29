@@ -196,7 +196,8 @@ function applyHashFromLocation() {
       const executionTab = parts[4] === 'logs' ? 'logs' : 'failure';
       if (executionId && state.selectedTestExecution?.id === executionId && state.selectedSessionId === sid) {
         state.linkedTestExecution = null;
-        if (state.testExecutionTab !== executionTab) selectTestExecutionTab(executionTab, false);
+        const tab = state.selectedTestExecution.status === 'FAILED' ? executionTab : 'failure';
+        if (state.testExecutionTab !== tab) selectTestExecutionTab(tab, false);
       } else {
         resetTestExecution();
         state.linkedTestExecution = executionId ? { sessionId: sid, executionId, tab: executionTab } : null;
@@ -489,6 +490,7 @@ async function loadSessionDetail(sessionId, switchView = true) {
       else resetTestExecution();
     }
     resolveLinkedTestExecution();
+    refreshMissingTestLog();
     loadTestLogSummaries(sessionId, Array.isArray(detail.tests) ? detail.tests : []);
 
     syncHash();
@@ -3289,6 +3291,7 @@ function openTestExecution(t, tab = 'failure', render = true) {
 
 function closeTestExecution() {
   resetTestExecution();
+  state.linkedTestExecution = null;
   syncHash();
   renderApp();
 }
@@ -3315,18 +3318,30 @@ function resolveLinkedTestExecution() {
   const t = detail.tests.find(test => test.id === link.executionId);
   if (t) {
     openTestExecution(t, link.tab, false);
+    syncHash(); // a /logs link to a test that did not fail opens on its details
   } else {
     syncHash();
     showToast('This build session has no test execution with that id.');
   }
 }
 
+// A live session may store a failed test's log after the window first asked for it.
+function refreshMissingTestLog() {
+  const t = state.selectedTestExecution;
+  if (t && state.testExecutionTab === 'logs' && testLogCache.get(t.id)?.status === 'missing') ensureTestLog(t);
+}
+
 // Fetched when the Logs tab opens and kept until the window closes, so switching tabs is instant.
+// A failed or not-found result is fetched again when the tab reopens or the session detail refreshes.
 async function ensureTestLog(t) {
   const cached = testLogCache.get(t.id);
-  if (cached && cached.status !== 'error') return;
+  if (cached && cached.status !== 'error' && cached.status !== 'missing') return;
+  if (cached?.refreshing) return;
   const entry = { status: 'loading' };
-  testLogCache.set(t.id, entry);
+  // "No output was saved" stays on screen while it is checked again.
+  const recheck = cached?.status === 'missing';
+  if (recheck) cached.refreshing = true;
+  else testLogCache.set(t.id, entry);
   const path = `/api/v1/sessions/${encodeURIComponent(state.selectedSessionId)}/test-logs/${encodeURIComponent(t.id)}`;
   try {
     const data = await apiGet(path);
@@ -3334,7 +3349,9 @@ async function ensureTestLog(t) {
   } catch (err) {
     entry.status = err.status === 404 ? 'missing' : 'error';
   }
-  if (testLogCache.get(t.id) !== entry) return;
+  if (testLogCache.get(t.id) !== (recheck ? cached : entry)) return;
+  testLogCache.set(t.id, entry);
+  if (recheck && entry.status === 'missing') return;
   if (state.selectedTestExecution?.id === t.id && state.testExecutionTab === 'logs') pendingLogScroll = 'bottom';
   renderApp();
 }
@@ -3873,7 +3890,8 @@ export function renderApp() {
   const root = document.getElementById('app');
   if (!root || state.draggedPoolId) return;
 
-  const route = buildHash();
+  // Opening, closing or switching tabs in a test window keeps the page behind it: compare without the test part.
+  const route = detailRouteOf(buildHash());
   const samePage = route === renderedRoute;
   const pageX = window.scrollX;
   const pageY = window.scrollY;
@@ -3960,6 +3978,7 @@ window.addEventListener('keydown', e => {
   if (e.key === 'Escape' && inspecting) {
     state.selectedPartition = null;
     resetTestExecution();
+    state.linkedTestExecution = null;
     state.historyRunDetails = null;
     syncHash();
     renderApp();

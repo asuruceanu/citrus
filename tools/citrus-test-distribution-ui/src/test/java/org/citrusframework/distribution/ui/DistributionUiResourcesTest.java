@@ -148,6 +148,11 @@ class DistributionUiResourcesTest {
                     // Shareable link: #session/<id>/<tab>/<executionId>[/logs]
                     .contains("function testExecutionRoute()", "link.tab === 'logs' ? '/logs' : ''", "parts[4] === 'logs'")
                     .contains("function resolveLinkedTestExecution()", "function detailRouteOf(hash)")
+                    // Opening, closing or switching tabs in a test window keeps the scroll position of the page behind it.
+                    .contains("const route = detailRouteOf(buildHash());")
+                    // A not-found log is fetched again when the tab reopens or a live session refreshes.
+                    .contains("cached.status !== 'error' && cached.status !== 'missing'", "function refreshMissingTestLog()")
+                    .contains("const tab = state.selectedTestExecution.status === 'FAILED' ? executionTab : 'failure';")
                     // Failure and Logs tabs for failed tests only, with keyboard support.
                     .contains("const failed = t.status === 'FAILED';", "role=\"tablist\"", "role=\"tab\"", "role=${failed ? 'tabpanel' : undefined}")
                     .contains("aria-selected=${String(selected)}", "ArrowRight:", "ArrowLeft:")
