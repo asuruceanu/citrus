@@ -1062,11 +1062,11 @@ verify registration.
 ==== Stopping gracefully
 
 Stop a worker by sending `SIGTERM` to its process: `kill <pid>`, `docker stop`, `docker compose stop` or a service
-manager. The worker signals `worker.draining` so the coordinator stops assigning it new partitions. It waits for its
+manager. The worker tells the coordinator to stop assigning it new partitions. It waits for its
 running batch for up to `CITRUS_DIST_WORKER_DRAIN_TIMEOUT` (default `10m`) minus a margin of min(20 seconds,
 timeout / 4). It then cancels the batch if it is still running, closes the connection, releases the cache lock and
-exits with `0`. The coordinator retries a cancelled batch on another worker. Closing the worker can take up to about
-18 seconds more, so the margin may not cover it with short timeouts. Use a drain timeout of at least 2 minutes.
+exits with `0`. The coordinator retries a cancelled batch on another worker. Keep the drain timeout at 2 minutes or
+more.
 
 Set the stop timeout of whatever stops the worker to at least the drain timeout, otherwise the worker is killed while
 it waits: `stop_grace_period` in Compose (the bundled `compose.yaml` uses the drain timeout),
@@ -1079,7 +1079,7 @@ number (`143` or `130`). It does not end the wait for the running batch; to stop
 or `docker compose kill`.
 
 To retire a worker without stopping its process from outside, call `POST /api/v1/workers/:workerId/drain` or use the
-*Drain* button in the Workers view. The coordinator sends `worker.drain`. The worker finishes its batch (within the drain
+*Drain* button in the Workers view. The worker finishes its batch (within the drain
 timeout) and exits with code 0 without reconnecting. A worker with two slots
 (`CITRUS_DIST_WORKER_MAX_SLOTS=2`) registers both slots under one worker ID, so the drain reaches both, and the process
 exits once both slots have finished. A drain cannot be undone.

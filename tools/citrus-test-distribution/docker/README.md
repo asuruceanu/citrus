@@ -97,7 +97,8 @@ timeout minus a short margin has passed, the worker cancels the batch and exits.
 worker. A plain `docker stop` outside Compose waits only 10 seconds unless you pass `-t <seconds>`.
 
 To stop at once, run `docker compose kill` (or `docker kill <container>`). The running batch is retried on another worker.
-A second `SIGTERM` or Ctrl+C does not stop a draining worker, because the JVM ignores further signals while it shuts down.
+A second `SIGTERM` or Ctrl+C during the drain does not cut it short; only the exit code changes. Use `docker compose kill`
+(or `docker kill <container>`) to stop at once.
 
 The worker image includes Git, JBang, and the Docker CLI with its Compose and Buildx plugins. On Rancher Desktop, workers use the
 engine VM's Docker socket to start sibling containers for Testcontainers. The start script
