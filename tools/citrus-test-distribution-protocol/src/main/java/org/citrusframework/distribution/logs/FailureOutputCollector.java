@@ -16,6 +16,7 @@
 
 package org.citrusframework.distribution.logs;
 
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -50,6 +51,8 @@ public class FailureOutputCollector {
 
     private final int headBytes;
     private final int tailBytes;
+    private final Charset outCharset;
+    private final Charset errCharset;
     private byte[] head = new byte[0];
     private int headLen;
     private byte[] ring;
@@ -60,11 +63,21 @@ public class FailureOutputCollector {
     private final Deque<Run> tailRuns = new ArrayDeque<>();
 
     public FailureOutputCollector(int headBytes, int tailBytes) {
+        this(headBytes, tailBytes, StandardCharsets.UTF_8, StandardCharsets.UTF_8);
+    }
+
+    /**
+     * Collects stdout written in {@code outCharset} and stderr written in {@code errCharset};
+     * {@link #toFailureOutput()} decodes each stream with its charset.
+     */
+    public FailureOutputCollector(int headBytes, int tailBytes, Charset outCharset, Charset errCharset) {
         if (headBytes < 1 || tailBytes < 1) {
             throw new IllegalArgumentException("headBytes and tailBytes must be at least 1");
         }
         this.headBytes = headBytes;
         this.tailBytes = tailBytes;
+        this.outCharset = Objects.requireNonNull(outCharset, "outCharset");
+        this.errCharset = Objects.requireNonNull(errCharset, "errCharset");
     }
 
     public synchronized void write(boolean stderr, byte[] b, int off, int len) {
@@ -154,7 +167,7 @@ public class FailureOutputCollector {
                     current = new StringBuilder();
                     currentErr = r.stderr;
                 }
-                current.append(decode(from, to));
+                current.append(decode(from, to, r.stderr ? errCharset : outCharset));
             }
         }
         if (current != null) {
@@ -167,13 +180,13 @@ public class FailureOutputCollector {
         return stderr ? OutputChunk.err(text.toString()) : OutputChunk.out(text.toString());
     }
 
-    private String decode(long from, long to) {
+    private String decode(long from, long to, Charset charset) {
         int n = (int) (to - from);
         byte[] bytes = new byte[n];
         for (int i = 0; i < n; i++) {
             long g = from + i;
             bytes[i] = g < headBytes ? head[(int) g] : ring[(int) ((g - headBytes) % tailBytes)];
         }
-        return new String(bytes, StandardCharsets.UTF_8);
+        return new String(bytes, charset);
     }
 }

@@ -142,6 +142,33 @@ class SurefireReportWriterTest {
         assertThat(text(doc.getDocumentElement(), "system-err")).isEqualTo("class err\n");
     }
 
+    @Test
+    void addsTheBatchLimitNoteToTheFirstClassSuiteOutput() throws Exception {
+        String other = "com.acme.OtherIT";
+        Path log = tempDir.resolve("capped.log.gz");
+        byte[] noise = new byte[256 * 1024];
+        new java.util.Random(7).nextBytes(noise);
+        try (TestLogWriter w = new TestLogWriter(log, OutputCaptureMode.ALL, TestLogWriter.PER_ENTRY_CAP, 64 * 1024)) {
+            int id = w.open(EntryKind.TEST, "u1", CLASS, "t()");
+            w.write(id, false, noise, 0, noise.length);
+            w.finish(id, false);
+        }
+        SurefireReportWriter writer = new SurefireReportWriter();
+        try (TestLogReader reader = TestLogReader.index(log, tempDir)) {
+            assertThat(reader.batchLimitReached()).isTrue();
+            WorkerTestEventPayload otherEvent = new WorkerTestEventPayload("p1", "s1", 1, "unit", other, "o()",
+                    TestOutcomeStatus.PASSED, 5L, null, null, List.of(), "u2", null, null);
+            writer.recordPartition(List.of(event("u1", "t()", TestOutcomeStatus.PASSED, null, null), otherEvent),
+                    new RemoteResultReplayer.PartitionLogs(reader, org.citrusframework.distribution.model.TestOutputState.CAPTURED));
+            writer.writeReports(tempDir.resolve("reports"));
+        }
+
+        String note = "[output limit for this batch reached; later output was not kept]";
+        assertThat(text(parse().getDocumentElement(), "system-out")).isEqualTo(note + System.lineSeparator());
+        String otherReport = Files.readString(tempDir.resolve("reports").resolve("TEST-" + other + ".xml"));
+        assertThat(otherReport).doesNotContain(note);
+    }
+
     private Document parse() throws Exception {
         return DocumentBuilderFactory.newInstance().newDocumentBuilder()
                 .parse(tempDir.resolve("reports").resolve("TEST-" + CLASS + ".xml").toFile());

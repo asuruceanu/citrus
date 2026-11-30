@@ -621,6 +621,51 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    void streamingBlobUploadsRequireTheToken() throws Exception {
+        Path cacheDir = tempDir.resolve("auth-blob-cache");
+        DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder()
+                .port(0)
+                .authToken("top-secret-token")
+                .cacheDir(cacheDir)
+                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_auth_blobs_" + System.nanoTime()) + ";shutdown=true")
+                .build();
+        byte[] payload = randomBytes(64 * 1024);
+        String sha256 = ClasspathPackager.sha256Hex(payload);
+
+        try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(config)) {
+            server.start();
+            HttpResponse<String> session = httpClient.send(HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/sessions"))
+                            .header("Authorization", "Bearer top-secret-token")
+                            .header("Content-Type", "application/json")
+                            .POST(HttpRequest.BodyPublishers.ofString(DistributionJson.toJson(
+                                    new CreateSessionRequest("citrus", "main", "abc", List.of(), 1, 1))))
+                            .build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(session.statusCode()).as(session.body()).isEqualTo(201);
+            String sessionId = DistributionJson.fromJson(session.body(), BuildSessionResponse.class).sessionId();
+
+            for (String url : List.of(server.baseUrl() + "/api/v1/cache/blobs/" + sha256,
+                    server.baseUrl() + "/api/v1/sessions/" + sessionId + "/test-log-blobs/" + sha256)) {
+                for (String authorization : java.util.Arrays.asList(null, "Bearer wrong")) {
+                    HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(url))
+                            .version(HttpClient.Version.HTTP_1_1)
+                            .timeout(Duration.ofSeconds(30))
+                            .PUT(HttpRequest.BodyPublishers.ofByteArray(payload));
+                    if (authorization != null) {
+                        request.header("Authorization", authorization);
+                    }
+                    HttpResponse<String> response = httpClient.send(request.build(), HttpResponse.BodyHandlers.ofString());
+                    assertThat(response.statusCode()).as(url + " with " + authorization).isEqualTo(401);
+                }
+            }
+            assertThat(new BlobCacheDirectory(cacheDir).contains(sha256)).isFalse();
+            assertThat(cacheDir.resolve("test-logs").resolve(sessionId).resolve(sha256 + ".gz")).doesNotExist();
+            assertThat(tempFiles(cacheDir)).isEmpty();
+            assertThat(logTempFiles(cacheDir)).isEmpty();
+        }
+    }
+
+    @Test
     void shouldRefuseAWorkerOwnedCache() throws Exception {
         Path cacheDir = tempDir.resolve("worker-owned");
         BlobCacheDirectory.recordOwnerIfAbsent(cacheDir, BlobCacheDirectory.OWNER_WORKER);

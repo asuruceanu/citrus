@@ -1812,8 +1812,154 @@ public class JdbcDistributionStore implements DistributionStore {
         ps.setString(16, truncate(t.uniqueId(), 1024));
     }
 
+    /** Text kept from the start and from the end of a failed test's output, whatever the client sent. */
+    static final int STORED_OUTPUT_HEAD_BYTES = 32 * 1024;
+    static final int STORED_OUTPUT_TAIL_BYTES = 32 * 1024;
+
+    /**
+     * Keeps at most the first 32 KiB and the last 32 KiB of a failed test's output text (UTF-8 bytes, never splitting
+     * a character), with one gap chunk for everything between, so a misbehaving client cannot store more than 64 KiB
+     * per test. Output within the limit is returned as sent.
+     */
+    static FailureOutput trimForStorage(FailureOutput output) {
+        long textBytes = 0;
+        for (OutputChunk chunk : output.chunks()) {
+            if (!chunk.isGap() && chunk.text() != null) {
+                textBytes += utf8Length(chunk.text());
+            }
+        }
+        if (textBytes <= STORED_OUTPUT_HEAD_BYTES + STORED_OUTPUT_TAIL_BYTES) {
+            return output;
+        }
+        long dropped = 0;
+        long kept = 0;
+        java.util.Deque<OutputChunk> middle = new java.util.ArrayDeque<>(output.chunks());
+        // head: whole chunks while they fit, then the start of the first one that does not
+        List<OutputChunk> head = new ArrayList<>();
+        int budget = STORED_OUTPUT_HEAD_BYTES;
+        while (budget > 0 && !middle.isEmpty()) {
+            OutputChunk chunk = middle.pollFirst();
+            if (chunk.isGap()) {
+                dropped += gapBytes(chunk);
+                continue;
+            }
+            String text = chunk.text() != null ? chunk.text() : "";
+            int end = utf8Prefix(text, budget);
+            String keptText = text.substring(0, end);
+            int keptBytes = utf8Length(keptText);
+            budget -= keptBytes;
+            kept += keptBytes;
+            if (!keptText.isEmpty()) {
+                head.add(new OutputChunk(chunk.stream(), keptText, null));
+            }
+            if (end < text.length()) {
+                middle.addFirst(new OutputChunk(chunk.stream(), text.substring(end), null));
+                break;
+            }
+        }
+        // tail: whole chunks from the end while they fit, then the end of the first one that does not
+        List<OutputChunk> tail = new ArrayList<>();
+        budget = STORED_OUTPUT_TAIL_BYTES;
+        while (budget > 0 && !middle.isEmpty()) {
+            OutputChunk chunk = middle.pollLast();
+            if (chunk.isGap()) {
+                dropped += gapBytes(chunk);
+                continue;
+            }
+            String text = chunk.text() != null ? chunk.text() : "";
+            int start = utf8Suffix(text, budget);
+            String keptText = text.substring(start);
+            int keptBytes = utf8Length(keptText);
+            budget -= keptBytes;
+            kept += keptBytes;
+            if (!keptText.isEmpty()) {
+                tail.addFirst(new OutputChunk(chunk.stream(), keptText, null));
+            }
+            if (start > 0) {
+                middle.addLast(new OutputChunk(chunk.stream(), text.substring(0, start), null));
+                break;
+            }
+        }
+        // everything between head and tail becomes the one gap
+        for (OutputChunk chunk : middle) {
+            dropped += chunk.isGap() ? gapBytes(chunk) : utf8Length(chunk.text() != null ? chunk.text() : "");
+        }
+        List<OutputChunk> trimmed = new ArrayList<>(head.size() + tail.size() + 1);
+        trimmed.addAll(head);
+        trimmed.add(OutputChunk.gap(dropped));
+        trimmed.addAll(tail);
+        return new FailureOutput(output.state(), trimmed, output.totalBytes(), kept, true);
+    }
+
+    private static long gapBytes(OutputChunk gap) {
+        return gap.droppedBytes() != null ? Math.max(0L, gap.droppedBytes()) : 0L;
+    }
+
+    private static int utf8Length(String text) {
+        int bytes = 0;
+        for (int i = 0; i < text.length(); i++) {
+            bytes += utf8Width(text, i);
+            if (Character.isHighSurrogate(text.charAt(i)) && i + 1 < text.length()
+                    && Character.isLowSurrogate(text.charAt(i + 1))) {
+                i++;
+            }
+        }
+        return bytes;
+    }
+
+    /** UTF-8 width of the character at {@code i}: 4 for a surrogate pair (counted at its high surrogate). */
+    private static int utf8Width(String text, int i) {
+        char c = text.charAt(i);
+        if (c < 0x80) {
+            return 1;
+        }
+        if (c < 0x800) {
+            return 2;
+        }
+        if (Character.isHighSurrogate(c) && i + 1 < text.length() && Character.isLowSurrogate(text.charAt(i + 1))) {
+            return 4;
+        }
+        return 3;
+    }
+
+    /** End index of the longest prefix of {@code text} that fits {@code budget} UTF-8 bytes. */
+    private static int utf8Prefix(String text, int budget) {
+        int bytes = 0;
+        int i = 0;
+        while (i < text.length()) {
+            int width = utf8Width(text, i);
+            if (bytes + width > budget) {
+                break;
+            }
+            bytes += width;
+            i += width == 4 ? 2 : 1;
+        }
+        return i;
+    }
+
+    /** Start index of the longest suffix of {@code text} that fits {@code budget} UTF-8 bytes. */
+    private static int utf8Suffix(String text, int budget) {
+        int bytes = 0;
+        int i = text.length();
+        while (i > 0) {
+            int start = i - 1;
+            if (Character.isLowSurrogate(text.charAt(start)) && start > 0
+                    && Character.isHighSurrogate(text.charAt(start - 1))) {
+                start--;
+            }
+            int width = utf8Width(text, start);
+            if (bytes + width > budget) {
+                break;
+            }
+            bytes += width;
+            i = start;
+        }
+        return i;
+    }
+
     private static void bindFailureOutput(PreparedStatement ps, TestExecutionRecord result, FailureOutput output)
             throws SQLException {
+        output = trimForStorage(output);
         byte[] compressed = output.chunks().isEmpty() ? null : gzip(DistributionJson.toJson(output.chunks()));
         if (compressed != null && compressed.length > MAX_OUTPUT_GZ_BYTES) {
             LOG.warn("Output of failed test {} compresses to {} bytes, above the {} byte limit; saving it without text",

@@ -27,6 +27,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -1004,15 +1005,30 @@ class ForkedPartitionRunnerTest {
     }
 
     @Test
-    void childWithoutCaptureStillReportsWhyFailedTestsHaveNoOutput() {
-        ForkedPartitionMain.ChildCapture capture = ForkedPartitionMain.ChildCapture.start(new ForkedPartitionMain.ForkRequest(
-                "p", "s", 1, "token", Map.of(), List.of(), null, "ALL"));
-        try {
-            assertThat(capture.hooks().testFinished("[test:x]", true))
-                    .isEqualTo(org.citrusframework.distribution.model.FailureOutput.of(TestOutputState.DISABLED));
-            assertThat(capture.hooks().testFinished("[test:x]", false)).isNull();
-        } finally {
-            capture.close();
+    void childWithoutALogReportsFailedTestsWithoutOutputAndSaysWhy() {
+        java.io.PrintStream originalErr = System.err;
+        java.io.ByteArrayOutputStream stderr = new java.io.ByteArrayOutputStream();
+        for (String logFile : java.util.Arrays.asList(null, " ")) {
+            stderr.reset();
+            System.setErr(new java.io.PrintStream(stderr, true, StandardCharsets.UTF_8));
+            ForkedPartitionMain.ChildCapture capture;
+            try {
+                capture = ForkedPartitionMain.ChildCapture.start(new ForkedPartitionMain.ForkRequest(
+                        "p", "s", 1, "token", Map.of(), List.of(), logFile, "ALL"));
+            } finally {
+                System.setErr(originalErr);
+            }
+            try {
+                // capture was asked for (mode ALL): DISABLED is only for mode NONE
+                assertThat(capture.hooks().testFinished("[test:x]", true))
+                        .isEqualTo(org.citrusframework.distribution.model.FailureOutput.of(TestOutputState.EMPTY));
+                assertThat(capture.hooks().testFinished("[test:x]", false)).isNull();
+            } finally {
+                capture.close();
+            }
+            assertThat(stderr.toString(StandardCharsets.UTF_8).lines())
+                    .singleElement(org.assertj.core.api.InstanceOfAssertFactories.STRING)
+                    .startsWith("Citrus test distribution: test output is not captured");
         }
     }
 

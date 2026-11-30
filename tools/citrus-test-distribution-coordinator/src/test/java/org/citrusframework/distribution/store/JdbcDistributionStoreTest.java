@@ -373,6 +373,52 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    void trimsOversizedFailureOutputFromAClientToHeadAndTail() throws Exception {
+        String url = "jdbc:hsqldb:mem:failure_output_trim_" + UUID.randomUUID();
+        try (var store = new JdbcDistributionStore(url, "SA", "")) {
+            store.initialize();
+            store.saveSession(new BuildSessionRecord("s", "p", "main", "abc", SessionStatus.RUNNING,
+                    1, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+            // A misbehaving client sends 300 KiB (with its own gap) instead of at most 64 KiB.
+            String head = "h".repeat(100 * 1024);
+            String middle = "\u20ac".repeat(20 * 1024);
+            String tail = "t".repeat(100 * 1024);
+            var output = new FailureOutput(TestOutputState.CAPTURED, List.of(OutputChunk.out(head),
+                    OutputChunk.gap(7), OutputChunk.err(middle), OutputChunk.out(tail)), 400_000, 260 * 1024, true);
+            var failed = new DistributionStore.TestEventWrite(new CoordinatorEvent(0, "test.event", "s", "p", "w", 1, Map.of()),
+                    new TestExecutionRecord("exec-1", "s", "p", "w", "key", "pkg.FailingIT", "fails",
+                            TestOutcomeStatus.FAILED, 1, 1, false, "boom", null, List.of(), 1, "u"), output);
+
+            store.appendTestEvents("delivery-1", List.of(failed));
+
+            long dropped = 100 * 1024 - 32 * 1024 + 7 + 60 * 1024 + 100 * 1024 - 32 * 1024;
+            assertThat(store.findTestLog("s", "exec-1")).hasValueSatisfying(log -> {
+                assertThat(log.chunks()).containsExactly(OutputChunk.out("h".repeat(32 * 1024)),
+                        OutputChunk.gap(dropped), OutputChunk.out("t".repeat(32 * 1024)));
+                assertThat(log.keptBytes()).isEqualTo(64 * 1024);
+                assertThat(log.totalBytes()).isEqualTo(400_000);
+                assertThat(log.truncated()).isTrue();
+            });
+        }
+    }
+
+    @Test
+    void keepsFailureOutputWithinTheLimitAsSent() {
+        var output = new FailureOutput(TestOutputState.CAPTURED, List.of(OutputChunk.out("a".repeat(32 * 1024)),
+                OutputChunk.gap(5), OutputChunk.err("\u00e4".repeat(16 * 1024))), 100_000, 64 * 1024, true);
+        assertThat(JdbcDistributionStore.trimForStorage(output)).isSameAs(output);
+        // A trimmed edge never splits a character: 3-byte characters, the head ends before the one that does not fit.
+        var euros = new FailureOutput(TestOutputState.CAPTURED, List.of(OutputChunk.out("\u20ac".repeat(30_000))),
+                90_000, 90_000, false);
+        var trimmed = JdbcDistributionStore.trimForStorage(euros);
+        assertThat(trimmed.chunks()).hasSize(3);
+        assertThat(trimmed.chunks().get(0).text()).isEqualTo("\u20ac".repeat(32 * 1024 / 3));
+        assertThat(trimmed.chunks().get(2).text()).isEqualTo("\u20ac".repeat(32 * 1024 / 3));
+        assertThat(trimmed.chunks().get(1).droppedBytes()).isEqualTo(90_000 - 2L * 3 * (32 * 1024 / 3));
+        assertThat(trimmed.keptBytes()).isEqualTo(2L * 3 * (32 * 1024 / 3));
+    }
+
+    @Test
     void listTestLogsReturnsSummariesWithoutChunks() {
         try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:failure_output_list_" + UUID.randomUUID(), "SA", "")) {
             store.initialize();

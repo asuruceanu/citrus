@@ -831,9 +831,9 @@ A batch that runs in its own JVM (`forkMode=ALWAYS`, or `AUTO` for batches with 
 Limits:
 
 * 1 MiB per test. A longer output keeps its beginning and end and contains `[output truncated, N bytes dropped]` in between.
-* 50 MiB compressed per batch.
+* 50 MiB compressed per batch. Past it no more output is kept; the build output and the first class report of that batch say `[output limit for this batch reached; later output was not kept]`.
 
-Output printed outside a running test is attached to its test class.
+Output printed outside a running test is attached to its test class. A thread started during class setup (for example by a container, an endpoint or a lazily loaded context) prints into the test of its class that is running at that moment, when exactly one is.
 
 Batches that run inside the worker JVM (`forkMode=AUTO`) are not captured. Their reports carry the note `output capture is not available for tests run inside the worker (forkMode=AUTO)`.
 
@@ -858,8 +858,10 @@ Local tests on the build machine keep Surefire's own capture. The trimmed output
 === Coordinator storage
 
 * Log blobs are stored under `<cacheDir>/test-logs/<sessionId>/`, separate from the blob cache. They are deleted after the build downloads them, when the session finishes or is deleted, and at coordinator startup.
-* The output of failed tests (first 32 KiB and last 32 KiB per test, at most 1 MiB per batch) is stored compressed in the database table `dist_test_failure_output` and is deleted with the session. This is what the Web UI shows once the blobs are gone.
+* The output of failed tests (first 32 KiB and last 32 KiB per test, at most 1 MiB per batch) is stored compressed in the database table `dist_test_failure_output` and is deleted with the session. This is what the Web UI shows once the blobs are gone. The coordinator trims what a client sends to the same 64 KiB before storing it.
 * All blob uploads stream to disk instead of being buffered in memory. The worker WebSocket accepts frames and messages of up to 2 MiB.
+
+A worker of this version connected to an older coordinator, which does not advertise test output when it registers the worker, sends test results without output and uploads no log blob. Tests then run and report as before, without captured output.
 
 [[tools-test-distribution-annotations]]
 == Placement Annotations

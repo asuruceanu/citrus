@@ -91,6 +91,24 @@ class LocalOutputTeeTest {
     }
 
     @Test
+    void usesTheCharsetOfTheStreamsItReplaces() {
+        java.nio.charset.Charset utf16 = StandardCharsets.UTF_16LE;
+        System.setOut(new PrintStream(outBytes, true, utf16));
+        System.setErr(new PrintStream(errBytes, true, StandardCharsets.UTF_16BE));
+        String text = "gr\u00fc\u00df \u20ac \uD83D\uDE00";
+        try (LocalOutputTee tee = LocalOutputTee.install(OutputCaptureMode.ALL)) {
+            tee.testStarted("t1");
+            System.out.print(text);
+            System.err.print(text);
+            FailureOutput output = tee.testFinished("t1", true);
+
+            assertThat(output.chunks()).extracting(c -> c.text()).containsExactly(text, text);
+        }
+        assertThat(outBytes.toString(utf16)).isEqualTo(text);
+        assertThat(errBytes.toString(StandardCharsets.UTF_16BE)).isEqualTo(text);
+    }
+
+    @Test
     void passedLocalTestCarriesNoOutput() {
         try (LocalOutputTee tee = LocalOutputTee.install(OutputCaptureMode.ALL)) {
             tee.testStarted("t1");

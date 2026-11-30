@@ -225,6 +225,7 @@ public final class ForkedPartitionMain {
                 return new ChildCapture(PartitionJUnitLauncher.uncapturedOutput(TestOutputState.DISABLED), null, null);
             }
             if (request.testLogFile() == null || request.testLogFile().isBlank()) {
+                System.err.println("Citrus test distribution: test output is not captured: the worker gave no log file");
                 return notCaptured();
             }
             PrintStream stderr = System.err;
@@ -244,9 +245,12 @@ public final class ForkedPartitionMain {
             }
         }
 
-        /** No capture although one was asked for: failed tests still say that their output is not available. */
+        /**
+         * No capture although one was asked for (the log cannot be opened): failed tests report no output. DISABLED
+         * stays reserved for capture mode NONE, which the build chose.
+         */
         private static ChildCapture notCaptured() {
-            return new ChildCapture(PartitionJUnitLauncher.uncapturedOutput(TestOutputState.DISABLED), null, null);
+            return new ChildCapture(PartitionJUnitLauncher.uncapturedOutput(TestOutputState.EMPTY), null, null);
         }
 
         /** Flushes the log after every finished test or class, so a crash keeps every completed entry. */

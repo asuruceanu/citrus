@@ -244,6 +244,19 @@ class PartitionJUnitLauncherAndCwdGuardTest {
 
     @Test
     void inProcessFailedTestCarriesNotCapturedState() {
+        // The fixture prints in this JVM: keep it out of the module build's own output.
+        java.io.PrintStream originalOut = System.out;
+        java.io.ByteArrayOutputStream printed = new java.io.ByteArrayOutputStream();
+        System.setOut(new java.io.PrintStream(printed, true, java.nio.charset.StandardCharsets.UTF_8));
+        try {
+            assertInProcessFailedTestCarriesNotCapturedState();
+        } finally {
+            System.setOut(originalOut);
+        }
+        assertThat(printed.toString(java.nio.charset.StandardCharsets.UTF_8)).contains("in-process output");
+    }
+
+    private void assertInProcessFailedTestCarriesNotCapturedState() {
         List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
         IsolatedPartitionRunner.PartitionExecutionResult result = runner(WorkerCwdCheckMode.OFF).execute(
                 assignment(Map.of(), unit(FailingTestFixture.class, "fails")), CancellationToken.create(), events::add);

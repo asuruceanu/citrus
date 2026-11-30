@@ -56,8 +56,9 @@ final class LocalOutputTee implements AutoCloseable {
         this.originalOut = System.out;
         this.originalErr = System.err;
         if (enabled) {
-            this.teeOut = new PrintStream(new TeeStream(originalOut, false), true);
-            this.teeErr = new PrintStream(new TeeStream(originalErr, true), true);
+            // Same charset as the replaced streams: their bytes are forwarded unchanged and decoded with it.
+            this.teeOut = new PrintStream(new TeeStream(originalOut, false), true, originalOut.charset());
+            this.teeErr = new PrintStream(new TeeStream(originalErr, true), true, originalErr.charset());
             System.setOut(teeOut);
             System.setErr(teeErr);
         } else {
@@ -76,7 +77,7 @@ final class LocalOutputTee implements AutoCloseable {
             return;
         }
         running.put(uniqueId, new FailureOutputCollector(TestOutputCapture.FAILURE_HEAD_BYTES,
-                TestOutputCapture.FAILURE_TAIL_BYTES));
+                TestOutputCapture.FAILURE_TAIL_BYTES, originalOut.charset(), originalErr.charset()));
         binding.set(uniqueId);
     }
 

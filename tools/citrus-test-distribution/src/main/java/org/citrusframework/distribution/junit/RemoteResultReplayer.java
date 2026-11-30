@@ -55,6 +55,8 @@ final class RemoteResultReplayer {
 
     /** Printed for each replayed test of a partition whose worker ran tests in its own process. */
     static final String AUTO_NOTE = "output capture is not available for tests run inside the worker (forkMode=AUTO)";
+    /** Printed once per partition whose log reached the per-batch cap, before its first test. */
+    static final String BATCH_LIMIT_NOTE = "[output limit for this batch reached; later output was not kept]";
 
     private static final System.Logger LOG = System.getLogger(RemoteResultReplayer.class.getName());
 
@@ -409,6 +411,11 @@ final class RemoteResultReplayer {
             }
             if (!partitionPrinted) {
                 partitionPrinted = true;
+                if (reader.batchLimitReached()) {
+                    PrintStream out = System.out;
+                    out.print(BATCH_LIMIT_NOTE + System.lineSeparator());
+                    out.flush();
+                }
                 reader.partitionEntry().ifPresent(this::print);
             }
             String className = payload.className();

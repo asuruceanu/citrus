@@ -39,7 +39,8 @@ import org.citrusframework.distribution.model.WorkerTestEventPayload;
 /**
  * Writes standard Maven Surefire / Failsafe {@code TEST-<className>.xml} report files from remote worker events.
  * A test's captured output becomes its {@code <system-out>}/{@code <system-err>}, a class's own output the
- * suite-level ones. The partition's own output cannot be attributed to a class and is not written.
+ * suite-level ones. The partition's own output cannot be attributed to a class and is not written. When a partition's
+ * log reached the per-batch cap, the first class of that partition gets a note saying so in its suite-level system-out.
  * Recorded {@link TestLogReader.Entry} objects are read while {@link #writeReports} runs, one test at a time, so
  * their readers must stay open until then.
  */
@@ -50,6 +51,7 @@ public final class SurefireReportWriter {
 
     private final Map<String, List<Recorded>> byClass = new LinkedHashMap<>();
     private final Map<String, List<TestLogReader.Entry>> classOutput = new LinkedHashMap<>();
+    private final Map<String, StringBuilder> classNotes = new LinkedHashMap<>();
     private boolean unreadableWarned;
 
     private record Recorded(WorkerTestEventPayload event, TestLogReader.Entry output, String note) {
@@ -92,6 +94,10 @@ public final class SurefireReportWriter {
             if (event.className() != null) {
                 classes.add(event.className());
             }
+        }
+        if (reader != null && reader.batchLimitReached() && !classes.isEmpty()) {
+            classNotes.computeIfAbsent(classNameOf(classes.iterator().next()), k -> new StringBuilder())
+                    .append(RemoteResultReplayer.BATCH_LIMIT_NOTE).append(System.lineSeparator());
         }
         if (reader != null) {
             for (String className : classes) {
@@ -205,6 +211,9 @@ public final class SurefireReportWriter {
 
     private String classText(String className, boolean stderr) {
         StringBuilder text = new StringBuilder();
+        if (!stderr && classNotes.containsKey(className)) {
+            text.append(classNotes.get(className));
+        }
         for (TestLogReader.Entry entry : classOutput.getOrDefault(className, List.of())) {
             text.append(entryText(entry, stderr));
         }
