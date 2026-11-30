@@ -116,6 +116,7 @@ class DistributedLauncherTest {
         System.clearProperty(DistributionSettings.MAX_PARTITION_SIZE_PROPERTY);
         System.clearProperty(DistributionSettings.MIN_REMOTE_DURATION_MS_PROPERTY);
         System.clearProperty(DistributionSettings.MIN_REMOTE_COLD_UNITS_PROPERTY);
+        System.clearProperty(DistributionSettings.OUTPUT_CAPTURE_PROPERTY);
         System.clearProperty("custom.data.dir");
     }
 
@@ -686,6 +687,190 @@ class DistributedLauncherTest {
             } finally {
                 oldCoordinator.stop(0);
             }
+        }
+    }
+
+    @Test
+    void submitsOutputCaptureModeToWorkers() throws Exception {
+        try (LogStubCoordinator coordinator = LogStubCoordinator.start(false, null)) {
+            coordinator.configure(tempDir);
+            System.setProperty(DistributionSettings.OUTPUT_CAPTURE_PROPERTY, "FAILED");
+
+            run(RemoteSampleFixture.class);
+
+            assertThat(coordinator.submission.get()).isNotNull();
+            assertThat(coordinator.submission.get().systemProperties())
+                    .containsEntry(DistributionSettings.OUTPUT_CAPTURE_PROPERTY, "FAILED");
+        }
+    }
+
+    @Test
+    void missingLogBlobReplaysWithoutOutput() throws Exception {
+        try (LogStubCoordinator coordinator = LogStubCoordinator.start(true, null)) {
+            coordinator.configure(tempDir);
+
+            Outcome outcome = run(RemoteSampleFixture.class);
+
+            assertThat(outcome).isEqualTo(new Outcome(1, 0));
+            assertThat(coordinator.requests).contains("GET " + coordinator.logBlobPath());
+        }
+    }
+
+    @Test
+    void downloadsReplaysAndDeletesTheTestLogBlob() throws Exception {
+        Path log = tempDir.resolve("batch.log.gz");
+        try (org.citrusframework.distribution.logs.TestLogWriter writer =
+                     new org.citrusframework.distribution.logs.TestLogWriter(log,
+                             DistributionSettings.OutputCaptureMode.ALL,
+                             org.citrusframework.distribution.logs.TestLogWriter.PER_ENTRY_CAP,
+                             org.citrusframework.distribution.logs.TestLogWriter.BATCH_CAP)) {
+            int id = writer.open(org.citrusframework.distribution.logs.TestLogFormat.EntryKind.TEST,
+                    LogStubCoordinator.TEST_ID, RemoteSampleFixture.class.getName(), "shouldRunOnRemoteWorker()");
+            byte[] text = "printed on the worker\n".getBytes(StandardCharsets.UTF_8);
+            writer.write(id, false, text, 0, text.length);
+            writer.finish(id, false);
+        }
+        try (LogStubCoordinator coordinator = LogStubCoordinator.start(true, Files.readAllBytes(log))) {
+            coordinator.configure(tempDir);
+            java.io.ByteArrayOutputStream captured = new java.io.ByteArrayOutputStream();
+            java.io.PrintStream original = System.out;
+            System.setOut(new java.io.PrintStream(captured, true, StandardCharsets.UTF_8));
+            try {
+                new DistributedLauncher(LauncherFactory.create()).execute(LauncherDiscoveryRequestBuilder.request()
+                        .selectors(DiscoverySelectors.selectClass(RemoteSampleFixture.class)).build(),
+                        new TestExecutionListener() {
+                            @Override
+                            public void executionStarted(TestIdentifier id) {
+                                if (id.isTest()) {
+                                    System.out.print("<start>");
+                                }
+                            }
+
+                            @Override
+                            public void executionFinished(TestIdentifier id, TestExecutionResult result) {
+                                if (id.isTest()) {
+                                    System.out.print("<finish " + result.getStatus() + ">");
+                                }
+                            }
+                        });
+            } finally {
+                System.setOut(original);
+            }
+
+            assertThat(captured.toString(StandardCharsets.UTF_8))
+                    .contains("<start>printed on the worker\n<finish SUCCESSFUL>");
+            assertThat(coordinator.requests).containsSubsequence(
+                    "GET " + coordinator.logBlobPath(), "DELETE " + coordinator.logBlobPath());
+        }
+    }
+
+    /**
+     * A coordinator that accepts one submission of {@link RemoteSampleFixture} and reports it passed in partition
+     * {@code p1} with a test log blob, which it serves from memory or answers 404 for.
+     */
+    private static final class LogStubCoordinator implements AutoCloseable {
+        static final String SESSION_ID = "logs-session";
+        static final String LOG_SHA = "ab".repeat(32);
+        static final String TEST_ID = "[engine:junit-jupiter]/[class:" + RemoteSampleFixture.class.getName()
+                + "]/[method:shouldRunOnRemoteWorker()]";
+
+        final AtomicReference<SubmitWorkRequest> submission = new AtomicReference<>();
+        final List<String> requests = new CopyOnWriteArrayList<>();
+        private final HttpServer server;
+
+        private LogStubCoordinator(HttpServer server) {
+            this.server = server;
+        }
+
+        static LogStubCoordinator start(boolean createPartition, byte[] logBlob) throws IOException {
+            HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            LogStubCoordinator stub = new LogStubCoordinator(server);
+            server.createContext("/api/v1/history/durations", exchange -> {
+                try (exchange) {
+                    exchange.sendResponseHeaders(404, -1);
+                }
+            });
+            server.createContext("/api/v1/cache/missing", exchange -> {
+                try (exchange) {
+                    respond(exchange, 200, "{\"missing\":[]}");
+                }
+            });
+            server.createContext("/api/v1/sessions/" + SESSION_ID + "/", exchange -> {
+                try (exchange) {
+                    String path = exchange.getRequestURI().getPath();
+                    String method = exchange.getRequestMethod();
+                    stub.requests.add(method + " " + path);
+                    if (path.endsWith("/work")) {
+                        stub.submission.set(DistributionJson.fromJson(
+                                new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8),
+                                SubmitWorkRequest.class));
+                        respond(exchange, 200, createPartition ? "{\"partitionIds\":[\"p1\"]}" : "{\"partitionIds\":[]}");
+                    } else if (path.endsWith("/events")) {
+                        exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
+                        exchange.sendResponseHeaders(200, 0);
+                        StringBuilder sse = new StringBuilder();
+                        long seq = 1;
+                        for (TestOutcomeStatus status : List.of(TestOutcomeStatus.STARTED, TestOutcomeStatus.PASSED)) {
+                            WorkerTestEventPayload payload = new WorkerTestEventPayload("p1", SESSION_ID, 1,
+                                    RemoteSampleFixture.class.getName(), RemoteSampleFixture.class.getName(),
+                                    "shouldRunOnRemoteWorker()", status, 1L, null, null, List.of(), TEST_ID);
+                            sse.append(sseFrame(new org.citrusframework.distribution.model.CoordinatorEvent(seq++,
+                                    "test.event", SESSION_ID, "p1", "w1", 0L,
+                                    DistributionJson.convert(payload, Map.class))));
+                        }
+                        Map<String, Object> completed = new java.util.HashMap<>();
+                        completed.put("state", "COMPLETED");
+                        completed.put("attempt", 1);
+                        completed.put("workUnits", List.of(RemoteSampleFixture.class.getName()));
+                        completed.put("testLogs", Map.of("name", "test-logs.gz", "sha256", LOG_SHA,
+                                "kind", "REGULAR_FILE", "sizeBytes", 1));
+                        completed.put("outputCapture", "CAPTURED");
+                        sse.append(sseFrame(new org.citrusframework.distribution.model.CoordinatorEvent(seq,
+                                "partition.completed", SESSION_ID, "p1", "w1", 0L, completed)));
+                        exchange.getResponseBody().write(sse.toString().getBytes(StandardCharsets.UTF_8));
+                    } else if (path.endsWith("/test-log-blobs/" + LOG_SHA)) {
+                        if ("DELETE".equals(method)) {
+                            exchange.sendResponseHeaders(204, -1);
+                        } else if (logBlob == null) {
+                            exchange.sendResponseHeaders(404, -1);
+                        } else {
+                            exchange.sendResponseHeaders(200, logBlob.length);
+                            exchange.getResponseBody().write(logBlob);
+                        }
+                    } else {
+                        exchange.sendResponseHeaders(404, -1);
+                    }
+                }
+            });
+            server.start();
+            return stub;
+        }
+
+        void configure(Path baseDir) {
+            System.setProperty(DistributionSettings.COORDINATOR_URL_PROPERTY,
+                    "http://127.0.0.1:" + server.getAddress().getPort());
+            System.setProperty(DistributionSettings.SESSION_ID_PROPERTY, SESSION_ID);
+            System.setProperty(DistributionSettings.BASEDIR_PROPERTY, baseDir.toString());
+        }
+
+        String logBlobPath() {
+            return "/api/v1/sessions/" + SESSION_ID + "/test-log-blobs/" + LOG_SHA;
+        }
+
+        private static String sseFrame(org.citrusframework.distribution.model.CoordinatorEvent event) {
+            return "id: " + event.sequence() + "\ndata: " + DistributionJson.toJson(event) + "\n\n";
+        }
+
+        private static void respond(com.sun.net.httpserver.HttpExchange exchange, int status, String body)
+                throws IOException {
+            byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(status, bytes.length);
+            exchange.getResponseBody().write(bytes);
+        }
+
+        @Override
+        public void close() {
+            server.stop(0);
         }
     }
 

@@ -42,6 +42,7 @@ import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.ForkedJvmOptions;
 import org.citrusframework.distribution.config.QuarkusWorkspace;
+import org.citrusframework.distribution.logs.TestLogReader;
 import org.citrusframework.distribution.model.ArtifactRef;
 import org.citrusframework.distribution.model.CoordinatorEvent;
 import org.citrusframework.distribution.model.BuildSessionResponse;
@@ -50,6 +51,7 @@ import org.citrusframework.distribution.model.CreateSessionRequest;
 import org.citrusframework.distribution.model.PartitionPolicy;
 import org.citrusframework.distribution.model.SubmitWorkRequest;
 import org.citrusframework.distribution.model.SubmitWorkResponse;
+import org.citrusframework.distribution.model.TestOutputState;
 import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.workspace.IsolatedTestLock;
 import org.citrusframework.distribution.model.WorkerTestEventPayload;
@@ -247,6 +249,8 @@ public class DistributedLauncher implements Launcher {
             Map<String, String> properties = PathRewriter.rewriteHostProperties(
                     collectPropagatedProperties(), workspace.hostBaseDir(), workspace.hostBuildDir(),
                     workspace.externalBuildDirectory());
+            // The host filter drops every citrus.test.distribution.* key; workers still need the capture mode.
+            properties.put(DistributionSettings.OUTPUT_CAPTURE_PROPERTY, DistributionSettings.getOutputCaptureMode().name());
             if (!testJvmOptions.isEmpty()) {
                 properties.put(ForkedJvmOptions.PROPERTY, DistributionJson.toJson(testJvmOptions));
             }
@@ -324,12 +328,13 @@ public class DistributedLauncher implements Launcher {
                     replayer.localUnitsDone(keysOf(extracted.localUnits()));
                     localDelivery.flush();
                     if (!pendingPartitions.isEmpty()) {
+                        String streamSessionId = sessionId;
                         client.streamSessionEvents(
                                 sessionId,
                                 submitted.afterSequence(),
                                 DistributionSettings.getSessionTimeoutMs(),
                                 event -> handleCoordinatorEvent(event, replayer, reportWriter, submittedPartitions,
-                                        pendingPartitions, lostUnits, unitsByKey, outcomes, client));
+                                        pendingPartitions, lostUnits, unitsByKey, outcomes, client, streamSessionId));
                     }
                     if (!lostUnits.isEmpty()) {
                         if (!fallbackLocal || extracted.hasRemoteOnlyUnits()) {
@@ -467,7 +472,8 @@ public class DistributedLauncher implements Launcher {
                                       List<WorkUnitSpec> lostUnits,
                                       Map<String, WorkUnitSpec> unitsByKey,
                                       PartitionOutcomes outcomes,
-                                      CoordinatorHttpClient client) {
+                                      CoordinatorHttpClient client,
+                                      String sessionId) {
         boolean ownEvent = event.partitionId() != null && submittedPartitions.contains(event.partitionId());
         switch (event.type()) {
             case "test.event" -> {
@@ -478,7 +484,14 @@ public class DistributedLauncher implements Launcher {
             case "partition.completed" -> {
                 if (ownEvent && pendingPartitions.remove(event.partitionId())) {
                     // Only the attempt that completed the partition is reported, once, with its final outcomes.
-                    replayer.complete(event.partitionId(), attemptOf(event), unitKeysOf(event)).forEach(reportWriter::record);
+                    DownloadedTestLogs logs = downloadTestLogs(client, sessionId, event);
+                    try {
+                        replayer.complete(event.partitionId(), attemptOf(event), unitKeysOf(event), logs.logs())
+                                .forEach(reportWriter::record);
+                    } finally {
+                        // The output is printed during the replay above; nothing reads the log afterwards.
+                        logs.close();
+                    }
                     outcomes.completed(event, client);
                 }
             }
@@ -515,6 +528,95 @@ public class DistributedLauncher implements Launcher {
             }
         }
         return pendingPartitions.isEmpty();
+    }
+
+    /**
+     * Downloads the test log blob a {@code partition.completed} event names into a fresh temporary directory, deletes
+     * it on the coordinator (best effort) and indexes it. Never fails: without logs the partition is replayed without
+     * output.
+     */
+    static DownloadedTestLogs downloadTestLogs(CoordinatorHttpClient client, String sessionId, CoordinatorEvent event) {
+        Map<String, Object> data = event.data() != null ? event.data() : Map.of();
+        TestOutputState state = outputStateOf(data.get("outputCapture"));
+        Object rawRef = data.get("testLogs");
+        if (rawRef == null) {
+            return new DownloadedTestLogs(new RemoteResultReplayer.PartitionLogs(null, state), null);
+        }
+        Path dir = null;
+        try {
+            String sha256 = DistributionJson.convert(rawRef, ArtifactRef.class).sha256();
+            if (sha256 == null || sha256.isBlank()) {
+                return new DownloadedTestLogs(new RemoteResultReplayer.PartitionLogs(null, state), null);
+            }
+            dir = Files.createTempDirectory("citrus-test-logs");
+            Path gz = dir.resolve("test-logs.gz");
+            if (!client.downloadTestLog(sessionId, sha256, gz)) {
+                LOG.log(System.Logger.Level.DEBUG, "Test log {0} of partition {1} is gone from the coordinator",
+                        sha256, event.partitionId());
+                deleteDirectory(dir);
+                return new DownloadedTestLogs(new RemoteResultReplayer.PartitionLogs(null, state), null);
+            }
+            client.deleteTestLog(sessionId, sha256);
+            TestLogReader reader;
+            try {
+                reader = TestLogReader.index(gz, dir);
+            } finally {
+                Files.deleteIfExists(gz);
+            }
+            return new DownloadedTestLogs(new RemoteResultReplayer.PartitionLogs(reader, state), dir);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            deleteDirectory(dir);
+            return new DownloadedTestLogs(RemoteResultReplayer.PartitionLogs.NONE, null);
+        } catch (IOException | RuntimeException e) {
+            LOG.log(System.Logger.Level.WARNING, "Could not download the test output of partition {0}; "
+                    + "its tests are reported without output: {1}", event.partitionId(), e.toString());
+            deleteDirectory(dir);
+            return new DownloadedTestLogs(RemoteResultReplayer.PartitionLogs.NONE, null);
+        }
+    }
+
+    private static TestOutputState outputStateOf(Object raw) {
+        if (raw == null) {
+            return null;
+        }
+        try {
+            return TestOutputState.valueOf(String.valueOf(raw));
+        } catch (IllegalArgumentException unknown) {
+            return null;
+        }
+    }
+
+    private static void deleteDirectory(Path dir) {
+        if (dir == null) {
+            return;
+        }
+        try (java.util.stream.Stream<Path> paths = Files.walk(dir)) {
+            paths.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+                try {
+                    Files.deleteIfExists(path);
+                } catch (IOException e) {
+                    LOG.log(System.Logger.Level.DEBUG, "Could not delete {0}: {1}", path, e.toString());
+                }
+            });
+        } catch (IOException e) {
+            LOG.log(System.Logger.Level.DEBUG, "Could not delete {0}: {1}", dir, e.toString());
+        }
+    }
+
+    /** A partition's indexed test log and the temporary directory holding its spool; {@link #close} removes both. */
+    record DownloadedTestLogs(RemoteResultReplayer.PartitionLogs logs, Path dir) implements AutoCloseable {
+        @Override
+        public void close() {
+            if (logs.reader() != null) {
+                try {
+                    logs.reader().close();
+                } catch (IOException e) {
+                    LOG.log(System.Logger.Level.DEBUG, "Could not delete a test log spool: {0}", e.toString());
+                }
+            }
+            deleteDirectory(dir);
+        }
     }
 
     private static List<String> keysOf(List<WorkUnitSpec> units) {
