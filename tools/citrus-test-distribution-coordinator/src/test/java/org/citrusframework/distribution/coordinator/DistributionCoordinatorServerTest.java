@@ -223,6 +223,40 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    void updatesSplitAheadWorkersOfAPoolWithoutChangingOtherFields() throws Exception {
+        try (var server = new DistributionCoordinatorServer(poolConfig().build())) {
+            server.start();
+            String pools = server.baseUrl() + "/api/v1/agent-pools";
+            var created = createPool(pools, "Local", Map.of()).pool();
+            assertThat(created.splitAheadWorkers()).isEqualTo(0);
+            String url = pools + "/" + created.poolId();
+            var raised = api("PUT", url, Map.of("displayName", "Local", "capabilities", Map.of(), "splitAheadWorkers", 2));
+            assertThat(raised.statusCode()).isEqualTo(200);
+            assertThat(DistributionJson.fromJson(raised.body(), AgentPoolSummary.class).splitAheadWorkers()).isEqualTo(2);
+            var renamed = api("PUT", url, Map.of("displayName", "Renamed", "capabilities", Map.of()));
+            assertThat(renamed.statusCode()).isEqualTo(200);
+            var summary = DistributionJson.fromJson(renamed.body(), AgentPoolSummary.class);
+            assertThat(summary.displayName()).isEqualTo("Renamed");
+            assertThat(summary.splitAheadWorkers()).isEqualTo(2);
+        }
+    }
+
+    @Test
+    void rejectsSplitAheadWorkersOutsideZeroToOneHundred() throws Exception {
+        try (var server = new DistributionCoordinatorServer(poolConfig().build())) {
+            server.start();
+            String pools = server.baseUrl() + "/api/v1/agent-pools";
+            String url = pools + "/" + createPool(pools, "Local", Map.of()).pool().poolId();
+            for (int invalid : new int[] {-1, 101}) {
+                assertThat(api("PUT", url, Map.of("displayName", "Local", "capabilities", Map.of(),
+                        "splitAheadWorkers", invalid)).statusCode()).isEqualTo(400);
+            }
+            assertThat(api("PUT", url, Map.of("displayName", "Local", "capabilities", Map.of(),
+                    "splitAheadWorkers", 100)).statusCode()).isEqualTo(200);
+        }
+    }
+
+    @Test
     void shouldQueryAndSampleFilteredHistoricalUsage() throws Exception {
         try (var server = new DistributionCoordinatorServer(poolConfig().usageSampleIntervalMs(100).build())) {
             server.start();

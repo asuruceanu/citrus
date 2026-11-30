@@ -975,7 +975,8 @@ public final class SessionCoordinator {
         var keys = keyMetadata(poolId);
         int activeKeys = (int) keys.stream().filter(k -> k.revokedAt() == null).count();
         var summary = new AgentPoolSummary(live.poolId(), live.displayName(), live.capabilities(), live.priorityOrder(),
-                live.connectedWorkers(), live.busyWorkers(), live.idleWorkers(), activeKeys, live.createdAt(), live.updatedAt());
+                live.connectedWorkers(), live.busyWorkers(), live.idleWorkers(), activeKeys, live.createdAt(), live.updatedAt(),
+                live.splitAheadWorkers());
         return Optional.of(new AgentPoolDetail(summary, keys));
     }
 
@@ -1001,27 +1002,39 @@ public final class SessionCoordinator {
         }
         int activeKeys = (int) keys.stream().filter(k -> k.revokedAt() == null).count();
         return new AgentPoolSummary(pool.poolId(), pool.displayName(), pool.capabilities(), pool.priorityOrder(),
-                connected, busy, idle, activeKeys, pool.createdAt(), pool.updatedAt());
+                connected, busy, idle, activeKeys, pool.createdAt(), pool.updatedAt(), pool.splitAheadWorkers());
     }
 
     public synchronized CreatedAgentPool createAgentPool(String displayName, Map<String, String> capabilities,
                                                          boolean generateKey, String keyDescription) {
+        return createAgentPool(displayName, capabilities, 0, generateKey, keyDescription);
+    }
+
+    public synchronized CreatedAgentPool createAgentPool(String displayName, Map<String, String> capabilities,
+                                                         int splitAheadWorkers, boolean generateKey,
+                                                         String keyDescription) {
         long now = now();
-        AgentPoolRecord pool = pools.newPool(displayName, capabilities, now);
+        AgentPoolRecord pool = pools.newPool(displayName, capabilities, splitAheadWorkers, now);
         var key = generateKey ? AgentPoolRegistry.issueKey(pool.poolId(), keyDescription, now) : null;
         pools.insert(pool, key);
         poolUpdated(pool.poolId());
         return new CreatedAgentPool(summarize(pool), key == null ? null : key.generated());
     }
 
+    public Optional<AgentPoolSummary> updateAgentPool(String poolId, String displayName,
+                                                      Map<String, String> capabilities) {
+        return updateAgentPool(poolId, displayName, capabilities, null);
+    }
+
     public synchronized Optional<AgentPoolSummary> updateAgentPool(String poolId, String displayName,
-                                                                    Map<String, String> capabilities) {
+                                                                    Map<String, String> capabilities,
+                                                                    Integer splitAheadWorkers) {
         AgentPoolRecord previous = pools.get(poolId);
         if (previous == null) {
             return Optional.empty();
         }
         long now = now();
-        AgentPoolRecord updated = pools.update(previous, displayName, capabilities, now);
+        AgentPoolRecord updated = pools.update(previous, displayName, capabilities, splitAheadWorkers, now);
         var affected = workersInPool(poolId);
         for (WorkerConnection conn : affected) {
             if (conn.expiredWarning(now) == null) {

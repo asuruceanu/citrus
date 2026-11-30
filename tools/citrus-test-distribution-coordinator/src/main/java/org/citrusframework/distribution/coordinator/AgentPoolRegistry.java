@@ -31,6 +31,8 @@ import org.citrusframework.distribution.store.StoredRegistrationKey;
 
 /** Pool configuration used by the scheduler. All accesses are serialized by the owning coordinator. */
 final class AgentPoolRegistry {
+    static final int MAX_SPLIT_AHEAD_WORKERS = 100;
+
     private final DistributionStore store;
     private final Map<String, AgentPoolRecord> pools = new HashMap<>();
 
@@ -51,14 +53,15 @@ final class AgentPoolRegistry {
         return pools.get(id);
     }
 
-    AgentPoolRecord newPool(String name, Map<String, String> capabilities, long now) {
+    AgentPoolRecord newPool(String name, Map<String, String> capabilities, int splitAheadWorkers, long now) {
         validate(name, capabilities);
+        validateSplitAhead(splitAheadWorkers);
         String id;
         do {
             id = RegistrationKeyCrypto.generatePoolId();
         } while (pools.containsKey(id));
         int priority = pools.values().stream().mapToInt(AgentPoolRecord::priorityOrder).max().orElse(-1) + 1;
-        return new AgentPoolRecord(id, name.trim(), capabilities, priority, now, now);
+        return new AgentPoolRecord(id, name.trim(), capabilities, priority, now, now, splitAheadWorkers);
     }
 
     void insert(AgentPoolRecord pool, IssuedKey key) {
@@ -66,10 +69,13 @@ final class AgentPoolRegistry {
         pools.put(pool.poolId(), pool);
     }
 
-    AgentPoolRecord update(AgentPoolRecord previous, String name, Map<String, String> capabilities, long now) {
+    AgentPoolRecord update(AgentPoolRecord previous, String name, Map<String, String> capabilities,
+                           Integer splitAheadWorkers, long now) {
         validate(name, capabilities);
+        int headroom = splitAheadWorkers == null ? previous.splitAheadWorkers() : splitAheadWorkers;
+        validateSplitAhead(headroom);
         var updated = new AgentPoolRecord(previous.poolId(), name.trim(), capabilities, previous.priorityOrder(),
-                previous.createdAt(), now);
+                previous.createdAt(), now, headroom);
         store.upsertAgentPool(updated);
         pools.put(updated.poolId(), updated);
         return updated;
@@ -106,6 +112,12 @@ final class AgentPoolRegistry {
                 now, null, null, null);
         return new IssuedKey(new StoredRegistrationKey(metadata, secret.sha256Hex()),
                 new GeneratedRegistrationKey(metadata, secret.secretKey()));
+    }
+
+    private static void validateSplitAhead(int splitAheadWorkers) {
+        if (splitAheadWorkers < 0 || splitAheadWorkers > MAX_SPLIT_AHEAD_WORKERS) {
+            throw new IllegalArgumentException("splitAheadWorkers must be between 0 and " + MAX_SPLIT_AHEAD_WORKERS);
+        }
     }
 
     private static void validate(String name, Map<String, String> capabilities) {

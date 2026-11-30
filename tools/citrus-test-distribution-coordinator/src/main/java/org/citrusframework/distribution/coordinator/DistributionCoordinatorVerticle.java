@@ -263,7 +263,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
     }
 
     private record PoolRequest(String displayName, Map<String, String> capabilities, Boolean generateRegistrationKey,
-                               String keyDescription) {
+                               String keyDescription, Integer splitAheadWorkers) {
     }
 
     private record PoolPriorityRequest(List<String> poolIds) {
@@ -281,6 +281,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
             respond(ctx, 201, () -> {
                 var request = readPoolRequest(ctx, PoolRequest.class);
                 return coordinator.createAgentPool(request.displayName(), request.capabilities(),
+                        request.splitAheadWorkers() == null ? 0 : request.splitAheadWorkers(),
                         Boolean.TRUE.equals(request.generateRegistrationKey()), request.keyDescription());
             });
         });
@@ -290,8 +291,8 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                 coordinator.getAgentPoolDetail(ctx.pathParam("poolId")).orElse(null)));
         router.put(pool).handler(ctx -> respond(ctx, 200, () -> {
             var request = readPoolRequest(ctx, PoolRequest.class);
-            return coordinator.updateAgentPool(ctx.pathParam("poolId"), request.displayName(), request.capabilities())
-                    .orElse(null);
+            return coordinator.updateAgentPool(ctx.pathParam("poolId"), request.displayName(), request.capabilities(),
+                            request.splitAheadWorkers()).orElse(null);
         }));
         router.delete(pool).handler(ctx -> respond(ctx, 200, () -> {
             String poolId = ctx.pathParam("poolId");

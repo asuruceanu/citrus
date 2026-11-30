@@ -319,6 +319,36 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    void persistsSplitAheadWorkersOfAPool() {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:pool_split_ahead", "SA", "")) {
+            store.initialize();
+            store.insertAgentPool(new AgentPoolRecord("p1", "Local", Map.of(), 0, 1, 1, 2), null);
+            assertThat(store.listAgentPools()).singleElement()
+                    .extracting(AgentPoolRecord::splitAheadWorkers).isEqualTo(2);
+            store.upsertAgentPool(new AgentPoolRecord("p1", "Local", Map.of(), 0, 1, 2, 5));
+            assertThat(store.findAgentPool("p1")).get()
+                    .extracting(AgentPoolRecord::splitAheadWorkers).isEqualTo(5);
+        }
+    }
+
+    @Test
+    void addsSplitAheadWorkersColumnToAnExistingPoolTable() throws Exception {
+        String url = "jdbc:hsqldb:file:" + tempDir.resolve("legacy-pools") + ";shutdown=true";
+        try (Connection conn = DriverManager.getConnection(url, "SA", "");
+             Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE TABLE dist_agent_pools (pool_id VARCHAR(64) PRIMARY KEY, "
+                    + "display_name VARCHAR(255) NOT NULL, capabilities_json LONGVARCHAR NOT NULL, "
+                    + "priority_order INT NOT NULL, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL)");
+            stmt.execute("INSERT INTO dist_agent_pools VALUES ('p1', 'Local', '{}', 0, 1, 1)");
+        }
+        try (var store = new JdbcDistributionStore(url, "SA", "")) {
+            store.initialize();
+            assertThat(store.listAgentPools()).singleElement()
+                    .extracting(AgentPoolRecord::splitAheadWorkers).isEqualTo(0);
+        }
+    }
+
+    @Test
     void shouldPersistPoolEditsAndPrioritiesAndDeleteOnlyTheOwnedKeys() {
         String url = "jdbc:hsqldb:file:" + tempDir.resolve("pools") + ";shutdown=true";
         var older = new AgentPoolRecord("pool1", "Older", Map.of("jdk", "21"), 0, 10, 10);
