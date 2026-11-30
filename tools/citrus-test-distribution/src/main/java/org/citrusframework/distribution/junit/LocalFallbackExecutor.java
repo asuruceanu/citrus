@@ -37,6 +37,8 @@ import java.util.stream.Collectors;
 
 import org.citrusframework.distribution.config.CitrusEndpointCollector;
 import org.citrusframework.distribution.config.DistributionSettings;
+import org.citrusframework.distribution.model.FailureOutput;
+import org.citrusframework.distribution.model.TestFailureKind;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
 import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.model.WorkerTestEventPayload;
@@ -244,7 +246,8 @@ public final class LocalFallbackExecutor {
 
         ClassLoader loader = Thread.currentThread().getContextClassLoader();
         try (IsolatedTestLock isolation = IsolatedTestLock.acquire(units, loader);
-             CitrusEndpointCollector endpointCollector = CitrusEndpointCollector.install(loader)) {
+             CitrusEndpointCollector endpointCollector = CitrusEndpointCollector.install(loader);
+             LocalOutputTee outputTee = LocalOutputTee.install(DistributionSettings.getOutputCaptureMode())) {
             TestExecutionListener countingListener = new TestExecutionListener() {
                 private volatile TestPlan plan;
 
@@ -257,6 +260,7 @@ public final class LocalFallbackExecutor {
                 public void executionStarted(TestIdentifier testIdentifier) {
                     if (testIdentifier.isTest()) {
                         endpointCollector.startTest();
+                        outputTee.testStarted(testIdentifier.getUniqueId());
                         testStartTimes.put(testIdentifier.getUniqueId(), System.currentTimeMillis());
                     }
                 }
@@ -298,7 +302,10 @@ public final class LocalFallbackExecutor {
                                     0L,
                                     result.getThrowable().map(Throwable::getMessage).orElse("Container failed"),
                                     result.getThrowable().map(LocalFallbackExecutor::formatStackTrace).orElse(null),
-                                    endpointCollector.drainEndpoints(), testIdentifier.getUniqueId()));
+                                    endpointCollector.drainEndpoints(), testIdentifier.getUniqueId(),
+                                    TestFailureKind.of(result.getThrowable().orElse(null)),
+                                    // container output is not attributed, so this is EMPTY (DISABLED when capture is off)
+                                    outputTee.testFinished(testIdentifier.getUniqueId(), true)));
                         }
                         return;
                     }
@@ -318,6 +325,8 @@ public final class LocalFallbackExecutor {
                             yield TestOutcomeStatus.SKIPPED;
                         }
                     };
+                    boolean testFailed = outcomeStatus == TestOutcomeStatus.FAILED;
+                    FailureOutput failureOutput = outputTee.testFinished(testIdentifier.getUniqueId(), testFailed);
                     ExecutionUnit unit = resolver.apply(plan, testIdentifier);
                     record.accept(new WorkerTestEventPayload(
                             "local",
@@ -330,7 +339,9 @@ public final class LocalFallbackExecutor {
                             elapsed,
                             result.getThrowable().map(Throwable::getMessage).orElse(null),
                             result.getThrowable().map(LocalFallbackExecutor::formatStackTrace).orElse(null),
-                            endpointCollector.drainEndpoints(), testIdentifier.getUniqueId()));
+                            endpointCollector.drainEndpoints(), testIdentifier.getUniqueId(),
+                            testFailed ? TestFailureKind.of(result.getThrowable().orElse(null)) : null,
+                            failureOutput));
                 }
             };
 
