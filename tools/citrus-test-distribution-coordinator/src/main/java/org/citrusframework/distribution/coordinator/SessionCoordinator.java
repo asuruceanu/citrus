@@ -852,6 +852,34 @@ public final class SessionCoordinator {
         return Deletion.DELETED;
     }
 
+    private void markDraining(WorkerConnection conn) {
+        conn.state = WorkerState.DRAINING;
+        persistWorker(conn);
+        eventHub.publish("worker.draining", null, conn.activePartitionId, conn.workerId, Map.of());
+    }
+
+    /**
+     * Operator-initiated drain: stops new assignments to every connection of the worker and tells it to finish up.
+     * Empty when the worker has no live connection.
+     */
+    public synchronized Optional<Map<String, Object>> drainWorker(String workerId) {
+        var connections = connectionsByWorker.get(workerId);
+        if (connections == null) {
+            return Optional.empty();
+        }
+        boolean known = false;
+        for (WorkerConnection conn : List.copyOf(connections)) {
+            if (conn.state == WorkerState.IDLE || conn.state == WorkerState.BUSY) {
+                known = true;
+                markDraining(conn);
+                conn.sender.accept(new WorkerWsMessage(WorkerWsMessage.WORKER_DRAIN, Map.of("workerId", workerId)));
+            } else if (conn.state == WorkerState.DRAINING) {
+                known = true;
+            }
+        }
+        return known ? Optional.of(Map.of("workerId", workerId, "draining", true)) : Optional.empty();
+    }
+
     synchronized Deletion deleteWorker(String workerId) {
         if (connectionsByWorker.containsKey(workerId)) {
             return Deletion.ACTIVE;
@@ -1343,9 +1371,7 @@ public final class SessionCoordinator {
                 persistWorker(conn);
             }
             case WorkerWsMessage.WORKER_DRAINING -> {
-                conn.state = WorkerState.DRAINING;
-                persistWorker(conn);
-                eventHub.publish("worker.draining", null, conn.activePartitionId, conn.workerId, Map.of());
+                markDraining(conn);
             }
             case WorkerWsMessage.PARTITION_STARTED -> {
                 String partitionId = stringField(message.payload(), "partitionId");

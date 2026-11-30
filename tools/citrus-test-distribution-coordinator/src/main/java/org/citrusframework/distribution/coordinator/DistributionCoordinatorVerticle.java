@@ -150,6 +150,16 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                 () -> coordinator.deleteRunGroup(ctx.request().getParam("name"), ctx.request().getParam("expectedCounts")), "A shard in this group is still running"));
         router.delete("/api/v1/workers/:workerId").handler(ctx -> deleteRecord(ctx,
                 () -> coordinator.deleteWorker(ctx.pathParam("workerId")), "Only offline workers can be deleted"));
+        router.post("/api/v1/workers/:workerId/drain").handler(ctx -> {
+            String workerId = ctx.pathParam("workerId");
+            unordered(() -> coordinator.drainWorker(workerId).orElse(null)).onSuccess(result -> {
+                if (result == null) {
+                    writeJson(ctx, 404, Map.of("error", "Worker not found"));
+                } else {
+                    writeJson(ctx, 200, result);
+                }
+            }).onFailure(err -> writeError(ctx, err));
+        });
         router.post("/api/v1/sessions/:sessionId/work").handler(this::handleSubmitWork);
         router.post("/api/v1/sessions/:sessionId/local-tests").handler(this::handleReportLocalTests);
         router.post("/api/v1/sessions/:sessionId/complete").handler(this::handleCompleteSession);

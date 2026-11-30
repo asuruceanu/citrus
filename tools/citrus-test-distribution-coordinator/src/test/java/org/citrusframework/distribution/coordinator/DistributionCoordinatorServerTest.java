@@ -616,6 +616,34 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    void drainEndpointReturns404ForUnknownWorkerAnd401WithoutToken() throws Exception {
+        DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder()
+                .port(0)
+                .authToken("top-secret-token")
+                .cacheDir(tempDir.resolve("cache"))
+                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_drain_" + System.nanoTime()) + ";shutdown=true")
+                .build();
+
+        try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(config)) {
+            server.start();
+            URI uri = URI.create(server.baseUrl() + "/api/v1/workers/nobody/drain");
+
+            HttpResponse<String> unauth = httpClient.send(
+                    HttpRequest.newBuilder(uri).POST(HttpRequest.BodyPublishers.noBody()).build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(unauth.statusCode()).isEqualTo(401);
+
+            HttpResponse<String> unknown = httpClient.send(
+                    HttpRequest.newBuilder(uri)
+                            .header("Authorization", "Bearer top-secret-token")
+                            .POST(HttpRequest.BodyPublishers.noBody()).build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(unknown.statusCode()).isEqualTo(404);
+            assertThat(unknown.body()).contains("Worker not found");
+        }
+    }
+
+    @Test
     void shouldRefuseAWorkerOwnedCache() throws Exception {
         Path cacheDir = tempDir.resolve("worker-owned");
         BlobCacheDirectory.recordOwnerIfAbsent(cacheDir, BlobCacheDirectory.OWNER_WORKER);

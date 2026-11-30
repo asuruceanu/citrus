@@ -29,6 +29,7 @@ public record WorkerWsMessage(
     public static final String WORKER_RENEWED = "worker.renewed";
     public static final String WORKER_HEARTBEAT = "worker.heartbeat";
     public static final String WORKER_DRAINING = "worker.draining";
+    public static final String WORKER_DRAIN = "worker.drain";
     public static final String PARTITION_ASSIGN = "partition.assign";
     public static final String PARTITION_STARTED = "partition.started";
     public static final String RESULT_ACK = "result.ack";

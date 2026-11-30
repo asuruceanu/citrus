@@ -1205,6 +1205,34 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void drainWorkerStopsNewAssignmentsAndSendsDrainToEveryConnection() {
+        Worker slot1 = register("c1", "w", Map.of());
+        Worker slot2 = register("c2", "w", Map.of());
+        assertThat(coordinator.drainWorker("w")).isPresent();
+        assertThat(slot1.messagesOfType(WorkerWsMessage.WORKER_DRAIN)).hasSize(1);
+        assertThat(slot2.messagesOfType(WorkerWsMessage.WORKER_DRAIN)).hasSize(1);
+
+        String sessionId = newSession(1);
+        submit(sessionId, "sub-1", List.of(), List.of(), false, unit("a.A"));
+        assertThat(slot1.assignments()).isEmpty();
+        assertThat(slot2.assignments()).isEmpty();
+        assertThat(coordinator.listWorkers()).allSatisfy(w -> assertThat(w.state()).isEqualTo(WorkerState.DRAINING));
+    }
+
+    @Test
+    void drainingAgainSendsNoSecondMessage() {
+        Worker worker = register("c1", "w", Map.of());
+        coordinator.drainWorker("w");
+        assertThat(coordinator.drainWorker("w")).isPresent();
+        assertThat(worker.messagesOfType(WorkerWsMessage.WORKER_DRAIN)).hasSize(1);
+    }
+
+    @Test
+    void drainingAnUnknownWorkerReturnsEmpty() {
+        assertThat(coordinator.drainWorker("nobody")).isEmpty();
+    }
+
+    @Test
     void shouldNotDispatchToSilentWorkerWhoseFirstMessageIsDraining() throws Exception {
         String sessionId = newSession(1);
         Worker worker = register("conn-1", "worker-1", Map.of());
