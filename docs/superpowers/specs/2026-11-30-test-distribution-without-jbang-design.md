@@ -52,6 +52,14 @@ TD has never been released upstream, so breaking the `citrus dist …` commands 
 1. **Packaging: jar + `lib/` + manifest `Class-Path`.** Each module's `package` produces a runnable jar with
    `Main-Class` and a `Class-Path` pointing to `lib/`, plus `target/lib/` with its runtime dependencies.
    Run with `java -jar <module>/target/<artifactId>.jar …`.
+   - *Changed during implementation (2026-11-30): thin launcher jar.* `target/<artifactId>.jar` holds only the
+     manifest (`Main-Class`, `Class-Path: lib/<artifactId>.jar lib/…`); the module classes jar sits in `target/lib/`
+     without a `Class-Path` attribute and is also the installed Maven artifact, unchanged in content. Reason: the
+     worker puts the code source of `ForkedPartitionMain` on each forked test JVM's classpath, and the JDK class loader
+     follows a jar's `Class-Path`, so a runnable classes jar pulled every worker library (Citrus, JUnit, Jackson, the
+     log4j SLF4J binding) into the fork ahead of the module under test's own jars. The launcher jar is written by
+     `maven-antrun-plugin` (`manifestclasspath` + `jar`) because `maven-jar-plugin` cannot build a second
+     classifier-less jar.
    - Rejected: a shaded single jar (merging `META-INF/services` for Vert.x, JUnit Platform and Citrus is risky; big
      worker jar); `mvn exec:java` only (images cannot use it).
 2. **Option parser: a small hand-written parser in the protocol module**, shared by both entry points. The worker keeps
@@ -127,9 +135,15 @@ by `--duration-seconds` when > 0); close the server.
 `LauncherSignals.onTermination(stopLatch::countDown)` (protocol module, `org.citrusframework.distribution.config`). The
 first signal only releases the stop latch and does not start JVM shutdown, so the launcher finishes (the worker drains)
 and `main` exits with the code `run` returned — `0` after `SIGTERM` or Ctrl+C. The shutdown hook stays as the fallback
-for other shutdown paths. A second signal calls `System.exit(128 + signal number)`, which runs the shutdown hooks.
+for other shutdown paths. A second signal calls `System.exit(128 + signal number)`, which runs the shutdown hooks. A
+second `SIGTERM` or Ctrl+C stops the worker without waiting: forked test JVMs are ended at once and their batch is
+retried on another worker; the exit code is 128 + signal number. (The fork clean-up hook kills the forks; only a batch
+running in the worker's own JVM is still waited for, up to the worker hook's drain timeout.)
 *Changed during implementation (2026-11-30):* without the handlers the JVM starts shutdown on `SIGTERM`, and the exit
 status is then `143` whatever `main` passes to `System.exit`, so a one-slot Compose worker exited `143` instead of `0`.
+*Changed during implementation (2026-11-30):* on the first `SIGTERM`, forked batches are no longer killed at once.
+Before, JVM shutdown started immediately and the fork clean-up hook (`ForkedPartitionRunner.cleanUpOnJvmShutdown`)
+ended them; now they finish within the drain timeout, like in-process batches.
 
 **Worker options** (unchanged from `DistWorkerStart`):
 
@@ -151,7 +165,8 @@ Unset options keep falling back to `DistributionWorkerConfig`'s own property/env
 
 Worker lifecycle (moved unchanged from `DistWorkerStart.execute`, now its only home):
 
-1. Build config; on `IllegalArgumentException` print `Invalid Citrus Test Distribution Worker options: …`, exit 1.
+1. Build config; on `IllegalArgumentException` print `Invalid Citrus Test Distribution Worker options: …` followed by
+   the usage text (as the coordinator does), exit 1.
 2. Register `shutdownHook(stopLatch, closedLatch, config.drainTimeout().toMillis())`: it counts down `stopLatch` and
    holds JVM exit until `closedLatch` is released or the drain timeout elapses.
 3. `try (client = new DistributionWorkerClient(config))`: `onRejection(stopLatch::countDown)`,

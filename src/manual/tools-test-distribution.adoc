@@ -1074,9 +1074,10 @@ it waits: `stop_grace_period` in Compose (the bundled `compose.yaml` uses the dr
 
 `Ctrl+C` in a terminal also stops the worker with exit code `0`, but the terminal sends it to the whole process group,
 including the forked test JVMs, so the running tests are interrupted rather than finished. Prefer `SIGTERM` to the
-worker's process ID. A second `SIGTERM` or `Ctrl+C` during the drain changes the exit code to 128 plus the signal
-number (`143` or `130`). It does not end the wait for the running batch; to stop at once, use `kill -9`, `docker kill`,
-or `docker compose kill`.
+worker's process ID. A second `SIGTERM` or `Ctrl+C` stops the worker without waiting: forked test JVMs are ended at
+once and their batch is retried on another worker; the exit code is 128 + signal number (`143` or `130`). A batch that
+runs inside the worker's own JVM (class loader isolation) is still waited for, up to the drain timeout. To stop at once
+in every case, use `kill -9`, `docker kill`, or `docker compose kill`.
 
 To retire a worker without stopping its process from outside, call `POST /api/v1/workers/:workerId/drain` or use the
 *Drain* button in the Workers view. The worker finishes its batch (within the drain

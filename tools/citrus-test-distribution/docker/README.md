@@ -97,8 +97,9 @@ timeout minus a short margin has passed, the worker cancels the batch and exits.
 worker. A plain `docker stop` outside Compose waits only 10 seconds unless you pass `-t <seconds>`.
 
 To stop at once, run `docker compose kill` (or `docker kill <container>`). The running batch is retried on another worker.
-A second `SIGTERM` or Ctrl+C during the drain does not cut it short; only the exit code changes. Use `docker compose kill`
-(or `docker kill <container>`) to stop at once.
+A second `SIGTERM` or Ctrl+C stops the worker without waiting: forked test JVMs are ended at once and their batch is
+retried on another worker; the exit code is 128 + signal number. A batch that runs inside the worker's own JVM
+(class loader isolation) is still waited for, up to the drain timeout.
 
 The worker image includes Git, JBang, and the Docker CLI with its Compose and Buildx plugins. On Rancher Desktop, workers use the
 engine VM's Docker socket to start sibling containers for Testcontainers. The start script
@@ -249,7 +250,7 @@ describes using the images with deployment tooling and connecting a worker to an
 | `-Dcitrus.test.distribution.maxPartitionSize=1` | With LPT, places at most one work unit in a partition. Leave the size unset for adaptive sizing under LPT. |
 | `-Djunit.platform.launcher.interceptors.enabled=true` | Enables interceptor discovery when using the Citrus distribution library directly. The Maven extension sets it automatically. |
 
-The Dockerfile uses these flags while building both images.
+The Dockerfile uses these flags while building the images.
 
 | Property | Effect |
 | --- | --- |
@@ -257,16 +258,16 @@ The Dockerfile uses these flags while building both images.
 | `-Dmaven.test.skip=true` | Skips compiling test sources for the image build. |
 | `-Dmaven.source.skip=true` | Skips source JAR generation. |
 | `-Dmaven.javadoc.skip=true` | Skips Javadoc JAR generation. |
-| `-DincludeScope=runtime` | Copies the CLI's runtime dependency set. |
-| `-DoutputDirectory=/opt/citrus/lib` | Places those dependencies on the container classpath. |
+| `-DincludeScope=runtime` | In the `playwright-cli` stage, copies the runtime dependencies of `connectors/citrus-playwright`. |
+| `-DoutputDirectory=/opt/playwright-cli` | Places them where the worker stage runs the Playwright CLI to install Chromium. They are not copied into the image. |
 
 The runner uses `-Dmaven.repo.local=<directory>` for its checkout-local repository and
 `-Dmaven.repo.local.tail=<directory>` to reuse dependencies from the usual host Maven cache. It uses
 `-Dexpression=project.version`, `-DforceStdout`, and `-Dstyle.color=never` when reading the checkout's
 Maven version for the temporary extension descriptor.
 
-To verify changes to the Citrus CLI, `-Dtest=DistCommandTest` selects its distribution tests and
-`-Dsurefire.failIfNoSpecifiedTests=false` lets prerequisite modules without that class pass. See the
+To verify changes to the coordinator or worker launchers, `-Dtest=DistributionCoordinatorMainTest,DistributionWorkerMainTest`
+selects their tests and `-Dsurefire.failIfNoSpecifiedTests=false` lets prerequisite modules without those classes pass. See the
 [Maven settings guide](../../../src/manual/tools-test-distribution.adoc#tools-test-distribution-maven)
 for the rest of the distribution settings.
 
