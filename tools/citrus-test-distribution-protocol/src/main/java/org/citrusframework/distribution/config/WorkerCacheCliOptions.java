@@ -22,8 +22,8 @@ import java.util.Objects;
 import java.util.Set;
 
 /**
- * Shared command line parser for the worker cache options of every worker host ({@code citrus dist worker start}
- * and the Citrus Agent in worker mode), so that both hosts accept and reject exactly the same command lines.
+ * Command line parser for the worker cache options of {@code citrus dist worker start}, the only supported
+ * Test Distribution worker launcher.
  * <p>
  * Recognized options, matched by their exact name as {@code --name} or {@code --name=value}:
  * <ul>
