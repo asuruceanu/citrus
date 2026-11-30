@@ -22,8 +22,8 @@ import java.util.Objects;
 import java.util.Set;
 
 /**
- * Command line parser for the worker cache options of {@code citrus dist worker start}, the only supported
- * Test Distribution worker launcher.
+ * Command line parser for the worker cache options of {@code java -jar citrus-test-distribution-worker.jar},
+ * the Test Distribution worker launcher.
  * <p>
  * Recognized options, matched by their exact name as {@code --name} or {@code --name=value}:
  * <ul>
@@ -45,7 +45,7 @@ import java.util.Set;
  *     never interpreted as a cache option, e.g. {@code --auth-token --cache-x} passes through untouched.</li>
  *     <li>Help requests ({@code --help}, {@code -h}) get no special treatment: cache options are validated even when
  *     help is requested, and the help token is returned with the remaining arguments for the host to print its
- *     usage. Both hosts therefore fail identically on invalid cache options regardless of help.</li>
+ *     usage. The worker entry point therefore fails on invalid cache options regardless of help.</li>
  * </ul>
  * All failures are {@link IllegalArgumentException}s whose message names the offending option.
  */
