@@ -58,6 +58,7 @@ public final class DistributionWorkerConfig {
     private final long reconnectDelayMs;
     private final Duration blobReadIdleTimeout;
     private final WorkerForkMode forkMode;
+    private final Duration drainTimeout;
     private final List<String> forkJvmArgs;
     private final WorkerCwdCheckMode cwdCheckMode;
 
@@ -90,6 +91,8 @@ public final class DistributionWorkerConfig {
         this.reconnectDelayMs = builder.reconnectDelayMs;
         this.blobReadIdleTimeout = builder.blobReadIdleTimeout;
         this.forkMode = builder.forkMode;
+        this.drainTimeout = builder.drainTimeout != null ? builder.drainTimeout
+                : DistributionSettings.getWorkerDrainTimeout();
         this.forkJvmArgs = List.copyOf(builder.forkJvmArgs);
         this.cwdCheckMode = builder.cwdCheckMode;
     }
@@ -197,6 +200,20 @@ public final class DistributionWorkerConfig {
         return forkMode;
     }
 
+    /** How long a stopped worker waits for its running batch to finish before cancelling it. */
+    public Duration drainTimeout() {
+        return drainTimeout;
+    }
+
+    /** The drain timeout minus a safety margin (20 s, or a quarter of the timeout if smaller) for closing up. */
+    public Duration effectiveDrainWait() {
+        Duration margin = drainTimeout.dividedBy(4);
+        if (margin.compareTo(Duration.ofSeconds(20)) > 0) {
+            margin = Duration.ofSeconds(20);
+        }
+        return drainTimeout.minus(margin);
+    }
+
     /**
      * JVM arguments for forked partition JVMs.
      */
@@ -228,6 +245,8 @@ public final class DistributionWorkerConfig {
         private long heartbeatIntervalMs = 5_000L;
         private long reconnectDelayMs = 1_000L;
         private Duration blobReadIdleTimeout = Duration.ofSeconds(60);
+        /** {@code null} means "resolve from settings when the config is built". */
+        private Duration drainTimeout;
         private WorkerForkMode forkMode = DistributionSettings.parseWorkerForkMode(DistributionSettings.getString(
                 DistributionSettings.WORKER_FORK_MODE_PROPERTY, DistributionSettings.WORKER_FORK_MODE_ENV, null));
         private List<String> forkJvmArgs = DistributionSettings.parseForkJvmArgs(DistributionSettings.getString(
@@ -377,6 +396,11 @@ public final class DistributionWorkerConfig {
 
         public Builder reconnectDelayMs(long reconnectDelayMs) {
             this.reconnectDelayMs = reconnectDelayMs;
+            return this;
+        }
+
+        public Builder drainTimeout(Duration drainTimeout) {
+            this.drainTimeout = drainTimeout;
             return this;
         }
 

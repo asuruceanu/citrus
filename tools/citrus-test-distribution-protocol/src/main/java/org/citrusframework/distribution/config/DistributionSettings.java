@@ -18,6 +18,7 @@ package org.citrusframework.distribution.config;
 
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -202,6 +203,10 @@ public final class DistributionSettings {
 
     public static final String WORKER_FORK_MODE_PROPERTY = "citrus.test.distribution.worker.forkMode";
     public static final String WORKER_FORK_MODE_ENV = "CITRUS_DIST_WORKER_FORK_MODE";
+
+    public static final String WORKER_DRAIN_TIMEOUT_PROPERTY = "citrus.test.distribution.worker.drainTimeout";
+    public static final String WORKER_DRAIN_TIMEOUT_ENV = "CITRUS_DIST_WORKER_DRAIN_TIMEOUT";
+    public static final Duration DEFAULT_WORKER_DRAIN_TIMEOUT = Duration.ofMinutes(10);
 
     public static final String WORKER_FORK_JVM_ARGS_PROPERTY = "citrus.test.distribution.worker.forkJvmArgs";
     public static final String WORKER_FORK_JVM_ARGS_ENV = "CITRUS_DIST_WORKER_FORK_JVM_ARGS";
@@ -691,6 +696,49 @@ public final class DistributionSettings {
         } catch (NumberFormatException ignored) {
             return defaultValue;
         }
+    }
+
+    /**
+     * Parses a Compose-style duration: one or more {@code <digits><unit>} parts (units {@code h}, {@code m},
+     * {@code s}, {@code ms}, e.g. {@code 1h30m}), or the bare {@code 0}.
+     *
+     * @throws IllegalArgumentException naming {@code settingName} for any other value
+     */
+    public static Duration parseComposeDuration(String value, String settingName) {
+        String trimmed = value == null ? "" : value.trim();
+        if (trimmed.equals("0")) {
+            return Duration.ZERO;
+        }
+        Matcher whole = COMPOSE_DURATION.matcher(trimmed);
+        if (trimmed.isEmpty() || !whole.matches()) {
+            throw new IllegalArgumentException("Invalid " + settingName + " '" + value
+                    + "': expected a duration like 10m, 90s, 1h30m or 500ms");
+        }
+        Matcher part = COMPOSE_DURATION_PART.matcher(trimmed);
+        Duration total = Duration.ZERO;
+        try {
+            while (part.find()) {
+                long amount = Long.parseLong(part.group(1));
+                total = total.plus(switch (part.group(2)) {
+                    case "h" -> Duration.ofHours(amount);
+                    case "m" -> Duration.ofMinutes(amount);
+                    case "s" -> Duration.ofSeconds(amount);
+                    default -> Duration.ofMillis(amount);
+                });
+            }
+        } catch (NumberFormatException | ArithmeticException e) {
+            throw new IllegalArgumentException("Invalid " + settingName + " '" + value + "': value out of range", e);
+        }
+        return total;
+    }
+
+    private static final Pattern COMPOSE_DURATION = Pattern.compile("(\\d+(ms|h|m|s))+");
+    private static final Pattern COMPOSE_DURATION_PART = Pattern.compile("(\\d+)(ms|h|m|s)");
+
+    public static Duration getWorkerDrainTimeout() {
+        String raw = getString(WORKER_DRAIN_TIMEOUT_PROPERTY, WORKER_DRAIN_TIMEOUT_ENV, null);
+        return raw == null || raw.isBlank() ? DEFAULT_WORKER_DRAIN_TIMEOUT
+                : parseComposeDuration(raw, WORKER_DRAIN_TIMEOUT_ENV);
     }
 
     public static long getLong(String prop, String env, long defaultValue) {

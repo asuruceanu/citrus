@@ -17,6 +17,7 @@
 package org.citrusframework.distribution.worker;
 
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Properties;
@@ -25,6 +26,9 @@ import org.citrusframework.distribution.config.DistributionSettings;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -55,6 +59,34 @@ class DistributionWorkerConfigTest {
                 System.setProperty(key, value);
             }
         });
+    }
+
+    @ParameterizedTest
+    @CsvSource({"10m,600000", "90s,90000", "1h30m,5400000", "10m30s,630000", "500ms,500", "0,0"})
+    void parsesComposeDurations(String value, long millis) {
+        assertThat(DistributionSettings.parseComposeDuration(value, "CITRUS_DIST_WORKER_DRAIN_TIMEOUT").toMillis())
+                .isEqualTo(millis);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"10", "ten minutes", "-5m", "", "5x"})
+    void rejectsDrainTimeoutWithoutUnit(String value) {
+        assertThatThrownBy(() -> DistributionSettings.parseComposeDuration(value, "CITRUS_DIST_WORKER_DRAIN_TIMEOUT"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("CITRUS_DIST_WORKER_DRAIN_TIMEOUT");
+    }
+
+    @Test
+    void drainTimeoutDefaultsToTenMinutesAndKeepsATwentySecondMargin() {
+        var config = DistributionWorkerConfig.builder().coordinatorUrl("http://localhost:8765").build();
+        assertThat(config.drainTimeout()).isEqualTo(Duration.ofMinutes(10));
+        assertThat(config.effectiveDrainWait()).isEqualTo(Duration.ofSeconds(580));
+    }
+
+    @Test
+    void effectiveDrainWaitKeepsAQuarterForShortTimeouts() {
+        var config = DistributionWorkerConfig.builder().coordinatorUrl("http://localhost:8765")
+                .drainTimeout(Duration.ofSeconds(20)).build();
+        assertThat(config.effectiveDrainWait()).isEqualTo(Duration.ofSeconds(15));
     }
 
     @Test
