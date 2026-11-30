@@ -14,7 +14,7 @@ The agent application exposes a REST service API for clients to inject tests and
 As a web application the agent exposes several REST endpoints.
 Http clients are able to trigger test runs and inspect the remote test results.
 
-By default the agent automatically runs matching tests at startup by default.
+By default the agent automatically runs matching tests at startup.
 The agent performs a test scan looking for available tests on multiple sources applying multiple search criteria:
 
 * name pattern: Tests that should be executed must match one of the given class name patterns (e.g. `.*IT`)
