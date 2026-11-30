@@ -84,6 +84,8 @@ class DistributionUiResourcesTest {
                     .contains("return state.sseConnected && !state.authError && (state.view === 'overview' || state.view === 'workers');")
                     .containsPattern("(?s)function loadWorkers\\(\\).*?apiGet\\('/api/v1/workers'\\).*?state\\.workers")
                     .containsPattern("(?s)function pollWorkers\\(\\).*?if \\(await loadWorkers\\(\\) && shouldPollWorkers\\(\\)\\) \\{\\s+renderApp\\(\\);")
+                    .contains("name=\"splitAheadWorkers\"", "Split-ahead headroom", "Headroom")
+                    .contains("data-action=\"drain-worker\"", "/drain", "This cannot be undone.")
                     .contains("worker.offline")
                     .contains("session.aborted")
                     .contains("/abort")

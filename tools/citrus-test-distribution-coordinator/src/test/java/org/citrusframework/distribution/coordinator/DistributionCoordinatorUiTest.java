@@ -124,4 +124,37 @@ class DistributionCoordinatorUiTest {
             assertThat(removedSeedRoute.statusCode()).isIn(404, 405);
         }
     }
+
+    @Test
+    void shouldReturnSplitAheadHeadroomFromPoolListEndpointUsedByUi() throws Exception {
+        DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder()
+                .port(0)
+                .authToken("ui-token")
+                .cacheDir(tempDir.resolve("headroom-cache"))
+                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_headroom_" + System.nanoTime()) + ";shutdown=true")
+                .build();
+        HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+
+        try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(config)) {
+            server.start();
+
+            HttpResponse<String> created = client.send(
+                    HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/agent-pools"))
+                            .header("Authorization", "Bearer ui-token")
+                            .header("Content-Type", "application/json")
+                            .POST(HttpRequest.BodyPublishers.ofString(
+                                    "{\"displayName\":\"Headroom\",\"capabilities\":{},\"splitAheadWorkers\":2}"))
+                            .build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(created.statusCode()).isIn(200, 201);
+
+            HttpResponse<String> list = client.send(
+                    HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/agent-pools"))
+                            .header("Authorization", "Bearer ui-token")
+                            .GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(list.statusCode()).isEqualTo(200);
+            assertThat(list.body()).contains("\"splitAheadWorkers\":2");
+        }
+    }
 }
