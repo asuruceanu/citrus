@@ -83,18 +83,16 @@
   <build>
     <finalName>${project.artifactId}</finalName>
     <plugins>
+      <!--
+        Launcher layout: target/${project.artifactId}.jar holds only a manifest (Main-Class and a Class-Path to lib/);
+        the module classes jar and every runtime dependency live in target/lib/. The classes jar (also the installed
+        artifact) has no Class-Path, so putting it on a classpath (as forked partition JVMs do) pulls in none of lib/.
+      -->
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-jar-plugin</artifactId>
         <configuration>
-          <archive>
-            <manifest>
-              <mainClass>org.citrusframework.distribution.worker.DistributionWorkerMain</mainClass>
-              <addClasspath>true</addClasspath>
-              <classpathPrefix>lib/</classpathPrefix>
-              <useUniqueVersions>false</useUniqueVersions>
-            </manifest>
-          </archive>
+          <outputDirectory>${project.build.directory}/lib</outputDirectory>
         </configuration>
       </plugin>
       <plugin>
@@ -110,6 +108,37 @@
             <configuration>
               <includeScope>runtime</includeScope>
               <outputDirectory>${project.build.directory}/lib</outputDirectory>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-antrun-plugin</artifactId>
+        <executions>
+          <execution>
+            <id>launcher-jar</id>
+            <phase>package</phase>
+            <goals>
+              <goal>run</goal>
+            </goals>
+            <configuration>
+              <target>
+                <manifestclasspath property="launcher.classpath"
+                                   jarfile="${project.build.directory}/${project.artifactId}.jar">
+                  <classpath>
+                    <pathelement location="${project.build.directory}/lib/${project.artifactId}.jar"/>
+                    <fileset dir="${project.build.directory}/lib" includes="*.jar"
+                             excludes="${project.artifactId}.jar"/>
+                  </classpath>
+                </manifestclasspath>
+                <jar destfile="${project.build.directory}/${project.artifactId}.jar" whenmanifestonly="create">
+                  <manifest>
+                    <attribute name="Main-Class" value="org.citrusframework.distribution.worker.DistributionWorkerMain"/>
+                    <attribute name="Class-Path" value="${launcher.classpath}"/>
+                  </manifest>
+                </jar>
+              </target>
             </configuration>
           </execution>
         </executions>
