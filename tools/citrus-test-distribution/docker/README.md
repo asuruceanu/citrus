@@ -176,6 +176,7 @@ stop, and cleanup when you select a project name.
 | `COMPOSE_PROJECT_NAME` | `citrus-test-distribution` | Selects the stack and its named resources. |
 | `CITRUS_DIST_HOST_PORT` | `8765` | Changes the port on the host loopback address. Workers still use the coordinator's internal port. |
 | `CITRUS_DIST_WORKER_HANDSHAKE_TIMEOUT_MS` | `90000` | Time allowed for a forked test JVM to connect to its worker during startup. |
+| `CITRUS_DIST_WORKER_JAVA_OPTS` | Empty | JVM options for the worker JVM, for example `-Xmx2g`. Split on whitespace; quoting is not supported. Applies to both slot JVMs, not to forked test JVMs. |
 | `CITRUS_DIST_WORKER_MAX_SLOTS` | `1` | Set to `2` to allow a second partition when work is queued. |
 | `CITRUS_DIST_WORKERS` | `8` | Sets the number of worker replicas. |
 | `CITRUS_DIST_WORKER_DRAIN_TIMEOUT` | `10m` | How long a worker waits for its running batch after `SIGTERM` or a drain. Same duration format as `stop_grace_period` (`90s`, `1.5m`, `1h30m`). Use at least 2 minutes. Also the container stop grace period. |
@@ -228,8 +229,9 @@ docker build -f tools/citrus-test-distribution/docker/Dockerfile --target coordi
 docker build -f tools/citrus-test-distribution/docker/Dockerfile --target worker -t citrus-dist-worker .
 ```
 
-The coordinator target starts `citrus dist coordinator start`. The worker target starts
-`citrus dist worker start`. The [Docker deployment guide](../../../src/manual/tools-test-distribution.adoc#tools-test-distribution-docker-production)
+The coordinator target runs `java -jar /opt/citrus/coordinator/citrus-test-distribution-coordinator.jar`. The worker
+target runs `java -jar /opt/citrus/worker/citrus-test-distribution-worker.jar` through its entrypoint script.
+The [Docker deployment guide](../../../src/manual/tools-test-distribution.adoc#tools-test-distribution-docker-production)
 describes using the images with deployment tooling and connecting a worker to an existing coordinator.
 
 ## Maven property reference

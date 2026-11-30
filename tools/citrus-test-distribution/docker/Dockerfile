@@ -17,31 +17,34 @@ FROM eclipse-temurin:21-jdk-jammy AS build
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/root/.m2,sharing=locked \
-    ./mvnw -B -ntp -pl tools/jbang -am install -DskipTests -Dmaven.test.skip=true \
-      -Dmaven.source.skip=true -Dmaven.javadoc.skip=true \
-    && ./mvnw -B -ntp -pl tools/jbang dependency:copy-dependencies \
-      -DincludeScope=runtime -DoutputDirectory=/opt/citrus/lib \
-    && cp tools/jbang/target/citrus-jbang-*.jar /opt/citrus/citrus-jbang.jar
+    ./mvnw -B -ntp -pl tools/citrus-test-distribution-coordinator,tools/citrus-test-distribution-worker -am install \
+      -DskipTests -Dmaven.test.skip=true -Dmaven.source.skip=true -Dmaven.javadoc.skip=true \
+    && for module in coordinator worker; do \
+         mkdir -p "/opt/citrus/$module" \
+         && cp "tools/citrus-test-distribution-$module/target/citrus-test-distribution-$module.jar" "/opt/citrus/$module/" \
+         && cp -R "tools/citrus-test-distribution-$module/target/lib" "/opt/citrus/$module/lib"; \
+       done
 
 FROM build AS playwright-cli
 RUN --mount=type=cache,target=/root/.m2,sharing=locked \
     ./mvnw -B -ntp -pl connectors/citrus-playwright dependency:copy-dependencies \
-      -DincludeGroupIds=com.microsoft.playwright -DincludeScope=runtime -DoutputDirectory=/opt/playwright-cli
+      -DincludeScope=runtime -DoutputDirectory=/opt/playwright-cli
 
 FROM eclipse-temurin:21-jdk-jammy AS runtime
 RUN useradd --uid 10001 --user-group --create-home citrus \
     && install -d -o citrus -g citrus /var/lib/citrus
-COPY --from=build /opt/citrus/ /opt/citrus/
 USER citrus
 WORKDIR /var/lib/citrus
 
 FROM runtime AS coordinator
+COPY --from=build /opt/citrus/coordinator/ /opt/citrus/coordinator/
 EXPOSE 8765
-ENTRYPOINT ["java", "-cp", "/opt/citrus/citrus-jbang.jar:/opt/citrus/lib/*", "org.citrusframework.jbang.cli.CitrusJBangMain", "dist", "coordinator", "start"]
+ENTRYPOINT ["java", "-jar", "/opt/citrus/coordinator/citrus-test-distribution-coordinator.jar"]
 
 FROM docker:29.9.2-cli AS docker-cli
 
 FROM runtime AS worker
+COPY --from=build /opt/citrus/worker/ /opt/citrus/worker/
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker-cli /usr/local/libexec/docker/cli-plugins/ /usr/local/libexec/docker/cli-plugins/
 USER root
@@ -52,7 +55,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends git libatomic1 
     && rm /tmp/jbang.tar
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers
 RUN --mount=type=bind,from=playwright-cli,source=/opt/playwright-cli,target=/tmp/playwright-cli \
-    java -cp '/tmp/playwright-cli/*:/opt/citrus/lib/*' com.microsoft.playwright.CLI install --with-deps chromium \
+    java -cp '/tmp/playwright-cli/*' com.microsoft.playwright.CLI install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/*
 ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 ENV PATH="/opt/jbang/bin:${PATH}"
