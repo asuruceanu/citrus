@@ -41,14 +41,20 @@ import org.citrusframework.distribution.model.TestOutputState;
  * A write on thread T is attributed to, in this order:
  * <ol>
  *     <li>the test bound to T, if it has not finished (threads started by a test inherit its binding);</li>
+ *     <li>if the class bound to T has not finished and exactly one test of that class (or of a class nested in
+ *     it) is running, that test: threads started in class setup, containers, endpoints or lazily loaded contexts
+ *     inherit the class binding, and what they print while the class's tests run one after another belongs to
+ *     the running test;</li>
  *     <li>the class bound to T, if it has not finished (inherited the same way), so class setup and
- *     teardown output and output of threads that outlive their test go to the class;</li>
+ *     teardown output, output of threads that outlive their test and output while none or several of the class's
+ *     tests run go to the class; class setup of another class running at the same time stays out of a test;</li>
  *     <li>the single running test, if exactly one test is running;</li>
  *     <li>the partition entry.</li>
  * </ol>
  * {@link #classStarted} clears the thread's test binding and {@link #testStarted} replaces its class binding,
  * so bindings inherited by pooled threads (for example JUnit's ForkJoinPool workers) never leak to another
- * test or class.
+ * test or class. When a nested class finishes, a thread bound to it is bound to its enclosing class again, if
+ * that is still running.
  * <p>
  * Test and class entries also feed a {@link FailureOutputCollector} so that a failed test (or class) returns
  * a trimmed copy of its output, claimed from a per-batch {@link FailureOutputBudget}.
@@ -93,7 +99,7 @@ public final class TestOutputCapture implements TestOutputHooks, AutoCloseable {
         this.forwardStderr = Objects.requireNonNull(forwardStderr, "forwardStderr");
         this.originalOut = originalOut;
         this.originalErr = originalErr;
-        this.partition = new Slot(writer.open(EntryKind.PARTITION, "", "", ""), null);
+        this.partition = new Slot(writer.open(EntryKind.PARTITION, "", "", ""), "", null);
         this.out = new PrintStream(new CaptureStream(false), true, StandardCharsets.UTF_8);
         this.err = new PrintStream(new CaptureStream(true), true, StandardCharsets.UTF_8);
     }
@@ -140,7 +146,7 @@ public final class TestOutputCapture implements TestOutputHooks, AutoCloseable {
                 finishSlot(previous);
                 writer.finish(previous.entry, false);
             }
-            test = new Slot(writer.open(EntryKind.TEST, uniqueId, className, displayName), newCollector());
+            test = new Slot(writer.open(EntryKind.TEST, uniqueId, className, displayName), className, newCollector());
             tests.put(uniqueId, test);
             classSlot = classes.get(className);
         } finally {
@@ -167,7 +173,8 @@ public final class TestOutputCapture implements TestOutputHooks, AutoCloseable {
                 finishSlot(previous);
                 writer.finish(previous.entry, false);
             }
-            classSlot = new Slot(writer.open(EntryKind.CLASS, className, className, className), newCollector());
+            classSlot = new Slot(writer.open(EntryKind.CLASS, className, className, className), className,
+                    newCollector());
             classes.put(className, classSlot);
         } finally {
             lock.writeLock().unlock();
@@ -188,17 +195,25 @@ public final class TestOutputCapture implements TestOutputHooks, AutoCloseable {
 
     private FailureOutput finish(Map<String, Slot> slots, ThreadLocal<Slot> binding, String key, boolean failed) {
         Slot slot;
+        Slot enclosing = null;
         FailureOutputCollector collector;
         lock.writeLock().lock();
         try {
             slot = slots.remove(key);
             collector = slot != null ? finishSlot(slot) : null;
+            if (slot != null && slots == classes) {
+                enclosing = enclosingClass(key);
+            }
         } finally {
             lock.writeLock().unlock();
         }
         if (slot != null) {
             if (binding.get() == slot) {
-                binding.remove();
+                if (enclosing != null) {
+                    binding.set(enclosing);
+                } else {
+                    binding.remove();
+                }
             }
             // outside the lock: in FAILED mode this replays the entry's spool
             writer.finish(slot.entry, failed);
@@ -210,6 +225,17 @@ public final class TestOutputCapture implements TestOutputHooks, AutoCloseable {
             return FailureOutput.of(TestOutputState.EMPTY);
         }
         return budget.claim(collector.toFailureOutput());
+    }
+
+    /** The innermost running class that {@code className} is nested in, or {@code null}; must hold the lock. */
+    private Slot enclosingClass(String className) {
+        for (int end = className.lastIndexOf('$'); end > 0; end = className.lastIndexOf('$', end - 1)) {
+            Slot outer = classes.get(className.substring(0, end));
+            if (outer != null && !outer.finished) {
+                return outer;
+            }
+        }
+        return null;
     }
 
     /** Marks the slot finished so no further write resolves to it; must hold the write lock. */
@@ -320,7 +346,8 @@ public final class TestOutputCapture implements TestOutputHooks, AutoCloseable {
         }
         Slot classSlot = boundClass.get();
         if (classSlot != null && !classSlot.finished) {
-            return classSlot;
+            Slot onlyTest = onlyRunningTestOf(classSlot.className);
+            return onlyTest != null ? onlyTest : classSlot;
         }
         if (tests.size() == 1) {
             return tests.values().iterator().next();
@@ -328,14 +355,36 @@ public final class TestOutputCapture implements TestOutputHooks, AutoCloseable {
         return partition;
     }
 
+    /**
+     * The only running test of {@code className} or of a class nested in it, or {@code null} if none or several run.
+     * Must hold the read lock.
+     */
+    private Slot onlyRunningTestOf(String className) {
+        Slot found = null;
+        for (Slot test : tests.values()) {
+            String testClass = test.className;
+            if (testClass.equals(className) || testClass.length() > className.length()
+                    && testClass.startsWith(className) && testClass.charAt(className.length()) == '$') {
+                if (found != null) {
+                    return null;
+                }
+                found = test;
+            }
+        }
+        return found;
+    }
+
     /** One log entry; {@code finished} and {@code collector} change only under the write lock. */
     private static final class Slot {
         private final int entry;
+        /** Class of the test or class entry; empty for the partition. */
+        private final String className;
         private FailureOutputCollector collector;
         private boolean finished;
 
-        private Slot(int entry, FailureOutputCollector collector) {
+        private Slot(int entry, String className, FailureOutputCollector collector) {
             this.entry = entry;
+            this.className = className == null ? "" : className;
             this.collector = collector;
         }
     }

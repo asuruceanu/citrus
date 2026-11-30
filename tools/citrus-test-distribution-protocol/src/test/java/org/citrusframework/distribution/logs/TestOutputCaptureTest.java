@@ -369,6 +369,92 @@ class TestOutputCaptureTest {
         }
     }
 
+    @Test
+    void threadStartedInClassSetupPrintsIntoTheRunningTestOfItsClass() throws Exception {
+        try (TestOutputCapture capture = TestOutputCapture.create(newWriter(), OutputCaptureMode.ALL, nullStream())) {
+            capture.classStarted(CLASS_A);
+            // started in @BeforeAll, like a container log follower or an endpoint thread: bound to class A only
+            CountDownLatch setupPrinted = new CountDownLatch(1);
+            CountDownLatch secondStarted = new CountDownLatch(1);
+            CountDownLatch printed = new CountDownLatch(1);
+            CountDownLatch secondFinished = new CountDownLatch(1);
+            AtomicReference<Throwable> error = new AtomicReference<>();
+            Thread classThread = new Thread(() -> {
+                try {
+                    capture.out().println("setup thread before tests");
+                    setupPrinted.countDown();
+                    secondStarted.await(10, TimeUnit.SECONDS);
+                    capture.out().println("setup thread during two");
+                    printed.countDown();
+                    secondFinished.await(10, TimeUnit.SECONDS);
+                    capture.out().println("setup thread after two");
+                } catch (Throwable t) {
+                    error.set(t);
+                }
+            });
+            classThread.start();
+            assertThat(setupPrinted.await(10, TimeUnit.SECONDS)).isTrue();
+            capture.testStarted(id("one"), CLASS_A, "one()");
+            capture.testFinished(id("one"), false);
+            capture.testStarted(id("two"), CLASS_A, "two()");
+            secondStarted.countDown();
+            assertThat(printed.await(10, TimeUnit.SECONDS)).isTrue();
+            capture.testFinished(id("two"), false);
+            secondFinished.countDown();
+            classThread.join(10_000);
+            assertThat(error.get()).isNull();
+            capture.classFinished(CLASS_A, false);
+        }
+        String nl = System.lineSeparator();
+        try (TestLogReader reader = TestLogReader.index(log, tempDir)) {
+            assertThat(reader.test(id("two")).orElseThrow().text(false)).isEqualTo("setup thread during two" + nl);
+            assertThat(reader.test(id("one"))).isEmpty();
+            assertThat(reader.classEntry(CLASS_A).orElseThrow().text(false))
+                    .isEqualTo("setup thread before tests" + nl + "setup thread after two" + nl);
+        }
+    }
+
+    @Test
+    void outerClassThreadPrintsIntoTheRunningTestOfANestedClass() throws Exception {
+        String nested = CLASS_A + "$Inner";
+        String nestedTest = "[engine:junit-jupiter]/[class:" + CLASS_A + "]/[nested-class:Inner]/[method:n()]";
+        try (TestOutputCapture capture = TestOutputCapture.create(newWriter(), OutputCaptureMode.ALL, nullStream())) {
+            capture.classStarted(CLASS_A);
+            runOnNewThread(() -> {
+                capture.classStarted(nested);
+                capture.testStarted(nestedTest, nested, "n()");
+            });
+            // this thread is bound to class A only
+            capture.out().println("outer thread during nested test");
+            capture.testFinished(nestedTest, false);
+            capture.classFinished(nested, false);
+            capture.classFinished(CLASS_A, false);
+        }
+        try (TestLogReader reader = TestLogReader.index(log, tempDir)) {
+            assertThat(reader.test(nestedTest).orElseThrow().text(false))
+                    .isEqualTo("outer thread during nested test" + System.lineSeparator());
+        }
+    }
+
+    @Test
+    void finishingANestedClassRestoresTheOuterClassBinding() throws Exception {
+        String nested = CLASS_A + "$Inner";
+        try (TestOutputCapture capture = TestOutputCapture.create(newWriter(), OutputCaptureMode.ALL, nullStream())) {
+            capture.classStarted(CLASS_A);
+            capture.classStarted(nested);
+            capture.out().println("nested setup");
+            capture.classFinished(nested, false);
+            capture.out().println("outer teardown");
+            capture.classFinished(CLASS_A, false);
+        }
+        String nl = System.lineSeparator();
+        try (TestLogReader reader = TestLogReader.index(log, tempDir)) {
+            assertThat(reader.classEntry(nested).orElseThrow().text(false)).isEqualTo("nested setup" + nl);
+            assertThat(reader.classEntry(CLASS_A).orElseThrow().text(false)).isEqualTo("outer teardown" + nl);
+            assertThat(reader.partitionEntry()).isEmpty();
+        }
+    }
+
     private interface ThrowingRunnable {
         void run() throws Exception;
     }
