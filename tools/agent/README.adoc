@@ -11,7 +11,7 @@ and open http://localhost:4567[the agent Web UI].
 java -jar citrus-agent.jar
 ----
 
-To run a Test Distribution worker, use `citrus dist worker start`. Citrus Agent does not act as a Test Distribution worker.
+To run a Test Distribution worker, use `java -jar citrus-test-distribution-worker.jar` (see the link:../../src/manual/tools-test-distribution.adoc#tools-test-distribution-workers[worker installation section] of the manual). Citrus Agent does not act as a Test Distribution worker.
 
 See the link:../../src/manual/agent.adoc[agent manual] for REST operations and deployment examples, and the
 link:../../src/manual/tools-test-distribution.adoc[Test Distribution manual] for worker settings and lifecycle.

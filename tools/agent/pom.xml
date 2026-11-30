@@ -167,7 +167,7 @@
                   <excludes>
                     <exclude>org.citrusframework:citrus-test-distribution*</exclude>
                   </excludes>
-                  <message>The Citrus agent must not depend on Test Distribution modules. Workers are started with 'citrus dist worker start'.</message>
+                  <message>The Citrus agent must not depend on Test Distribution modules. Workers are started with 'java -jar citrus-test-distribution-worker.jar'.</message>
                 </bannedDependencies>
               </rules>
               <fail>true</fail>
