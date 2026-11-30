@@ -16,6 +16,8 @@
 
 package org.citrusframework.distribution.coordinator;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -29,6 +31,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.IntStream;
@@ -48,11 +51,15 @@ import org.citrusframework.distribution.model.PartitionPolicy;
 import org.citrusframework.distribution.model.PartitionRecord;
 import org.citrusframework.distribution.model.PartitionState;
 import org.citrusframework.distribution.model.ReportLocalTestsRequest;
+import org.citrusframework.distribution.model.FailureOutput;
+import org.citrusframework.distribution.model.OutputChunk;
+import org.citrusframework.distribution.model.TestLogRecord;
 import org.citrusframework.distribution.model.SessionStatus;
 import org.citrusframework.distribution.model.SessionSummary;
 import org.citrusframework.distribution.model.SubmitWorkRequest;
 import org.citrusframework.distribution.model.TestExecutionRecord;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
+import org.citrusframework.distribution.model.TestOutputState;
 import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.model.WorkerCacheStats;
 import org.citrusframework.distribution.model.WorkerHeartbeatPayload;
@@ -65,6 +72,7 @@ import org.citrusframework.distribution.model.WorkerWsMessage;
 import org.citrusframework.distribution.model.WorkspaceFileSet;
 import org.citrusframework.distribution.store.DistributionStore;
 import org.citrusframework.distribution.store.JdbcDistributionStore;
+import org.citrusframework.distribution.store.StoreUnavailableException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -732,6 +740,101 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void failureOutputNeverReachesEventHistory() {
+        // The hub broadcasts to SSE subscribers exactly the events of the writes it committed.
+        var live = new CopyOnWriteArrayList<CoordinatorEvent>();
+        store = new JdbcDistributionStore("jdbc:hsqldb:mem:coordinator_output_" + System.nanoTime(), "SA", "") {
+            @Override
+            public List<Long> appendTestEvents(String deliveryId, List<TestEventWrite> writes) {
+                writes.forEach(write -> live.add(write.event()));
+                return super.appendTestEvents(deliveryId, writes);
+            }
+        };
+        store.initialize();
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder().cacheDir(tempDir.resolve("cache"))
+                .clock(fixtureClock::get).leaseTimeoutMs(LEASE_MS).build(), store, new CoordinatorEventStreamHub(store));
+        String session = newSession(1);
+        submit(session, "work", List.of(), List.of(), false, unit("pkg.Test"));
+        Worker worker = register("connection", "worker-a", Map.of());
+        var assignment = worker.lastAssignment();
+        var output = new FailureOutput(TestOutputState.CAPTURED,
+                List.of(OutputChunk.out("x".repeat(10 * 1024)), OutputChunk.err("trace")), 10 * 1024 + 5, 10 * 1024 + 5, false);
+        var failed = new WorkerTestEventPayload(assignment.partitionId(), session, assignment.attempt(), "key", "pkg.Test",
+                "fails", TestOutcomeStatus.FAILED, 5L, "boom", "stack", List.of(), "uid",
+                org.citrusframework.distribution.model.TestFailureKind.ASSERTION, output);
+
+        worker.send(WorkerWsMessage.TEST_EVENTS, Map.of("events", List.of(DistributionJson.convert(failed, Map.class)),
+                WorkerWsMessage.DELIVERY_ID, "0000000000000000001-00000000-0000-0000-0000-000000000001"));
+        assertThat(worker.messagesOfType(WorkerWsMessage.RESULT_ACK)).hasSize(1);
+
+        List<CoordinatorEvent> history = new ArrayList<>();
+        store.replayEvents(session, 0, 0, history::add);
+        assertThat(history).isNotEmpty().allSatisfy(event ->
+                assertThat(DistributionJson.toJson(event)).doesNotContain("\"output\"").doesNotContain("xxxxxxxx"));
+        assertThat(history.stream().filter(event -> event.type().equals("test.event")))
+                .singleElement().satisfies(event -> assertThat(event.data()).containsEntry("failureKind", "ASSERTION"));
+        assertThat(live).hasSize(1).allSatisfy(event ->
+                assertThat(DistributionJson.toJson(event)).doesNotContain("\"output\"").doesNotContain("xxxxxxxx"));
+        assertThat(DistributionJson.toJson(coordinator.getSessionDetail(session).orElseThrow()))
+                .doesNotContain("\"output\"").doesNotContain("xxxxxxxx");
+        TestExecutionRecord result = store.listTestExecutions(session).getFirst();
+        assertThat(DistributionJson.toJson(result)).doesNotContain("xxxxxxxx");
+
+        assertThat(coordinator.listTestLogs(session)).extracting(TestLogRecord::executionId).containsExactly(result.id());
+        assertThat(coordinator.findTestLog(session, result.id())).hasValueSatisfying(log -> {
+            assertThat(log.chunks()).containsExactlyElementsOf(output.chunks());
+            assertThat(log.reportFile()).isEqualTo("TEST-pkg.Test.xml");
+        });
+    }
+
+    @Test
+    void passedTestOutputIsNotStored() {
+        String session = newSession(1);
+        submit(session, "work", List.of(), List.of(), false, unit("pkg.Test"));
+        Worker worker = register("connection", "worker-a", Map.of());
+        var assignment = worker.lastAssignment();
+        var output = new FailureOutput(TestOutputState.CAPTURED, List.of(OutputChunk.out("passing output")), 14, 14, false);
+        var passed = new WorkerTestEventPayload(assignment.partitionId(), session, assignment.attempt(), "key", "pkg.Test",
+                "passes", TestOutcomeStatus.PASSED, 5L, null, null, List.of(), "uid", null, output);
+
+        worker.send(WorkerWsMessage.TEST_EVENTS, Map.of("events", List.of(DistributionJson.convert(passed, Map.class)),
+                WorkerWsMessage.DELIVERY_ID, "0000000000000000001-00000000-0000-0000-0000-000000000001"));
+        assertThat(worker.messagesOfType(WorkerWsMessage.RESULT_ACK)).hasSize(1);
+
+        assertThat(store.listTestExecutions(session)).hasSize(1);
+        assertThat(coordinator.listTestLogs(session)).isEmpty();
+        List<CoordinatorEvent> history = new ArrayList<>();
+        store.replayEvents(session, 0, 0, history::add);
+        assertThat(history).allSatisfy(event ->
+                assertThat(DistributionJson.toJson(event)).doesNotContain("passing output"));
+    }
+
+    @Test
+    void localFailedTestOutputIsStored() {
+        String sessionId = newSession(1);
+        var output = new FailureOutput(TestOutputState.CAPTURED, List.of(OutputChunk.out("local failure output")),
+                20, 20, false);
+        var failed = new WorkerTestEventPayload("local", sessionId, 1, "key", "pkg.LocalIT", "fails",
+                TestOutcomeStatus.FAILED, 7L, "boom", null, List.of(), "uid", null, output);
+        var passed = new WorkerTestEventPayload("local", sessionId, 1, "key2", "pkg.LocalIT", "passes",
+                TestOutcomeStatus.PASSED, 7L, null, null, List.of(), "uid2", null, output);
+
+        assertThat(coordinator.reportLocalTests(sessionId, new ReportLocalTestsRequest("local-host",
+                List.of(failed, passed)))).isEqualTo(2);
+
+        TestExecutionRecord failedRow = store.listTestExecutions(sessionId).stream()
+                .filter(row -> row.status() == TestOutcomeStatus.FAILED).findFirst().orElseThrow();
+        assertThat(coordinator.listTestLogs(sessionId)).extracting(TestLogRecord::executionId)
+                .containsExactly(failedRow.id());
+        assertThat(coordinator.findTestLog(sessionId, failedRow.id())).hasValueSatisfying(log ->
+                assertThat(log.chunks()).containsExactlyElementsOf(output.chunks()));
+        List<CoordinatorEvent> history = new ArrayList<>();
+        store.replayEvents(sessionId, 0, 0, history::add);
+        assertThat(history).isNotEmpty().allSatisfy(event ->
+                assertThat(DistributionJson.toJson(event)).doesNotContain("local failure output"));
+    }
+
+    @Test
     void shouldStoreRepeatedLocalJournalDeliveryOnce() {
         String sessionId = coordinator.createSession(new CreateSessionRequest("citrus", "main", "abc", List.of(), 0, 1))
                 .sessionId();
@@ -893,6 +996,46 @@ class SessionCoordinatorTest {
                 .as("lets the launcher close each class test set once all its units reported")
                 .containsEntry("workUnits", List.of("a.A"));
         assertThat(DistributionJson.toJson(completed.data().get("outputArtifacts"))).contains("target/docs", "e".repeat(64));
+        assertThat(completed.data()).doesNotContainKeys("testLogs", "outputCapture");
+    }
+
+    @Test
+    void partitionCompletedEventCarriesTestLogs() {
+        String sessionId = newSession(1);
+        Worker worker = register("conn-1", "worker-1", Map.of());
+        submit(sessionId, "sub-1", List.of(), List.of(), false, unit("a.A"));
+        PartitionAssignPayload assign = worker.lastAssignment();
+
+        ArtifactRef logs = new ArtifactRef("test-logs.ndjson.gz", "f".repeat(64), ArtifactKind.REGULAR_FILE, 42L);
+        worker.send(WorkerWsMessage.PARTITION_COMPLETED, DistributionJson.convert(new PartitionCompletedPayload(
+                assign.partitionId(), assign.sessionId(), assign.attempt(), true, null, List.of(), null,
+                logs, TestOutputState.CAPTURED), Map.class));
+
+        CoordinatorEvent completed = lastEvent(sessionId, "partition.completed");
+        assertThat(completed.data()).containsEntry("outputCapture", "CAPTURED").containsKey("testLogs");
+        assertThat(DistributionJson.convert(completed.data().get("testLogs"), ArtifactRef.class)).isEqualTo(logs);
+    }
+
+    @Test
+    void sessionFinishedListenerRunsAfterCompleteAbortAndDelete() {
+        List<String> finished = new CopyOnWriteArrayList<>();
+        coordinator.setSessionFinishedListener(finished::add);
+        String completedSession = newSession(1);
+        String abortedSession = newSession(1);
+        String runningSession = newSession(1);
+
+        coordinator.completeSession(completedSession, new CompleteSessionRequest(0, 0, 0, 0L));
+        coordinator.abortSession(abortedSession, "stop");
+        assertThat(finished).containsExactly(completedSession, abortedSession);
+
+        assertThat(coordinator.isSessionRunning(runningSession)).isTrue();
+        assertThat(coordinator.isSessionRunning(completedSession)).isFalse();
+        assertThat(coordinator.isSessionRunning("sess-unknown")).isFalse();
+
+        finished.clear();
+        assertThat(coordinator.deleteSession(completedSession)).isEqualTo(SessionCoordinator.Deletion.DELETED);
+        assertThat(coordinator.deleteSession(runningSession)).isEqualTo(SessionCoordinator.Deletion.ACTIVE);
+        assertThat(finished).containsExactly(completedSession);
     }
 
     @Test
@@ -973,6 +1116,46 @@ class SessionCoordinatorTest {
 
         silent.heartbeat(null);
         assertThat(silent.assignments()).hasSize(1);
+    }
+
+    @Test
+    void shouldDispatchToAWorkerBackFromSilenceEvenWhenItsBatchCannotBeCommitted() {
+        var failCommits = new AtomicBoolean();
+        DistributionStore failing = (DistributionStore) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[] {DistributionStore.class}, (proxy, method, args) -> {
+                    if (failCommits.get() && method.getName().equals("appendTestEvents")) {
+                        throw new StoreUnavailableException("Database connection pool exhausted", null);
+                    }
+                    try {
+                        return method.invoke(store, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder()
+                .cacheDir(tempDir.resolve("cache"))
+                .clock(fixtureClock::get)
+                .leaseTimeoutMs(LEASE_MS)
+                .build(), store, new CoordinatorEventStreamHub(failing));
+        String sessionId = newSession(1);
+        Worker worker = register("conn-1", "worker-1", WORKSPACE_CAPS);
+        submit(sessionId, "sub-1", List.of(), List.of(), true, unit("a.A"));
+        PartitionAssignPayload first = worker.lastAssignment();
+        worker.complete(first, first.attempt(), List.of());
+        fixtureClock.addAndGet(LEASE_MS * 2);
+        submit(sessionId, "sub-2", List.of(), List.of(), true, unit("b.B"));
+        assertThat(worker.assignments()).as("a silent worker gets no new work").hasSize(1);
+
+        failCommits.set(true);
+        // A durable result of the finished attempt, replayed from the worker's outbox.
+        Map<?, ?> event = DistributionJson.convert(new WorkerTestEventPayload(first.partitionId(), sessionId,
+                first.attempt(), "key", "pkg.Test", "late", TestOutcomeStatus.PASSED, 5L, null, null, List.of()), Map.class);
+        assertThatThrownBy(() -> worker.send(WorkerWsMessage.TEST_EVENTS, Map.of(WorkerWsMessage.DELIVERY_ID,
+                String.format("%019d", System.nanoTime()) + "-" + java.util.UUID.randomUUID(), "events", List.of(event))))
+                .isInstanceOf(StoreUnavailableException.class);
+
+        assertThat(worker.assignments()).as("the message brought the worker back, though its batch failed").hasSize(2);
+        assertThat(worker.lastAssignment().workUnits()).extracting(WorkUnitSpec::key).containsExactly("b.B");
     }
 
     @Test

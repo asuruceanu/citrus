@@ -18,6 +18,8 @@ package org.citrusframework.distribution.model;
 
 import java.util.List;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
+
 /**
  * Reports the outcome of one partition attempt. {@code attempt == 0} means the sender did not report an
  * attempt (legacy worker); negative values are normalized to {@code 0}.
@@ -29,8 +31,20 @@ public record PartitionCompletedPayload(
         boolean success,
         String errorMessage,
         List<WorkspaceFileSet> outputArtifacts,
-        InputPreparation inputPreparation
+        InputPreparation inputPreparation,
+        @JsonInclude(JsonInclude.Include.NON_NULL) ArtifactRef testLogs,
+        @JsonInclude(JsonInclude.Include.NON_NULL) TestOutputState outputCapture
 ) {
+
+    public PartitionCompletedPayload(String partitionId,
+                                     String sessionId,
+                                     int attempt,
+                                     boolean success,
+                                     String errorMessage,
+                                     List<WorkspaceFileSet> outputArtifacts,
+                                     InputPreparation inputPreparation) {
+        this(partitionId, sessionId, attempt, success, errorMessage, outputArtifacts, inputPreparation, null, null);
+    }
 
     public PartitionCompletedPayload(String partitionId,
                                      String sessionId,

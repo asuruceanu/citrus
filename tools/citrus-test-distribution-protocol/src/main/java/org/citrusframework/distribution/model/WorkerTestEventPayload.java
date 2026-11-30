@@ -18,6 +18,8 @@ package org.citrusframework.distribution.model;
 
 import java.util.List;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
+
 public record WorkerTestEventPayload(
         String partitionId,
         String sessionId,
@@ -30,8 +32,34 @@ public record WorkerTestEventPayload(
         String errorMessage,
         String stackTrace,
         List<String> endpoints,
-        String uniqueId
+        String uniqueId,
+        @JsonInclude(JsonInclude.Include.NON_NULL) TestFailureKind failureKind,
+        @JsonInclude(JsonInclude.Include.NON_NULL) FailureOutput output
 ) {
+
+    /** Event that carries no failure kind or captured output. */
+    public WorkerTestEventPayload(
+            String partitionId,
+            String sessionId,
+            int attempt,
+            String workUnitKey,
+            String className,
+            String testName,
+            TestOutcomeStatus status,
+            long durationMs,
+            String errorMessage,
+            String stackTrace,
+            List<String> endpoints,
+            String uniqueId) {
+        this(partitionId, sessionId, attempt, workUnitKey, className, testName, status, durationMs, errorMessage,
+                stackTrace, endpoints, uniqueId, null, null);
+    }
+
+    /** Copy of this event without the captured output; every other component is unchanged. */
+    public WorkerTestEventPayload withoutOutput() {
+        return new WorkerTestEventPayload(partitionId, sessionId, attempt, workUnitKey, className, testName, status,
+                durationMs, errorMessage, stackTrace, endpoints, uniqueId, failureKind, null);
+    }
 
     /** Event from a worker that does not report the JUnit unique id. */
     public WorkerTestEventPayload(

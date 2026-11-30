@@ -10,6 +10,7 @@ import { openPicker } from './search-picker.js';
 import { renderUsageChart } from './usage-chart.js';
 
 const STORAGE_THEME_KEY = 'citrus.dist.theme';
+const STORAGE_LOG_WRAP_KEY = 'citrus.dist.logWrap';
 const POLL_INTERVAL_MS = 4000;
 const AGENT_POOLS_API = '/api/v1/agent-pools';
 const USAGE_INTERVAL_HEADER = 'X-Citrus-Usage-Sample-Interval-Ms';
@@ -80,6 +81,13 @@ const state = {
   pages: {}, // current page per paginated table
   pageContexts: {}, // session and filters each table's current page belongs to
   selectedTestExecution: null,
+  testExecutionTab: 'failure', // 'failure' | 'logs', only for failed tests
+  linkedTestExecution: null, // { sessionId, executionId, tab } from a shared link until its session has loaded
+  testLogSummaries: null, // { sessionId, captured: Set<executionId> }
+  logFilter: 'ALL', // 'ALL' | 'OUT' | 'ERR'
+  logQuery: '',
+  logMatchIndex: 0,
+  logWrap: localStorage.getItem(STORAGE_LOG_WRAP_KEY) === 'true',
   expandedWorkspaceChange: null
 };
 
@@ -109,6 +117,13 @@ let usageRefreshIntervalMs = DEFAULT_USAGE_REFRESH_INTERVAL_MS;
 let workerPollInFlight = false;
 let pollTimer = null;
 let suppressHashChange = false;
+// Saved test output per execution id while the test window stays open: { status, data, lines }.
+const testLogCache = new Map();
+let testLogSummarySeq = 0;
+let logMatchCount = 0;
+// Applied after the next render: 'bottom' | 'match' scrolls the log, a focus id moves focus.
+let pendingLogScroll = null;
+let pendingFocusId = null;
 
 function showToast(msg) {
   state.toastMessage = msg;
@@ -122,7 +137,9 @@ function showToast(msg) {
 
 function buildHash() {
   if (state.view === 'session-detail' && state.selectedSessionId) {
-    return `#session/${encodeURIComponent(state.selectedSessionId)}/${state.detailTab || 'waterfall'}`;
+    const detailHash = `#session/${encodeURIComponent(state.selectedSessionId)}/${state.detailTab || 'waterfall'}`;
+    const execution = testExecutionRoute();
+    return execution ? `${detailHash}/${execution}` : detailHash;
   }
   if (state.view === 'history' && state.historyOutcome !== 'all') {
     return `#history?outcome=${state.historyOutcome}`;
@@ -131,6 +148,22 @@ function buildHash() {
     return `#pools/${encodeURIComponent(state.selectedPoolId)}`;
   }
   return `#${state.view || 'overview'}`;
+}
+
+// '<executionId>' opens a test on its Failure tab, '<executionId>/logs' on its Logs tab.
+function testExecutionRoute() {
+  const link = state.linkedTestExecution;
+  if (link?.sessionId === state.selectedSessionId) {
+    return `${encodeURIComponent(link.executionId)}${link.tab === 'logs' ? '/logs' : ''}`;
+  }
+  const t = state.selectedTestExecution;
+  if (!t?.id) return '';
+  return `${encodeURIComponent(t.id)}${t.status === 'FAILED' && state.testExecutionTab === 'logs' ? '/logs' : ''}`;
+}
+
+// The session and tab part of a hash, without an open test window.
+function detailRouteOf(hash) {
+  return hash.split('/').slice(0, 3).join('/');
 }
 
 function syncHash() {
@@ -159,12 +192,25 @@ function applyHashFromLocation() {
     const sid = safeDecodeSegment(parts[1]);
     const tab = parts[2] && VALID_DETAIL_TABS.has(parts[2]) ? parts[2] : 'waterfall';
     if (sid) {
+      const executionId = safeDecodeSegment(parts[3]);
+      const executionTab = parts[4] === 'logs' ? 'logs' : 'failure';
+      if (executionId && state.selectedTestExecution?.id === executionId && state.selectedSessionId === sid) {
+        state.linkedTestExecution = null;
+        const tab = state.selectedTestExecution.status === 'FAILED' ? executionTab : 'failure';
+        if (state.testExecutionTab !== tab) selectTestExecutionTab(tab, false);
+      } else {
+        resetTestExecution();
+        state.linkedTestExecution = executionId ? { sessionId: sid, executionId, tab: executionTab } : null;
+      }
       state.selectedSessionId = sid;
       state.detailTab = tab;
       changeView('session-detail');
+      resolveLinkedTestExecution();
       return true;
     }
   }
+  resetTestExecution();
+  state.linkedTestExecution = null;
   const [view, query] = raw.split('?', 2);
   if (view === 'history') {
     const outcome = new URLSearchParams(query).get('outcome');
@@ -407,6 +453,7 @@ async function refreshAll(includeWorkers = true) {
 
 async function loadSessionDetail(sessionId, switchView = true) {
   if (switchView) {
+    if (state.linkedTestExecution?.sessionId !== sessionId) state.linkedTestExecution = null;
     state.selectedSessionId = sessionId;
     changeView('session-detail');
     state.mobileMenuOpen = false;
@@ -417,7 +464,8 @@ async function loadSessionDetail(sessionId, switchView = true) {
   const hashAtStart = location.hash;
   if (detailRequestInFlight?.sessionId === sessionId && detailRequestInFlight.isCurrent()) return;
   const requestSeq = ++detailRequestSeq;
-  const isCurrent = () => requestSeq === detailRequestSeq && location.hash === hashAtStart
+  // Opening or closing a test window changes only the end of the hash and keeps the response current.
+  const isCurrent = () => requestSeq === detailRequestSeq && detailRouteOf(location.hash) === detailRouteOf(hashAtStart)
     && state.view === 'session-detail' && state.selectedSessionId === selectionAtStart;
   detailRequestInFlight = { sessionId, isCurrent };
   try {
@@ -437,8 +485,13 @@ async function loadSessionDetail(sessionId, switchView = true) {
       state.selectedPartition = exact || fallback || null;
     }
     if (state.selectedTestExecution && Array.isArray(detail.tests)) {
-      state.selectedTestExecution = detail.tests.find(t => t.id === state.selectedTestExecution.id) || null;
+      const refreshed = detail.tests.find(t => t.id === state.selectedTestExecution.id);
+      if (refreshed) state.selectedTestExecution = refreshed;
+      else resetTestExecution();
     }
+    resolveLinkedTestExecution();
+    refreshMissingTestLog();
+    loadTestLogSummaries(sessionId, Array.isArray(detail.tests) ? detail.tests : []);
 
     syncHash();
     renderApp();
@@ -2053,10 +2106,14 @@ function renderSessionDetail() {
                     </thead>
                     <tbody>
                       ${paginate('tests', filteredTests, 50, `${state.selectedSessionId}|${state.testStatusFilter}|${localOnly}|${tq}`).items.map(t => html`
-                        <tr class="clickable-row" onClick=${() => { state.selectedTestExecution = t; renderApp(); }}>
+                        <tr class="clickable-row" onClick=${() => openTestExecution(t)}>
                           <td>
                             ${statusBadge(t.status)}
                             ${t.flaky ? html` <span class="badge badge-flaky">FLAKY #${t.attempt}</span>` : null}
+                            ${t.status === 'FAILED' && hasCapturedLog(session.sessionId, t.id) ? html` <button
+                                class="log-indicator" type="button" title="Output saved. View logs"
+                                aria-label=${`View logs of ${shortClass(t.className)}#${t.testName}`}
+                                onClick=${e => { e.stopPropagation(); openTestExecution(t, 'logs'); }}>${logIcon()}</button>` : null}
                           </td>
                           <td>
                             <div style="font-weight:700">${t.testName}</div>
@@ -2112,15 +2169,18 @@ function renderSessionDetail() {
                         </div>
                         <div style="margin-top:6px;font-weight:600;color:var(--rose-text)">${f.errorMessage || 'Assertion / validation failure'}</div>
                       </div>
-                      <button
-                        class="btn btn-sm"
-                        onClick=${() => {
-                          if (navigator.clipboard && (f.stackTrace || f.errorMessage)) {
-                            navigator.clipboard.writeText(f.stackTrace || f.errorMessage);
-                            showToast('Copied stack trace to clipboard');
-                          }
-                        }}
-                      >Copy Trace</button>
+                      <div class="failure-card-actions">
+                        <button
+                          class="btn btn-sm"
+                          onClick=${() => {
+                            if (navigator.clipboard && (f.stackTrace || f.errorMessage)) {
+                              navigator.clipboard.writeText(f.stackTrace || f.errorMessage);
+                              showToast('Copied stack trace to clipboard');
+                            }
+                          }}
+                        >Copy Trace</button>
+                        <button class="btn btn-sm" type="button" onClick=${() => openTestExecution(f, 'logs')}>View logs</button>
+                      </div>
                     </div>
                     <pre class="stacktrace-box" data-scroll-key=${`trace-${f.id}`}>${f.stackTrace || f.errorMessage || 'No stack trace captured.'}</pre>
                   </div>
@@ -3209,6 +3269,434 @@ async function openPartition(p) {
   }
 }
 
+/* Per-test logs: saved output of failed tests, shown on the Logs tab of the test window. */
+
+function logIcon() {
+  return html`<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+        stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M6 3h9l4 4v14H6zM14 3v5h5M9 12h7M9 16h7"/>
+      </svg>`;
+}
+
+function hasCapturedLog(sessionId, executionId) {
+  const summaries = state.testLogSummaries;
+  return summaries?.sessionId === sessionId && summaries.captured.has(String(executionId));
+}
+
+// Which failed tests have saved output. An older coordinator without the endpoint shows no log icons.
+async function loadTestLogSummaries(sessionId, tests) {
+  const seq = ++testLogSummarySeq;
+  if (!tests.some(t => t.status === 'FAILED')) {
+    state.testLogSummaries = { sessionId, captured: new Set() };
+    return;
+  }
+  try {
+    const rows = await apiGet(`/api/v1/sessions/${encodeURIComponent(sessionId)}/test-logs`);
+    if (seq !== testLogSummarySeq || state.selectedSessionId !== sessionId) return;
+    const captured = new Set((Array.isArray(rows) ? rows : [])
+      .filter(row => row?.state === 'CAPTURED' && row.executionId)
+      .map(row => String(row.executionId)));
+    const previous = state.testLogSummaries;
+    state.testLogSummaries = { sessionId, captured };
+    const changed = previous?.sessionId !== sessionId || previous.captured.size !== captured.size
+      || [...captured].some(id => !previous.captured.has(id));
+    if (changed && state.view === 'session-detail') renderApp();
+  } catch (err) {
+    if (seq !== testLogSummarySeq || err.message === 'Unauthorized') return;
+    if (state.testLogSummaries?.sessionId !== sessionId) state.testLogSummaries = { sessionId, captured: new Set() };
+  }
+}
+
+function resetTestExecution() {
+  state.selectedTestExecution = null;
+  state.testExecutionTab = 'failure';
+  state.logFilter = 'ALL';
+  state.logQuery = '';
+  state.logMatchIndex = 0;
+  testLogCache.clear();
+  pendingLogScroll = null;
+}
+
+function openTestExecution(t, tab = 'failure', render = true) {
+  if (state.selectedTestExecution?.id !== t.id) resetTestExecution();
+  state.selectedTestExecution = t;
+  state.linkedTestExecution = null;
+  selectTestExecutionTab(t.status === 'FAILED' ? tab : 'failure', false);
+  if (render) {
+    syncHash();
+    renderApp();
+  }
+}
+
+function closeTestExecution() {
+  resetTestExecution();
+  state.linkedTestExecution = null;
+  syncHash();
+  renderApp();
+}
+
+function selectTestExecutionTab(tab, render = true) {
+  state.testExecutionTab = tab;
+  const t = state.selectedTestExecution;
+  if (tab === 'logs' && t) {
+    pendingLogScroll = 'bottom';
+    ensureTestLog(t);
+  }
+  if (render) {
+    syncHash();
+    renderApp();
+  }
+}
+
+// A shared link names a test of a session that may still be loading.
+function resolveLinkedTestExecution() {
+  const link = state.linkedTestExecution;
+  const detail = state.sessionDetail;
+  if (!link || detail?.session?.sessionId !== link.sessionId || !Array.isArray(detail.tests)) return;
+  state.linkedTestExecution = null;
+  const t = detail.tests.find(test => test.id === link.executionId);
+  if (t) {
+    openTestExecution(t, link.tab, false);
+    syncHash(); // a /logs link to a test that did not fail opens on its details
+  } else {
+    syncHash();
+    showToast('This build session has no test execution with that id.');
+  }
+}
+
+// A live session may store a failed test's log after the window first asked for it.
+function refreshMissingTestLog() {
+  const t = state.selectedTestExecution;
+  if (t && state.testExecutionTab === 'logs' && testLogCache.get(t.id)?.status === 'missing') ensureTestLog(t);
+}
+
+// Fetched when the Logs tab opens and kept until the window closes, so switching tabs is instant.
+// A failed or not-found result is fetched again when the tab reopens or the session detail refreshes.
+async function ensureTestLog(t) {
+  const cached = testLogCache.get(t.id);
+  if (cached && cached.status !== 'error' && cached.status !== 'missing') return;
+  if (cached?.refreshing) return;
+  const entry = { status: 'loading' };
+  // "No output was saved" stays on screen while it is checked again.
+  const recheck = cached?.status === 'missing';
+  if (recheck) cached.refreshing = true;
+  else testLogCache.set(t.id, entry);
+  const path = `/api/v1/sessions/${encodeURIComponent(state.selectedSessionId)}/test-logs/${encodeURIComponent(t.id)}`;
+  try {
+    const data = await apiGet(path);
+    Object.assign(entry, { status: 'loaded', data }, parseTestLog(data));
+  } catch (err) {
+    entry.status = err.status === 404 ? 'missing' : 'error';
+  }
+  if (testLogCache.get(t.id) !== (recheck ? cached : entry)) return;
+  testLogCache.set(t.id, entry);
+  if (recheck && entry.status === 'missing') return;
+  if (state.selectedTestExecution?.id === t.id && state.testExecutionTab === 'logs') pendingLogScroll = 'bottom';
+  renderApp();
+}
+
+const ANSI_SEQUENCE = /\u001b\[[0-?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)?|\u001b[ -/]*[0-~]?|\u009b[0-?]*[ -/]*[@-~]/g;
+const CONTROL_CHARACTERS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
+
+function stripAnsi(text) {
+  return text.replace(ANSI_SEQUENCE, '').replace(/\r\n?/g, '\n').replace(CONTROL_CHARACTERS, '');
+}
+
+function logLineLevel(text) {
+  if (/ERROR|Exception|Caused by/.test(text)) return 'error';
+  if (/WARN/.test(text)) return 'warn';
+  return '';
+}
+
+// Chunks are in print order. A line continues across chunks of the same stream; GAP marks the part not kept.
+function parseTestLog(data) {
+  const encoder = new TextEncoder();
+  const lines = [];
+  let open = null;
+  let gapSeen = false;
+  let keptBefore = 0;
+  let keptAfter = 0;
+  for (const chunk of Array.isArray(data?.chunks) ? data.chunks : []) {
+    if (chunk?.stream === 'GAP') {
+      open = null;
+      gapSeen = true;
+      lines.push({ gap: true, droppedBytes: Number(chunk.droppedBytes) || 0 });
+      continue;
+    }
+    const raw = typeof chunk?.text === 'string' ? chunk.text : '';
+    if (gapSeen) keptAfter += encoder.encode(raw).length;
+    else keptBefore += encoder.encode(raw).length;
+    const stream = chunk?.stream === 'ERR' ? 'ERR' : 'OUT';
+    const parts = stripAnsi(raw).split('\n');
+    for (let i = 0; i < parts.length; i++) {
+      const last = i === parts.length - 1;
+      if (i === 0 && open?.stream === stream) open.text += parts[0];
+      else if (parts[i] || !last) lines.push(open = { stream, text: parts[i] });
+      if (!last) open = null;
+    }
+  }
+  let number = 0;
+  for (const line of lines) {
+    if (line.gap) continue;
+    line.number = ++number;
+    line.level = logLineLevel(line.text);
+  }
+  return { lines, gapSeen, keptBefore, keptAfter };
+}
+
+function formatLogBytes(bytes) {
+  const value = Number(bytes) || 0;
+  const trim = n => n.toFixed(n < 10 ? 1 : 0).replace(/\.0$/, '');
+  if (value < 1024) return `${value} B`;
+  if (value < 1024 * 1024) return `${trim(value / 1024)} KiB`;
+  return `${trim(value / (1024 * 1024))} MiB`;
+}
+
+function logGapLabel(line) {
+  return `··· ${formatLogBytes(line.droppedBytes)} not kept ···`;
+}
+
+function logPlainText(entry) {
+  return entry.lines.map(line => (line.gap ? logGapLabel(line) : line.text)).join('\n') + '\n';
+}
+
+function logFileName(t) {
+  const base = `${shortClass(t.className) || 'test'}-${t.testName || 'output'}`
+    .replace(/[^A-Za-z0-9._-]+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^[._-]+|[._-]+$/g, '')
+    .slice(0, 150);
+  return `${base || 'test-output'}.log`;
+}
+
+function downloadTestLog(t, entry) {
+  const url = URL.createObjectURL(new Blob([logPlainText(entry)], { type: 'text/plain;charset=utf-8' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = logFileName(t);
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 0);
+}
+
+function stepLogMatch(direction) {
+  if (logMatchCount === 0) return;
+  state.logMatchIndex = (state.logMatchIndex + direction + logMatchCount) % logMatchCount;
+  pendingLogScroll = 'match';
+  renderApp();
+}
+
+function setLogFilter(filter) {
+  state.logFilter = filter;
+  state.logMatchIndex = 0;
+  pendingLogScroll = 'bottom';
+  pendingFocusId = `test-log-filter-${filter}`;
+  renderApp();
+}
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function logStateLine(message) {
+  return html`<div class="log-state" role="status">${message}</div>`;
+}
+
+function renderLogLine(line, matches, current) {
+  if (line.gap) return html`<div class="log-gap">${logGapLabel(line)}</div>`;
+  let text = line.text;
+  if (matches) {
+    text = [];
+    let from = 0;
+    for (const [start, end, index] of matches) {
+      if (start > from) text.push(line.text.slice(from, start));
+      text.push(html`<mark class=${`log-match${index === current ? ' current' : ''}`}>${line.text.slice(start, end)}</mark>`);
+      from = end;
+    }
+    if (from < line.text.length) text.push(line.text.slice(from));
+  }
+  const classes = `log-line log-${line.stream.toLowerCase()}${line.level ? ` log-${line.level}` : ''}`;
+  const cue = logLineCue(line);
+  return html`<div class=${classes} title=${line.stream === 'ERR' ? 'Standard error' : undefined}><span class="log-ln" aria-hidden="true">${line.number}</span><span class="log-mark" aria-hidden="true">${cue.glyph}</span>${cue.label ? html`<span class="sr-only">${cue.label}: </span>` : null}<span class="log-text">${text}</span></div>`;
+}
+
+// Colour is never the only signal: a gutter glyph for sighted users, a hidden label for screen readers.
+function logLineCue(line) {
+  const labels = [];
+  if (line.stream === 'ERR') labels.push('standard error');
+  if (line.level === 'error') labels.push('error');
+  if (line.level === 'warn') labels.push('warning');
+  const glyph = line.level === 'error' ? '\u2715' : line.level === 'warn' ? '\u25B2' : line.stream === 'ERR' ? '\u00BB' : '';
+  return { glyph, label: labels.join(', ') };
+}
+
+function renderTestLogPanel(t) {
+  const entry = testLogCache.get(t.id);
+  if (!entry || entry.status === 'loading') {
+    return html`<div class="log-skeleton" role="status" aria-label="Loading the log">
+      ${[68, 82, 45, 90, 57, 74, 38].map(width => html`<span style=${`width:${width}%`}></span>`)}
+    </div>`;
+  }
+  if (entry.status === 'error') {
+    return html`<div class="log-state" role="alert">
+      Could not load the log.
+      <button class="btn btn-sm" type="button" data-focus-id="test-log-retry"
+          onClick=${() => { pendingLogScroll = 'bottom'; ensureTestLog(t); renderApp(); }}>Try again</button>
+    </div>`;
+  }
+  if (entry.status === 'missing') return logStateLine('No output was saved for this test.');
+
+  const log = entry.data || {};
+  switch (log.state) {
+    case 'EMPTY':
+      return logStateLine('This test printed no output.');
+    case 'BUDGET_EXCEEDED':
+      return logStateLine('Output was not saved for this test because many tests in its batch failed. '
+        + (log.reportFile ? `Its output is in the Surefire report ${log.reportFile}.` : 'Its output is in the Surefire report.'));
+    case 'NOT_CAPTURED_IN_WORKER':
+      return logStateLine('Output capture is not available for tests run inside the worker (forkMode=AUTO). Batches that run in their own process are captured.');
+    case 'DISABLED':
+      return logStateLine('Output capture is turned off for this build.');
+    default:
+      if (entry.lines.length === 0) {
+        return logStateLine(log.state === 'CAPTURED' ? 'This test printed no output.' : 'No output was saved for this test.');
+      }
+  }
+
+  const visible = entry.lines.filter(line => line.gap || state.logFilter === 'ALL' || line.stream === state.logFilter);
+  const matchesByLine = new Map();
+  let total = 0;
+  if (state.logQuery) {
+    const pattern = new RegExp(escapeRegExp(state.logQuery), 'gi');
+    for (const line of visible) {
+      if (line.gap) continue;
+      const found = [];
+      for (const match of line.text.matchAll(pattern)) {
+        found.push([match.index, match.index + match[0].length, total++]);
+      }
+      if (found.length) matchesByLine.set(line, found);
+    }
+  }
+  logMatchCount = total;
+  const current = total ? Math.min(state.logMatchIndex, total - 1) : 0;
+  state.logMatchIndex = current;
+  const label = `Output of ${shortClass(t.className)}#${t.testName}`;
+  const lineCount = entry.lines.filter(line => !line.gap).length;
+  const digits = String(lineCount).length;
+
+  return html`
+    <div class="test-log">
+      ${log.truncated ? html`
+        <div class="alert-banner alert-banner-amber log-trimmed" role="note">
+          <span>
+            Trimmed: showing ${entry.gapSeen
+              ? `the first ${formatLogBytes(entry.keptBefore)} and the last ${formatLogBytes(entry.keptAfter)}`
+              : `the first ${formatLogBytes(entry.keptBefore)}`} of ${formatLogBytes(log.totalBytes)}.
+            ${log.reportFile ? html` More of it (up to 1 MiB) is in <code class="mono">${log.reportFile}</code>.` : null}
+          </span>
+          ${log.reportFile ? html`<button class="btn btn-sm" type="button" data-focus-id="test-log-copy-name"
+              onClick=${e => copyDashboardText(log.reportFile, e.currentTarget.parentElement.querySelector('code'))}>Copy name</button>` : null}
+        </div>
+      ` : null}
+
+      <div class="log-toolbar">
+        <div class="pill-group" role="group" aria-label="Show output streams">
+          ${[['ALL', 'All'], ['OUT', 'Output'], ['ERR', 'Errors']].map(([key, text]) => html`
+            <button type="button" class=${`filter-pill ${state.logFilter === key ? 'active' : ''}`}
+                data-focus-id=${`test-log-filter-${key}`} aria-pressed=${String(state.logFilter === key)}
+                onClick=${() => setLogFilter(key)}>${text}</button>
+          `)}
+        </div>
+        <div class="log-search">
+          <input class="search-input" type="search" data-focus-id="test-log-search"
+              aria-label="Search the log" placeholder="Search the log" value=${state.logQuery}
+              onInput=${e => {
+                state.logQuery = e.target.value;
+                state.logMatchIndex = 0;
+                pendingLogScroll = 'match';
+                renderApp();
+              }}
+              onKeyDown=${e => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  stepLogMatch(e.shiftKey ? -1 : 1);
+                }
+              }} />
+          <span class="log-match-count" role="status">${state.logQuery ? (total ? `${current + 1} of ${total}` : 'No matches') : ''}</span>
+          <button class="btn btn-sm" type="button" data-focus-id="test-log-prev" disabled=${total === 0}
+              aria-label="Previous match" title="Previous match (Shift+Enter)" onClick=${() => stepLogMatch(-1)}>↑</button>
+          <button class="btn btn-sm" type="button" data-focus-id="test-log-next" disabled=${total === 0}
+              aria-label="Next match" title="Next match (Enter)" onClick=${() => stepLogMatch(1)}>↓</button>
+        </div>
+        <div class="log-actions">
+          <label class="log-wrap-toggle">
+            <input type="checkbox" data-focus-id="test-log-wrap" checked=${state.logWrap}
+                onChange=${e => {
+                  state.logWrap = e.target.checked;
+                  localStorage.setItem(STORAGE_LOG_WRAP_KEY, String(state.logWrap));
+                  renderApp();
+                }} />
+            Wrap
+          </label>
+          <button class="btn btn-sm" type="button" data-focus-id="test-log-copy"
+              onClick=${() => copyDashboardText(logPlainText(entry), document.getElementById('test-log-body'))}>Copy</button>
+          <button class="btn btn-sm" type="button" data-focus-id="test-log-download"
+              onClick=${() => downloadTestLog(t, entry)}>Download</button>
+        </div>
+      </div>
+
+      <div id="test-log-body" class=${`log-body${state.logWrap ? ' wrap' : ''}`} tabindex="0" role="region"
+          aria-label=${label} data-scroll-key=${`test-log-${t.id}`} style=${`--log-ln-width:${digits + 2}ch`}>
+        ${visible.length === 0
+          ? html`<div class="log-gap">No ${state.logFilter === 'ERR' ? 'error' : 'standard'} output in the saved log.</div>`
+          : visible.map(line => renderLogLine(line, matchesByLine.get(line), current))}
+      </div>
+      <div class="log-footer">
+        <span>${lineCount.toLocaleString()} line${lineCount === 1 ? '' : 's'} · ${formatLogBytes(log.keptBytes ?? (entry.keptBefore + entry.keptAfter))} kept</span>
+        <button class="btn btn-sm" type="button" data-focus-id="test-log-top" onClick=${() => {
+          const body = document.getElementById('test-log-body');
+          body?.scrollTo({ top: 0 });
+          body?.focus({ preventScroll: true });
+        }}>Jump to top</button>
+      </div>
+    </div>
+  `;
+}
+
+const TEST_EXECUTION_TABS = [['failure', 'Failure'], ['logs', 'Logs']];
+
+function onTestTabKeyDown(e) {
+  const keys = TEST_EXECUTION_TABS.map(([key]) => key);
+  const index = keys.indexOf(state.testExecutionTab);
+  const next = {
+    ArrowRight: keys[(index + 1) % keys.length],
+    ArrowLeft: keys[(index - 1 + keys.length) % keys.length],
+    Home: keys[0],
+    End: keys[keys.length - 1]
+  }[e.key];
+  if (!next) return;
+  e.preventDefault();
+  pendingFocusId = `test-tab-${next}`;
+  if (next !== state.testExecutionTab) selectTestExecutionTab(next);
+  else renderApp();
+}
+
+function renderTestExecutionTabs() {
+  return html`
+    <div class="subtabs modal-tabs" role="tablist" aria-label="Test execution details">
+      ${TEST_EXECUTION_TABS.map(([key, text]) => {
+        const selected = state.testExecutionTab === key;
+        return html`<button type="button" role="tab" id=${`test-tab-${key}`} data-focus-id=${`test-tab-${key}`}
+            class=${`subtab-btn ${selected ? 'active' : ''}`} aria-selected=${String(selected)}
+            aria-controls=${selected ? `test-panel-${key}` : undefined} tabindex=${selected ? '0' : '-1'}
+            onKeyDown=${onTestTabKeyDown}
+            onClick=${() => { pendingFocusId = `test-tab-${key}`; if (!selected) selectTestExecutionTab(key); }}>${text}</button>`;
+      })}
+    </div>
+  `;
+}
+
 function renderModals() {
   if (state.historyRunDetails && state.view === 'history') return renderHistoryRuns(state.historyRunDetails);
   if (state.selectedPartition) {
@@ -3368,9 +3856,12 @@ function renderModals() {
 
   if (state.selectedTestExecution) {
     const t = state.selectedTestExecution;
+    // A failed test gets Failure and Logs tabs; any other test shows its details without tabs.
+    const failed = t.status === 'FAILED';
+    const tab = failed ? state.testExecutionTab : 'failure';
     return html`
-      <div class="modal-backdrop" onClick=${() => { state.selectedTestExecution = null; renderApp(); }}>
-        <div class="modal-panel" onClick=${e => e.stopPropagation()}>
+      <div class="modal-backdrop" onClick=${closeTestExecution}>
+        <div class=${`modal-panel${failed ? ' test-detail-panel' : ''}`} onClick=${e => e.stopPropagation()}>
           <div class="modal-header">
             <div>
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
@@ -3380,9 +3871,13 @@ function renderModals() {
               </div>
               <div class="mono" style="font-size:12px;color:var(--text-muted);margin-top:3px">${t.className}</div>
             </div>
-            <button class="btn btn-sm" onClick=${() => { state.selectedTestExecution = null; renderApp(); }}>✕ Close</button>
+            <button class="btn btn-sm" onClick=${closeTestExecution}>✕ Close</button>
           </div>
-          <div class="modal-body" data-scroll-key=${`execution-${t.id}`}>
+          ${failed ? renderTestExecutionTabs() : null}
+          <div class=${`modal-body${tab === 'logs' ? ' test-log-panel' : ''}`} data-scroll-key=${`execution-${t.id}${tab === 'logs' ? '-logs' : ''}`}
+              role=${failed ? 'tabpanel' : undefined} id=${failed ? `test-panel-${tab}` : undefined}
+              aria-labelledby=${failed ? `test-tab-${tab}` : undefined}>
+            ${tab === 'logs' ? renderTestLogPanel(t) : html`
             <div style="margin-bottom:12px;font-size:13px">
               ${t.partitionId === 'local' ? 'Executed on Maven host' : html`Worker: <strong class="mono">${t.workerId}</strong> · Partition: <strong class="mono">${t.partitionId}</strong>`} (#${t.attempt}) · Duration: <strong class="mono">${formatDuration(t.durationMs)}</strong>
             </div>
@@ -3391,6 +3886,7 @@ function renderModals() {
             </div>` : null}
             ${t.errorMessage ? html`<div style="margin-bottom:10px;font-weight:600;color:var(--rose-text)">${t.errorMessage}</div>` : null}
             ${t.stackTrace ? html`<pre class="stacktrace-box" data-scroll-key=${`trace-detail-${t.id}`}>${t.stackTrace}</pre>` : html`<div style="color:var(--text-muted)">No failure stack trace recorded for this test execution.</div>`}
+            `}
           </div>
         </div>
       </div>
@@ -3414,11 +3910,38 @@ function renderMainView() {
 
 let renderedRoute;
 
+function applyPendingLogView(root) {
+  const logBody = pendingLogScroll && root.querySelector('#test-log-body');
+  if (logBody) {
+    if (pendingLogScroll === 'bottom') {
+      logBody.scrollTop = logBody.scrollHeight;
+    } else {
+      const mark = logBody.querySelector('.log-match.current');
+      if (mark) {
+        // Scroll only the log box, never the window behind the test window.
+        const box = logBody.getBoundingClientRect();
+        const rect = mark.getBoundingClientRect();
+        const gutter = logBody.querySelector('.log-ln')?.offsetWidth || 0;
+        logBody.scrollTop += rect.top - box.top - (logBody.clientHeight - rect.height) / 2;
+        if (rect.left < box.left + gutter || rect.right > box.left + logBody.clientWidth) {
+          logBody.scrollLeft += rect.left - box.left - gutter - 24;
+        }
+      }
+    }
+    pendingLogScroll = null;
+  }
+  if (pendingFocusId) {
+    root.querySelector(`[data-focus-id="${CSS.escape(pendingFocusId)}"]`)?.focus({ preventScroll: true });
+    pendingFocusId = null;
+  }
+}
+
 export function renderApp() {
   const root = document.getElementById('app');
   if (!root || state.draggedPoolId) return;
 
-  const route = buildHash();
+  // Opening, closing or switching tabs in a test window keeps the page behind it: compare without the test part.
+  const route = detailRouteOf(buildHash());
   const samePage = route === renderedRoute;
   const pageX = window.scrollX;
   const pageY = window.scrollY;
@@ -3470,6 +3993,7 @@ export function renderApp() {
   for (const [key, [left, top]] of offsets) {
     root.querySelector(`[data-scroll-key="${CSS.escape(key)}"]`)?.scrollTo(left, top);
   }
+  applyPendingLogView(root);
   if (samePage && (window.scrollX !== pageX || window.scrollY !== pageY)) {
     window.scrollTo(pageX, pageY);
   }
@@ -3503,8 +4027,10 @@ window.addEventListener('keydown', e => {
   const inspecting = state.selectedPartition || state.selectedTestExecution || state.historyRunDetails;
   if (e.key === 'Escape' && inspecting) {
     state.selectedPartition = null;
-    state.selectedTestExecution = null;
+    resetTestExecution();
+    state.linkedTestExecution = null;
     state.historyRunDetails = null;
+    syncHash();
     renderApp();
     if (state.waterfallExpanded) document.querySelector('[data-focus-id="waterfall-toggle"]')?.focus();
   } else if (e.key === 'Escape' && state.waterfallExpanded) {

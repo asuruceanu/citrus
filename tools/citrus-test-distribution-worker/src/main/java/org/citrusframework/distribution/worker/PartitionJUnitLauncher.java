@@ -30,7 +30,13 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 
 import org.citrusframework.distribution.config.CitrusEndpointCollector;
+import org.citrusframework.distribution.config.DistributionSettings;
+import org.citrusframework.distribution.config.DistributionSettings.OutputCaptureMode;
+import org.citrusframework.distribution.logs.TestOutputHooks;
+import org.citrusframework.distribution.model.FailureOutput;
+import org.citrusframework.distribution.model.TestFailureKind;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
+import org.citrusframework.distribution.model.TestOutputState;
 import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.model.WorkerTestEventPayload;
 import org.citrusframework.distribution.workspace.IsolatedTestLock;
@@ -70,6 +76,51 @@ public final class PartitionJUnitLauncher {
     }
 
     /**
+     * The partition's output capture mode from {@link DistributionSettings#OUTPUT_CAPTURE_PROPERTY} in its system
+     * properties; {@code ALL} when unset or invalid (an invalid value never fails the partition).
+     */
+    static OutputCaptureMode outputCaptureMode(Map<String, String> systemProperties) {
+        String raw = systemProperties == null ? null : systemProperties.get(DistributionSettings.OUTPUT_CAPTURE_PROPERTY);
+        try {
+            return DistributionSettings.parseOutputCaptureMode(raw);
+        } catch (IllegalArgumentException e) {
+            LOG.warn("{}; capturing all test output", e.getMessage());
+            return OutputCaptureMode.ALL;
+        }
+    }
+
+    /**
+     * Hooks that capture nothing and give every failed test or class the fixed {@code state}, so failed-test events
+     * always say why they carry no output.
+     */
+    static TestOutputHooks uncapturedOutput(TestOutputState state) {
+        return new UncapturedOutputHooks(FailureOutput.of(state));
+    }
+
+    /** See {@link #uncapturedOutput(TestOutputState)}; {@code output} also goes on failed engine-level containers. */
+    private record UncapturedOutputHooks(FailureOutput output) implements TestOutputHooks {
+        @Override
+        public void testStarted(String uniqueId, String className, String displayName) {
+            // nothing to capture
+        }
+
+        @Override
+        public void classStarted(String className) {
+            // nothing to capture
+        }
+
+        @Override
+        public FailureOutput testFinished(String uniqueId, boolean failed) {
+            return failed ? output : null;
+        }
+
+        @Override
+        public FailureOutput classFinished(String className, boolean failed) {
+            return failed ? output : null;
+        }
+    }
+
+    /**
      * Executes {@code workUnits} with {@code testClassLoader} as context class loader, streaming a
      * {@link WorkerTestEventPayload} for every test start, skip and finish.
      * <p>
@@ -85,6 +136,24 @@ public final class PartitionJUnitLauncher {
                                                     ClassLoader testClassLoader,
                                                     CancellationToken cancellationToken,
                                                     Consumer<WorkerTestEventPayload> eventSink) {
+        return executeWorkUnits(partitionId, sessionId, attempt, workUnits, testClassLoader, cancellationToken,
+                eventSink, TestOutputHooks.NONE);
+    }
+
+    /**
+     * Like {@link #executeWorkUnits(String, String, int, List, ClassLoader, CancellationToken, Consumer)}, telling
+     * {@code hooks} when tests and test classes start and finish. A failed test's or class's event carries what
+     * {@code hooks} returns for it as {@link WorkerTestEventPayload#output()}.
+     */
+    public static ExecutionSummary executeWorkUnits(String partitionId,
+                                                    String sessionId,
+                                                    int attempt,
+                                                    List<WorkUnitSpec> workUnits,
+                                                    ClassLoader testClassLoader,
+                                                    CancellationToken cancellationToken,
+                                                    Consumer<WorkerTestEventPayload> eventSink,
+                                                    TestOutputHooks hooks) {
+        TestOutputHooks outputHooks = hooks != null ? hooks : TestOutputHooks.NONE;
         Thread thread = Thread.currentThread();
         ClassLoader previous = thread.getContextClassLoader();
         thread.setContextClassLoader(testClassLoader);
@@ -113,14 +182,14 @@ public final class PartitionJUnitLauncher {
             dynamic.retainAll(loadable);
             if (!regular.isEmpty() && !isCancelled(cancellationToken)) {
                 executeTogether(partitionId, sessionId, attempt, regular, testClassLoader, endpointCollector,
-                        cancellationToken, eventSink, reported);
+                        cancellationToken, eventSink, reported, outputHooks);
             }
             for (WorkUnitSpec unit : dynamic) {
                 if (isCancelled(cancellationToken)) {
                     break;
                 }
                 if (executeWorkUnit(new EventFactory(partitionId, sessionId, attempt, identifier -> unit),
-                        testClassLoader, endpointCollector, cancellationToken, eventSink)) {
+                        testClassLoader, endpointCollector, cancellationToken, eventSink, outputHooks)) {
                     reported.add(unit.key());
                 }
             }
@@ -244,7 +313,7 @@ public final class PartitionJUnitLauncher {
     private static void executeTogether(String partitionId, String sessionId, int attempt, List<WorkUnitSpec> units,
                                         ClassLoader classLoader, CitrusEndpointCollector endpointCollector,
                                         CancellationToken cancellationToken, Consumer<WorkerTestEventPayload> eventSink,
-                                        Set<String> reported) throws ClassNotFoundException {
+                                        Set<String> reported, TestOutputHooks hooks) throws ClassNotFoundException {
         List<DiscoverySelector> selectors = new ArrayList<>();
         for (WorkUnitSpec unit : units) {
             selectors.add(selectorFor(unit, classLoader));
@@ -256,7 +325,7 @@ public final class PartitionJUnitLauncher {
                     .selectors(selectors)
                     .build();
             EventListener listener = new EventListener(
-                    new EventFactory(partitionId, sessionId, attempt, null), endpointCollector, eventSink);
+                    new EventFactory(partitionId, sessionId, attempt, null), endpointCollector, eventSink, hooks);
             listener.events = new EventFactory(partitionId, sessionId, attempt, listener::unitOf);
             listener.index = index;
             listener.reportedUnits = reported;
@@ -384,7 +453,8 @@ public final class PartitionJUnitLauncher {
                                            ClassLoader classLoader,
                                            CitrusEndpointCollector endpointCollector,
                                            CancellationToken cancellationToken,
-                                           Consumer<WorkerTestEventPayload> eventSink) throws ClassNotFoundException {
+                                           Consumer<WorkerTestEventPayload> eventSink,
+                                           TestOutputHooks hooks) throws ClassNotFoundException {
         WorkUnitSpec unit = events.unit(null);
         DiscoverySelector selector = unit.dynamicSourceName() == null
                 ? selectorFor(unit, classLoader)
@@ -397,7 +467,7 @@ public final class PartitionJUnitLauncher {
             LauncherDiscoveryRequest discoveryRequest = LauncherDiscoveryRequestBuilder.request()
                     .selectors(selector)
                     .build();
-            EventListener listener = new EventListener(events, endpointCollector, eventSink);
+            EventListener listener = new EventListener(events, endpointCollector, eventSink, hooks);
             LauncherExecutionRequestBuilder execution = LauncherExecutionRequestBuilder.request(discoveryRequest)
                     .listeners(listener);
             if (cancellationToken != null) {
@@ -444,10 +514,17 @@ public final class PartitionJUnitLauncher {
 
         WorkerTestEventPayload event(TestIdentifier identifier, TestOutcomeStatus status, long durationMs,
                                      String errorMessage, String stackTrace, List<String> endpoints) {
+            return event(identifier, status, durationMs, errorMessage, stackTrace, endpoints, null, null);
+        }
+
+        WorkerTestEventPayload event(TestIdentifier identifier, TestOutcomeStatus status, long durationMs,
+                                     String errorMessage, String stackTrace, List<String> endpoints,
+                                     TestFailureKind failureKind, FailureOutput output) {
             WorkUnitSpec unit = unit(identifier);
             return new WorkerTestEventPayload(partitionId, sessionId, attempt, unit != null ? unit.key() : null,
                     resolveClassName(identifier, unit != null ? unit.className() : null), identifier.getDisplayName(), status, durationMs,
-                    errorMessage, stackTrace, endpoints != null ? endpoints : List.of(), identifier.getUniqueId());
+                    errorMessage, stackTrace, endpoints != null ? endpoints : List.of(), identifier.getUniqueId(),
+                    failureKind, output);
         }
 
         private static String resolveClassName(TestIdentifier identifier, String fallback) {
@@ -471,6 +548,7 @@ public final class PartitionJUnitLauncher {
         private EventFactory events;
         private final CitrusEndpointCollector endpointCollector;
         private final Consumer<WorkerTestEventPayload> eventSink;
+        private final TestOutputHooks hooks;
         private final Map<String, Long> startTimes = new ConcurrentHashMap<>();
         private volatile boolean reported;
         /** Set for a multi-unit execution: resolves each event's unit and collects the units that reported. */
@@ -513,19 +591,26 @@ public final class PartitionJUnitLauncher {
         private EventListener(
                 EventFactory events,
                 CitrusEndpointCollector endpointCollector,
-                Consumer<WorkerTestEventPayload> eventSink) {
+                Consumer<WorkerTestEventPayload> eventSink,
+                TestOutputHooks hooks) {
             this.events = events;
             this.endpointCollector = endpointCollector;
             this.eventSink = eventSink;
+            this.hooks = hooks;
         }
 
         @Override
         public void executionStarted(TestIdentifier testIdentifier) {
             if (testIdentifier.isTest()) {
+                String className = EventFactory.resolveClassName(testIdentifier, null);
+                guard(() -> hooks.testStarted(testIdentifier.getUniqueId(), className != null ? className : "",
+                        testIdentifier.getDisplayName()));
                 markReported(testIdentifier);
                 endpointCollector.startTest();
                 startTimes.put(testIdentifier.getUniqueId(), System.currentTimeMillis());
                 eventSink.accept(events.event(testIdentifier, TestOutcomeStatus.STARTED, 0L, null, null, List.of()));
+            } else if (testIdentifier.getSource().orElse(null) instanceof ClassSource cs) {
+                guard(() -> hooks.classStarted(cs.getClassName()));
             }
         }
 
@@ -539,16 +624,27 @@ public final class PartitionJUnitLauncher {
 
         @Override
         public void executionFinished(TestIdentifier testIdentifier, TestExecutionResult result) {
+            Throwable throwable = result.getThrowable().orElse(null);
+            boolean failed = result.getStatus() == TestExecutionResult.Status.FAILED;
             if (!testIdentifier.isTest()) {
-                if (result.getStatus() == TestExecutionResult.Status.FAILED) {
+                FailureOutput output;
+                if (testIdentifier.getSource().orElse(null) instanceof ClassSource cs) {
+                    output = finishOutput(() -> hooks.classFinished(cs.getClassName(), failed));
+                } else {
+                    // Engine-level containers have no entry of their own: their output, if captured, is in the
+                    // log's partition entry. Only a fixed "not captured" state can be stated honestly here.
+                    output = hooks instanceof UncapturedOutputHooks uncaptured ? uncaptured.output() : null;
+                }
+                if (failed) {
                     markReported(testIdentifier);
                     eventSink.accept(events.event(testIdentifier, TestOutcomeStatus.FAILED, 0L,
-                            result.getThrowable().map(Throwable::getMessage).orElse("Container failed"),
-                            result.getThrowable().map(EventListener::formatStackTrace).orElse(null),
-                            endpointCollector.drainEndpoints()));
+                            throwable != null ? throwable.getMessage() : "Container failed",
+                            throwable != null ? formatStackTrace(throwable) : null,
+                            endpointCollector.drainEndpoints(), TestFailureKind.of(throwable), output));
                 }
                 return;
             }
+            FailureOutput output = finishOutput(() -> hooks.testFinished(testIdentifier.getUniqueId(), failed));
             long started = startTimes.getOrDefault(testIdentifier.getUniqueId(), System.currentTimeMillis());
             TestOutcomeStatus status = switch (result.getStatus()) {
                 case SUCCESSFUL -> TestOutcomeStatus.PASSED;
@@ -556,9 +652,28 @@ public final class PartitionJUnitLauncher {
                 case FAILED -> TestOutcomeStatus.FAILED;
             };
             eventSink.accept(events.event(testIdentifier, status, Math.max(0L, System.currentTimeMillis() - started),
-                    result.getThrowable().map(Throwable::getMessage).orElse(null),
-                    result.getThrowable().map(EventListener::formatStackTrace).orElse(null),
-                    endpointCollector.drainEndpoints()));
+                    throwable != null ? throwable.getMessage() : null,
+                    throwable != null ? formatStackTrace(throwable) : null,
+                    endpointCollector.drainEndpoints(),
+                    failed ? TestFailureKind.of(throwable) : null, failed ? output : null));
+        }
+
+        /** Output capture never breaks test execution or event reporting. */
+        private static void guard(Runnable hook) {
+            try {
+                hook.run();
+            } catch (RuntimeException e) {
+                LOG.debug("Test output hook failed", e);
+            }
+        }
+
+        private static FailureOutput finishOutput(java.util.function.Supplier<FailureOutput> hook) {
+            try {
+                return hook.get();
+            } catch (RuntimeException e) {
+                LOG.debug("Test output hook failed", e);
+                return null;
+            }
         }
 
         private static String formatStackTrace(Throwable throwable) {

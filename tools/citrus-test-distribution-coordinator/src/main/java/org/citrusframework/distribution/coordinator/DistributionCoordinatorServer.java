@@ -17,26 +17,38 @@
 package org.citrusframework.distribution.coordinator;
 
 import java.io.IOException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.UnaryOperator;
 
 import io.vertx.core.Vertx;
 import org.citrusframework.distribution.cache.BlobCacheDirectory;
+import org.citrusframework.distribution.model.SessionStatus;
 import org.citrusframework.distribution.store.DistributionStore;
 import org.citrusframework.distribution.store.JdbcDistributionStore;
+import org.citrusframework.distribution.store.StoreUnavailableException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Embeddable and standalone lifecycle manager for the Citrus Test Distribution Coordinator.
  */
 public final class DistributionCoordinatorServer implements AutoCloseable {
 
+    private static final Logger LOG = LoggerFactory.getLogger(DistributionCoordinatorServer.class);
+
     private final DistributionCoordinatorConfig config;
     private Vertx vertx;
     private DistributionStore store;
     private SessionCoordinator coordinator;
     private DistributionCoordinatorVerticle verticle;
+    /** Deletes the test logs of finished sessions, off the coordinator's monitor and the event loop. */
+    private ExecutorService testLogCleanup;
 
     private final UnaryOperator<DistributionStore> storeDecorator;
+    private final long maxBlobUploadBytes;
 
     public DistributionCoordinatorServer(DistributionCoordinatorConfig config) {
         this(config, UnaryOperator.identity());
@@ -44,8 +56,15 @@ public final class DistributionCoordinatorServer implements AutoCloseable {
 
     /** Lets tests wrap the real store, for example to block a call. */
     DistributionCoordinatorServer(DistributionCoordinatorConfig config, UnaryOperator<DistributionStore> storeDecorator) {
+        this(config, storeDecorator, DistributionCoordinatorVerticle.MAX_BODY_BYTES);
+    }
+
+    /** Lets tests lower the blob upload limit. */
+    DistributionCoordinatorServer(DistributionCoordinatorConfig config, UnaryOperator<DistributionStore> storeDecorator,
+                                  long maxBlobUploadBytes) {
         this.config = config;
         this.storeDecorator = storeDecorator;
+        this.maxBlobUploadBytes = maxBlobUploadBytes;
     }
 
     public synchronized void start() {
@@ -67,30 +86,73 @@ public final class DistributionCoordinatorServer implements AutoCloseable {
             throw new IllegalStateException("Could not mark blob cache " + blobCache.getRootDir() + " as owned by the coordinator", e);
         }
 
-        DistributionStore jdbcStore = new JdbcDistributionStore(config.jdbcUrl(), config.jdbcUsername(), config.jdbcPassword());
-        jdbcStore.initialize();
-        store = storeDecorator.apply(jdbcStore);
-        CoordinatorEventStreamHub eventHub = new CoordinatorEventStreamHub(store);
-        coordinator = new SessionCoordinator(config, store, eventHub);
+        DistributionStore jdbcStore = new JdbcDistributionStore(config.jdbcUrl(), config.jdbcUsername(),
+                config.jdbcPassword(), config.jdbcPool());
         try {
-            coordinator.restorePendingWork();
+            jdbcStore.initialize();
         } catch (RuntimeException e) {
-            // Stops the coordinator's writer threads, which would otherwise run until close().
             try {
-                close();
+                jdbcStore.close();
             } catch (RuntimeException closeFailure) {
                 e.addSuppressed(closeFailure);
             }
             throw e;
         }
+        store = storeDecorator.apply(jdbcStore);
+        CoordinatorEventStreamHub eventHub = new CoordinatorEventStreamHub(store);
+        coordinator = new SessionCoordinator(config, store, eventHub);
+        TestLogBlobStore testLogs = new TestLogBlobStore(
+                blobCache.getRootDir().resolve(DistributionCoordinatorVerticle.TEST_LOGS_DIR));
+        ExecutorService cleanup = Executors.newSingleThreadExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "coordinator-test-log-cleanup");
+            thread.setDaemon(true);
+            return thread;
+        });
+        testLogCleanup = cleanup;
+        coordinator.setSessionFinishedListener(sessionId -> deleteTestLogsLater(cleanup, testLogs, sessionId));
+        try {
+            coordinator.restorePendingWork();
+        } catch (RuntimeException e) {
+            RuntimeException failure = StoreUnavailableException.isCause(e)
+                    ? new IllegalStateException("Coordinator could not restore pending work: " + e.getMessage(), e)
+                    : e;
+            // Stops the coordinator's writer threads, which would otherwise run until close().
+            try {
+                close();
+            } catch (RuntimeException closeFailure) {
+                failure.addSuppressed(closeFailure);
+            }
+            throw failure;
+        }
+
+        // Before uploads are accepted, so the temporary files it removes belong to no running upload.
+        DistributionStore sessions = store;
+        testLogs.sweep(sessionId -> sessions.findSession(sessionId)
+                .map(session -> session.status() == SessionStatus.RUNNING).orElse(false));
 
         vertx = Vertx.vertx();
-        verticle = new DistributionCoordinatorVerticle(config, blobCache, eventHub, coordinator);
+        verticle = new DistributionCoordinatorVerticle(config, blobCache, testLogs, eventHub, coordinator,
+                maxBlobUploadBytes);
         try {
             vertx.deployVerticle(verticle).toCompletionStage().toCompletableFuture().get(30, TimeUnit.SECONDS);
         } catch (Exception e) {
             close();
             throw new IllegalStateException("Failed to start DistributionCoordinatorServer", e);
+        }
+    }
+
+    private static void deleteTestLogsLater(ExecutorService cleanup, TestLogBlobStore testLogs, String sessionId) {
+        try {
+            cleanup.execute(() -> {
+                try {
+                    testLogs.deleteSession(sessionId);
+                } catch (IOException | RuntimeException e) {
+                    // The startup sweep removes them next time.
+                    LOG.warn("Could not delete the test logs of session {}", sessionId, e);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            LOG.debug("Coordinator stopping; the startup sweep removes the test logs of session {}", sessionId);
         }
     }
 
@@ -106,6 +168,11 @@ public final class DistributionCoordinatorServer implements AutoCloseable {
     public String wsUrl() {
         String connectHost = "0.0.0.0".equals(config.host()) ? "127.0.0.1" : config.host();
         return "ws://" + connectHost + ":" + port() + "/ws/v1/worker";
+    }
+
+    /** The running coordinator, for tests. */
+    SessionCoordinator coordinator() {
+        return coordinator;
     }
 
     public DistributionStore store() {
@@ -131,6 +198,16 @@ public final class DistributionCoordinatorServer implements AutoCloseable {
                 // Ignored on shutdown
             } finally {
                 coordinator = null;
+            }
+        }
+        if (testLogCleanup != null) {
+            testLogCleanup.shutdown();
+            try {
+                testLogCleanup.awaitTermination(15, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                testLogCleanup = null;
             }
         }
         if (store != null) {

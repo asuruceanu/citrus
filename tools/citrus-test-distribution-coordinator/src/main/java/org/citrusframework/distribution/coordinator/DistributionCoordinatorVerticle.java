@@ -17,6 +17,7 @@
 package org.citrusframework.distribution.coordinator;
 
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
@@ -24,13 +25,14 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import io.vertx.core.AbstractVerticle;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
-import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpMethod;
 import io.vertx.core.http.HttpServer;
+import io.vertx.core.http.HttpServerOptions;
 import io.vertx.core.http.ServerWebSocket;
 import io.vertx.ext.web.Router;
 import io.vertx.ext.web.RoutingContext;
@@ -51,8 +53,10 @@ import org.citrusframework.distribution.model.ReportLocalTestsRequest;
 import org.citrusframework.distribution.model.SessionDetailResponse;
 import org.citrusframework.distribution.model.SubmitWorkRequest;
 import org.citrusframework.distribution.model.SubmitWorkResponse;
+import org.citrusframework.distribution.model.TestLogRecord;
 import org.citrusframework.distribution.model.WorkerRegisterPayload;
 import org.citrusframework.distribution.model.WorkerWsMessage;
+import org.citrusframework.distribution.store.StoreUnavailableException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import tools.jackson.core.JacksonException;
@@ -71,6 +75,9 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
     private static final Logger LOG = LoggerFactory.getLogger(DistributionCoordinatorVerticle.class);
     private static final String USAGE_INTERVAL_HEADER = "X-Citrus-Usage-Sample-Interval-Ms";
     private static final int MAX_HISTORY_TEST_KEYS = 10_000;
+    // Worker WebSocket frames and messages. A failed test's event carries up to 64 KiB of output, which JSON
+    // escaping can grow several times over.
+    private static final int MAX_WEB_SOCKET_BYTES = 2 * 1024 * 1024;
     private static final ObjectReader HISTORY_REQUEST_READER = DistributionJson.mapper()
             .readerFor(HistoricalDurationsRequest.class)
             .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
@@ -81,12 +88,27 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                     .setCoercion(CoercionInputShape.Float, CoercionAction.Fail)
                     .setCoercion(CoercionInputShape.Boolean, CoercionAction.Fail))
             .build().reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
-    private static final long MAX_BODY_BYTES = 256L * 1024L * 1024L;
+    static final long MAX_BODY_BYTES = 256L * 1024L * 1024L;
+    /** Upload limit for one batch's gzip test log. */
+    static final long MAX_TEST_LOG_BYTES = 64L * 1024L * 1024L;
+    /** Name of the per-session test log directory inside the coordinator's cache directory. */
+    static final String TEST_LOGS_DIR = "test-logs";
+    private static final String RETRY_AFTER_SECONDS = "1";
+    private static final String TEST_LOG_BLOB_ROUTE = "/api/v1/sessions/:sessionId/test-log-blobs/:sha256";
+
+    /** A test log was sent for a session that is unknown or no longer running; answered with 404. */
+    private static final class SessionNotRunningException extends RuntimeException {
+        SessionNotRunningException(String sessionId) {
+            super("Session not running: " + sessionId);
+        }
+    }
 
     private final DistributionCoordinatorConfig config;
     private final BlobCacheDirectory blobCache;
+    private final TestLogBlobStore testLogs;
     private final CoordinatorEventStreamHub eventHub;
     private final SessionCoordinator coordinator;
+    private final long maxBlobUploadBytes;
 
     private HttpServer httpServer;
     private long dashboardTimerId = -1L;
@@ -99,10 +121,23 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                                       BlobCacheDirectory blobCache,
                                       CoordinatorEventStreamHub eventHub,
                                       SessionCoordinator coordinator) {
+        this(config, blobCache, new TestLogBlobStore(blobCache.getRootDir().resolve(TEST_LOGS_DIR)), eventHub,
+                coordinator, MAX_BODY_BYTES);
+    }
+
+    /** {@code maxBlobUploadBytes} lets tests lower the blob upload limit. */
+    DistributionCoordinatorVerticle(DistributionCoordinatorConfig config,
+                                    BlobCacheDirectory blobCache,
+                                    TestLogBlobStore testLogs,
+                                    CoordinatorEventStreamHub eventHub,
+                                    SessionCoordinator coordinator,
+                                    long maxBlobUploadBytes) {
         this.config = config;
         this.blobCache = blobCache;
+        this.testLogs = testLogs;
         this.eventHub = eventHub;
         this.coordinator = coordinator;
+        this.maxBlobUploadBytes = maxBlobUploadBytes;
     }
 
     public int actualPort() {
@@ -123,7 +158,8 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                 .allowedHeader("Last-Event-ID")
                 .exposedHeader(USAGE_INTERVAL_HEADER));
 
-        router.get("/health").handler(ctx -> writeJson(ctx, 200, Map.of("status", "UP")));
+        router.get("/health").handler(ctx -> writeJson(ctx, 200, Map.of("status", "UP",
+                "sseSlowClientDisconnects", eventHub.slowClientDisconnects())));
         router.get("/").handler(ctx -> ctx.redirect("/ui/index.html"));
         router.get("/ui").handler(ctx -> ctx.redirect("/ui/index.html"));
         router.route("/ui/*").handler(StaticHandler.create("META-INF/resources/dist-ui").setCachingEnabled(false));
@@ -133,6 +169,9 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
 
         // Auth + BodyHandler on /api/*
         router.route("/api/*").handler(this::enforceAuth);
+        // Streaming uploads go before the BodyHandler so their bodies are never buffered in memory.
+        router.put("/api/v1/cache/blobs/:sha256").handler(this::handlePutBlob);
+        router.put(TEST_LOG_BLOB_ROUTE).handler(this::handlePutTestLog);
         router.post("/api/*").handler(BodyHandler.create().setBodyLimit(MAX_BODY_BYTES));
         router.put("/api/*").handler(BodyHandler.create().setBodyLimit(MAX_BODY_BYTES));
 
@@ -176,8 +215,11 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         router.get("/api/v1/events/stream").handler(this::handleGlobalEvents);
 
         router.post("/api/v1/cache/missing").handler(this::handleMissingDigests);
-        router.put("/api/v1/cache/blobs/:sha256").handler(this::handlePutBlob);
         router.get("/api/v1/cache/blobs/:sha256").handler(this::handleGetBlob);
+        router.get(TEST_LOG_BLOB_ROUTE).handler(this::handleGetTestLog);
+        router.get("/api/v1/sessions/:sessionId/test-logs").handler(this::handleListFailureOutputs);
+        router.get("/api/v1/sessions/:sessionId/test-logs/:executionId").handler(this::handleGetFailureOutput);
+        router.delete(TEST_LOG_BLOB_ROUTE).handler(this::handleDeleteTestLog);
 
         registerAgentPoolRoutes(router);
         router.get("/api/v1/usage").handler(ctx -> {
@@ -191,7 +233,10 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         router.get("/api/v1/tests/history/runs").handler(this::handleTestHistoryRuns);
         router.post("/api/v1/history/durations").handler(this::handleHistoricalDurations);
 
-        httpServer = vertx.createHttpServer().requestHandler(router);
+        httpServer = vertx.createHttpServer(new HttpServerOptions()
+                        .setMaxWebSocketFrameSize(MAX_WEB_SOCKET_BYTES)
+                        .setMaxWebSocketMessageSize(MAX_WEB_SOCKET_BYTES))
+                .requestHandler(router);
         sampleUsage().onComplete(initial -> httpServer.listen(config.port(), resolveListenHost(config))
                 .onSuccess(server -> {
                     dashboardTimerId = vertx.setPeriodic(1_000L, id -> eventHub.flushDashboardChanges());
@@ -215,7 +260,14 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         return vertx.<Void>executeBlocking(() -> {
             work.run();
             return null;
-        }, false).onFailure(err -> LOG.warn("{} failed", name, err));
+        }, false).onFailure(err -> {
+            if (StoreUnavailableException.isCause(err)) {
+                // The store already logged the pool's state; the next run tries again.
+                LOG.warn("{} skipped: {}", name, err.getMessage());
+            } else {
+                LOG.warn("{} failed", name, err);
+            }
+        });
     }
 
     static String resolveListenHost(DistributionCoordinatorConfig config) {
@@ -461,7 +513,12 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
             subscribe.run();
             return null;
         }, false).onFailure(err -> {
-            LOG.warn("Event stream subscription failed", err);
+            // Ending the stream makes the client reconnect with Last-Event-ID and resume after its last event.
+            if (StoreUnavailableException.isCause(err)) {
+                LOG.warn("Ending an event stream whose replay could not read the store: {}", err.getMessage());
+            } else {
+                LOG.warn("Event stream subscription failed", err);
+            }
             if (!ctx.response().ended() && !ctx.response().closed()) {
                 ctx.response().end();
             }
@@ -487,13 +544,23 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
 
     private void handlePutBlob(RoutingContext ctx) {
         String sha256 = ctx.pathParam("sha256");
-        Buffer body = ctx.body().buffer();
-        byte[] bytes = body != null ? body.getBytes() : new byte[0];
-        unordered(() -> {
-            blobCache.put(sha256, bytes);
-            return sha256;
-        }).onSuccess(saved -> writeJson(ctx, 201, Map.of("sha256", saved, "sizeBytes", bytes.length)))
-          .onFailure(err -> writeError(ctx, err));
+        StreamingBlobUpload.receive(vertx, ctx, sha256, maxBlobUploadBytes,
+                        () -> blobCache.newTempFile(sha256.substring(0, 8) + "-"))
+                .compose(tmp -> unordered(() -> {
+                    try {
+                        long size = Files.size(tmp);
+                        blobCache.moveVerifiedTempBlob(sha256, tmp);
+                        return size;
+                    } finally {
+                        Files.deleteIfExists(tmp);
+                    }
+                }))
+                .onSuccess(size -> writeJson(ctx, 201, Map.of("sha256", sha256, "sizeBytes", size)))
+                .onFailure(err -> {
+                    if (!ctx.response().closed()) {
+                        writeError(ctx, err);
+                    }
+                });
     }
 
     private void handleGetBlob(RoutingContext ctx) {
@@ -515,6 +582,105 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                         .onFailure(ctx::fail);
             }
         }).onFailure(err -> writeError(ctx, err));
+    }
+
+    /**
+     * Stores one batch's gzip test log for a running session. The session is checked off the event loop before the
+     * body is read, and again once the blob is in place: a session that finished meanwhile has its logs removed here
+     * or by the session finished listener, whichever runs last, so nothing is left behind.
+     */
+    private void handlePutTestLog(RoutingContext ctx) {
+        String sessionId = ctx.pathParam("sessionId");
+        String sha256 = ctx.pathParam("sha256");
+        AtomicBoolean tempCreated = new AtomicBoolean();
+        StreamingBlobUpload.receive(vertx, ctx, sha256, MAX_TEST_LOG_BYTES, () -> {
+                    TestLogBlobStore.validateSessionId(sessionId);
+                    if (!coordinator.isSessionRunning(sessionId)) {
+                        throw new SessionNotRunningException(sessionId);
+                    }
+                    tempCreated.set(true);
+                    return testLogs.newTempFile(sessionId);
+                })
+                .compose(tmp -> unordered(() -> {
+                    try {
+                        // The session may have finished, and its directory been removed, while the body streamed.
+                        if (!coordinator.isSessionRunning(sessionId)) {
+                            throw new SessionNotRunningException(sessionId);
+                        }
+                        long size = Files.size(tmp);
+                        testLogs.store(sessionId, sha256, tmp);
+                        if (!coordinator.isSessionRunning(sessionId)) {
+                            throw new SessionNotRunningException(sessionId);
+                        }
+                        return size;
+                    } finally {
+                        Files.deleteIfExists(tmp);
+                    }
+                }))
+                .onSuccess(size -> writeJson(ctx, 201, Map.of("sha256", sha256, "sizeBytes", size)))
+                .onFailure(err -> {
+                    if (tempCreated.get()) {
+                        removeLogsOfFinishedSession(sessionId);
+                    }
+                    if (!ctx.response().closed()) {
+                        writeError(ctx, err);
+                    }
+                });
+    }
+
+    /** After a failed upload: a session that finished meanwhile may have had its directory recreated by it. */
+    private void removeLogsOfFinishedSession(String sessionId) {
+        unordered(() -> {
+            if (!coordinator.isSessionRunning(sessionId)) {
+                testLogs.deleteSession(sessionId);
+            }
+            return null;
+        }).onFailure(err -> LOG.warn("Could not remove the test logs of session {}", sessionId, err));
+    }
+
+    private void handleGetTestLog(RoutingContext ctx) {
+        String sessionId = ctx.pathParam("sessionId");
+        String sha256 = ctx.pathParam("sha256");
+        unordered(() -> testLogs.find(sessionId, sha256))
+                .onSuccess(path -> {
+                    if (path.isEmpty()) {
+                        writeJson(ctx, 404, Map.of("error", "Test log not found: " + sha256));
+                    } else {
+                        ctx.response()
+                                .setStatusCode(200)
+                                .putHeader("Content-Type", "application/octet-stream")
+                                .sendFile(path.get().toString())
+                                .onFailure(ctx::fail);
+                    }
+                }).onFailure(err -> writeError(ctx, err));
+    }
+
+    private void handleListFailureOutputs(RoutingContext ctx) {
+        String sessionId = ctx.pathParam("sessionId");
+        unordered(() -> coordinator.listTestLogs(sessionId))
+                .onSuccess(logs -> writeJson(ctx, 200, logs))
+                .onFailure(err -> writeError(ctx, err));
+    }
+
+    private void handleGetFailureOutput(RoutingContext ctx) {
+        String sessionId = ctx.pathParam("sessionId");
+        String executionId = ctx.pathParam("executionId");
+        unordered(() -> coordinator.findTestLog(sessionId, executionId))
+                .onSuccess((Optional<TestLogRecord> log) -> {
+                    if (log.isPresent()) {
+                        writeJson(ctx, 200, log.get());
+                    } else {
+                        writeJson(ctx, 404, Map.of("error", "Test output not found: " + executionId));
+                    }
+                }).onFailure(err -> writeError(ctx, err));
+    }
+
+    private void handleDeleteTestLog(RoutingContext ctx) {
+        String sessionId = ctx.pathParam("sessionId");
+        String sha256 = ctx.pathParam("sha256");
+        unordered(() -> testLogs.delete(sessionId, sha256))
+                .onSuccess(deleted -> ctx.response().setStatusCode(204).end())
+                .onFailure(err -> writeError(ctx, err));
     }
 
     private void handleTestHistory(RoutingContext ctx) {
@@ -584,7 +750,14 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                     coordinator.handleWorkerMessage(connectionId, msg);
                 }
                 return null;
-            }).onFailure(err -> LOG.warn("Error handling worker WebSocket message", err)));
+            }).onFailure(err -> {
+                if (StoreUnavailableException.isCause(err)) {
+                    // Not acknowledged, so the worker resends any result it carried.
+                    LOG.warn("Worker WebSocket message from connection {} not handled: {}", connectionId, err.getMessage());
+                } else {
+                    LOG.warn("Error handling worker WebSocket message", err);
+                }
+            }));
 
             ws.closeHandler(v -> connectionQueue.submit(() -> {
                 coordinator.handleWorkerDisconnect(connectionId);
@@ -656,7 +829,14 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
     }
 
     private void writeError(RoutingContext ctx, Throwable err) {
-        int code = (err instanceof IllegalArgumentException) ? 400 : 500;
+        if (StoreUnavailableException.isCause(err)) {
+            ctx.response().putHeader("Retry-After", RETRY_AFTER_SECONDS);
+            writeJson(ctx, 503, Map.of("error", "Coordinator database connection pool exhausted; retry later"));
+            return;
+        }
+        int code = err instanceof StreamingBlobUpload.BlobTooLargeException ? 413
+                : err instanceof SessionNotRunningException ? 404
+                : (err instanceof IllegalArgumentException) ? 400 : 500;
         writeJson(ctx, code, Map.of("error", err.getMessage() != null ? err.getMessage() : err.getClass().getSimpleName()));
     }
 }

@@ -26,6 +26,7 @@ import java.util.function.BiConsumer;
 import java.util.function.BinaryOperator;
 import java.util.function.Predicate;
 
+import org.citrusframework.distribution.store.StoreUnavailableException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -276,7 +277,13 @@ final class LatestValueWriter<V> implements AutoCloseable {
                         // Let other keys go first.
                         pending.remove(key);
                         pending.put(key, entry);
-                        LOG.warn("Writer {} could not write the value for {}; retrying", name, key, failure);
+                        if (StoreUnavailableException.isCause(failure)) {
+                            // The store logged the pool's state; a stack trace per retry would only add noise.
+                            LOG.warn("Writer {} could not write the value for {}; retrying: {}", name, key,
+                                    failure.getMessage());
+                        } else {
+                            LOG.warn("Writer {} could not write the value for {}; retrying", name, key, failure);
+                        }
                     }
                 } else {
                     // Replaced while being written: the newer value goes to the back of the queue.

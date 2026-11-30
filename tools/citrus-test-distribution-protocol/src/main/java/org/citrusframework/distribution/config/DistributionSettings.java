@@ -92,6 +92,19 @@ public final class DistributionSettings {
     public static final String COORDINATOR_MAX_WAVES_PER_WORKER_ENV = "CITRUS_DIST_COORDINATOR_MAX_WAVES_PER_WORKER";
     public static final int DEFAULT_COORDINATOR_MAX_WAVES_PER_WORKER = 2;
 
+    public static final String COORDINATOR_JDBC_POOL_MAX_TOTAL_PROPERTY = "citrus.test.distribution.coordinator.jdbcPoolMaxTotal";
+    public static final String COORDINATOR_JDBC_POOL_MAX_TOTAL_ENV = "CITRUS_DIST_COORDINATOR_JDBC_POOL_MAX_TOTAL";
+    /** Covers Vert.x's 20 worker threads plus the coordinator's two background writers, with headroom. */
+    public static final int DEFAULT_COORDINATOR_JDBC_POOL_MAX_TOTAL = 24;
+
+    public static final String COORDINATOR_JDBC_POOL_MIN_IDLE_PROPERTY = "citrus.test.distribution.coordinator.jdbcPoolMinIdle";
+    public static final String COORDINATOR_JDBC_POOL_MIN_IDLE_ENV = "CITRUS_DIST_COORDINATOR_JDBC_POOL_MIN_IDLE";
+    public static final int DEFAULT_COORDINATOR_JDBC_POOL_MIN_IDLE = 1;
+
+    public static final String COORDINATOR_JDBC_POOL_MAX_WAIT_MS_PROPERTY = "citrus.test.distribution.coordinator.jdbcPoolMaxWaitMs";
+    public static final String COORDINATOR_JDBC_POOL_MAX_WAIT_MS_ENV = "CITRUS_DIST_COORDINATOR_JDBC_POOL_MAX_WAIT_MS";
+    public static final long DEFAULT_COORDINATOR_JDBC_POOL_MAX_WAIT_MS = 10_000L;
+
     public static final String COORDINATOR_REQUIRE_AGENT_POOL_PROPERTY =
             "citrus.test.distribution.coordinator.requireAgentPool";
     public static final String COORDINATOR_REQUIRE_AGENT_POOL_ENV = "CITRUS_DIST_COORDINATOR_REQUIRE_AGENT_POOL";
@@ -208,6 +221,9 @@ public final class DistributionSettings {
     public static final String WORKER_DRAIN_TIMEOUT_ENV = "CITRUS_DIST_WORKER_DRAIN_TIMEOUT";
     public static final Duration DEFAULT_WORKER_DRAIN_TIMEOUT = Duration.ofMinutes(10);
 
+    public static final String OUTPUT_CAPTURE_PROPERTY = "citrus.test.distribution.output.capture";
+    public static final String OUTPUT_CAPTURE_ENV = "CITRUS_DIST_OUTPUT_CAPTURE";
+
     public static final String WORKER_FORK_JVM_ARGS_PROPERTY = "citrus.test.distribution.worker.forkJvmArgs";
     public static final String WORKER_FORK_JVM_ARGS_ENV = "CITRUS_DIST_WORKER_FORK_JVM_ARGS";
     public static final List<String> DEFAULT_FORK_JVM_ARGS = List.of();
@@ -222,6 +238,13 @@ public final class DistributionSettings {
     public enum WorkerForkMode {
         AUTO,
         ALWAYS
+    }
+
+    /** Which tests have their console output captured: all, only failed ones, or none. */
+    public enum OutputCaptureMode {
+        ALL,
+        FAILED,
+        NONE
     }
 
     /** How a worker reacts when a test partition writes into the worker daemon's working directory. */
@@ -371,6 +394,20 @@ public final class DistributionSettings {
     }
 
     /**
+     * Parses the output capture mode; {@code null}/blank yields {@link OutputCaptureMode#ALL}.
+     *
+     * @throws IllegalArgumentException for an unknown mode
+     */
+    public static OutputCaptureMode parseOutputCaptureMode(String rawValue) {
+        return parseEnum(rawValue, OutputCaptureMode.class, OutputCaptureMode.ALL, OUTPUT_CAPTURE_PROPERTY);
+    }
+
+    /** The configured output capture mode (system property, then environment variable, default {@code ALL}). */
+    public static OutputCaptureMode getOutputCaptureMode() {
+        return parseOutputCaptureMode(getString(OUTPUT_CAPTURE_PROPERTY, OUTPUT_CAPTURE_ENV, null));
+    }
+
+    /**
      * Parses the worker working-directory check mode; {@code null}/blank yields {@link WorkerCwdCheckMode#FAIL}.
      *
      * @throws IllegalArgumentException for an unknown mode
@@ -478,6 +515,21 @@ public final class DistributionSettings {
     public static int getCoordinatorMaxWavesPerWorker() {
         return Math.max(0, getInt(COORDINATOR_MAX_WAVES_PER_WORKER_PROPERTY, COORDINATOR_MAX_WAVES_PER_WORKER_ENV,
                 DEFAULT_COORDINATOR_MAX_WAVES_PER_WORKER));
+    }
+
+    public static int getCoordinatorJdbcPoolMaxTotal() {
+        return getInt(COORDINATOR_JDBC_POOL_MAX_TOTAL_PROPERTY, COORDINATOR_JDBC_POOL_MAX_TOTAL_ENV,
+                DEFAULT_COORDINATOR_JDBC_POOL_MAX_TOTAL);
+    }
+
+    public static int getCoordinatorJdbcPoolMinIdle() {
+        return getInt(COORDINATOR_JDBC_POOL_MIN_IDLE_PROPERTY, COORDINATOR_JDBC_POOL_MIN_IDLE_ENV,
+                DEFAULT_COORDINATOR_JDBC_POOL_MIN_IDLE);
+    }
+
+    public static long getCoordinatorJdbcPoolMaxWaitMs() {
+        return getLong(COORDINATOR_JDBC_POOL_MAX_WAIT_MS_PROPERTY, COORDINATOR_JDBC_POOL_MAX_WAIT_MS_ENV,
+                DEFAULT_COORDINATOR_JDBC_POOL_MAX_WAIT_MS);
     }
 
     public static boolean isCoordinatorRequireAgentPool() {

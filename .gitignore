@@ -6,6 +6,8 @@ bin
 node_modules
 test-output/
 logs/
+!**/src/main/java/**/logs/
+!**/src/test/java/**/logs/
 
 # Maven
 target

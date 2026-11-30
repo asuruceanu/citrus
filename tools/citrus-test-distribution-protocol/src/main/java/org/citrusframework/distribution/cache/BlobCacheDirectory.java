@@ -365,6 +365,30 @@ public class BlobCacheDirectory {
         return storeTempBlob(expectedSha256, source, target);
     }
 
+    /**
+     * Moves a temporary file of this cache, whose content the caller already verified against {@code sha256}, into
+     * place without hashing it again. If a regular blob already occupies the target, the temporary file is deleted
+     * and the existing blob kept.
+     *
+     * @return the blob path
+     * @throws IllegalArgumentException on an invalid digest or a source that is not a regular file in this cache's
+     *                                  temporary directory
+     */
+    public Path moveVerifiedTempBlob(String sha256, Path tempFile) throws IOException {
+        Path source = tempFile.toAbsolutePath().normalize();
+        if (!rootDir.resolve("tmp").equals(source.getParent()) || !Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IllegalArgumentException("Blob source is not a regular file in the cache temporary directory: " + source);
+        }
+        requireCacheDirectories(source.getParent());
+        Path target = resolveBlobPathForAccess(sha256);
+        if (Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) {
+            Files.deleteIfExists(source);
+            return target;
+        }
+        moveIntoPlace(source, target);
+        return target;
+    }
+
     private boolean storeTempBlob(String expectedSha256, Path source, Path target) throws IOException {
         verifyDigest(expectedSha256, ClasspathPackager.sha256Hex(source));
         if (Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) {

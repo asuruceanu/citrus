@@ -16,6 +16,8 @@
 
 package org.citrusframework.distribution.junit;
 
+import java.io.IOException;
+import java.io.PrintStream;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
@@ -26,7 +28,9 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
+import org.citrusframework.distribution.logs.TestLogReader;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
+import org.citrusframework.distribution.model.TestOutputState;
 import org.citrusframework.distribution.model.WorkerTestEventPayload;
 import org.junit.platform.engine.TestExecutionResult;
 import org.junit.platform.engine.TestSource;
@@ -48,6 +52,13 @@ import org.junit.platform.launcher.TestPlan;
  * Ancestor containers are started before their first test and finished by {@link #finishStartedContainers()}.
  */
 final class RemoteResultReplayer {
+
+    /** Printed for each replayed test of a partition whose worker ran tests in its own process. */
+    static final String AUTO_NOTE = "output capture is not available for tests run inside the worker (forkMode=AUTO)";
+    /** Printed once per partition whose log reached the per-batch cap, before its first test. */
+    static final String BATCH_LIMIT_NOTE = "[output limit for this batch reached; later output was not kept]";
+
+    private static final System.Logger LOG = System.getLogger(RemoteResultReplayer.class.getName());
 
     private final TestPlan plan;
     private final List<TestExecutionListener> listeners;
@@ -104,6 +115,14 @@ final class RemoteResultReplayer {
         }
     }
 
+    /**
+     * The captured output of the attempt that completed a partition: {@code reader} is {@code null} when no log blob
+     * arrived, {@code state} is {@code null} when the worker did not report one (older workers).
+     */
+    record PartitionLogs(TestLogReader reader, TestOutputState state) {
+        static final PartitionLogs NONE = new PartitionLogs(null, null);
+    }
+
     private record RemoteTest(String uniqueId, String className, String testName, String workUnitKey) {
         static RemoteTest of(WorkerTestEventPayload event) {
             return new RemoteTest(event.uniqueId(), event.className(), event.testName(), event.workUnitKey());
@@ -145,11 +164,26 @@ final class RemoteResultReplayer {
      */
     synchronized List<WorkerTestEventPayload> complete(String partitionId, int attempt,
                                                        java.util.Collection<String> completedUnitKeys) {
+        return complete(partitionId, attempt, completedUnitKeys, PartitionLogs.NONE);
+    }
+
+    /**
+     * Like {@link #complete(String, int, java.util.Collection)}, and prints the attempt's captured output to
+     * {@link System#out}/{@link System#err} while its tests are replayed, so listeners that record console output per
+     * test (Surefire) attach it to the right test: a test's output between its {@code executionStarted} and
+     * {@code executionFinished}, a class's output once, before the first replayed event of that class, and the
+     * partition's own output (not attributable to a class) once, before the first replayed event, so it lands in
+     * whatever container is open then. The caller owns {@code logs} and closes its reader.
+     */
+    synchronized List<WorkerTestEventPayload> complete(String partitionId, int attempt,
+                                                       java.util.Collection<String> completedUnitKeys,
+                                                       PartitionLogs logs) {
         Map<Integer, BufferedAttempt> attempts = pending.remove(String.valueOf(partitionId));
         BufferedAttempt completed = attempts == null ? null : attempts.get(attempt);
         List<WorkerTestEventPayload> events = completed == null ? List.of() : completed.events;
+        OutputPrinter printer = new OutputPrinter(partitionId, logs != null ? logs : PartitionLogs.NONE);
         for (WorkerTestEventPayload event : events) {
-            replay(event, completed.identifiers.get(RemoteTest.of(event)));
+            replay(event, completed.identifiers.get(RemoteTest.of(event)), printer);
         }
         unitsDone(completedUnitKeys);
         return events;
@@ -309,8 +343,9 @@ final class RemoteResultReplayer {
         pending.remove(String.valueOf(partitionId));
     }
 
-    private void replay(WorkerTestEventPayload payload, TestIdentifier id) {
+    private void replay(WorkerTestEventPayload payload, TestIdentifier id, OutputPrinter printer) {
         startAncestors(id);
+        printer.beforeEvent(payload);
 
         if (id.isContainer()) {
             if (payload.status() == TestOutcomeStatus.SKIPPED) {
@@ -326,6 +361,7 @@ final class RemoteResultReplayer {
                 String reason = payload.errorMessage() != null ? payload.errorMessage() : "skipped";
                 if (startedTests.remove(id.getUniqueId())) {
                     // Workers report an aborted test (failed assumption) as SKIPPED after it STARTED.
+                    printer.test(payload);
                     TestExecutionResult aborted = TestExecutionResult.aborted(new org.opentest4j.TestAbortedException(reason));
                     for (TestExecutionListener l : listeners) {
                         l.executionFinished(id, aborted);
@@ -338,6 +374,7 @@ final class RemoteResultReplayer {
             }
             default -> {
                 start(id);
+                printer.test(payload);
                 TestExecutionResult result = payload.status() == TestOutcomeStatus.PASSED
                         ? TestExecutionResult.successful()
                         : TestExecutionResult.failed(remoteFailure(payload));
@@ -345,6 +382,77 @@ final class RemoteResultReplayer {
                     l.executionFinished(id, result);
                 }
                 startedTests.remove(id.getUniqueId());
+            }
+        }
+    }
+
+    /**
+     * Prints one partition attempt's captured output during its replay. {@link System#out} and {@link System#err} are
+     * resolved on every call because Surefire replaces them. Entries are streamed from the reader's spool, never
+     * loaded whole; a failure to print is logged once and the replay goes on without output.
+     */
+    private static final class OutputPrinter {
+        private final String partitionId;
+        private final PartitionLogs logs;
+        private final Set<String> printedClasses = new HashSet<>();
+        private boolean partitionPrinted;
+        private boolean failed;
+
+        OutputPrinter(String partitionId, PartitionLogs logs) {
+            this.partitionId = partitionId;
+            this.logs = logs;
+        }
+
+        /** Prints the partition entry before the first event, and a class entry before that class's first event. */
+        void beforeEvent(WorkerTestEventPayload payload) {
+            TestLogReader reader = logs.reader();
+            if (reader == null) {
+                return;
+            }
+            if (!partitionPrinted) {
+                partitionPrinted = true;
+                if (reader.batchLimitReached()) {
+                    PrintStream out = System.out;
+                    out.print(BATCH_LIMIT_NOTE + System.lineSeparator());
+                    out.flush();
+                }
+                reader.partitionEntry().ifPresent(this::print);
+            }
+            String className = payload.className();
+            if (className != null && printedClasses.add(className)) {
+                reader.classEntry(className).ifPresent(this::print);
+            }
+        }
+
+        /** Prints a test's output; call between its {@code executionStarted} and {@code executionFinished}. */
+        void test(WorkerTestEventPayload payload) {
+            if (logs.state() == TestOutputState.NOT_CAPTURED_IN_WORKER) {
+                PrintStream out = System.out;
+                out.print(AUTO_NOTE + System.lineSeparator());
+                out.flush();
+                return;
+            }
+            TestLogReader reader = logs.reader();
+            if (reader != null && payload.uniqueId() != null) {
+                reader.test(payload.uniqueId()).ifPresent(this::print);
+            }
+        }
+
+        private void print(TestLogReader.Entry entry) {
+            if (failed) {
+                return;
+            }
+            PrintStream out = System.out;
+            PrintStream err = System.err;
+            try {
+                entry.copyTo(out, err);
+            } catch (IOException | RuntimeException e) {
+                failed = true;
+                LOG.log(System.Logger.Level.WARNING, "Could not print the remote test output of partition {0}: {1}",
+                        partitionId, e.toString());
+            } finally {
+                out.flush();
+                err.flush();
             }
         }
     }

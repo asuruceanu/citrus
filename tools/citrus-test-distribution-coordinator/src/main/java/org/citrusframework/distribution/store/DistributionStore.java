@@ -27,6 +27,7 @@ import java.util.function.Consumer;
 import org.citrusframework.distribution.model.AgentPoolRecord;
 import org.citrusframework.distribution.model.BuildSessionRecord;
 import org.citrusframework.distribution.model.CoordinatorEvent;
+import org.citrusframework.distribution.model.FailureOutput;
 import org.citrusframework.distribution.model.PartitionRecord;
 import org.citrusframework.distribution.model.SessionStatus;
 import org.citrusframework.distribution.model.SessionSummary;
@@ -36,6 +37,7 @@ import org.citrusframework.distribution.model.TestExecutionRecord;
 import org.citrusframework.distribution.model.WorkspaceChange;
 import org.citrusframework.distribution.model.TestHistoryRun;
 import org.citrusframework.distribution.model.TestHistorySummary;
+import org.citrusframework.distribution.model.TestLogRecord;
 import org.citrusframework.distribution.model.UsageSampleRecord;
 import org.citrusframework.distribution.model.WorkerRecord;
 import org.citrusframework.distribution.model.WorkUnitSpec;
@@ -211,9 +213,36 @@ public interface DistributionStore extends AutoCloseable {
 
     long appendEvent(CoordinatorEvent event, String deliveryId, TestExecutionRecord result, List<PartitionRecord> partitions);
 
-    record TestEventWrite(CoordinatorEvent event, TestExecutionRecord result) {}
+    /**
+     * Same as {@link #appendEvent(CoordinatorEvent, String, TestExecutionRecord, List)}, and saves a failed test's
+     * {@code output} under the result's id in the same transaction. The output never goes into the event or the result.
+     */
+    default long appendEvent(CoordinatorEvent event, String deliveryId, TestExecutionRecord result,
+                             List<PartitionRecord> partitions, FailureOutput output) {
+        return appendEvent(event, deliveryId, result, partitions);
+    }
+
+    /**
+     * One event of a worker's test-event batch, its result row, and the failed test's trimmed output to save under the
+     * result's id ({@code null} when there is none).
+     */
+    record TestEventWrite(CoordinatorEvent event, TestExecutionRecord result, FailureOutput output) {
+        public TestEventWrite(CoordinatorEvent event, TestExecutionRecord result) {
+            this(event, result, null);
+        }
+    }
 
     List<Long> appendTestEvents(String deliveryId, List<TestEventWrite> events);
+
+    /** Summaries (no chunks, no report file) of the failed tests' output saved for the session. */
+    default List<TestLogRecord> listTestLogs(String sessionId) {
+        return List.of();
+    }
+
+    /** A failed test's saved output, with its chunks, when it belongs to the session. */
+    default Optional<TestLogRecord> findTestLog(String sessionId, String executionId) {
+        return Optional.empty();
+    }
 
     boolean hasDelivery(String deliveryId);
 

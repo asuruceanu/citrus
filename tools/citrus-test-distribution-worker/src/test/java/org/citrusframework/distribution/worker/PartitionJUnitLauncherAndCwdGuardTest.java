@@ -31,7 +31,10 @@ import org.citrusframework.annotations.CitrusTest;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.DistributionSettings.WorkerCwdCheckMode;
 import org.citrusframework.distribution.config.DistributionSettings.WorkerForkMode;
+import org.citrusframework.distribution.model.FailureOutput;
 import org.citrusframework.distribution.model.PartitionAssignPayload;
+import org.citrusframework.distribution.model.TestFailureKind;
+import org.citrusframework.distribution.model.TestOutputState;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
 import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.model.WorkerTestEventPayload;
@@ -91,6 +94,15 @@ class PartitionJUnitLauncherAndCwdGuardTest {
     public static class InheritedOverloadFixture extends InheritedBaseFixture {
         @Test
         void named(TestInfo info) {
+        }
+    }
+
+    /** Prints and fails. */
+    public static class FailingTestFixture {
+        @Test
+        void fails() {
+            System.out.println("in-process output");
+            throw new AssertionError("nope");
         }
     }
 
@@ -210,7 +222,59 @@ class PartitionJUnitLauncherAndCwdGuardTest {
             assertThat(e.className()).isEqualTo(FailingSetupFixture.class.getName());
             assertThat(e.errorMessage()).contains("setup exploded");
             assertThat(e.stackTrace()).contains("IllegalStateException");
+            assertThat(e.failureKind()).isEqualTo(TestFailureKind.ERROR);
         });
+    }
+
+    @Test
+    void inProcessRunReportsNotCapturedInWorker() {
+        IsolatedPartitionRunner.PartitionExecutionResult captured = runner(WorkerCwdCheckMode.OFF).execute(
+                assignment(Map.of(), unit(OverloadedFixture.class, "named()")), CancellationToken.create(), e -> { });
+        assertThat(captured.success()).as(captured.errorMessage()).isTrue();
+        assertThat(captured.outputCapture()).isEqualTo(TestOutputState.NOT_CAPTURED_IN_WORKER);
+        assertThat(captured.testLogs()).isNull();
+
+        IsolatedPartitionRunner.PartitionExecutionResult disabled = runner(WorkerCwdCheckMode.OFF).execute(
+                assignment(Map.of(DistributionSettings.OUTPUT_CAPTURE_PROPERTY, "NONE"),
+                        unit(OverloadedFixture.class, "named()")), CancellationToken.create(), e -> { });
+        assertThat(disabled.success()).as(disabled.errorMessage()).isTrue();
+        assertThat(disabled.outputCapture()).isEqualTo(TestOutputState.DISABLED);
+        assertThat(disabled.testLogs()).isNull();
+    }
+
+    @Test
+    void inProcessFailedTestCarriesNotCapturedState() {
+        // The fixture prints in this JVM: keep it out of the module build's own output.
+        java.io.PrintStream originalOut = System.out;
+        java.io.ByteArrayOutputStream printed = new java.io.ByteArrayOutputStream();
+        System.setOut(new java.io.PrintStream(printed, true, java.nio.charset.StandardCharsets.UTF_8));
+        try {
+            assertInProcessFailedTestCarriesNotCapturedState();
+        } finally {
+            System.setOut(originalOut);
+        }
+        assertThat(printed.toString(java.nio.charset.StandardCharsets.UTF_8)).contains("in-process output");
+    }
+
+    private void assertInProcessFailedTestCarriesNotCapturedState() {
+        List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
+        IsolatedPartitionRunner.PartitionExecutionResult result = runner(WorkerCwdCheckMode.OFF).execute(
+                assignment(Map.of(), unit(FailingTestFixture.class, "fails")), CancellationToken.create(), events::add);
+
+        assertThat(result.success()).as(result.errorMessage()).isTrue();
+        assertThat(finished(events)).singleElement().satisfies(e -> {
+            assertThat(e.status()).isEqualTo(TestOutcomeStatus.FAILED);
+            assertThat(e.failureKind()).isEqualTo(TestFailureKind.ASSERTION);
+            assertThat(e.output()).isEqualTo(FailureOutput.of(TestOutputState.NOT_CAPTURED_IN_WORKER));
+        });
+        assertThat(events).filteredOn(e -> e.status() == TestOutcomeStatus.STARTED)
+                .allSatisfy(e -> assertThat(e.output()).isNull());
+
+        List<WorkerTestEventPayload> disabled = new CopyOnWriteArrayList<>();
+        runner(WorkerCwdCheckMode.OFF).execute(assignment(Map.of(DistributionSettings.OUTPUT_CAPTURE_PROPERTY, "none"),
+                unit(FailingTestFixture.class, "fails")), CancellationToken.create(), disabled::add);
+        assertThat(finished(disabled)).singleElement().satisfies(e ->
+                assertThat(e.output()).isEqualTo(FailureOutput.of(TestOutputState.DISABLED)));
     }
 
     @Test
@@ -229,6 +293,14 @@ class PartitionJUnitLauncherAndCwdGuardTest {
                     assertThat(e.status()).isEqualTo(TestOutcomeStatus.FAILED);
                     assertThat(e.errorMessage()).contains("discovery");
                 });
+
+        List<WorkerTestEventPayload> uncaptured = new CopyOnWriteArrayList<>();
+        PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1,
+                List.of(unit(OverloadedFixture.class, "named(java.lang.String)")),
+                getClass().getClassLoader(), CancellationToken.create(), uncaptured::add,
+                PartitionJUnitLauncher.uncapturedOutput(TestOutputState.DISABLED));
+        assertThat(finished(uncaptured)).as("an engine-level failure states why it carries no output")
+                .singleElement().satisfies(e -> assertThat(e.output()).isEqualTo(FailureOutput.of(TestOutputState.DISABLED)));
 
         List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
         PartitionJUnitLauncher.ExecutionSummary disabled = PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1,
