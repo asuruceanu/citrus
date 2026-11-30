@@ -172,6 +172,10 @@ class DistributionUiResourcesTest {
                     .contains("Output capture is turned off for this build.")
                     .contains("No output was saved for this test.")
                     .contains("Could not load the log.", ">Try again</button>", "class=\"log-skeleton\"")
+                    // Colour is never the only signal: stderr, error and warning lines get a gutter glyph and a
+                    // label that screen readers read (hidden visually), in both themes.
+                    .contains("function logLineCue(line)", "class=\"log-mark\" aria-hidden=\"true\"",
+                            "class=\"sr-only\"", "'standard error'", "'error'", "'warning'")
                     // Log text is rendered as text nodes, never as markup.
                     .doesNotContain("innerHTML");
 
@@ -179,7 +183,8 @@ class DistributionUiResourcesTest {
             assertThat(stylesText)
                     .contains(".log-body {", ".log-body.wrap .log-text", ".log-err .log-ln", ".log-error .log-ln", ".log-warn .log-ln")
                     .contains(".log-gap", ".log-match.current", ".log-skeleton", ".log-indicator", ".modal-tabs")
-                    .contains("@media (prefers-reduced-motion: reduce)");
+                    .contains("@media (prefers-reduced-motion: reduce)")
+                    .contains(".sr-only {", ".log-mark {", ".log-error .log-mark", ".log-warn .log-mark", ".log-err .log-mark");
         }
     }
 }

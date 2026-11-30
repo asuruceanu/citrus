@@ -3478,7 +3478,18 @@ function renderLogLine(line, matches, current) {
     if (from < line.text.length) text.push(line.text.slice(from));
   }
   const classes = `log-line log-${line.stream.toLowerCase()}${line.level ? ` log-${line.level}` : ''}`;
-  return html`<div class=${classes} title=${line.stream === 'ERR' ? 'Standard error' : undefined}><span class="log-ln" aria-hidden="true">${line.number}</span><span class="log-text">${text}</span></div>`;
+  const cue = logLineCue(line);
+  return html`<div class=${classes} title=${line.stream === 'ERR' ? 'Standard error' : undefined}><span class="log-ln" aria-hidden="true">${line.number}</span><span class="log-mark" aria-hidden="true">${cue.glyph}</span>${cue.label ? html`<span class="sr-only">${cue.label}: </span>` : null}<span class="log-text">${text}</span></div>`;
+}
+
+// Colour is never the only signal: a gutter glyph for sighted users, a hidden label for screen readers.
+function logLineCue(line) {
+  const labels = [];
+  if (line.stream === 'ERR') labels.push('standard error');
+  if (line.level === 'error') labels.push('error');
+  if (line.level === 'warn') labels.push('warning');
+  const glyph = line.level === 'error' ? '\u2715' : line.level === 'warn' ? '\u25B2' : line.stream === 'ERR' ? '\u00BB' : '';
+  return { glyph, label: labels.join(', ') };
 }
 
 function renderTestLogPanel(t) {
