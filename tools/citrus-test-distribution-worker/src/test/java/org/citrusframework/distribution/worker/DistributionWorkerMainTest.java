@@ -25,6 +25,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
@@ -45,6 +46,8 @@ import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import sun.misc.Signal;
+import sun.misc.SignalHandler;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -404,6 +407,35 @@ class DistributionWorkerMainTest {
                     () -> assertThat(DistributionWorkerMain.runWorker(config, 0, out)).isZero());
             assertThat(output()).contains("Citrus Test Distribution Worker drain-worker connected to");
         });
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    @ResourceLock("citrus-dist-launcher-signals")
+    void shouldExitZeroOnInterruptSignal() throws Exception {
+        Signal term = new Signal("TERM");
+        Signal interrupt = new Signal("INT");
+        SignalHandler previousTerm = Signal.handle(term, SignalHandler.SIG_DFL);
+        SignalHandler previousInt = Signal.handle(interrupt, SignalHandler.SIG_DFL);
+        try (DistributionCoordinatorServer coordinator = startCoordinator("signal")) {
+            var config = DistributionWorkerConfig.builder().coordinatorUrl(coordinator.baseUrl())
+                    .workerId("signal-worker").drainTimeout(Duration.ofSeconds(2))
+                    .cacheDir(tempDir.resolve("signal-wcache")).build();
+            CompletableFuture<Integer> exitCode = CompletableFuture.supplyAsync(
+                    () -> DistributionWorkerMain.runWorker(config, 0, out));
+
+            assertTimeoutPreemptively(Duration.ofSeconds(10), () -> {
+                while (!output().contains("signal-worker connected to")) {
+                    Thread.sleep(50);
+                }
+            });
+            Signal.raise(interrupt);
+
+            assertThat(exitCode.get(5, TimeUnit.SECONDS)).isZero();
+        } finally {
+            Signal.handle(term, previousTerm);
+            Signal.handle(interrupt, previousInt);
+        }
     }
 
     @Test

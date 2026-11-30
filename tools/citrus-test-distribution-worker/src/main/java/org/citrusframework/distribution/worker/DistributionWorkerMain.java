@@ -25,6 +25,7 @@ import java.util.concurrent.TimeUnit;
 import org.citrusframework.distribution.config.CommandLineOptions;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.LauncherLogging;
+import org.citrusframework.distribution.config.LauncherSignals;
 import org.citrusframework.distribution.config.WorkerCacheCliOptions;
 
 /**
@@ -126,6 +127,9 @@ public final class DistributionWorkerMain {
         CountDownLatch closedLatch = new CountDownLatch(1);
         Thread hook = shutdownHook(stopLatch, closedLatch, config.drainTimeout().toMillis());
         Runtime.getRuntime().addShutdownHook(hook);
+        // SIGTERM/SIGINT stop the worker without starting JVM shutdown, so main exits with the returned code;
+        // the hook stays as the fallback for other shutdown paths
+        LauncherSignals.onTermination(stopLatch::countDown);
 
         try (DistributionWorkerClient client = new DistributionWorkerClient(config)) {
             client.onRejection(stopLatch::countDown);
