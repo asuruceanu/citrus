@@ -227,7 +227,7 @@ public class CitrusAgentServer implements Server {
         if (configuration.isWorkerMode()) {
             DistributionWorkerConfig workerConfig = DistributionWorkerBridge.buildWorkerConfig(configuration);
             logger.info("Starting Citrus agent in test distribution worker mode connecting to {}", workerConfig.coordinatorUrl());
-            workerBridge = new DistributionWorkerBridge(workerConfig, this::stopOnDrainRequest);
+            workerBridge = new DistributionWorkerBridge(workerConfig);
             workerBridge.start();
             Thread hook = new Thread(this::stopWorker, "citrus-agent-worker-drain");
             Runtime.getRuntime().addShutdownHook(hook);
@@ -346,15 +346,6 @@ public class CitrusAgentServer implements Server {
             logger.warn("Failed to close the Citrus agent HTTP server", e);
             completed.complete(false);
         }
-    }
-
-    /**
-     * The coordinator asked this worker to drain: stop the agent once the running batch has finished, as
-     * {@code citrus dist worker start} does. Stopping waits for the batch, so it runs on its own thread.
-     */
-    private void stopOnDrainRequest() {
-        logger.info("The coordinator asked this worker to drain; the Citrus agent stops after its running batch");
-        Thread.ofPlatform().name("citrus-agent-drain-stop").start(this::stop);
     }
 
     private boolean closeWorker() {

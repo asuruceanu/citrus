@@ -92,8 +92,7 @@ not started automatically either. To restore capacity, start the containers agai
 `CITRUS_DIST_WORKER_DRAIN_TIMEOUT` (default `10m`) sets how long a worker waits for its batch. It uses the same
 duration format as `stop_grace_period`: numbers, optionally with a fraction, followed by `h`, `m`, `s`, `ms`, `us` or `ns`,
 such as `90s`, `10m`, `1.5m` or `1h30m`, or `0`. A number without a unit is rejected, and the worker then refuses to start, which with `restart: on-failure` becomes a restart loop. Closing the worker takes
-up to about 18 seconds after the wait, so use at least 2 minutes. The same rules apply to the
-`citrus dist worker start` workers of this Compose stack and to `citrus-agent --mode worker`. Compose also uses this value as the container's `stop_grace_period`. Once the
+up to about 18 seconds after the wait, so use at least 2 minutes. Compose also uses this value as the container's `stop_grace_period`. Once the
 timeout minus a short margin has passed, the worker cancels the batch and exits. The coordinator retries it on another
 worker. A plain `docker stop` outside Compose waits only 10 seconds unless you pass `-t <seconds>`.
 

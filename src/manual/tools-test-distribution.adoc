@@ -830,7 +830,7 @@ See <<tools-test-distribution-agent-pools>> for key rotation and grace periods.
 
 On registration rejection, the JBang worker reports the reason and exits with a nonzero status. Citrus Agent
 logs one warning and keeps its HTTP service running. Check the coordinator's worker list to verify registration.
-On `SIGTERM`, a worker (`citrus dist worker start`, the Compose image, or `citrus-agent --mode worker`) signals `worker.draining` so the
+On `SIGTERM`, a standalone worker (`citrus dist worker start` or the Compose image) signals `worker.draining` so the
 coordinator stops assigning it new partitions. It waits for its running batch for up to
 `citrus.test.distribution.worker.drainTimeout` (default `10m`) minus a margin of min(20 seconds, timeout / 4). It then
 cancels the batch, closes the connection, and releases the cache lock. The coordinator retries a cancelled batch on
@@ -838,13 +838,9 @@ another worker. Closing the worker can take up to about 18 seconds more, so the 
 timeouts. Use a drain timeout of at least 2 minutes. A second `SIGTERM` or `Ctrl+C` does not stop the worker at once
 because the JVM ignores further signals while it shuts down. Use `kill -9`, `docker kill`, or `docker compose kill`.
 
-Citrus Agent in worker mode (`citrus-agent --mode worker`) behaves the same way: it uses the same drain timeout and
-refuses to start if `CITRUS_DIST_WORKER_DRAIN_TIMEOUT` is set to an invalid value.
-
 To retire a worker without stopping its process from outside, call `POST /api/v1/workers/:workerId/drain` or use the
 *Drain* button in the Workers view. The coordinator sends `worker.drain`. The worker finishes its batch (within the drain
-timeout) and exits with code 0 without reconnecting. This applies to `citrus dist worker start` and to
-`citrus-agent --mode worker`, where the whole agent stops. A worker with two slots
+timeout) and exits with code 0 without reconnecting. A worker with two slots
 (`CITRUS_DIST_WORKER_MAX_SLOTS=2`) registers both slots under one worker ID, so the drain reaches both, and the process
 exits once both slots have finished. A drain cannot be undone.
 
@@ -1134,7 +1130,6 @@ daemons share a directory.
 Compose accepts: numbers, optionally with a fraction, followed by `h`, `m`, `s`, `ms`, `us` (or `µs`) or `ns`, such as `10m`,
 `90s`, `1.5m` or `1h30m`, or `0`. A number without a unit, or a negative value, is rejected and the worker does not start. Use at least 2 minutes. With Docker, set the container's
 stop grace period to at least this value; a plain `docker stop` waits only 10 seconds unless you pass `-t`.
-Applies to `citrus dist worker start` and `citrus-agent --mode worker`.
 |`10m`
 |`citrus.test.distribution.worker.handshakeTimeoutMs`
 |How long a forked JVM may take to connect back to its worker.
