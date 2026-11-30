@@ -2046,20 +2046,30 @@ public final class SessionCoordinator {
 
     private int planLoanBatches(List<WorkUnitSpec> group, int initial, long wallMs,
             Map<Map<String, String>, Integer> initialWidths, Set<String> busyWorkers) {
-        if (busyWorkers.isEmpty()) {
+        var requirements = group.getFirst().requiredCapabilities();
+        // Workers a pool may still add are planned as extra batches, so a newcomer finds work in a running phase.
+        int headroom = splitAheadHeadroom(requirements);
+        if (busyWorkers.isEmpty() && headroom == 0) {
             return initial;
         }
-        var requirements = group.getFirst().requiredCapabilities();
         long timestamp = now();
         int eligibleLenders = (int) workers.values().stream()
                 .filter(conn -> busyWorkers.contains(conn.workerId) && eligible(conn, requirements, timestamp))
                 .map(conn -> conn.workerId).distinct().count();
-        int limit = Math.min(countEligibleOnlineWorkers(requirements), initial + eligibleLenders);
+        int limit = Math.min(countEligibleOnlineWorkers(requirements) + headroom, initial + eligibleLenders + headroom);
         int planned = LptPartitionScheduler.borrowedWidth(group, initial, limit, wallMs, config.minPartitionDurationMs());
         if (planned > initial) {
             initialWidths.put(requirements, initial);
         }
         return planned;
+    }
+
+    /** Workers that pools able to run these requirements may still add, as set by their split-ahead headroom. */
+    private int splitAheadHeadroom(Map<String, String> requirements) {
+        return pools.ordered().stream()
+                .filter(pool -> CapabilityMatcher.matches(requirements, pool.capabilities()))
+                .mapToInt(AgentPoolRecord::splitAheadWorkers)
+                .sum();
     }
 
     private long estimatedRemainingMs(SessionRuntime session, long timestamp) {

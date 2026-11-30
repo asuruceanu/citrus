@@ -18,8 +18,10 @@ package org.citrusframework.distribution.coordinator;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -395,6 +397,101 @@ class SessionCoordinatorTest {
         Worker newcomer = register("newcomer-connection", "newcomer", Map.of());
         assertThat(newcomer.lastAssignment().partitionId()).isEqualTo(extra);
         assertThat(newcomer.lastAssignment().sessionId()).isEqualTo(loaning);
+    }
+
+    @Test
+    void headroomPlansExtraLoanBatchesForWorkersThatMayArrive() {
+        var pool = headroomPool(2, HEADROOM_UNITS, true);
+        join("w1", pool.pool().poolId(), pool.generatedKey().secretKey(), Map.of());
+        join("w2", pool.pool().poolId(), pool.generatedKey().secretKey(), Map.of());
+        String session = coordinator.createSession(new CreateSessionRequest("loan", "main", "abc", List.of(), 0, 1)).sessionId();
+        coordinator.submitWork(session, new SubmitWorkRequest("phase", "phase", List.of(), Map.of(), headroomUnits(HEADROOM_UNITS), 0, 0));
+
+        assertThat(store.listPartitions(session)).extracting(PartitionRecord::state).containsExactlyInAnyOrder(
+                PartitionState.ASSIGNED, PartitionState.ASSIGNED, PartitionState.PENDING, PartitionState.PENDING);
+        assertThat(store.listLendingPreferences(session)).hasSize(2);
+
+        Worker third = join("w3", pool.pool().poolId(), pool.generatedKey().secretKey(), Map.of());
+        assertThat(third.lastAssignment().sessionId()).isEqualTo(session);
+        assertThat(store.listPartitions(session)).filteredOn(p -> p.partitionId().equals(third.lastAssignment().partitionId()))
+                .extracting(PartitionRecord::state).containsExactly(PartitionState.ASSIGNED);
+        assertThat(store.listLendingPreferences(session)).extracting(DistributionStore.LendingPreference::partitionId)
+                .contains(third.lastAssignment().partitionId());
+    }
+
+    @Test
+    void zeroHeadroomSplitsExactlyAsToday() {
+        var pool = headroomPool(0, 6, true);
+        join("w1", pool.pool().poolId(), pool.generatedKey().secretKey(), Map.of());
+        join("w2", pool.pool().poolId(), pool.generatedKey().secretKey(), Map.of());
+        String session = coordinator.createSession(new CreateSessionRequest("loan", "main", "abc", List.of(), 0, 1)).sessionId();
+        coordinator.submitWork(session, new SubmitWorkRequest("phase", "phase", List.of(), Map.of(), headroomUnits(6), 0, 0));
+
+        assertThat(store.listPartitions(session)).extracting(PartitionRecord::state)
+                .containsExactly(PartitionState.ASSIGNED, PartitionState.ASSIGNED);
+        assertThat(store.listLendingPreferences(session)).isEmpty();
+    }
+
+    @Test
+    void headroomBatchesRunOnExistingWorkersWhenNoWorkerArrives() {
+        var pool = headroomPool(2, HEADROOM_UNITS, true);
+        Worker first = join("w1", pool.pool().poolId(), pool.generatedKey().secretKey(), Map.of());
+        Worker second = join("w2", pool.pool().poolId(), pool.generatedKey().secretKey(), Map.of());
+        String session = coordinator.createSession(new CreateSessionRequest("loan", "main", "abc", List.of(), 0, 1)).sessionId();
+        coordinator.submitWork(session, new SubmitWorkRequest("phase", "phase", List.of(), Map.of(), headroomUnits(HEADROOM_UNITS), 0, 0));
+        assertThat(store.listPartitions(session)).hasSize(4);
+
+        Set<String> ran = new HashSet<>();
+        for (Worker worker : List.of(first, second)) {
+            var initial = worker.lastAssignment();
+            ran.add(initial.partitionId());
+            worker.complete(initial, initial.attempt(), List.of());
+            var extra = worker.lastAssignment();
+            assertThat(extra.partitionId()).as("%s takes an extra batch", worker.connectionId).isNotEqualTo(initial.partitionId());
+            assertThat(extra.sessionId()).isEqualTo(session);
+            ran.add(extra.partitionId());
+        }
+        for (Worker worker : List.of(first, second)) {
+            var extra = worker.lastAssignment();
+            worker.complete(extra, extra.attempt(), List.of());
+        }
+
+        assertThat(ran).hasSize(4);
+        assertThat(store.listPartitions(session)).hasSize(4)
+                .extracting(PartitionRecord::state).containsOnly(PartitionState.COMPLETED);
+    }
+
+    @Test
+    void headroomDoesNotSplitAFirstRun() {
+        var pool = headroomPool(2, 6, false);
+        join("w1", pool.pool().poolId(), pool.generatedKey().secretKey(), Map.of());
+        join("w2", pool.pool().poolId(), pool.generatedKey().secretKey(), Map.of());
+        String session = coordinator.createSession(new CreateSessionRequest("loan", "main", "abc", List.of(), 0, 1)).sessionId();
+        coordinator.submitWork(session, new SubmitWorkRequest("phase", "phase", List.of(), Map.of(), headroomUnits(6), 0, 0));
+
+        assertThat(store.listPartitions(session)).hasSize(1);
+        assertThat(store.listLendingPreferences(session)).isEmpty();
+    }
+
+    /** Equal 10 s units; 8 so that LPT's cost model takes both headroom batches (with 6 it stops at 3 batches). */
+    private static final int HEADROOM_UNITS = 8;
+
+    private static List<WorkUnitSpec> headroomUnits(int count) {
+        return IntStream.range(0, count).mapToObj(i -> new WorkUnitSpec("I" + i, "I" + i, null, null, Map.of(), 10_000L)).toList();
+    }
+
+    /** A coordinator with a 5 s fork budget, a pool without capabilities and, if asked, a measured run of the phase. */
+    private SessionCoordinator.CreatedAgentPool headroomPool(int splitAheadWorkers, int units, boolean measured) {
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder().cacheDir(tempDir.resolve("headroom-cache"))
+                .minPartitionDurationMs(5_000).build(), store, hub);
+        if (measured) {
+            long wall = units * 10_000L;
+            store.saveSession(new BuildSessionRecord("history", "loan", "main", "abc", SessionStatus.PASSED,
+                    1, wall + 1, units, units, 0, 0, 0, 0, wall, wall), 0, "name:loan");
+            store.savePartition(new PartitionRecord("previous", "history", "w", PartitionState.COMPLETED, 1,
+                    wall, 1, wall + 1, Map.of(), headroomUnits(units), "phase", false, "", List.of(), List.of(), List.of(), null));
+        }
+        return coordinator.createAgentPool("Headroom", Map.of(), splitAheadWorkers, true, "");
     }
 
     @Test
