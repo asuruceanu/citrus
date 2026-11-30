@@ -285,6 +285,68 @@ class DistributionWorkerClientTest {
         }
     }
 
+    @Test
+    void drainingWorkerThatLosesItsConnectionStopsTheForkedBatch() throws Exception {
+        var executor = Executors.newVirtualThreadPerTaskExecutor();
+        DistributionCoordinatorServer coordinator = startCoordinator("worker_drain_lost_");
+        try (DistributionWorkerClient worker = new DistributionWorkerClient(
+                workerConfig("worker-drain-lost", coordinator, tempDir.resolve("drain-lost-cache"))
+                        .forkMode(DistributionSettings.WorkerForkMode.ALWAYS).build())) {
+            ClasspathPackager.PackagedArtifact packaged = upload(coordinator, packageClassesOf(SleepingForkFixture.class));
+            var drainRequested = new CompletableFuture<Void>();
+            worker.onDrainRequested(() -> drainRequested.complete(null));
+            worker.start();
+            assertThat(worker.awaitRegistration(5, TimeUnit.SECONDS)).isTrue();
+
+            executor.submit(() -> runPartition(coordinator, List.of(packaged.ref()),
+                    unit(SleepingForkFixture.class, "shouldSleepForAMinute"), List.of(), List.of()));
+            awaitWorkerState(coordinator, "worker-drain-lost", "BUSY");
+            // Give the forked JVM time to start its test.
+            Thread.sleep(2_000L);
+            HttpResponse<String> drain = httpClient.send(
+                    HttpRequest.newBuilder(URI.create(coordinator.baseUrl() + "/api/v1/workers/worker-drain-lost/drain"))
+                            .header("Authorization", "Bearer worker-secret")
+                            .POST(HttpRequest.BodyPublishers.noBody()).build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(drain.statusCode()).isEqualTo(200);
+            drainRequested.get(5, TimeUnit.SECONDS);
+
+            // The coordinator requeues the batch of a lost connection, so the worker must not keep running it.
+            coordinator.close();
+            long started = System.nanoTime();
+            worker.drain(45, TimeUnit.SECONDS);
+            assertThat(TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - started))
+                    .as("the forked batch is stopped, not left to sleep for its full minute").isLessThan(20L);
+            assertThat(worker.isConnected()).isFalse();
+        } finally {
+            coordinator.close();
+            executor.shutdownNow();
+        }
+    }
+
+    private void awaitWorkerState(DistributionCoordinatorServer coordinator, String workerId, String state) throws Exception {
+        long deadline = System.currentTimeMillis() + 30_000L;
+        while (System.currentTimeMillis() < deadline) {
+            HttpResponse<String> workers = httpClient.send(
+                    HttpRequest.newBuilder(URI.create(coordinator.baseUrl() + "/api/v1/workers"))
+                            .header("Authorization", "Bearer worker-secret").GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            if (workers.body().contains("\"workerId\":\"" + workerId + "\"") && workers.body().contains("\"state\":\"" + state + "\"")) {
+                return;
+            }
+            Thread.sleep(100L);
+        }
+        throw new AssertionError("worker " + workerId + " never reached " + state);
+    }
+
+    /** Runs in a forked partition JVM; plain JUnit so the child needs no assertion library. */
+    public static class SleepingForkFixture {
+        @Test
+        void shouldSleepForAMinute() throws Exception {
+            Thread.sleep(60_000L);
+        }
+    }
+
     public static class DrainBlockingFixture {
         private static final CountDownLatch STARTED = new CountDownLatch(1);
         private static final CountDownLatch RELEASE = new CountDownLatch(1);
