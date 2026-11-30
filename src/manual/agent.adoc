@@ -436,4 +436,8 @@ Values are case-insensitive and the agent ignores surrounding whitespace. A blan
 `standalone`. An unsupported value in the selected setting stops startup with exit status 1 before the agent reads
 the command line. Use `-m` / `--mode` to override a valid inherited mode. An unsupported CLI mode also exits with status 1.
 
+In worker mode the agent stops like `citrus dist worker start`. On `SIGTERM` it waits for its running partition for up to
+`CITRUS_DIST_WORKER_DRAIN_TIMEOUT` (default `10m`). When the coordinator asks the worker to drain (the *Drain* button in
+the Workers view), the agent finishes its running partition and then stops.
+
 See <<tools-test-distribution-workers>> for both worker runtimes, capability tags, cache settings and registration failures.

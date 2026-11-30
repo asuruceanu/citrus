@@ -362,6 +362,54 @@ class CitrusAgentWorkerOptionsTest {
     }
 
     @Test
+    @ResourceLock(Resources.SYSTEM_PROPERTIES)
+    void drainsForTheConfiguredDrainTimeoutLikeTheStandaloneWorker() {
+        String previous = System.getProperty(DistributionSettings.WORKER_DRAIN_TIMEOUT_PROPERTY);
+        System.setProperty(DistributionSettings.WORKER_DRAIN_TIMEOUT_PROPERTY, "2m");
+        try {
+            var config = DistributionWorkerBridge.buildWorkerConfig(parse("--mode", "worker",
+                    "--cache-dir", tempDir.resolve("drain-timeout").toString()));
+            var bridge = new DistributionWorkerBridge(config, () -> { });
+            try {
+                assertThat(bridge.drainWait()).isEqualTo(config.effectiveDrainWait()).isEqualTo(Duration.ofSeconds(100));
+            } finally {
+                bridge.close();
+            }
+        } finally {
+            restoreProperty(DistributionSettings.WORKER_DRAIN_TIMEOUT_PROPERTY, previous);
+        }
+    }
+
+    @Test
+    @ResourceLock(Resources.SYSTEM_OUT)
+    void stopsTheAgentWhenTheCoordinatorAsksTheWorkerToDrain() throws Exception {
+        var peer = Vertx.vertx();
+        var originalOutput = System.out;
+        try {
+            var endpoint = peer.createHttpServer().webSocketHandler(socket -> socket.textMessageHandler(message -> {
+                if (message.contains("\"worker.register\"")) {
+                    socket.writeTextMessage("{\"type\":\"worker.registered\",\"payload\":{\"workerId\":\"agent-worker\"}}");
+                    socket.writeTextMessage("{\"type\":\"worker.drain\",\"payload\":{\"workerId\":\"agent-worker\"}}");
+                }
+            })).listen(0, "127.0.0.1").toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            var server = new CitrusAgentServer(parse("--mode", "worker", "--port", "0", "--duration", "-1",
+                    "--coordinator-url", "http://127.0.0.1:" + endpoint.actualPort(),
+                    "--cache-dir", tempDir.resolve("drain-request").toString()));
+            try {
+                server.start();
+                assertThat(server.completed.get(15, TimeUnit.SECONDS))
+                        .as("a drain request stops the agent cleanly, like citrus dist worker start").isTrue();
+                assertThat(server.isRunning()).isFalse();
+            } finally {
+                server.stop();
+            }
+        } finally {
+            System.setOut(originalOutput);
+            peer.close().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
     void shouldKeepPackageShortOptionAndForwardPoolCredentials() {
         var options = parse("--mode", "worker", "-p", "com.acme.tests", "--pool", "pool1", "-k", "ctrk_1_2");
         assertThat(options.getPackages()).containsExactly("com.acme.tests");
