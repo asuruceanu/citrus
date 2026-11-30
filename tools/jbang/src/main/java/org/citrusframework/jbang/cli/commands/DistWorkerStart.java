@@ -221,6 +221,7 @@ public class DistWorkerStart extends CitrusCommand {
 
         try (DistributionWorkerClient client = new DistributionWorkerClient(config)) {
             client.onRejection(stopLatch::countDown);
+            client.onDrainRequested(stopLatch::countDown);
             client.start();
             printer().println("Citrus Test Distribution Worker " + config.workerId() + " connected to " + config.coordinatorUrl());
             if (durationSeconds > 0) {

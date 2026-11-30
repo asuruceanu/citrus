@@ -232,6 +232,77 @@ class DistributionWorkerClientTest {
         }
     }
 
+    @Test
+    void drainMessageNotifiesAndStopsReconnecting() throws Exception {
+        try (var peer = new WorkerPeer(); var worker = new DistributionWorkerClient(peer.config(tempDir))) {
+            var drainRequested = new CompletableFuture<Boolean>();
+            worker.onDrainRequested(() -> drainRequested.complete(!Thread.holdsLock(worker)));
+            worker.start();
+            var socket = peer.nextSocket();
+            peer.nextMessage(WorkerWsMessage.WORKER_REGISTER);
+            peer.write(socket, WorkerWsMessage.WORKER_REGISTERED, Map.of("poolId", "pool1"));
+            assertThat(worker.awaitRegistration(2, TimeUnit.SECONDS)).isTrue();
+
+            peer.write(socket, WorkerWsMessage.WORKER_DRAIN, Map.of("workerId", "worker1"));
+            assertThat(drainRequested.get(2, TimeUnit.SECONDS)).isTrue();
+
+            socket.close((short) 1000, "drained");
+            assertThat(peer.sockets.poll(500, TimeUnit.MILLISECONDS)).as("no reconnect after drain").isNull();
+            assertThat(peer.messages.stream().map(WorkerWsMessage::type))
+                    .as("the coordinator already knows, the worker must not announce draining").doesNotContain(WorkerWsMessage.WORKER_DRAINING);
+        }
+    }
+
+    @Test
+    void drainMessageLetsTheRunningBatchFinish() throws Exception {
+        try (DistributionCoordinatorServer coordinator = startCoordinator("worker_drain_msg_");
+             var executor = Executors.newVirtualThreadPerTaskExecutor();
+             DistributionWorkerClient worker = new DistributionWorkerClient(
+                     workerConfig("worker-drain", coordinator, tempDir.resolve("drain-cache")).build())) {
+            ClasspathPackager.PackagedArtifact packaged = upload(coordinator, packageClassesOf(DrainBlockingFixture.class));
+            var drainRequested = new CompletableFuture<Void>();
+            worker.onDrainRequested(() -> drainRequested.complete(null));
+            worker.start();
+            assertThat(worker.awaitRegistration(5, TimeUnit.SECONDS)).isTrue();
+
+            var partition = executor.submit(() -> runPartition(coordinator, List.of(packaged.ref()),
+                    unit(DrainBlockingFixture.class, "shouldWaitOnWorker"), List.of(), List.of()));
+            try {
+                assertThat(DrainBlockingFixture.STARTED.await(10, TimeUnit.SECONDS)).isTrue();
+                HttpResponse<String> drain = httpClient.send(
+                        HttpRequest.newBuilder(URI.create(coordinator.baseUrl() + "/api/v1/workers/worker-drain/drain"))
+                                .header("Authorization", "Bearer worker-secret")
+                                .POST(HttpRequest.BodyPublishers.noBody()).build(),
+                        HttpResponse.BodyHandlers.ofString());
+                assertThat(drain.statusCode()).isEqualTo(200);
+                drainRequested.get(5, TimeUnit.SECONDS);
+                assertThat(partition.isDone()).as("the running test is not cancelled").isFalse();
+            } finally {
+                DrainBlockingFixture.RELEASE.countDown();
+            }
+            assertCompleted(partition.get(15, TimeUnit.SECONDS));
+            worker.drain(5, TimeUnit.SECONDS);
+        }
+    }
+
+    public static class DrainBlockingFixture {
+        private static final CountDownLatch STARTED = new CountDownLatch(1);
+        private static final CountDownLatch RELEASE = new CountDownLatch(1);
+
+        @Test
+        void shouldWaitOnWorker() throws Exception {
+            // The fixture runs in a child-first loader; use the host copy to share the test's latches.
+            ClassLoader.getSystemClassLoader().loadClass(getClass().getName()).getMethod("awaitRelease").invoke(null);
+        }
+
+        public static void awaitRelease() throws InterruptedException {
+            STARTED.countDown();
+            if (!RELEASE.await(15, TimeUnit.SECONDS)) {
+                throw new AssertionError("test did not release the partition");
+            }
+        }
+    }
+
     private static class WorkerPeer implements AutoCloseable {
         private final Vertx vertx = Vertx.vertx();
         private final BlockingQueue<ServerWebSocket> sockets = new LinkedBlockingQueue<>();

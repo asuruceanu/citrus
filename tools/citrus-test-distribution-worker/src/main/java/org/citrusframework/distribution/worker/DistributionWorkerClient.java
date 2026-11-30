@@ -76,6 +76,7 @@ public final class DistributionWorkerClient implements AutoCloseable {
     private final AtomicBoolean cacheStatsFailureActive = new AtomicBoolean();
     private final AtomicReference<WebSocket> activeWebSocket = new AtomicReference<>();
     private final CompletableFuture<Void> rejectionNotification = new CompletableFuture<>();
+    private final CompletableFuture<Void> drainRequestedNotification = new CompletableFuture<>();
     private volatile WorkerRejectedPayload rejectionReason;
     // Guarded by this client's monitor from the handshake through the end of the connection.
     private WorkerWsListener connection;
@@ -182,6 +183,11 @@ public final class DistributionWorkerClient implements AutoCloseable {
     /** Runs the notification once when registration or renewal is rejected, including a prior rejection. */
     public void onRejection(Runnable notification) {
         rejectionNotification.thenRun(notification);
+    }
+
+    /** Runs the notification once when the coordinator asks this worker to drain, including a prior request. */
+    public void onDrainRequested(Runnable notification) {
+        drainRequestedNotification.thenRun(notification);
     }
 
     public boolean isConnected() {
@@ -551,6 +557,13 @@ public final class DistributionWorkerClient implements AutoCloseable {
                 Object attempt = payload.get("attempt");
                 assignments.cancel(partitionId != null ? partitionId.toString() : null,
                         attempt instanceof Number number ? number.intValue() : 0);
+            }
+            case WorkerWsMessage.WORKER_DRAIN -> {
+                // The coordinator already marked this worker draining, so only stop reconnecting and let the
+                // running assignment finish; the notification is completed off the listener thread.
+                draining.set(true);
+                LOG.info("Worker {} was asked to drain by the coordinator", config.workerId());
+                scheduler.execute(() -> drainRequestedNotification.complete(null));
             }
             default -> LOG.debug("Ignoring unknown message type {} on worker {}", message.type(), config.workerId());
         }
