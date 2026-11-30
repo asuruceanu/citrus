@@ -71,6 +71,7 @@ public final class DistributionWorkerMain {
             commandLine = parse(args);
         } catch (IllegalArgumentException e) {
             out.println("Invalid Citrus Test Distribution Worker options: " + e.getMessage());
+            out.print(usage());
             return 1;
         }
 

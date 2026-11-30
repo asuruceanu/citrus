@@ -197,7 +197,9 @@ class DistributionWorkerMainTest {
     @Test
     void shouldRejectUnknownOption() {
         assertThat(DistributionWorkerMain.run(new String[]{"--nope"}, out)).isEqualTo(1);
-        assertThat(output()).contains("Invalid Citrus Test Distribution Worker options: Unknown option: --nope");
+        assertThat(output()).startsWith("Invalid Citrus Test Distribution Worker options: Unknown option: --nope")
+                .contains("Usage: java -jar citrus-test-distribution-worker.jar [options]")
+                .contains("--cache-free-space-buffer-size");
     }
 
     @Test
