@@ -36,8 +36,6 @@ import org.citrusframework.CitrusSettings;
 import org.citrusframework.agent.CitrusAgentOptions.ParsedOptions;
 import org.citrusframework.agent.util.ConfigurationHelper;
 import org.citrusframework.api.agent.CitrusAgentConfiguration;
-import org.citrusframework.distribution.config.DistributionSettings;
-import org.citrusframework.distribution.worker.DistributionWorkerConfig;
 import org.citrusframework.exceptions.CitrusRuntimeException;
 import org.citrusframework.message.MessageType;
 import org.citrusframework.server.Server;
@@ -71,10 +69,6 @@ public class CitrusAgentServer implements Server {
     private boolean startRequested;
 
     private volatile boolean stopRequested;
-
-    private DistributionWorkerBridge workerBridge;
-
-    private Thread workerShutdownHook;
 
     /** Completed future marking completed state */
     protected final CompletableFuture<Boolean> completed = new CompletableFuture<>();
@@ -157,8 +151,8 @@ public class CitrusAgentServer implements Server {
     }
 
     /**
-     * Parses the command line on top of the environment configuration. Invalid options, including worker cache
-     * options, are reported as a single {@code Invalid Citrus agent options: <message>} line without stack trace.
+     * Parses the command line on top of the environment configuration. Invalid options are reported as a single
+     * {@code Invalid Citrus agent options: <message>} line without stack trace.
      *
      * @return the parsed options, or empty when the options are invalid
      */
@@ -196,7 +190,7 @@ public class CitrusAgentServer implements Server {
                         .execute(this::stop);
             }
 
-            if (!configuration.isWorkerMode() && !stopRequested && !completed.isDone()) {
+            if (!stopRequested && !completed.isDone()) {
                 runStandaloneStartup();
             }
 
@@ -220,19 +214,7 @@ public class CitrusAgentServer implements Server {
         startRequested = true;
         ConfigurationHelper.resolveArtifacts(configuration);
         configuration.addDefaultProperty(CitrusSettings.DEFAULT_MESSAGE_TYPE_PROPERTY, MessageType.JSON.name(), false);
-        configuration.redactDefaultPropertyInLogs(DistributionSettings.WORKER_REGISTRATION_KEY_PROPERTY);
         configuration.setDefaultProperties();
-
-        // Validate worker settings and acquire its cache lock before accepting HTTP requests.
-        if (configuration.isWorkerMode()) {
-            DistributionWorkerConfig workerConfig = DistributionWorkerBridge.buildWorkerConfig(configuration);
-            logger.info("Starting Citrus agent in test distribution worker mode connecting to {}", workerConfig.coordinatorUrl());
-            workerBridge = new DistributionWorkerBridge(workerConfig);
-            workerBridge.start();
-            Thread hook = new Thread(this::stopWorker, "citrus-agent-worker-drain");
-            Runtime.getRuntime().addShutdownHook(hook);
-            workerShutdownHook = hook;
-        }
 
         vertx = Vertx.vertx(new VertxOptions()
                 .setMaxEventLoopExecuteTime(600)
@@ -313,7 +295,7 @@ public class CitrusAgentServer implements Server {
             stopRequested = true;
         }
         if (Context.isOnEventLoopThread()) {
-            // Worker drain can block. Vert.x must also be able to run its own shutdown callbacks.
+            // Do not block the event loop while the services are closed.
             CompletableFuture.runAsync(this::closeServices);
         } else {
             closeServices();
@@ -321,18 +303,17 @@ public class CitrusAgentServer implements Server {
     }
 
     private void closeServices() {
-        boolean workerClosed = closeWorker();
         if (httpDeployment != null && !httpDeployment.isComplete()) {
             // A pending deployment observes stopRequested and settles before the owning runtime closes.
-            httpDeployment.onComplete(ignored -> closeVertx(workerClosed));
+            httpDeployment.onComplete(ignored -> closeVertx());
         } else {
-            closeVertx(workerClosed);
+            closeVertx();
         }
     }
 
-    private void closeVertx(boolean workerClosed) {
+    private void closeVertx() {
         if (vertx == null) {
-            completed.complete(workerClosed);
+            completed.complete(true);
             return;
         }
         try {
@@ -340,43 +321,11 @@ public class CitrusAgentServer implements Server {
                 if (result.failed()) {
                     logger.warn("Failed to close the Citrus agent HTTP server", result.cause());
                 }
-                completed.complete(workerClosed && result.succeeded());
+                completed.complete(result.succeeded());
             });
         } catch (RuntimeException | Error e) {
             logger.warn("Failed to close the Citrus agent HTTP server", e);
             completed.complete(false);
-        }
-    }
-
-    private boolean closeWorker() {
-        try {
-            stopWorker();
-            return true;
-        } catch (RuntimeException | Error e) {
-            logger.warn("Failed to close the Citrus agent distribution worker", e);
-            return false;
-        }
-    }
-
-    private void stopWorker() {
-        Thread hook;
-        DistributionWorkerBridge bridge;
-        synchronized (this) {
-            hook = workerShutdownHook;
-            workerShutdownHook = null;
-            bridge = workerBridge;
-            workerBridge = null;
-        }
-        try {
-            if (hook != null) {
-                Runtime.getRuntime().removeShutdownHook(hook);
-            }
-        } catch (IllegalStateException ignored) {
-            // JVM is already shutting down.
-        } finally {
-            if (bridge != null) {
-                bridge.close();
-            }
         }
     }
 
