@@ -359,7 +359,8 @@ class DistributionCoordinatorServerTest {
                 var acknowledgement = collector.nextMessage();
                 assertThat(acknowledgement.type()).isEqualTo(WorkerWsMessage.WORKER_REGISTERED);
                 assertThat(acknowledgement.payload()).containsExactlyInAnyOrderEntriesOf(
-                        Map.of("workerId", "worker", "poolId", poolId, WorkerWsMessage.TEST_EVENTS, true));
+                        Map.of("workerId", "worker", "poolId", poolId, WorkerWsMessage.TEST_EVENTS, true,
+                                WorkerWsMessage.TEST_OUTPUT, true));
                 var stream = httpClient.send(HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/events/stream"))
                         .build(), HttpResponse.BodyHandlers.ofLines());
                 assertThat(stream.statusCode()).isEqualTo(200);

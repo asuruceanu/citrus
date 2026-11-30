@@ -1242,8 +1242,11 @@ public final class SessionCoordinator {
             handleWorkerDisconnect(connectionId);
             throw e;
         }
-        Map<String, Object> acknowledgement = pool == null ? Map.of("workerId", workerId, WorkerWsMessage.TEST_EVENTS, true)
-                : Map.of("workerId", workerId, "poolId", pool.poolId(), WorkerWsMessage.TEST_EVENTS, true);
+        // Capabilities: event batches, and captured output in test events and test log blob uploads.
+        Map<String, Object> acknowledgement = pool == null
+                ? Map.of("workerId", workerId, WorkerWsMessage.TEST_EVENTS, true, WorkerWsMessage.TEST_OUTPUT, true)
+                : Map.of("workerId", workerId, "poolId", pool.poolId(), WorkerWsMessage.TEST_EVENTS, true,
+                        WorkerWsMessage.TEST_OUTPUT, true);
         sender.accept(new WorkerWsMessage(WorkerWsMessage.WORKER_REGISTERED, acknowledgement));
         eventHub.publish("worker.registered", null, null, workerId, Map.of("host", conn.host,
                 "capabilities", conn.capabilities));

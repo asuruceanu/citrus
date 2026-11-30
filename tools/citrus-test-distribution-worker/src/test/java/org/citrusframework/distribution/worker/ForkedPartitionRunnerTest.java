@@ -924,6 +924,27 @@ class ForkedPartitionRunnerTest {
     }
 
     @Test
+    void uploadsNoLogToACoordinatorThatDoesNotAcceptOutput() throws Exception {
+        try (StubCoordinator coordinator = new StubCoordinator(201)) {
+            DistributionWorkerConfig config = workerConfig(tempDir.resolve("worker-cache"), coordinator.url());
+            BlobCacheDirectory cache = new BlobCacheDirectory(config.cacheDir());
+            Path info = tempDir.resolve("log-info.txt");
+
+            IsolatedPartitionRunner.PartitionExecutionResult result = new ForkedPartitionRunner(config, () -> false).execute(
+                    assignment(cache, Map.of("fixture.info", info.toString()), List.of(), List.of(),
+                            unit(LogFixture.class, "printA")),
+                    CancellationToken.create(), e -> { });
+
+            assertThat(result.success()).as(result.errorMessage()).isTrue();
+            assertThat(coordinator.puts).as("no PUT to an older coordinator").isEmpty();
+            assertThat(result.testLogs()).isNull();
+            assertThat(result.outputCapture()).isEqualTo(TestOutputState.CAPTURED);
+            Path partitionRoot = Path.of(Files.readString(info).trim()).getParent();
+            assertThat(partitionRoot.resolve("logs/test-output.gz")).as("local log deleted").doesNotExist();
+        }
+    }
+
+    @Test
     void uploadFailureCompletesWithoutLogs() throws Exception {
         try (StubCoordinator coordinator = new StubCoordinator(500)) {
             DistributionWorkerConfig config = workerConfig(tempDir.resolve("worker-cache"), coordinator.url());

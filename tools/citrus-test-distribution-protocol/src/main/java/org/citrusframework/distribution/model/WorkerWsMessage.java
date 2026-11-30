@@ -34,6 +34,11 @@ public record WorkerWsMessage(
     public static final String RESULT_ACK = "result.ack";
     public static final String DELIVERY_ID = "deliveryId";
     public static final String TEST_EVENTS = "test.events";
+    /**
+     * Capability flag of {@code worker.registered}: the coordinator accepts captured output in test events and test log
+     * blob uploads. Without it a worker sends events without output and uploads no log blob.
+     */
+    public static final String TEST_OUTPUT = "testOutput";
     public static final int MAX_BATCH_EVENTS = 64;
     public static final String TEST_EVENT = "test.event";
     public static final String PARTITION_INPUTS_READY = "partition.inputs.ready";

@@ -57,6 +57,7 @@ import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.jar.JarFile;
 import java.util.stream.Collectors;
@@ -166,6 +167,8 @@ final class ForkedPartitionRunner implements PartitionRunner {
     private final CoordinatorBlobClient sharedBlobs;
     private final long handshakeTimeoutMs;
     private final BiConsumer<PartitionAssignPayload, InputPreparation> inputsReady;
+    /** Whether the coordinator accepts test log blobs; asked when a partition's log is ready to upload. */
+    private final BooleanSupplier testOutputAccepted;
 
     /**
      * Runs partitions against the worker's shared cache and blob client, both owned by the caller.
@@ -179,15 +182,32 @@ final class ForkedPartitionRunner implements PartitionRunner {
      * releasing both when the partition ends.
      */
     ForkedPartitionRunner(DistributionWorkerConfig config) {
-        this(config, null, null, (assignment, preparation) -> {});
+        this(config, () -> true);
+    }
+
+    /** Test convenience as {@link #ForkedPartitionRunner(DistributionWorkerConfig)}, for a given coordinator. */
+    ForkedPartitionRunner(DistributionWorkerConfig config, BooleanSupplier testOutputAccepted) {
+        this(config, null, null, (assignment, preparation) -> {}, testOutputAccepted);
     }
 
     ForkedPartitionRunner(DistributionWorkerConfig config, WorkerFileCache cache, CoordinatorBlobClient blobs,
                           BiConsumer<PartitionAssignPayload, InputPreparation> inputsReady) {
+        this(config, cache, blobs, inputsReady, () -> true);
+    }
+
+    /**
+     * @param testOutputAccepted whether the coordinator accepts test log blobs; when it returns {@code false} at upload
+     *                           time the partition's log is deleted without any request, so an older coordinator never
+     *                           receives a PUT it does not know
+     */
+    ForkedPartitionRunner(DistributionWorkerConfig config, WorkerFileCache cache, CoordinatorBlobClient blobs,
+                          BiConsumer<PartitionAssignPayload, InputPreparation> inputsReady,
+                          BooleanSupplier testOutputAccepted) {
         this.config = Objects.requireNonNull(config, "config");
         this.sharedCache = cache;
         this.sharedBlobs = blobs;
         this.inputsReady = inputsReady;
+        this.testOutputAccepted = Objects.requireNonNull(testOutputAccepted, "testOutputAccepted");
         this.handshakeTimeoutMs = Math.max(1_000L, DistributionSettings.getLong(
                 DistributionSettings.WORKER_HANDSHAKE_TIMEOUT_PROPERTY, null,
                 DistributionSettings.DEFAULT_WORKER_HANDSHAKE_TIMEOUT_MS));
@@ -424,12 +444,12 @@ final class ForkedPartitionRunner implements PartitionRunner {
                 fork.killAll();
                 // The crashed child's partial log still holds every test it flushed.
                 return new IsolatedPartitionRunner.PartitionExecutionResult(false, diagnostic, List.of(), preparation)
-                        .withTestOutput(uploadTestLog(blobs, assignment, testLog), captureState);
+                        .withTestOutput(uploadTestLog(blobs, assignment, testLog, testOutputAccepted.getAsBoolean()), captureState);
             }
             awaitExit(fork, POST_RESULT_EXIT_WAIT_MS);
             // Processes left behind by tests must not keep writing while outputs are hashed and packaged.
             fork.killAll();
-            ArtifactRef testLogs = uploadTestLog(blobs, assignment, testLog);
+            ArtifactRef testLogs = uploadTestLog(blobs, assignment, testLog, testOutputAccepted.getAsBoolean());
             if (!summary.success()) {
                 return new IsolatedPartitionRunner.PartitionExecutionResult(false, summary.errorMessage(), List.of(), preparation)
                         .withTestOutput(testLogs, captureState);
@@ -471,14 +491,19 @@ final class ForkedPartitionRunner implements PartitionRunner {
 
     /**
      * Uploads the child's test log once the child is gone and deletes it. Returns {@code null} when there is no log
-     * (nothing printed, capture off) or the upload fails: a log problem never fails the partition.
+     * (nothing printed, capture off), the coordinator does not accept test logs ({@code accepted} is {@code false}: no
+     * request is made) or the upload fails: a log problem never fails the partition.
      */
     private static ArtifactRef uploadTestLog(CoordinatorBlobClient blobs, PartitionAssignPayload assignment,
-                                             Path testLog) {
+                                             Path testLog, boolean accepted) {
         if (testLog == null) {
             return null;
         }
         try {
+            if (!accepted) {
+                LOG.debug("Partition {}: the coordinator does not accept test output logs", assignment.partitionId());
+                return null;
+            }
             if (!Files.isRegularFile(testLog) || Files.size(testLog) == 0) {
                 return null;
             }
