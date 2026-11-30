@@ -123,6 +123,14 @@ JDBC user/password keep coming from `DistributionSettings.getJdbcUser()` / `getJ
 Coordinator lifecycle (unchanged): shutdown hook counts down a stop latch; `server.start()`; wait on the latch (bounded
 by `--duration-seconds` when > 0); close the server.
 
+**Stop signals** (both launchers): after registering the shutdown hook, `run` installs `TERM` and `INT` handlers through
+`LauncherSignals.onTermination(stopLatch::countDown)` (protocol module, `org.citrusframework.distribution.config`). The
+first signal only releases the stop latch and does not start JVM shutdown, so the launcher finishes (the worker drains)
+and `main` exits with the code `run` returned — `0` after `SIGTERM` or Ctrl+C. The shutdown hook stays as the fallback
+for other shutdown paths. A second signal calls `System.exit(128 + signal number)`, which runs the shutdown hooks.
+*Changed during implementation (2026-11-30):* without the handlers the JVM starts shutdown on `SIGTERM`, and the exit
+status is then `143` whatever `main` passes to `System.exit`, so a one-slot Compose worker exited `143` instead of `0`.
+
 **Worker options** (unchanged from `DistWorkerStart`):
 
 | Option | Notes |
@@ -226,9 +234,14 @@ affected: `ForkedPartitionRunner` adds only selected worker-runtime classes' cod
   `DistStatus.java`, `DistSessions.java`, and `DistCommandTest.java`.
 - `CitrusJBangMain`: remove `Dist` from `groupCommands` and `getCommands()`, and remove the
   `normalizeWorkerStartArgs` call (pass `args` straight through).
-- `tools/jbang/pom.xml`: remove the three `citrus-test-distribution-*` dependencies; add an enforcer `bannedDependencies`
-  rule for `org.citrusframework:citrus-test-distribution*`, like `tools/agent/pom.xml`. Keep `ascii-table` (used by
-  `ListTests`) and the `citrus.test.distribution.fork` property (it is about running jbang's own tests on TD).
+- `tools/jbang/pom.xml`: remove the `citrus-test-distribution-coordinator` and `citrus-test-distribution-worker`
+  dependencies, and keep `citrus-test-distribution-protocol` at `test` scope only; add an enforcer `bannedDependencies`
+  rule for `org.citrusframework:citrus-test-distribution*` in the `compile`, `runtime` and `provided` scopes, like
+  `tools/agent/pom.xml`. Keep `ascii-table` (used by `ListTests`) and the `citrus.test.distribution.fork` property (it
+  is about running jbang's own tests on TD).
+  *Changed during implementation (2026-11-30):* jbang's own tests (e.g. `RunTest`) need the placement annotations such
+  as `@RemoteOnly` from the protocol module, as `connectors/citrus-jbang-connector` does; jbang still ships no TD
+  dependency.
 
 ### Tests (port of `DistCommandTest`)
 
