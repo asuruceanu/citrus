@@ -2296,7 +2296,11 @@ function renderWorkerRow(w, now) {
             <div><strong>Worker ID</strong> <span class="mono">${w.workerId}</span></div>
             <div><strong>Hostname</strong> <span class="mono">${w.host || '—'}</span></div>
             <div><strong>Version</strong> <span class="mono">${w.version || '—'}</span></div>
-            <div class="worker-mobile-activity">${renderWorkerStatus(w, now)} · Last heartbeat ${formatAgo(w.lastHeartbeatAt)}</div>
+            <div class="worker-mobile-activity">${renderWorkerStatus(w, now)} · Last heartbeat ${formatAgo(w.lastHeartbeatAt)}
+              ${w.state === 'IDLE' || w.state === 'BUSY' ? html`<button class="btn btn-sm" type="button" data-action="drain-worker"
+                data-focus-id=${`drain-mobile-${w.workerId}`} aria-label=${'Drain ' + w.workerId}
+                onClick=${() => drainWorker(w.workerId)}>Drain</button>` : null}
+            </div>
             ${active.length ? html`<div><strong>Partitions</strong> <span class="mono">${active.join(', ')}</span></div>` : null}
             <div class="worker-tags">${visibleCapabilities(w.capabilities).map(([k, v]) => html`<span class="tag mono">${k}=${v}</span>`)}</div>
             ${warningList(w).map(warning => renderWorkerWarning(warning, now))}

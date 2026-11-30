@@ -86,6 +86,7 @@ class DistributionUiResourcesTest {
                     .containsPattern("(?s)function pollWorkers\\(\\).*?if \\(await loadWorkers\\(\\) && shouldPollWorkers\\(\\)\\) \\{\\s+renderApp\\(\\);")
                     .contains("name=\"splitAheadWorkers\"", "Split-ahead headroom", "Headroom")
                     .contains("data-action=\"drain-worker\"", "/drain", "This cannot be undone.")
+                    .contains("data-focus-id=${`drain-mobile-${w.workerId}`}")
                     .contains("worker.offline")
                     .contains("session.aborted")
                     .contains("/abort")

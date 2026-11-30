@@ -532,6 +532,11 @@ A submission is split for the online workers plus that many extra batches. A wor
 worker once it is free, takes an extra batch. The setting takes effect at submission only, and a module's first run
 stays one batch. When several pools match a submission's capabilities, their headroom values are summed. Each shard of a
 run group adds the full headroom, so N shards can plan up to N × headroom extra batches.
+Headroom applies only with the default LPT partition policy, when the module has a measured run time and the duration
+target (`minPartitionDurationMs`) is above 0. It is ignored for the `AVAILABLE_WORKERS` policy and for an explicit batch
+size. A submission without capability requirements matches every pool, so the headroom of every pool is summed.
+After a coordinator restart, extra batches restored from the database cannot be taken by a worker that connected after
+the restart until the initial batches of the submission have finished.
 
 Drag a pool or use *Up* and *Down* to change the order. The coordinator checks the highest-priority pool first
 (`priorityOrder=0`). If its matching workers are busy or unavailable, an idle matching worker from the next pool can take
@@ -752,14 +757,23 @@ See <<tools-test-distribution-agent-pools>> for key rotation and grace periods.
 
 On registration rejection, the JBang worker reports the reason and exits with a nonzero status. Citrus Agent
 logs one warning and keeps its HTTP service running. Check the coordinator's worker list to verify registration.
-On `SIGTERM`, the worker signals `worker.draining` so the coordinator stops assigning it new partitions.
-The worker waits for its running batch for up to `citrus.test.distribution.worker.drainTimeout` (default `10m`) minus a
-margin of min(20 seconds, timeout / 4). It then cancels the batch, closes the connection, and releases the cache lock.
-The coordinator retries a cancelled batch on another worker.
+On `SIGTERM`, a standalone worker (`citrus dist worker start` or the Compose image) signals `worker.draining` so the
+coordinator stops assigning it new partitions. It waits for its running batch for up to
+`citrus.test.distribution.worker.drainTimeout` (default `10m`) minus a margin of min(20 seconds, timeout / 4). It then
+cancels the batch, closes the connection, and releases the cache lock. The coordinator retries a cancelled batch on
+another worker. Closing the worker can take up to about 18 seconds more, so the margin may not cover it with short
+timeouts. Use a drain timeout of at least 2 minutes. A second `SIGTERM` or `Ctrl+C` does not stop the worker at once
+because the JVM ignores further signals while it shuts down. Use `kill -9`, `docker kill`, or `docker compose kill`.
+
+A Citrus Agent worker (`citrus-agent --mode worker`) still drains for a fixed 15 seconds on shutdown. It refuses to start
+if `CITRUS_DIST_WORKER_DRAIN_TIMEOUT` is set to an invalid value.
 
 To retire a worker without stopping its process from outside, call `POST /api/v1/workers/:workerId/drain` or use the
-*Drain* button in the Workers view. The coordinator sends `worker.drain`, and the worker finishes its batch and exits
-with code 0 without reconnecting. A drain cannot be undone.
+*Drain* button in the Workers view. The coordinator sends `worker.drain`. A standalone worker finishes its batch (within
+the drain timeout) and exits with code 0 without reconnecting. A Citrus Agent worker stops taking new work and stops
+reconnecting, but the agent process keeps running and does not exit. A worker with two slots
+(`CITRUS_DIST_WORKER_MAX_SLOTS=2`) registers both slots under one worker ID, so the drain reaches both, and the process
+exits once both slots have finished. A drain cannot be undone.
 
 [[tools-test-distribution-annotations]]
 == Placement Annotations
@@ -997,9 +1011,11 @@ ignored). Use `WARN` when several
 daemons share a directory.
 |`FAIL`
 |`citrus.test.distribution.worker.drainTimeout` / `CITRUS_DIST_WORKER_DRAIN_TIMEOUT`
-|How long the worker waits for its running batch after `SIGTERM` or a drain request. Uses the Compose duration format
-(`10m`, `90s`, `1h30m`, `500ms`). A number without a unit is rejected and the worker does not start. With Docker, set
-the container's stop grace period to at least this value; a plain `docker stop` waits only 10 seconds unless you pass `-t`.
+|How long a standalone worker waits for its running batch after `SIGTERM` or a drain request. Use whole numbers with the
+units `h`, `m`, `s` or `ms` (`10m`, `90s`, `1h30m`, `500ms`), or `0`. Decimals such as `1.5m`, `us`, `ns`, and a number
+without a unit are rejected and the worker does not start. Use at least 2 minutes. With Docker, set the container's
+stop grace period to at least this value; a plain `docker stop` waits only 10 seconds unless you pass `-t`.
+Citrus Agent workers drain for a fixed 15 seconds on shutdown.
 |`10m`
 |`citrus.test.distribution.worker.handshakeTimeoutMs`
 |How long a forked JVM may take to connect back to its worker.
