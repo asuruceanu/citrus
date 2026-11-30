@@ -45,6 +45,7 @@ import org.citrusframework.distribution.model.BuildSessionResponse;
 import org.citrusframework.distribution.model.CompleteSessionRequest;
 import org.citrusframework.distribution.model.CoordinatorEvent;
 import org.citrusframework.distribution.model.CreateSessionRequest;
+import org.citrusframework.distribution.model.FailureOutput;
 import org.citrusframework.distribution.model.GeneratedRegistrationKey;
 import org.citrusframework.distribution.model.HistoricalUsageResponse;
 import org.citrusframework.distribution.model.PartitionAssignPayload;
@@ -62,6 +63,7 @@ import org.citrusframework.distribution.model.SubmitWorkResponse;
 import org.citrusframework.distribution.model.TestExecutionRecord;
 import org.citrusframework.distribution.model.TestHistoryRun;
 import org.citrusframework.distribution.model.TestHistorySummary;
+import org.citrusframework.distribution.model.TestLogRecord;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
 import org.citrusframework.distribution.model.UsageSampleRecord;
 import org.citrusframework.distribution.model.WorkUnitSpec;
@@ -110,6 +112,8 @@ public final class SessionCoordinator {
     /** Finished sessions whose rows are being deleted outside the coordinator lock. */
     private final Set<String> deletingSessions = new HashSet<>();
     private long assignmentSequence;
+    /** Told the id of each session that completed, aborted or was deleted; see {@link #setSessionFinishedListener}. */
+    private volatile Consumer<String> sessionFinishedListener = sessionId -> { };
 
     /** A worker row to write, and whether to announce it with {@code worker.updated} afterwards. */
     private record WorkerUpdate(WorkerRecord row, boolean publish) {}
@@ -162,6 +166,28 @@ public final class SessionCoordinator {
     /** Worker rows submitted but not yet written; for tests that check the overlay does not grow with churn. */
     int unwrittenWorkerRowCount() {
         return latestWorkerRows.size();
+    }
+
+    /**
+     * Sets the callback told the id of every session that completed or aborted (after the commit) or was deleted
+     * (after its rows were deleted). It may be called under this coordinator's monitor, so it must only hand the work
+     * off, never do IO itself or take other locks.
+     */
+    void setSessionFinishedListener(Consumer<String> listener) {
+        this.sessionFinishedListener = listener != null ? listener : sessionId -> { };
+    }
+
+    private void notifySessionFinished(String sessionId) {
+        try {
+            sessionFinishedListener.accept(sessionId);
+        } catch (RuntimeException e) {
+            LOG.warn("Session finished listener failed for session {}", sessionId, e);
+        }
+    }
+
+    /** Whether the store holds {@code sessionId} as running. Reads the store without this coordinator's monitor. */
+    boolean isSessionRunning(String sessionId) {
+        return store.findSession(sessionId).map(session -> session.status() == SessionStatus.RUNNING).orElse(false);
     }
 
     /** Writes the pending worker rows and running summaries, then stops the writers. Call before closing the store. */
@@ -526,11 +552,13 @@ public final class SessionCoordinator {
             session.reportedLocalTestCount++;
             recorded++;
 
+            // The output is saved in its own table, never in the event history or the result row.
             @SuppressWarnings("unchecked")
-            Map<String, Object> evtData = DistributionJson.convert(evt, Map.class);
+            Map<String, Object> evtData = DistributionJson.convert(evt.withoutOutput(), Map.class);
             evtData.put("sessionId", sessionId);
             evtData.put("partitionId", "local");
-            eventHub.publish("test.event", sessionId, "local", workerId, evtData, deliveryId, execRecord, List.of());
+            eventHub.publish("test.event", sessionId, "local", workerId, evtData, deliveryId, execRecord, List.of(),
+                    failureOutputOf(evt));
         }
         if (recorded > 0) {
             refreshRunningSessionSummary(session);
@@ -650,6 +678,7 @@ public final class SessionCoordinator {
         // Dropped before the lookup below: a retried abort then finds the session finished in the store.
         discardSessionRuntime(sessionId);
         BuildSessionRecord updated = store.findSession(sessionId).orElse(session.record);
+        notifySessionFinished(sessionId);
         dispatchPendingPartitions();
         return updated;
     }
@@ -706,6 +735,7 @@ public final class SessionCoordinator {
         ));
         BuildSessionRecord updated = store.findSession(sessionId).orElse(session.record);
         discardSessionRuntime(sessionId);
+        notifySessionFinished(sessionId);
         return updated;
     }
 
@@ -870,6 +900,7 @@ public final class SessionCoordinator {
                 sessionIds.forEach(deletingSessions::remove);
             }
         }
+        sessionIds.forEach(this::notifySessionFinished);
         eventHub.publish("session.deleted", null, null, null, eventData);
         return Deletion.DELETED;
     }
@@ -917,6 +948,21 @@ public final class SessionCoordinator {
         List<WorkerRecord> merged = new ArrayList<>(rows.values());
         merged.sort(Comparator.comparingLong(WorkerRecord::registeredAt));
         return merged;
+    }
+
+    /** Summaries of the failed tests' output saved for the session; empty for an unknown session. */
+    public List<TestLogRecord> listTestLogs(String sessionId) {
+        return store.listTestLogs(sessionId);
+    }
+
+    /** A failed test's saved output, by the id of its test execution record. */
+    public Optional<TestLogRecord> findTestLog(String sessionId, String executionId) {
+        return store.findTestLog(sessionId, executionId);
+    }
+
+    /** Only a failed test's output is saved, whatever its state, so the UI can say why there is no text. */
+    private static FailureOutput failureOutputOf(WorkerTestEventPayload event) {
+        return event.status() == TestOutcomeStatus.FAILED ? event.output() : null;
     }
 
     public List<TestHistorySummary> listTestHistory(int limit) {
@@ -1196,8 +1242,11 @@ public final class SessionCoordinator {
             handleWorkerDisconnect(connectionId);
             throw e;
         }
-        Map<String, Object> acknowledgement = pool == null ? Map.of("workerId", workerId, WorkerWsMessage.TEST_EVENTS, true)
-                : Map.of("workerId", workerId, "poolId", pool.poolId(), WorkerWsMessage.TEST_EVENTS, true);
+        // Capabilities: event batches, and captured output in test events and test log blob uploads.
+        Map<String, Object> acknowledgement = pool == null
+                ? Map.of("workerId", workerId, WorkerWsMessage.TEST_EVENTS, true, WorkerWsMessage.TEST_OUTPUT, true)
+                : Map.of("workerId", workerId, "poolId", pool.poolId(), WorkerWsMessage.TEST_EVENTS, true,
+                        WorkerWsMessage.TEST_OUTPUT, true);
         sender.accept(new WorkerWsMessage(WorkerWsMessage.WORKER_REGISTERED, acknowledgement));
         eventHub.publish("worker.registered", null, null, workerId, Map.of("host", conn.host,
                 "capabilities", conn.capabilities));
@@ -1547,13 +1596,14 @@ public final class SessionCoordinator {
                         record.attempt(), flaky, event.errorMessage(), event.stackTrace(),
                         event.endpoints() == null ? List.of() : event.endpoints(), now(), event.uniqueId());
             }
+            // The output is saved in its own table, never in the event history or the result row.
             @SuppressWarnings("unchecked")
-            Map<String, Object> data = DistributionJson.convert(event, Map.class);
+            Map<String, Object> data = DistributionJson.convert(event.withoutOutput(), Map.class);
             data.put("sessionId", record.sessionId());
             data.put("partitionId", record.partitionId());
             var entry = new CoordinatorEvent(0, WorkerWsMessage.TEST_EVENT, record.sessionId(), record.partitionId(),
                     conn.workerId, now(), data);
-            writes.add(new DistributionStore.TestEventWrite(entry, result));
+            writes.add(new DistributionStore.TestEventWrite(entry, result, result == null ? null : failureOutputOf(event)));
         }
         boolean countsResults = session != null && writes.stream().anyMatch(write -> write.result() != null);
         if (countsResults) {
@@ -1799,6 +1849,12 @@ public final class SessionCoordinator {
             }
             if (!done.outputArtifacts().isEmpty()) {
                 data.put("outputArtifacts", done.outputArtifacts());
+            }
+            if (done.testLogs() != null) {
+                data.put("testLogs", done.testLogs());
+            }
+            if (done.outputCapture() != null) {
+                data.put("outputCapture", done.outputCapture().name());
             }
             try {
                 eventHub.publish("partition.completed", finished.sessionId(), finished.partitionId(), conn.workerId,

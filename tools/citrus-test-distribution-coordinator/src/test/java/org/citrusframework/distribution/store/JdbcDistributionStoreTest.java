@@ -28,6 +28,8 @@ import java.util.UUID;
 import org.citrusframework.distribution.model.AgentPoolRecord;
 import org.citrusframework.distribution.model.BuildSessionRecord;
 import org.citrusframework.distribution.model.CoordinatorEvent;
+import org.citrusframework.distribution.model.FailureOutput;
+import org.citrusframework.distribution.model.OutputChunk;
 import org.citrusframework.distribution.model.PartitionRecord;
 import org.citrusframework.distribution.model.PartitionState;
 import org.citrusframework.distribution.model.RegistrationKeyRecord;
@@ -35,7 +37,9 @@ import org.citrusframework.distribution.model.SessionStatus;
 import org.citrusframework.distribution.model.SessionSummary;
 import org.citrusframework.distribution.model.TestExecutionRecord;
 import org.citrusframework.distribution.model.TestHistorySummary;
+import org.citrusframework.distribution.model.TestLogRecord;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
+import org.citrusframework.distribution.model.TestOutputState;
 import org.citrusframework.distribution.model.UsageSampleRecord;
 import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.model.WorkerCacheStats;
@@ -316,6 +320,136 @@ class JdbcDistributionStoreTest {
             assertThat(store.appendTestEvents("delivery", List.of(entry))).hasSize(1);
             assertThat(store.listTestExecutions("s")).containsExactly(result);
         }
+    }
+
+    @Test
+    void savesFailureOutputCompressedAndDeletesWithSession() throws Exception {
+        String url = "jdbc:hsqldb:mem:failure_output_" + UUID.randomUUID();
+        try (var store = new JdbcDistributionStore(url, "SA", "")) {
+            store.initialize();
+            store.saveSession(new BuildSessionRecord("s", "p", "main", "abc", SessionStatus.RUNNING,
+                    1, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+            String text = "line of output\n".repeat(700);
+            var output = new FailureOutput(TestOutputState.CAPTURED,
+                    List.of(OutputChunk.out(text), OutputChunk.gap(42), OutputChunk.err("boom")), 20_000, 10_546, true);
+            var failed = new DistributionStore.TestEventWrite(new CoordinatorEvent(0, "test.event", "s", "p", "w", 1, Map.of()),
+                    new TestExecutionRecord("exec-1", "s", "p", "w", "key", "pkg.FailingIT", "fails",
+                            TestOutcomeStatus.FAILED, 1, 1, false, "boom", null, List.of(), 1, "u"), output);
+
+            store.appendTestEvents("delivery-1", List.of(failed));
+            // A duplicate delivery rolls the output insert back with the rest of the batch.
+            assertThatThrownBy(() -> store.appendTestEvents("delivery-1", List.of(failed)))
+                    .isInstanceOf(DuplicateDeliveryException.class);
+
+            assertThat(store.findTestLog("s", "exec-1")).hasValueSatisfying(log -> {
+                assertThat(log.executionId()).isEqualTo("exec-1");
+                assertThat(log.state()).isEqualTo(TestOutputState.CAPTURED);
+                assertThat(log.totalBytes()).isEqualTo(20_000);
+                assertThat(log.keptBytes()).isEqualTo(10_546);
+                assertThat(log.truncated()).isTrue();
+                assertThat(log.reportFile()).isEqualTo("TEST-pkg.FailingIT.xml");
+                assertThat(log.chunks()).containsExactlyElementsOf(output.chunks());
+            });
+            assertThat(store.findTestLog("other", "exec-1")).as("scoped to its session").isEmpty();
+            assertThat(store.findTestLog("s", "missing")).isEmpty();
+            try (Connection conn = DriverManager.getConnection(url, "SA", "");
+                 Statement stmt = conn.createStatement();
+                 var rs = stmt.executeQuery("SELECT output_gz FROM dist_test_failure_output WHERE execution_id='exec-1'")) {
+                assertThat(rs.next()).isTrue();
+                byte[] stored = rs.getBytes(1);
+                assertThat(stored.length).as("compressed").isLessThan(text.length() / 4);
+                assertThat(new String(new java.util.zip.GZIPInputStream(new java.io.ByteArrayInputStream(stored))
+                        .readAllBytes(), java.nio.charset.StandardCharsets.UTF_8)).contains("line of output");
+            }
+            List<CoordinatorEvent> events = new ArrayList<>();
+            store.replayEvents("s", 0, 0, events::add);
+            assertThat(events).hasSize(1);
+
+            store.updateSessionStatus("s", SessionStatus.FAILED, 2, new SessionSummary(1, 0, 1, 0, 0, 0, 0L, 0L), "done");
+            store.deleteFinishedSessions(List.of("s"));
+            assertThat(store.findTestLog("s", "exec-1")).isEmpty();
+            assertThat(store.listTestLogs("s")).isEmpty();
+        }
+    }
+
+    @Test
+    void trimsOversizedFailureOutputFromAClientToHeadAndTail() throws Exception {
+        String url = "jdbc:hsqldb:mem:failure_output_trim_" + UUID.randomUUID();
+        try (var store = new JdbcDistributionStore(url, "SA", "")) {
+            store.initialize();
+            store.saveSession(new BuildSessionRecord("s", "p", "main", "abc", SessionStatus.RUNNING,
+                    1, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+            // A misbehaving client sends 300 KiB (with its own gap) instead of at most 64 KiB.
+            String head = "h".repeat(100 * 1024);
+            String middle = "\u20ac".repeat(20 * 1024);
+            String tail = "t".repeat(100 * 1024);
+            var output = new FailureOutput(TestOutputState.CAPTURED, List.of(OutputChunk.out(head),
+                    OutputChunk.gap(7), OutputChunk.err(middle), OutputChunk.out(tail)), 400_000, 260 * 1024, true);
+            var failed = new DistributionStore.TestEventWrite(new CoordinatorEvent(0, "test.event", "s", "p", "w", 1, Map.of()),
+                    new TestExecutionRecord("exec-1", "s", "p", "w", "key", "pkg.FailingIT", "fails",
+                            TestOutcomeStatus.FAILED, 1, 1, false, "boom", null, List.of(), 1, "u"), output);
+
+            store.appendTestEvents("delivery-1", List.of(failed));
+
+            long dropped = 100 * 1024 - 32 * 1024 + 7 + 60 * 1024 + 100 * 1024 - 32 * 1024;
+            assertThat(store.findTestLog("s", "exec-1")).hasValueSatisfying(log -> {
+                assertThat(log.chunks()).containsExactly(OutputChunk.out("h".repeat(32 * 1024)),
+                        OutputChunk.gap(dropped), OutputChunk.out("t".repeat(32 * 1024)));
+                assertThat(log.keptBytes()).isEqualTo(64 * 1024);
+                assertThat(log.totalBytes()).isEqualTo(400_000);
+                assertThat(log.truncated()).isTrue();
+            });
+        }
+    }
+
+    @Test
+    void keepsFailureOutputWithinTheLimitAsSent() {
+        var output = new FailureOutput(TestOutputState.CAPTURED, List.of(OutputChunk.out("a".repeat(32 * 1024)),
+                OutputChunk.gap(5), OutputChunk.err("\u00e4".repeat(16 * 1024))), 100_000, 64 * 1024, true);
+        assertThat(JdbcDistributionStore.trimForStorage(output)).isSameAs(output);
+        // A trimmed edge never splits a character: 3-byte characters, the head ends before the one that does not fit.
+        var euros = new FailureOutput(TestOutputState.CAPTURED, List.of(OutputChunk.out("\u20ac".repeat(30_000))),
+                90_000, 90_000, false);
+        var trimmed = JdbcDistributionStore.trimForStorage(euros);
+        assertThat(trimmed.chunks()).hasSize(3);
+        assertThat(trimmed.chunks().get(0).text()).isEqualTo("\u20ac".repeat(32 * 1024 / 3));
+        assertThat(trimmed.chunks().get(2).text()).isEqualTo("\u20ac".repeat(32 * 1024 / 3));
+        assertThat(trimmed.chunks().get(1).droppedBytes()).isEqualTo(90_000 - 2L * 3 * (32 * 1024 / 3));
+        assertThat(trimmed.keptBytes()).isEqualTo(2L * 3 * (32 * 1024 / 3));
+    }
+
+    @Test
+    void listTestLogsReturnsSummariesWithoutChunks() {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:failure_output_list_" + UUID.randomUUID(), "SA", "")) {
+            store.initialize();
+            var captured = new FailureOutput(TestOutputState.CAPTURED, List.of(OutputChunk.out("hello")), 5, 5, false);
+            var budget = FailureOutput.of(TestOutputState.BUDGET_EXCEEDED);
+            var event = new CoordinatorEvent(0, "test.event", "s", "p", "w", 1, Map.of());
+            store.appendTestEvents("delivery", List.of(
+                    new DistributionStore.TestEventWrite(event, failedResult("a", "s"), captured),
+                    new DistributionStore.TestEventWrite(event, failedResult("b", "s"), budget)));
+            // The local-test path writes through appendEvent.
+            store.appendEvent(new CoordinatorEvent(0, "test.event", "s", "local", "host", 2, Map.of()), null,
+                    failedResult("c", "s"), List.of(), FailureOutput.of(TestOutputState.EMPTY));
+            store.appendEvent(new CoordinatorEvent(0, "test.event", "t", "local", "host", 3, Map.of()), null,
+                    failedResult("d", "t"), List.of(), captured);
+
+            assertThat(store.listTestLogs("s"))
+                    .extracting(TestLogRecord::executionId, TestLogRecord::state, TestLogRecord::totalBytes,
+                            TestLogRecord::reportFile, TestLogRecord::chunks)
+                    .containsExactlyInAnyOrder(
+                            tuple("a", TestOutputState.CAPTURED, 5L, null, null),
+                            tuple("b", TestOutputState.BUDGET_EXCEEDED, 0L, null, null),
+                            tuple("c", TestOutputState.EMPTY, 0L, null, null));
+            assertThat(store.listTestLogs("t")).extracting(TestLogRecord::executionId).containsExactly("d");
+            assertThat(store.listTestLogs("unknown")).isEmpty();
+            assertThat(store.findTestLog("s", "b")).hasValueSatisfying(log -> assertThat(log.chunks()).isEmpty());
+        }
+    }
+
+    private static TestExecutionRecord failedResult(String id, String sessionId) {
+        return new TestExecutionRecord(id, sessionId, "p", "w", "key-" + id, "pkg.Test", id,
+                TestOutcomeStatus.FAILED, 1, 1, false, "boom", null, List.of(), 1, id);
     }
 
     @Test

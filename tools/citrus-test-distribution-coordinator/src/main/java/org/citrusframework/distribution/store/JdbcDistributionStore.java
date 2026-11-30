@@ -16,6 +16,10 @@
 
 package org.citrusframework.distribution.store;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.sql.Array;
@@ -44,6 +48,9 @@ import java.util.OptionalLong;
 import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.zip.Deflater;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
 
 import org.apache.commons.dbcp2.BasicDataSource;
 import org.citrusframework.distribution.TestExecutionIdentity;
@@ -52,6 +59,8 @@ import org.citrusframework.distribution.model.InputPreparation;
 import org.citrusframework.distribution.model.AgentPoolRecord;
 import org.citrusframework.distribution.model.BuildSessionRecord;
 import org.citrusframework.distribution.model.CoordinatorEvent;
+import org.citrusframework.distribution.model.FailureOutput;
+import org.citrusframework.distribution.model.OutputChunk;
 import org.citrusframework.distribution.model.PartitionRecord;
 import org.citrusframework.distribution.model.PartitionState;
 import org.citrusframework.distribution.model.RegistrationKeyRecord;
@@ -63,7 +72,9 @@ import org.citrusframework.distribution.model.TestExecutionRecord;
 import org.citrusframework.distribution.model.WorkspaceChange;
 import org.citrusframework.distribution.model.TestHistoryRun;
 import org.citrusframework.distribution.model.TestHistorySummary;
+import org.citrusframework.distribution.model.TestLogRecord;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
+import org.citrusframework.distribution.model.TestOutputState;
 import org.citrusframework.distribution.model.UsageSampleRecord;
 import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.model.WorkerCacheStats;
@@ -92,6 +103,9 @@ public class JdbcDistributionStore implements DistributionStore {
     private static final TypeReference<List<WorkUnitSpec>> WORK_UNITS_TYPE = new TypeReference<>() {};
     private static final TypeReference<List<String>> STRING_LIST_TYPE = new TypeReference<>() {};
     private static final TypeReference<List<WorkerWarning>> WORKER_WARNINGS_TYPE = new TypeReference<>() {};
+    private static final TypeReference<List<OutputChunk>> OUTPUT_CHUNKS_TYPE = new TypeReference<>() {};
+    /** Largest compressed failure output kept; the HSQLDB column holds exactly this much. */
+    static final int MAX_OUTPUT_GZ_BYTES = 4 * 1024 * 1024;
 
     private static final String POOL_COLUMNS = "display_name, capabilities_json, priority_order, created_at, updated_at, pool_id";
     private static final String REGISTRATION_KEY_COLUMNS = "key_id, pool_id, key_prefix, description, created_at, "
@@ -123,6 +137,7 @@ public class JdbcDistributionStore implements DistributionStore {
     private final String upsertPartitionSql;
     private final String upsertWorkSubmissionSql;
     private final String upsertTestExecutionSql;
+    private final String upsertFailureOutputSql;
 
     public JdbcDistributionStore(String jdbcUrl, String username, String password) {
         this(jdbcUrl, username, password, ConnectionPoolSettings.DEFAULT);
@@ -178,6 +193,12 @@ public class JdbcDistributionStore implements DistributionStore {
                         col("flaky", "BOOLEAN"), col("error_message", "VARCHAR(4096)"), col("stack_trace", longText),
                         col("endpoints_json", "VARCHAR(4096)"), col("recorded_at", "BIGINT"),
                         col("unique_id", "VARCHAR(1024)")));
+        // A failed test's output is saved once; the upsert only keeps a repeated write from failing its batch.
+        this.upsertFailureOutputSql = UpsertStatement.sql(dialect, "dist_test_failure_output",
+                List.of(col("execution_id", "VARCHAR(64)")),
+                List.of(col("session_id", "VARCHAR(64)"), col("state", "VARCHAR(32)"), col("total_bytes", "BIGINT"),
+                        col("kept_bytes", "BIGINT"), col("truncated", "BOOLEAN"), col("report_file", "VARCHAR(600)"),
+                        col("output_gz", resolveBinaryType(jdbcUrl))));
         this.dataSource = new BasicDataSource();
         this.dataSource.setDriverClassLoader(JdbcDistributionStore.class.getClassLoader());
         String driverClass = resolveDriverClassName(jdbcUrl);
@@ -275,6 +296,13 @@ public class JdbcDistributionStore implements DistributionStore {
             return "TEXT";
         }
         return "CLOB";
+    }
+
+    public static String resolveBinaryType(String jdbcUrl) {
+        if (jdbcUrl != null && jdbcUrl.toLowerCase(Locale.ROOT).startsWith("jdbc:postgresql:")) {
+            return "BYTEA";
+        }
+        return "VARBINARY(" + MAX_OUTPUT_GZ_BYTES + ")";
     }
 
     @Override
@@ -386,7 +414,17 @@ public class JdbcDistributionStore implements DistributionStore {
                         "session_id VARCHAR(64) NOT NULL, " +
                         "initial_partition_ids_json " + longText + " NOT NULL, " +
                         "busy_worker_ids_json " + longText + " NOT NULL, " +
-                        "recorded_at BIGINT NOT NULL)"
+                        "recorded_at BIGINT NOT NULL)",
+                // Added with per-test logs. The trimmed output of failed tests, kept out of the event history.
+                "CREATE TABLE IF NOT EXISTS dist_test_failure_output (" +
+                        "execution_id VARCHAR(64) PRIMARY KEY, " +
+                        "session_id VARCHAR(64) NOT NULL, " +
+                        "state VARCHAR(32) NOT NULL, " +
+                        "total_bytes BIGINT, " +
+                        "kept_bytes BIGINT, " +
+                        "truncated BOOLEAN, " +
+                        "report_file VARCHAR(600), " +
+                        "output_gz " + resolveBinaryType(jdbcUrl) + ")"
         );
 
         try (Connection conn = connection();
@@ -416,6 +454,7 @@ public class JdbcDistributionStore implements DistributionStore {
             stmt.execute("CREATE INDEX IF NOT EXISTS idx_dist_parts_module_finished ON dist_partitions (module_name, finished_at)");
             stmt.execute("CREATE INDEX IF NOT EXISTS idx_dist_parts_session ON dist_partitions (session_id)");
             stmt.execute("CREATE INDEX IF NOT EXISTS idx_dist_lending_session ON dist_lending_preferences (session_id)");
+            stmt.execute("CREATE INDEX IF NOT EXISTS idx_dist_failure_output_session ON dist_test_failure_output (session_id)");
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to initialize distribution schema on " + jdbcUrl, e);
         }
@@ -1175,7 +1214,7 @@ public class JdbcDistributionStore implements DistributionStore {
                 }
             }
             for (String table : List.of("dist_work_submissions", "dist_lending_preferences", "dist_partitions",
-                    "dist_test_executions", "dist_session_changes", "dist_events")) {
+                    "dist_test_executions", "dist_test_failure_output", "dist_session_changes", "dist_events")) {
                 try (PreparedStatement ps = conn.prepareStatement("DELETE FROM " + table + " WHERE session_id=?")) {
                     for (String id : sessionIds) {
                         ps.setString(1, id);
@@ -1614,10 +1653,22 @@ public class JdbcDistributionStore implements DistributionStore {
     @Override
     public long appendEvent(CoordinatorEvent event, String deliveryId, TestExecutionRecord result,
                             List<PartitionRecord> partitions) {
+        return appendEvent(event, deliveryId, result, partitions, null);
+    }
+
+    @Override
+    public long appendEvent(CoordinatorEvent event, String deliveryId, TestExecutionRecord result,
+                            List<PartitionRecord> partitions, FailureOutput output) {
         try (Connection conn = connection()) {
             conn.setAutoCommit(false);
             if (result != null) {
                 saveTestExecution(conn, result);
+                if (output != null) {
+                    try (PreparedStatement ps = conn.prepareStatement(upsertFailureOutputSql)) {
+                        bindFailureOutput(ps, result, output);
+                        ps.executeUpdate();
+                    }
+                }
             }
             for (PartitionRecord partition : partitions) {
                 savePartition(conn, partition);
@@ -1761,6 +1812,240 @@ public class JdbcDistributionStore implements DistributionStore {
         ps.setString(16, truncate(t.uniqueId(), 1024));
     }
 
+    /** Text kept from the start and from the end of a failed test's output, whatever the client sent. */
+    static final int STORED_OUTPUT_HEAD_BYTES = 32 * 1024;
+    static final int STORED_OUTPUT_TAIL_BYTES = 32 * 1024;
+
+    /**
+     * Keeps at most the first 32 KiB and the last 32 KiB of a failed test's output text (UTF-8 bytes, never splitting
+     * a character), with one gap chunk for everything between, so a misbehaving client cannot store more than 64 KiB
+     * per test. Output within the limit is returned as sent.
+     */
+    static FailureOutput trimForStorage(FailureOutput output) {
+        long textBytes = 0;
+        for (OutputChunk chunk : output.chunks()) {
+            if (!chunk.isGap() && chunk.text() != null) {
+                textBytes += utf8Length(chunk.text());
+            }
+        }
+        if (textBytes <= STORED_OUTPUT_HEAD_BYTES + STORED_OUTPUT_TAIL_BYTES) {
+            return output;
+        }
+        long dropped = 0;
+        long kept = 0;
+        java.util.Deque<OutputChunk> middle = new java.util.ArrayDeque<>(output.chunks());
+        // head: whole chunks while they fit, then the start of the first one that does not
+        List<OutputChunk> head = new ArrayList<>();
+        int budget = STORED_OUTPUT_HEAD_BYTES;
+        while (budget > 0 && !middle.isEmpty()) {
+            OutputChunk chunk = middle.pollFirst();
+            if (chunk.isGap()) {
+                dropped += gapBytes(chunk);
+                continue;
+            }
+            String text = chunk.text() != null ? chunk.text() : "";
+            int end = utf8Prefix(text, budget);
+            String keptText = text.substring(0, end);
+            int keptBytes = utf8Length(keptText);
+            budget -= keptBytes;
+            kept += keptBytes;
+            if (!keptText.isEmpty()) {
+                head.add(new OutputChunk(chunk.stream(), keptText, null));
+            }
+            if (end < text.length()) {
+                middle.addFirst(new OutputChunk(chunk.stream(), text.substring(end), null));
+                break;
+            }
+        }
+        // tail: whole chunks from the end while they fit, then the end of the first one that does not
+        List<OutputChunk> tail = new ArrayList<>();
+        budget = STORED_OUTPUT_TAIL_BYTES;
+        while (budget > 0 && !middle.isEmpty()) {
+            OutputChunk chunk = middle.pollLast();
+            if (chunk.isGap()) {
+                dropped += gapBytes(chunk);
+                continue;
+            }
+            String text = chunk.text() != null ? chunk.text() : "";
+            int start = utf8Suffix(text, budget);
+            String keptText = text.substring(start);
+            int keptBytes = utf8Length(keptText);
+            budget -= keptBytes;
+            kept += keptBytes;
+            if (!keptText.isEmpty()) {
+                tail.addFirst(new OutputChunk(chunk.stream(), keptText, null));
+            }
+            if (start > 0) {
+                middle.addLast(new OutputChunk(chunk.stream(), text.substring(0, start), null));
+                break;
+            }
+        }
+        // everything between head and tail becomes the one gap
+        for (OutputChunk chunk : middle) {
+            dropped += chunk.isGap() ? gapBytes(chunk) : utf8Length(chunk.text() != null ? chunk.text() : "");
+        }
+        List<OutputChunk> trimmed = new ArrayList<>(head.size() + tail.size() + 1);
+        trimmed.addAll(head);
+        trimmed.add(OutputChunk.gap(dropped));
+        trimmed.addAll(tail);
+        return new FailureOutput(output.state(), trimmed, output.totalBytes(), kept, true);
+    }
+
+    private static long gapBytes(OutputChunk gap) {
+        return gap.droppedBytes() != null ? Math.max(0L, gap.droppedBytes()) : 0L;
+    }
+
+    private static int utf8Length(String text) {
+        int bytes = 0;
+        for (int i = 0; i < text.length(); i++) {
+            bytes += utf8Width(text, i);
+            if (Character.isHighSurrogate(text.charAt(i)) && i + 1 < text.length()
+                    && Character.isLowSurrogate(text.charAt(i + 1))) {
+                i++;
+            }
+        }
+        return bytes;
+    }
+
+    /** UTF-8 width of the character at {@code i}: 4 for a surrogate pair (counted at its high surrogate). */
+    private static int utf8Width(String text, int i) {
+        char c = text.charAt(i);
+        if (c < 0x80) {
+            return 1;
+        }
+        if (c < 0x800) {
+            return 2;
+        }
+        if (Character.isHighSurrogate(c) && i + 1 < text.length() && Character.isLowSurrogate(text.charAt(i + 1))) {
+            return 4;
+        }
+        return 3;
+    }
+
+    /** End index of the longest prefix of {@code text} that fits {@code budget} UTF-8 bytes. */
+    private static int utf8Prefix(String text, int budget) {
+        int bytes = 0;
+        int i = 0;
+        while (i < text.length()) {
+            int width = utf8Width(text, i);
+            if (bytes + width > budget) {
+                break;
+            }
+            bytes += width;
+            i += width == 4 ? 2 : 1;
+        }
+        return i;
+    }
+
+    /** Start index of the longest suffix of {@code text} that fits {@code budget} UTF-8 bytes. */
+    private static int utf8Suffix(String text, int budget) {
+        int bytes = 0;
+        int i = text.length();
+        while (i > 0) {
+            int start = i - 1;
+            if (Character.isLowSurrogate(text.charAt(start)) && start > 0
+                    && Character.isHighSurrogate(text.charAt(start - 1))) {
+                start--;
+            }
+            int width = utf8Width(text, start);
+            if (bytes + width > budget) {
+                break;
+            }
+            bytes += width;
+            i = start;
+        }
+        return i;
+    }
+
+    private static void bindFailureOutput(PreparedStatement ps, TestExecutionRecord result, FailureOutput output)
+            throws SQLException {
+        output = trimForStorage(output);
+        byte[] compressed = output.chunks().isEmpty() ? null : gzip(DistributionJson.toJson(output.chunks()));
+        if (compressed != null && compressed.length > MAX_OUTPUT_GZ_BYTES) {
+            LOG.warn("Output of failed test {} compresses to {} bytes, above the {} byte limit; saving it without text",
+                    result.id(), compressed.length, MAX_OUTPUT_GZ_BYTES);
+            compressed = null;
+        }
+        ps.setString(1, result.id());
+        ps.setString(2, result.sessionId());
+        ps.setString(3, (output.state() != null ? output.state() : TestOutputState.CAPTURED).name());
+        ps.setLong(4, output.totalBytes());
+        ps.setLong(5, output.keptBytes());
+        ps.setBoolean(6, output.truncated());
+        ps.setString(7, truncate(TestLogRecord.reportFileOf(result.className()), 600));
+        if (compressed == null) {
+            ps.setNull(8, Types.VARBINARY);
+        } else {
+            ps.setBytes(8, compressed);
+        }
+    }
+
+    private static byte[] gzip(String text) {
+        var bytes = new ByteArrayOutputStream();
+        try (var gzip = new GZIPOutputStream(bytes) {
+            {
+                def.setLevel(Deflater.BEST_SPEED);
+            }
+        }) {
+            gzip.write(text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        return bytes.toByteArray();
+    }
+
+    private static List<OutputChunk> gunzipChunks(byte[] compressed) {
+        if (compressed == null) {
+            return List.of();
+        }
+        try (var gzip = new GZIPInputStream(new ByteArrayInputStream(compressed))) {
+            return DistributionJson.fromJson(new String(gzip.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8),
+                    OUTPUT_CHUNKS_TYPE);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    @Override
+    public List<TestLogRecord> listTestLogs(String sessionId) {
+        String sql = "SELECT execution_id, state, total_bytes, kept_bytes, truncated FROM dist_test_failure_output "
+                + "WHERE session_id=? ORDER BY execution_id";
+        List<TestLogRecord> logs = new ArrayList<>();
+        try (Connection conn = connection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, sessionId);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    logs.add(new TestLogRecord(rs.getString(1), TestOutputState.valueOf(rs.getString(2)), rs.getLong(3),
+                            rs.getLong(4), rs.getBoolean(5), null, null));
+                }
+            }
+            return logs;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to list test logs for " + sessionId, e);
+        }
+    }
+
+    @Override
+    public Optional<TestLogRecord> findTestLog(String sessionId, String executionId) {
+        String sql = "SELECT execution_id, state, total_bytes, kept_bytes, truncated, report_file, output_gz "
+                + "FROM dist_test_failure_output WHERE session_id=? AND execution_id=?";
+        try (Connection conn = connection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, sessionId);
+            ps.setString(2, executionId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return Optional.empty();
+                }
+                return Optional.of(new TestLogRecord(rs.getString(1), TestOutputState.valueOf(rs.getString(2)),
+                        rs.getLong(3), rs.getLong(4), rs.getBoolean(5), rs.getString(6), gunzipChunks(rs.getBytes(7))));
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to read test log " + executionId + " of " + sessionId, e);
+        }
+    }
+
     @Override
     public List<Long> appendTestEvents(String deliveryId, List<TestEventWrite> events) {
         boolean insertingEvents = false;
@@ -1768,7 +2053,9 @@ public class JdbcDistributionStore implements DistributionStore {
             conn.setAutoCommit(false);
             try (var history = conn.prepareStatement("INSERT INTO dist_events (session_id, event_json, delivery_id, partition_id) VALUES (?, ?, ?, ?)",
                          new String[] {"sequence_id"});
-                 var results = conn.prepareStatement(INSERT_TEST)) {
+                 var results = conn.prepareStatement(INSERT_TEST);
+                 var outputs = conn.prepareStatement(upsertFailureOutputSql)) {
+                boolean hasOutputs = false;
                 for (int i = 0; i < events.size(); i++) {
                     var write = events.get(i);
                     history.setString(1, write.event().sessionId());
@@ -1780,6 +2067,11 @@ public class JdbcDistributionStore implements DistributionStore {
                     if (write.result() != null) {
                         bindTestInsert(results, write.result());
                         results.addBatch();
+                        if (write.output() != null) {
+                            bindFailureOutput(outputs, write.result(), write.output());
+                            outputs.addBatch();
+                            hasOutputs = true;
+                        }
                     }
                 }
                 insertingEvents = true;
@@ -1796,6 +2088,9 @@ public class JdbcDistributionStore implements DistributionStore {
                 }
                 if (events.stream().anyMatch(write -> write.result() != null)) {
                     results.executeBatch();
+                }
+                if (hasOutputs) {
+                    outputs.executeBatch();
                 }
                 conn.commit();
                 return sequences;

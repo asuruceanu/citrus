@@ -51,12 +51,14 @@ import org.citrusframework.distribution.model.BuildSessionResponse;
 import org.citrusframework.distribution.model.CompleteSessionRequest;
 import org.citrusframework.distribution.model.CoordinatorEvent;
 import org.citrusframework.distribution.model.CreateSessionRequest;
+import org.citrusframework.distribution.model.FailureOutput;
 import org.citrusframework.distribution.model.GeneratedRegistrationKey;
 import org.citrusframework.distribution.model.HistoricalDurationsRequest;
 import org.citrusframework.distribution.model.HistoricalDurationsResponse;
 import org.citrusframework.distribution.model.HistoricalUsageResponse;
 import org.citrusframework.distribution.model.MissingDigestsRequest;
 import org.citrusframework.distribution.model.MissingDigestsResponse;
+import org.citrusframework.distribution.model.OutputChunk;
 import org.citrusframework.distribution.model.PartitionAssignPayload;
 import org.citrusframework.distribution.model.PartitionCompletedPayload;
 import org.citrusframework.distribution.model.PartitionPolicy;
@@ -70,6 +72,7 @@ import org.citrusframework.distribution.model.SubmitWorkResponse;
 import org.citrusframework.distribution.model.TestExecutionRecord;
 import org.citrusframework.distribution.model.TestHistorySummary;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
+import org.citrusframework.distribution.model.TestOutputState;
 import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.model.WorkerRegisterPayload;
 import org.citrusframework.distribution.model.WorkerTestEventPayload;
@@ -356,7 +359,8 @@ class DistributionCoordinatorServerTest {
                 var acknowledgement = collector.nextMessage();
                 assertThat(acknowledgement.type()).isEqualTo(WorkerWsMessage.WORKER_REGISTERED);
                 assertThat(acknowledgement.payload()).containsExactlyInAnyOrderEntriesOf(
-                        Map.of("workerId", "worker", "poolId", poolId, WorkerWsMessage.TEST_EVENTS, true));
+                        Map.of("workerId", "worker", "poolId", poolId, WorkerWsMessage.TEST_EVENTS, true,
+                                WorkerWsMessage.TEST_OUTPUT, true));
                 var stream = httpClient.send(HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/events/stream"))
                         .build(), HttpResponse.BodyHandlers.ofLines());
                 assertThat(stream.statusCode()).isEqualTo(200);
@@ -593,6 +597,7 @@ class DistributionCoordinatorServerTest {
                     HttpResponse.BodyHandlers.ofString());
             assertThat(health.statusCode()).isEqualTo(200);
             assertThat(health.body()).contains("UP");
+            assertThat(DistributionJson.fromJson(health.body(), Map.class)).containsEntry("sseSlowClientDisconnects", 0);
 
             HttpResponse<String> unauth = httpClient.send(
                     HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/sessions")).GET().build(),
@@ -612,6 +617,51 @@ class DistributionCoordinatorServerTest {
                             .GET().build(),
                     HttpResponse.BodyHandlers.ofString());
             assertThat(validAuth.statusCode()).isEqualTo(200);
+        }
+    }
+
+    @Test
+    void streamingBlobUploadsRequireTheToken() throws Exception {
+        Path cacheDir = tempDir.resolve("auth-blob-cache");
+        DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder()
+                .port(0)
+                .authToken("top-secret-token")
+                .cacheDir(cacheDir)
+                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_auth_blobs_" + System.nanoTime()) + ";shutdown=true")
+                .build();
+        byte[] payload = randomBytes(64 * 1024);
+        String sha256 = ClasspathPackager.sha256Hex(payload);
+
+        try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(config)) {
+            server.start();
+            HttpResponse<String> session = httpClient.send(HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/sessions"))
+                            .header("Authorization", "Bearer top-secret-token")
+                            .header("Content-Type", "application/json")
+                            .POST(HttpRequest.BodyPublishers.ofString(DistributionJson.toJson(
+                                    new CreateSessionRequest("citrus", "main", "abc", List.of(), 1, 1))))
+                            .build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(session.statusCode()).as(session.body()).isEqualTo(201);
+            String sessionId = DistributionJson.fromJson(session.body(), BuildSessionResponse.class).sessionId();
+
+            for (String url : List.of(server.baseUrl() + "/api/v1/cache/blobs/" + sha256,
+                    server.baseUrl() + "/api/v1/sessions/" + sessionId + "/test-log-blobs/" + sha256)) {
+                for (String authorization : java.util.Arrays.asList(null, "Bearer wrong")) {
+                    HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(url))
+                            .version(HttpClient.Version.HTTP_1_1)
+                            .timeout(Duration.ofSeconds(30))
+                            .PUT(HttpRequest.BodyPublishers.ofByteArray(payload));
+                    if (authorization != null) {
+                        request.header("Authorization", authorization);
+                    }
+                    HttpResponse<String> response = httpClient.send(request.build(), HttpResponse.BodyHandlers.ofString());
+                    assertThat(response.statusCode()).as(url + " with " + authorization).isEqualTo(401);
+                }
+            }
+            assertThat(new BlobCacheDirectory(cacheDir).contains(sha256)).isFalse();
+            assertThat(cacheDir.resolve("test-logs").resolve(sessionId).resolve(sha256 + ".gz")).doesNotExist();
+            assertThat(tempFiles(cacheDir)).isEmpty();
+            assertThat(logTempFiles(cacheDir)).isEmpty();
         }
     }
 
@@ -681,6 +731,369 @@ class DistributionCoordinatorServerTest {
                     HttpResponse.BodyHandlers.ofByteArray());
             assertThat(downloaded.statusCode()).isEqualTo(200);
             assertThat(downloaded.body()).isEqualTo(payload);
+        }
+    }
+
+    @Test
+    void putBlobStreamsToDisk() throws Exception {
+        Path cacheDir = tempDir.resolve("stream-cache");
+        byte[] payload = randomBytes(8 * 1024 * 1024);
+        String sha256 = ClasspathPackager.sha256Hex(payload);
+
+        try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(blobConfig(cacheDir, "stream"))) {
+            server.start();
+
+            HttpResponse<String> upload = putBlob(server, sha256, HttpRequest.BodyPublishers.ofByteArray(payload));
+            assertThat(upload.statusCode()).as(upload.body()).isEqualTo(201);
+            assertThat(DistributionJson.fromJson(upload.body(), Map.class))
+                    .containsEntry("sha256", sha256)
+                    .containsEntry("sizeBytes", payload.length);
+            assertThat(java.nio.file.Files.readAllBytes(new BlobCacheDirectory(cacheDir).resolveBlobPath(sha256)))
+                    .isEqualTo(payload);
+
+            // A second upload of the same blob keeps the stored copy and leaves no temporary file behind.
+            HttpResponse<String> again = putBlob(server, sha256,
+                    HttpRequest.BodyPublishers.ofInputStream(() -> new java.io.ByteArrayInputStream(payload)));
+            assertThat(again.statusCode()).as(again.body()).isEqualTo(201);
+            assertThat(tempFiles(cacheDir)).isEmpty();
+        }
+    }
+
+    @Test
+    void putBlobRejectsDigestMismatch() throws Exception {
+        Path cacheDir = tempDir.resolve("mismatch-cache");
+        byte[] payload = randomBytes(512 * 1024);
+        String otherSha = "b".repeat(64);
+
+        try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(blobConfig(cacheDir, "mismatch"))) {
+            server.start();
+
+            HttpResponse<String> upload = putBlob(server, otherSha, HttpRequest.BodyPublishers.ofByteArray(payload));
+            assertThat(upload.statusCode()).as(upload.body()).isEqualTo(400);
+            assertThat(upload.body()).contains("SHA-256 mismatch");
+            assertThat(new BlobCacheDirectory(cacheDir).contains(otherSha)).isFalse();
+            assertThat(tempFiles(cacheDir)).isEmpty();
+        }
+    }
+
+    @Test
+    void putBlobRejectsOversizedBody() throws Exception {
+        Path cacheDir = tempDir.resolve("oversized-cache");
+        byte[] payload = randomBytes(2 * 1024 * 1024);
+        String sha256 = ClasspathPackager.sha256Hex(payload);
+
+        try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(
+                blobConfig(cacheDir, "oversized"), UnaryOperator.identity(), 1024 * 1024)) {
+            server.start();
+
+            // No Content-Length: the limit is enforced while streaming.
+            HttpResponse<String> upload = putBlob(server, sha256,
+                    HttpRequest.BodyPublishers.ofInputStream(() -> new java.io.ByteArrayInputStream(payload)));
+            assertThat(upload.statusCode()).as(upload.body()).isEqualTo(413);
+            assertThat(new BlobCacheDirectory(cacheDir).contains(sha256)).isFalse();
+            assertThat(tempFiles(cacheDir)).isEmpty();
+
+            // The server is still usable afterwards.
+            byte[] small = randomBytes(1024);
+            HttpResponse<String> ok = putBlob(server, ClasspathPackager.sha256Hex(small),
+                    HttpRequest.BodyPublishers.ofByteArray(small));
+            assertThat(ok.statusCode()).as(ok.body()).isEqualTo(201);
+        }
+    }
+
+    @Test
+    void putBlobRejectsOversizedContentLengthBeforeReadingTheBody() throws Exception {
+        Path cacheDir = tempDir.resolve("content-length-cache");
+        byte[] payload = randomBytes(2 * 1024 * 1024);
+        String sha256 = ClasspathPackager.sha256Hex(payload);
+
+        try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(
+                blobConfig(cacheDir, "content_length"), UnaryOperator.identity(), 1024 * 1024)) {
+            server.start();
+
+            HttpResponse<String> upload = putBlob(server, sha256, HttpRequest.BodyPublishers.ofByteArray(payload));
+            assertThat(upload.statusCode()).as(upload.body()).isEqualTo(413);
+            assertThat(new BlobCacheDirectory(cacheDir).contains(sha256)).isFalse();
+            assertThat(tempFiles(cacheDir)).isEmpty();
+        }
+    }
+
+    @Test
+    void putBlobDeletesTheTemporaryFileWhenTheClientDisconnects() throws Exception {
+        Path cacheDir = tempDir.resolve("disconnect-cache");
+        String sha256 = "c".repeat(64);
+
+        try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(blobConfig(cacheDir, "disconnect"))) {
+            server.start();
+
+            try (java.net.Socket socket = new java.net.Socket("127.0.0.1", server.port())) {
+                var out = socket.getOutputStream();
+                out.write(("PUT /api/v1/cache/blobs/" + sha256 + " HTTP/1.1\r\nHost: localhost\r\n"
+                        + "Content-Length: 4194304\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                out.write(randomBytes(256 * 1024));
+                out.flush();
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                while (tempFiles(cacheDir).isEmpty() && System.nanoTime() < deadline) {
+                    Thread.sleep(10);
+                }
+                assertThat(tempFiles(cacheDir)).as("temporary file while the upload runs").hasSize(1);
+            }
+
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (!tempFiles(cacheDir).isEmpty() && System.nanoTime() < deadline) {
+                Thread.sleep(10);
+            }
+            assertThat(tempFiles(cacheDir)).isEmpty();
+            assertThat(new BlobCacheDirectory(cacheDir).contains(sha256)).isFalse();
+        }
+    }
+
+    @Test
+    void logBlobUploadDownloadDelete() throws Exception {
+        Path cacheDir = tempDir.resolve("log-cache");
+        byte[] log = randomBytes(300 * 1024);
+        String sha256 = ClasspathPackager.sha256Hex(log);
+
+        try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(blobConfig(cacheDir, "logs"))) {
+            server.start();
+            String sessionId = createSession(server);
+            String url = server.baseUrl() + "/api/v1/sessions/" + sessionId + "/test-log-blobs/" + sha256;
+
+            HttpResponse<String> upload = logRequest(url, "PUT", HttpRequest.BodyPublishers.ofByteArray(log));
+            assertThat(upload.statusCode()).as(upload.body()).isEqualTo(201);
+            assertThat(DistributionJson.fromJson(upload.body(), Map.class))
+                    .containsEntry("sha256", sha256)
+                    .containsEntry("sizeBytes", log.length);
+            assertThat(cacheDir.resolve("test-logs").resolve(sessionId).resolve(sha256 + ".gz")).exists();
+            assertThat(new BlobCacheDirectory(cacheDir).contains(sha256)).as("kept apart from the blob cache").isFalse();
+            assertThat(postJson(server.baseUrl() + "/api/v1/cache/missing", new MissingDigestsRequest(List.of(sha256))).body())
+                    .contains(sha256);
+
+            HttpResponse<byte[]> downloaded = httpClient.send(HttpRequest.newBuilder(URI.create(url)).GET().build(),
+                    HttpResponse.BodyHandlers.ofByteArray());
+            assertThat(downloaded.statusCode()).isEqualTo(200);
+            assertThat(downloaded.headers().firstValue("Content-Type")).contains("application/octet-stream");
+            assertThat(downloaded.body()).isEqualTo(log);
+
+            assertThat(logRequest(url, "DELETE", HttpRequest.BodyPublishers.noBody()).statusCode()).isEqualTo(204);
+            assertThat(logRequest(url, "GET", HttpRequest.BodyPublishers.noBody()).statusCode()).isEqualTo(404);
+            assertThat(logRequest(url, "DELETE", HttpRequest.BodyPublishers.noBody()).statusCode())
+                    .as("deleting a blob that is already gone").isEqualTo(204);
+
+            String otherSha = "d".repeat(64);
+            HttpResponse<String> mismatch = logRequest(server.baseUrl() + "/api/v1/sessions/" + sessionId
+                    + "/test-log-blobs/" + otherSha, "PUT", HttpRequest.BodyPublishers.ofByteArray(log));
+            assertThat(mismatch.statusCode()).isEqualTo(400);
+            assertThat(logRequest(server.baseUrl() + "/api/v1/sessions/" + sessionId + "/test-log-blobs/not-a-digest",
+                    "GET", HttpRequest.BodyPublishers.noBody()).statusCode()).isEqualTo(400);
+            assertThat(logRequest(server.baseUrl() + "/api/v1/sessions/sess-unknown/test-log-blobs/" + sha256,
+                    "PUT", HttpRequest.BodyPublishers.ofByteArray(log)).statusCode())
+                    .as("no logs are stored for an unknown session").isEqualTo(404);
+            assertThat(cacheDir.resolve("test-logs").resolve("sess-unknown")).doesNotExist();
+            assertThat(logTempFiles(cacheDir)).isEmpty();
+        }
+    }
+
+    @Test
+    void logBlobsDeletedWhenSessionCompletes() throws Exception {
+        Path cacheDir = tempDir.resolve("log-cleanup-cache");
+        // Left by an earlier run for a session the store does not know: removed on startup.
+        Path ghost = java.nio.file.Files.createDirectories(cacheDir.resolve("test-logs").resolve("sess-ghost"));
+        java.nio.file.Files.writeString(ghost.resolve("e".repeat(64) + ".gz"), "old");
+        byte[] log = randomBytes(64 * 1024);
+        String sha256 = ClasspathPackager.sha256Hex(log);
+
+        try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(blobConfig(cacheDir, "log_cleanup"))) {
+            server.start();
+            assertThat(ghost).doesNotExist();
+
+            String completed = createSession(server);
+            String aborted = createSession(server);
+            for (String sessionId : List.of(completed, aborted)) {
+                HttpResponse<String> upload = logRequest(server.baseUrl() + "/api/v1/sessions/" + sessionId
+                        + "/test-log-blobs/" + sha256, "PUT", HttpRequest.BodyPublishers.ofByteArray(log));
+                assertThat(upload.statusCode()).as(upload.body()).isEqualTo(201);
+            }
+
+            assertThat(postJson(server.baseUrl() + "/api/v1/sessions/" + completed + "/complete",
+                    new CompleteSessionRequest(0, 0, 0, 0L)).statusCode()).isEqualTo(200);
+            assertThat(postJson(server.baseUrl() + "/api/v1/sessions/" + aborted + "/abort",
+                    Map.of("reason", "stop")).statusCode()).isEqualTo(200);
+
+            for (String sessionId : List.of(completed, aborted)) {
+                Path sessionDir = cacheDir.resolve("test-logs").resolve(sessionId);
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                while (java.nio.file.Files.exists(sessionDir) && System.nanoTime() < deadline) {
+                    Thread.sleep(10);
+                }
+                assertThat(sessionDir).doesNotExist();
+                assertThat(logRequest(server.baseUrl() + "/api/v1/sessions/" + sessionId + "/test-log-blobs/" + sha256,
+                        "PUT", HttpRequest.BodyPublishers.ofByteArray(log)).statusCode())
+                        .as("no logs are stored for a finished session").isEqualTo(404);
+                assertThat(sessionDir).doesNotExist();
+            }
+        }
+    }
+
+    @Test
+    void testLogsRestEndpoints() throws Exception {
+        try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(
+                blobConfig(tempDir.resolve("test-logs-cache"), "test_logs"))) {
+            server.start();
+            String sessionId = createSession(server);
+            String logs = server.baseUrl() + "/api/v1/sessions/" + sessionId + "/test-logs";
+            assertThat(logRequest(logs, "GET", HttpRequest.BodyPublishers.noBody()).body()).isEqualTo("[]");
+
+            var output = new FailureOutput(TestOutputState.CAPTURED,
+                    List.of(OutputChunk.out("hello\n"), OutputChunk.gap(10), OutputChunk.err("bye\n")), 22, 12, true);
+            HttpResponse<String> reported = postJson(server.baseUrl() + "/api/v1/sessions/" + sessionId + "/local-tests",
+                    new ReportLocalTestsRequest("maven-host", List.of(new WorkerTestEventPayload("local", sessionId, 1,
+                            "org.example.LocalIT#fails", "org.example.LocalIT", "fails", TestOutcomeStatus.FAILED, 5L,
+                            "boom", null, List.of(), "uid", null, output))));
+            assertThat(reported.statusCode()).as(reported.body()).isEqualTo(200);
+
+            HttpResponse<String> list = logRequest(logs, "GET", HttpRequest.BodyPublishers.noBody());
+            assertThat(list.statusCode()).as(list.body()).isEqualTo(200);
+            List<Map<String, Object>> summaries = DistributionJson.fromJson(list.body(), List.class);
+            assertThat(summaries).singleElement().satisfies(summary -> assertThat(summary)
+                    .containsOnlyKeys("executionId", "state", "totalBytes", "keptBytes", "truncated")
+                    .containsEntry("state", "CAPTURED").containsEntry("totalBytes", 22)
+                    .containsEntry("keptBytes", 12).containsEntry("truncated", true));
+            String executionId = (String) summaries.getFirst().get("executionId");
+
+            HttpResponse<String> detail = logRequest(logs + "/" + executionId, "GET", HttpRequest.BodyPublishers.noBody());
+            assertThat(detail.statusCode()).as(detail.body()).isEqualTo(200);
+            Map<String, Object> record = DistributionJson.fromJson(detail.body(), Map.class);
+            assertThat(record).containsEntry("executionId", executionId)
+                    .containsEntry("reportFile", "TEST-org.example.LocalIT.xml");
+            assertThat(record.get("chunks")).isEqualTo(List.of(
+                    Map.of("stream", "OUT", "text", "hello\n"),
+                    Map.of("stream", "GAP", "droppedBytes", 10),
+                    Map.of("stream", "ERR", "text", "bye\n")));
+
+            HttpResponse<String> missing = logRequest(logs + "/unknown", "GET", HttpRequest.BodyPublishers.noBody());
+            assertThat(missing.statusCode()).isEqualTo(404);
+            assertThat(DistributionJson.fromJson(missing.body(), Map.class)).containsKey("error");
+            assertThat(logRequest(server.baseUrl() + "/api/v1/sessions/sess-unknown/test-logs", "GET",
+                    HttpRequest.BodyPublishers.noBody()).body()).isEqualTo("[]");
+
+            HttpResponse<String> sessionDetail = logRequest(server.baseUrl() + "/api/v1/sessions/" + sessionId, "GET",
+                    HttpRequest.BodyPublishers.noBody());
+            assertThat(sessionDetail.body()).doesNotContain("hello").doesNotContain("\"output\"");
+        }
+    }
+
+    @Test
+    void failedEventWithFullOutputPassesWebSocket() throws Exception {
+        try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(
+                blobConfig(tempDir.resolve("full-output-cache"), "full_output"))) {
+            server.start();
+            BuildSessionResponse session = DistributionJson.fromJson(postJson(server.baseUrl() + "/api/v1/sessions",
+                    new CreateSessionRequest("citrus", "main", "abc", List.of(), 1, 1)).body(), BuildSessionResponse.class);
+            WorkUnitSpec unit = new WorkUnitSpec("org.example.NoisyIT", "org.example.NoisyIT", null, null, Map.of(), 1_000L);
+            ArtifactRef artifact = new ArtifactRef("test.jar", "d".repeat(64), ArtifactKind.JAR, 128L);
+            assertThat(postJson(server.baseUrl() + "/api/v1/sessions/" + session.sessionId() + "/work",
+                    new SubmitWorkRequest("sub-1", "citrus-http", List.of(artifact), Map.of(), List.of(unit), 1, 0))
+                    .statusCode()).isEqualTo(200);
+
+            WsCollector collector = new WsCollector();
+            WebSocket ws = connectWorker(server.wsUrl(), collector, new WorkerRegisterPayload("worker-noisy", "host", Map.of()));
+            try {
+                assertThat(collector.nextMessage().type()).isEqualTo(WorkerWsMessage.WORKER_REGISTERED);
+                PartitionAssignPayload assign = DistributionJson.convert(collector.nextMessage().payload(), PartitionAssignPayload.class);
+                sendWs(ws, WorkerWsMessage.PARTITION_STARTED, Map.of("partitionId", assign.partitionId(), "sessionId", session.sessionId()));
+
+                // 64 KiB of output (first 32 KiB + last 32 KiB) of control characters that JSON-escape to six bytes each,
+                // so the message is well above the default 64 KiB frame and 256 KiB message limits.
+                String half = "\u0001".repeat(32 * 1024);
+                var output = new FailureOutput(TestOutputState.CAPTURED,
+                        List.of(OutputChunk.out(half), OutputChunk.gap(1_000), OutputChunk.err(half)),
+                        64 * 1024 + 1_000, 64 * 1024, true);
+                @SuppressWarnings("unchecked")
+                Map<String, Object> event = DistributionJson.convert(new WorkerTestEventPayload(assign.partitionId(),
+                        session.sessionId(), assign.attempt(), unit.key(), unit.className(), "noisy",
+                        TestOutcomeStatus.FAILED, 10L, "boom", null, List.of(), "uid", null, output), Map.class);
+                String deliveryId = "0000000000000000001-" + java.util.UUID.randomUUID();
+                Map<String, Object> payload = Map.of(WorkerWsMessage.DELIVERY_ID, deliveryId, "events", List.of(event));
+                assertThat(DistributionJson.toJson(new WorkerWsMessage(WorkerWsMessage.TEST_EVENTS, payload)).length())
+                        .isGreaterThan(262_144);
+                sendWs(ws, WorkerWsMessage.TEST_EVENTS, payload);
+
+                WorkerWsMessage ack = collector.nextMessage();
+                assertThat(ack.type()).isEqualTo(WorkerWsMessage.RESULT_ACK);
+                assertThat(ack.payload()).containsEntry(WorkerWsMessage.DELIVERY_ID, deliveryId);
+                assertThat(collector.closeCode).isNotDone();
+
+                HttpResponse<String> logs = logRequest(server.baseUrl() + "/api/v1/sessions/" + session.sessionId()
+                        + "/test-logs", "GET", HttpRequest.BodyPublishers.noBody());
+                assertThat(logs.statusCode()).as(logs.body()).isEqualTo(200);
+                List<Map<String, Object>> summaries = DistributionJson.fromJson(logs.body(), List.class);
+                assertThat(summaries).singleElement().satisfies(summary ->
+                        assertThat(summary).containsEntry("keptBytes", 64 * 1024));
+            } finally {
+                ws.abort();
+            }
+        }
+    }
+
+    private String createSession(DistributionCoordinatorServer server) throws Exception {
+        HttpResponse<String> created = postJson(server.baseUrl() + "/api/v1/sessions",
+                new CreateSessionRequest("citrus", "main", "abc", List.of(), 1, 0));
+        assertThat(created.statusCode()).as(created.body()).isEqualTo(201);
+        return DistributionJson.fromJson(created.body(), BuildSessionResponse.class).sessionId();
+    }
+
+    private HttpResponse<String> logRequest(String url, String method, HttpRequest.BodyPublisher body) throws Exception {
+        return httpClient.send(HttpRequest.newBuilder(URI.create(url))
+                        .version(HttpClient.Version.HTTP_1_1)
+                        .timeout(Duration.ofSeconds(30))
+                        .method(method, body)
+                        .build(),
+                HttpResponse.BodyHandlers.ofString());
+    }
+
+    private static List<Path> logTempFiles(Path cacheDir) throws java.io.IOException {
+        Path root = cacheDir.resolve("test-logs");
+        if (!java.nio.file.Files.isDirectory(root)) {
+            return List.of();
+        }
+        try (Stream<Path> files = java.nio.file.Files.walk(root)) {
+            return files.filter(p -> p.getFileName().toString().endsWith(".tmp")).toList();
+        }
+    }
+
+    private DistributionCoordinatorConfig blobConfig(Path cacheDir, String name) {
+        return DistributionCoordinatorConfig.builder()
+                .port(0)
+                .cacheDir(cacheDir)
+                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_" + name + "_" + System.nanoTime()) + ";shutdown=true")
+                .build();
+    }
+
+    private HttpResponse<String> putBlob(DistributionCoordinatorServer server, String sha256,
+                                         HttpRequest.BodyPublisher body) throws Exception {
+        return httpClient.send(
+                HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/cache/blobs/" + sha256))
+                        .version(HttpClient.Version.HTTP_1_1)
+                        .timeout(Duration.ofSeconds(30))
+                        .PUT(body)
+                        .build(),
+                HttpResponse.BodyHandlers.ofString());
+    }
+
+    private static byte[] randomBytes(int size) {
+        byte[] bytes = new byte[size];
+        new java.util.Random(size).nextBytes(bytes);
+        return bytes;
+    }
+
+    private static List<Path> tempFiles(Path cacheDir) throws java.io.IOException {
+        Path tmp = cacheDir.resolve("tmp");
+        if (!java.nio.file.Files.isDirectory(tmp)) {
+            return List.of();
+        }
+        try (Stream<Path> files = java.nio.file.Files.list(tmp)) {
+            return files.toList();
         }
     }
 

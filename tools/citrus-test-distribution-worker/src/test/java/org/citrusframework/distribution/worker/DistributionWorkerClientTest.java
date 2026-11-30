@@ -232,6 +232,53 @@ class DistributionWorkerClientTest {
         }
     }
 
+    @Test
+    void sendsNoOutputToACoordinatorThatDoesNotAdvertiseIt() throws Exception {
+        try (var peer = new WorkerPeer()) {
+            DistributionWorkerConfig config = testWorkerBuilder().workerId("worker1").reconnectDelayMs(50)
+                    .cacheDir(tempDir).coordinatorUrl("http://127.0.0.1:" + peer.server.actualPort()).build();
+            // An event with output waits in the durable outbox, as after a disconnect.
+            String scope = java.util.UUID.nameUUIDFromBytes((config.coordinatorUrl() + "\n" + config.workerId())
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+            var outbox = new org.citrusframework.distribution.model.ResultJournal(
+                    tempDir.resolve("result-outbox").resolve(scope));
+            var output = new org.citrusframework.distribution.model.FailureOutput(
+                    org.citrusframework.distribution.model.TestOutputState.CAPTURED,
+                    List.of(org.citrusframework.distribution.model.OutputChunk.out("x".repeat(70_000))), 70_000, 70_000, false);
+            var failed = new org.citrusframework.distribution.model.WorkerTestEventPayload("p", "s", 1, "C#t", "C", "t",
+                    TestOutcomeStatus.FAILED, 5, "boom", "trace", List.of(), "[test:t]", null, output);
+            @SuppressWarnings("unchecked")
+            Map<String, Object> event = DistributionJson.convert(failed, Map.class);
+            outbox.persist(WorkerWsMessage.TEST_EVENT, event);
+
+            try (var worker = new DistributionWorkerClient(config)) {
+                worker.start();
+                var socket = peer.nextSocket();
+                peer.nextMessage(WorkerWsMessage.WORKER_REGISTER);
+                // An older coordinator: batches, but no test output.
+                peer.write(socket, WorkerWsMessage.WORKER_REGISTERED, Map.of("workerId", "worker1",
+                        WorkerWsMessage.TEST_EVENTS, true));
+                assertThat(worker.awaitRegistration(2, TimeUnit.SECONDS)).isTrue();
+                var replayed = peer.nextMessage(WorkerWsMessage.TEST_EVENT);
+                assertThat(replayed.payload()).doesNotContainKey("output").containsEntry("errorMessage", "boom");
+                assertThat(worker.acceptsTestOutput()).isFalse();
+                assertThat(DistributionWorkerClient.forCoordinator(List.of(failed), false))
+                        .singleElement().satisfies(e -> assertThat(e.output()).isNull());
+
+                socket.close((short) 1012, "upgrade");
+                var upgraded = peer.nextSocket();
+                peer.nextMessage(WorkerWsMessage.WORKER_REGISTER);
+                peer.write(upgraded, WorkerWsMessage.WORKER_REGISTERED, Map.of("workerId", "worker1",
+                        WorkerWsMessage.TEST_EVENTS, true, WorkerWsMessage.TEST_OUTPUT, true));
+                assertThat(worker.awaitRegistration(2, TimeUnit.SECONDS)).isTrue();
+                assertThat(peer.nextMessage(WorkerWsMessage.TEST_EVENT).payload()).containsKey("output");
+                assertThat(worker.acceptsTestOutput()).isTrue();
+                assertThat(DistributionWorkerClient.forCoordinator(List.of(failed), true))
+                        .singleElement().satisfies(e -> assertThat(e.output()).isEqualTo(output));
+            }
+        }
+    }
+
     private static class WorkerPeer implements AutoCloseable {
         private final Vertx vertx = Vertx.vertx();
         private final BlockingQueue<ServerWebSocket> sockets = new LinkedBlockingQueue<>();

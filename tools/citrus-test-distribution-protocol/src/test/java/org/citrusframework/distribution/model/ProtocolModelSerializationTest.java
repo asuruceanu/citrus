@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 
 import org.citrusframework.distribution.config.DistributionJson;
+import org.citrusframework.distribution.config.DistributionSettings;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -303,5 +304,52 @@ class ProtocolModelSerializationTest {
                 "{\"localPassedTests\":1,\"localFailedTests\":0,\"localSkippedTests\":0,\"localSerialDurationMs\":50}",
                 CompleteSessionRequest.class);
         assertThat(omittedJson.buildFailed()).isFalse();
+    }
+
+    private static WorkerTestEventPayload event(TestFailureKind kind, FailureOutput output) {
+        return new WorkerTestEventPayload("p1", "s1", 0, "k", "OrderIT", "shouldCreate", TestOutcomeStatus.FAILED,
+                12L, "boom", "trace", List.of("ep"), "uid", kind, output);
+    }
+
+    @Test
+    void eventWithoutOutputSerializesWithoutNewFields() {
+        var event = new WorkerTestEventPayload("p1", "s1", 0, "k", "OrderIT", "shouldCreate",
+                TestOutcomeStatus.PASSED, 12L, null, null, List.of("ep"), "uid");
+        String json = DistributionJson.toJson(event);
+        assertThat(json).doesNotContain("\"output\"").doesNotContain("\"failureKind\"");
+    }
+
+    @Test
+    void failureOutputRoundTrips() {
+        var output = new FailureOutput(TestOutputState.CAPTURED,
+                List.of(OutputChunk.out("a\n"), OutputChunk.gap(10), OutputChunk.err("b\n")), 14, 4, true);
+        var event = event(TestFailureKind.ERROR, output);
+        var decoded = DistributionJson.fromJson(DistributionJson.toJson(event), WorkerTestEventPayload.class);
+        assertThat(decoded).isEqualTo(event);
+
+        var stripped = event.withoutOutput();
+        assertThat(stripped.output()).isNull();
+        assertThat(stripped).isEqualTo(event(TestFailureKind.ERROR, null));
+    }
+
+    @Test
+    void completedPayloadCarriesTestLogs() {
+        var logs = new ArtifactRef("test-logs.jsonl.gz", "abc", ArtifactKind.JAR, 42L);
+        var payload = new PartitionCompletedPayload("p1", "s1", 0, true, null, List.of(), null, logs,
+                TestOutputState.NOT_CAPTURED_IN_WORKER);
+        var decoded = DistributionJson.fromJson(DistributionJson.toJson(payload), PartitionCompletedPayload.class);
+        assertThat(decoded).isEqualTo(payload);
+        assertThat(decoded.testLogs()).isEqualTo(logs);
+        assertThat(decoded.outputCapture()).isEqualTo(TestOutputState.NOT_CAPTURED_IN_WORKER);
+    }
+
+    @Test
+    void outputCaptureModeDefaultsToAll() {
+        assertThat(DistributionSettings.parseOutputCaptureMode(null))
+                .isEqualTo(DistributionSettings.OutputCaptureMode.ALL);
+        assertThat(DistributionSettings.parseOutputCaptureMode("failed"))
+                .isEqualTo(DistributionSettings.OutputCaptureMode.FAILED);
+        assertThatThrownBy(() -> DistributionSettings.parseOutputCaptureMode("x"))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 }

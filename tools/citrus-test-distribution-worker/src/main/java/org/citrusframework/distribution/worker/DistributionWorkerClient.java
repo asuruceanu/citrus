@@ -81,6 +81,8 @@ public final class DistributionWorkerClient implements AutoCloseable {
     private WorkerWsListener connection;
     private ScheduledFuture<?> renewal;
     private volatile boolean supportsEventBatches;
+    /** Whether the coordinator accepts captured output in test events and test log blobs. */
+    private volatile boolean supportsTestOutput;
     private volatile ResultJournal resultOutbox;
     private final ActiveAssignmentTracker assignments = new ActiveAssignmentTracker();
     private volatile CountDownLatch registeredLatch = new CountDownLatch(1);
@@ -149,7 +151,7 @@ public final class DistributionWorkerClient implements AutoCloseable {
             forkedRunner = new ForkedPartitionRunner(config, cache, blobs, (assignment, preparation) ->
                     sendMessageSafe(WorkerWsMessage.PARTITION_INPUTS_READY, Map.of(
                             "partitionId", assignment.partitionId(), "attempt", assignment.attempt(),
-                            "inputPreparation", preparation)));
+                            "inputPreparation", preparation)), this::acceptsTestOutput);
             String resultScope = java.util.UUID.nameUUIDFromBytes((config.coordinatorUrl() + "\n" + config.workerId())
                     .getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
             resultOutbox = new ResultJournal(config.cacheDir().resolve("result-outbox").resolve(resultScope));
@@ -448,15 +450,31 @@ public final class DistributionWorkerClient implements AutoCloseable {
             return;
         }
         try {
-            outbox.replay(message -> sendMessageSafe(message.type(), message.payload()), supportsEventBatches);
+            outbox.replay(message -> sendMessageSafe(message.type(), message.payload()), supportsEventBatches,
+                    supportsTestOutput);
         } catch (RuntimeException e) {
             LOG.warn("Worker {} could not replay pending test results", config.workerId(), e);
         }
     }
 
+    /** Whether the connected coordinator advertised {@link WorkerWsMessage#TEST_OUTPUT} when it registered us. */
+    boolean acceptsTestOutput() {
+        return supportsTestOutput;
+    }
+
+    /**
+     * The events as the coordinator may receive them: without captured output for one that did not advertise
+     * {@link WorkerWsMessage#TEST_OUTPUT}, whose WebSocket frame limit a failed test's output could exceed.
+     */
+    static List<WorkerTestEventPayload> forCoordinator(List<WorkerTestEventPayload> events, boolean outputAccepted) {
+        return outputAccepted ? events
+                : events.stream().map(event -> event.output() == null ? event : event.withoutOutput()).toList();
+    }
+
     private void sendTestEvent(WorkerTestEventPayload event) {
         @SuppressWarnings("unchecked")
-        Map<String, Object> data = DistributionJson.convert(event, Map.class);
+        Map<String, Object> data = DistributionJson.convert(forCoordinator(List.of(event), supportsTestOutput).getFirst(),
+                Map.class);
         sendDurable(WorkerWsMessage.TEST_EVENT, data);
     }
 
@@ -464,7 +482,7 @@ public final class DistributionWorkerClient implements AutoCloseable {
         if (events.size() == 1) {
             sendTestEvent(events.getFirst());
         } else {
-            sendDurable(WorkerWsMessage.TEST_EVENTS, Map.of("events", events));
+            sendDurable(WorkerWsMessage.TEST_EVENTS, Map.of("events", forCoordinator(events, supportsTestOutput)));
         }
     }
 
@@ -480,6 +498,7 @@ public final class DistributionWorkerClient implements AutoCloseable {
         switch (message.type()) {
             case WorkerWsMessage.WORKER_REGISTERED -> {
                 supportsEventBatches = Boolean.TRUE.equals(message.payload().get(WorkerWsMessage.TEST_EVENTS));
+                supportsTestOutput = Boolean.TRUE.equals(message.payload().get(WorkerWsMessage.TEST_OUTPUT));
                 if (!closed.get() && registeredLatch.getCount() > 0) {
                     if (requiresPoolConfirmation()) {
                         long interval = config.registrationRenewalIntervalMs();
@@ -529,7 +548,8 @@ public final class DistributionWorkerClient implements AutoCloseable {
                                     ? (ForkedPartitionRunner.BatchSink) this::sendTestEvents : this::sendTestEvent);
                         PartitionCompletedPayload completed = new PartitionCompletedPayload(assign.partitionId(),
                                 assign.sessionId(), assign.attempt(), result.success(), result.errorMessage(),
-                                result.outputArtifacts(), result.inputPreparation());
+                                result.outputArtifacts(), result.inputPreparation(), result.testLogs(),
+                                result.outputCapture());
                         @SuppressWarnings("unchecked")
                         Map<String, Object> completedMap = DistributionJson.convert(completed, Map.class);
                         var durableCompletion = resultOutbox.persist(WorkerWsMessage.PARTITION_COMPLETED, completedMap);

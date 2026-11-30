@@ -19,9 +19,11 @@ package org.citrusframework.distribution.worker;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -30,17 +32,21 @@ import java.util.List;
 import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.citrusframework.distribution.cache.BlobCacheDirectory;
 import org.citrusframework.distribution.cache.ClasspathPackager;
 import org.citrusframework.distribution.config.DistributionJson;
+import org.citrusframework.distribution.model.ArtifactKind;
 import org.citrusframework.distribution.model.ArtifactRef;
 import org.citrusframework.distribution.model.MissingDigestsRequest;
 import org.citrusframework.distribution.model.MissingDigestsResponse;
@@ -61,6 +67,8 @@ final class CoordinatorBlobClient implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(CoordinatorBlobClient.class);
 
     static final int CHUNK_BYTES = 64 * 1024;
+    static final Duration TEST_LOG_UPLOAD_TIMEOUT = Duration.ofSeconds(30);
+    static final String TEST_LOG_NAME = "test-logs.gz";
 
     private final DistributionWorkerConfig config;
     private final WorkerFileCache cache;
@@ -165,6 +173,40 @@ final class CoordinatorBlobClient implements AutoCloseable {
                 throw new IOException("Failed to upload blob " + sha256 + " to coordinator: HTTP " + put.statusCode());
             }
         }
+    }
+
+    /**
+     * Uploads a batch's gzip test log to {@code PUT /api/v1/sessions/{sessionId}/test-log-blobs/{sha256}}, streamed
+     * from {@code file}, and returns its reference. The whole exchange is bounded by {@link #TEST_LOG_UPLOAD_TIMEOUT}.
+     *
+     * @throws IOException when the coordinator does not answer 200/201 in time
+     */
+    ArtifactRef uploadTestLog(String sessionId, Path file) throws IOException, InterruptedException {
+        String sha256 = ClasspathPackager.sha256Hex(file);
+        long size = Files.size(file);
+        HttpRequest put = request("/api/v1/sessions/" + URLEncoder.encode(sessionId, StandardCharsets.UTF_8)
+                + "/test-log-blobs/" + sha256)
+                .timeout(TEST_LOG_UPLOAD_TIMEOUT)
+                .header("Content-Type", "application/gzip")
+                .PUT(HttpRequest.BodyPublishers.ofFile(file))
+                .build();
+        CompletableFuture<HttpResponse<Void>> exchange = httpClient.sendAsync(put, HttpResponse.BodyHandlers.discarding());
+        HttpResponse<Void> response;
+        try {
+            response = exchange.get(TEST_LOG_UPLOAD_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            exchange.cancel(true);
+            throw new IOException("Test log upload timed out after " + TEST_LOG_UPLOAD_TIMEOUT, e);
+        } catch (InterruptedException e) {
+            exchange.cancel(true);
+            throw e;
+        } catch (ExecutionException e) {
+            throw new IOException("Test log upload failed: " + e.getCause(), e.getCause());
+        }
+        if (response.statusCode() != 200 && response.statusCode() != 201) {
+            throw new IOException("Failed to upload test log " + sha256 + " to coordinator: HTTP " + response.statusCode());
+        }
+        return new ArtifactRef(TEST_LOG_NAME, sha256, ArtifactKind.REGULAR_FILE, size);
     }
 
     /**

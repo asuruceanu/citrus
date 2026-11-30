@@ -87,6 +87,20 @@ public final class ResultJournal {
      * batch's position and that it acknowledges one by one.
      */
     public void replay(Consumer<WorkerWsMessage> sender, boolean batchesSupported) {
+        replay(sender, batchesSupported, true);
+    }
+
+    /**
+     * Replays unacknowledged messages in order, as {@link #replay(Consumer, boolean)}. A coordinator that does not
+     * advertise {@link WorkerWsMessage#TEST_OUTPUT} gets every test event without its captured {@code output}: the
+     * journal keeps it, only the replayed copy drops it, so the message stays small enough for that coordinator.
+     */
+    public void replay(Consumer<WorkerWsMessage> sender, boolean batchesSupported, boolean outputSupported) {
+        Consumer<WorkerWsMessage> target = outputSupported ? sender : message -> sender.accept(withoutOutput(message));
+        replayTo(target, batchesSupported);
+    }
+
+    private void replayTo(Consumer<WorkerWsMessage> sender, boolean batchesSupported) {
         try (var files = Files.list(directory)) {
             for (Path path : files.filter(file -> isMessage(file.getFileName().toString())).sorted().toList()) {
                 try {
@@ -106,6 +120,35 @@ public final class ResultJournal {
         } catch (IOException e) {
             throw new UncheckedIOException("Cannot replay the test result journal", e);
         }
+    }
+
+    /** Copy of a test event or batch without captured output; any other message is returned unchanged. */
+    static WorkerWsMessage withoutOutput(WorkerWsMessage message) {
+        if (message.payload() == null) {
+            return message;
+        }
+        if (WorkerWsMessage.TEST_EVENT.equals(message.type()) && message.payload().containsKey("output")) {
+            var data = new LinkedHashMap<>(message.payload());
+            data.remove("output");
+            return new WorkerWsMessage(message.type(), data);
+        }
+        if (WorkerWsMessage.TEST_EVENTS.equals(message.type())
+                && message.payload().get("events") instanceof java.util.List<?> events) {
+            var stripped = new java.util.ArrayList<Object>(events.size());
+            for (Object event : events) {
+                if (event instanceof Map<?, ?> fields && fields.containsKey("output")) {
+                    var copy = new LinkedHashMap<Object, Object>(fields);
+                    copy.remove("output");
+                    stripped.add(copy);
+                } else {
+                    stripped.add(event);
+                }
+            }
+            var data = new LinkedHashMap<>(message.payload());
+            data.put("events", stripped);
+            return new WorkerWsMessage(message.type(), data);
+        }
+        return message;
     }
 
     /** Returns the single-event replacements of a batch, or {@code null} if the batch is malformed and stays as is. */

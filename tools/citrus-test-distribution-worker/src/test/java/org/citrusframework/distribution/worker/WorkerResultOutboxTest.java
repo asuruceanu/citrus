@@ -91,4 +91,34 @@ class WorkerResultOutboxTest {
         journal.replay(replayed::add, false);
         assertThat(replayed).containsExactly(malformed);
     }
+
+    @Test
+    void shouldStripOutputFromReplayedEventsForACoordinatorWithoutOutputSupport() {
+        var journal = new ResultJournal(cache);
+        var output = Map.of("state", "CAPTURED", "chunks", java.util.List.of(Map.of("text", "kept-in-journal")));
+        var single = journal.persist(WorkerWsMessage.TEST_EVENT, Map.of("partitionId", "partition", "name", "x",
+                "output", output));
+        journal.persist(WorkerWsMessage.TEST_EVENTS, Map.of("events", java.util.List.of(
+                Map.of("partitionId", "partition", "name", "a", "output", output),
+                Map.of("partitionId", "partition", "name", "b"))));
+
+        var legacy = new ArrayList<WorkerWsMessage>();
+        journal.replay(legacy::add, true, false);
+        assertThat(legacy).hasSize(2);
+        assertThat(legacy.get(0).payload()).doesNotContainKey("output")
+                .containsEntry(WorkerWsMessage.DELIVERY_ID, single.payload().get(WorkerWsMessage.DELIVERY_ID));
+        assertThat((java.util.List<?>) legacy.get(1).payload().get("events")).allSatisfy(event ->
+                {
+            assertThat(((Map<?, ?>) event).containsKey("output")).isFalse();
+            assertThat(((Map<?, ?>) event).containsKey("name")).isTrue();
+        });
+
+        var unbatched = new ArrayList<WorkerWsMessage>();
+        journal.replay(unbatched::add, false, false);
+        assertThat(unbatched).hasSize(3).allSatisfy(message -> assertThat(message.payload()).doesNotContainKey("output"));
+
+        var current = new ArrayList<WorkerWsMessage>();
+        journal.replay(current::add, true, true);
+        assertThat(current).anySatisfy(message -> assertThat(message.payload()).containsKey("output"));
+    }
 }
