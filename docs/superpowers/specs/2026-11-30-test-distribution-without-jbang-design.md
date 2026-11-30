@@ -71,6 +71,13 @@ TD has never been released upstream, so breaking the `citrus dist …` commands 
    - Rejected: wrapper scripts (two more scripts to maintain across macOS/Linux); Compose only (running a worker on
      the host would be undocumented).
 
+5. **Worker JVM options in Docker: new `CITRUS_DIST_WORKER_JAVA_OPTS`**, read by `worker-entrypoint.sh` and placed
+   before `-jar` (modelled on Develocity's `TEST_DISTRIBUTION_AGENT_OPTS`). Raised by the builder check: the worker
+   copies its environment into every forked test JVM, so `JAVA_TOOL_OPTIONS` would also change the tests' JVMs.
+   The coordinator forks nothing, so `JAVA_TOOL_OPTIONS` is fine there.
+   - Rejected: documenting `JAVA_TOOL_OPTIONS` with a warning (worker options silently change test JVMs); not
+     documenting worker JVM options at all (gap next to the Develocity-style installation section).
+
 ## Design
 
 ### Entry points
@@ -205,9 +212,13 @@ affected: `ForkedPartitionRunner` adds only selected worker-runtime classes' cod
   `/tmp/playwright-cli/*:/opt/citrus/lib/*`; the builder must make sure Playwright's own runtime dependencies (e.g.
   `gson`) are still on that classpath — simplest is to drop `-DincludeGroupIds` from the `playwright-cli` stage so it
   copies Playwright's full runtime closure, and stop relying on the Citrus `lib/`.
-- `worker-entrypoint.sh`: `worker_command=("-Dcitrus.test.distribution.worker.handshakeTimeoutMs=…" -jar
+- `worker-entrypoint.sh`: `worker_command=(${CITRUS_DIST_WORKER_JAVA_OPTS:-} "-Dcitrus.test.distribution.worker.handshakeTimeoutMs=…" -jar
   /opt/citrus/worker/citrus-test-distribution-worker.jar)`; the two-slot logic, `-D…overflowSlot=true` and
   `--cache-dir` for the overflow slot are unchanged (JVM options stay before `-jar`).
+  `CITRUS_DIST_WORKER_JAVA_OPTS` is split on whitespace (no quoting support, like Develocity's
+  `TEST_DISTRIBUTION_AGENT_OPTS`) and applies to both slot JVMs. `compose.yaml` passes it through
+  (`CITRUS_DIST_WORKER_JAVA_OPTS: ${CITRUS_DIST_WORKER_JAVA_OPTS:-}`). It is not copied into forked test JVMs' JVM
+  arguments — those keep using `CITRUS_DIST_WORKER_FORK_JVM_ARGS`.
 
 ### jbang
 
@@ -257,7 +268,8 @@ the worker and the coordinator:
 - **Docker**: `docker run` of the `worker` / `coordinator` image targets with CLI flags, and the alternative with
   environment variables (`CITRUS_DIST_COORDINATOR_URL`, `CITRUS_DIST_WORKER_POOL`,
   `CITRUS_DIST_WORKER_REGISTRATION_KEY`, …; `CITRUS_DIST_JDBC_*`, `CITRUS_DIST_AUTH_TOKEN` for the coordinator); JVM
-  options through the standard `JAVA_TOOL_OPTIONS` (no new variable); pointer to the Compose stack and its README.
+  options: `CITRUS_DIST_WORKER_JAVA_OPTS` for the worker (see Docker below), the standard `JAVA_TOOL_OPTIONS`
+  for the coordinator, and a warning that `JAVA_TOOL_OPTIONS` on a worker also reaches every forked test JVM; pointer to the Compose stack and its README.
 - **Configuration**: one entry per option — flag(s), environment variable / system property, default, description —
   grouped as Registration (coordinator URL, worker ID, pool, registration key, auth token), Capabilities, Local file
   cache, Lifecycle (drain timeout, duration). States that CLI options win over environment variables and system
@@ -267,7 +279,8 @@ the worker and the coordinator:
   `stop_grace_period`, systemd `TimeoutStopSec`) to at least that value; the UI Drain button /
   `POST /api/v1/workers/{id}/drain` does the same from the coordinator side.
 
-The section only documents behaviour that exists after this change; it adds no new options or variables.
+The section only documents behaviour that exists after this change. The one new variable is
+`CITRUS_DIST_WORKER_JAVA_OPTS` (Decision 5).
 
 Other doc changes:
 
