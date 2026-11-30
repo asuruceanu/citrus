@@ -20,7 +20,7 @@ A distributed test run involves three components:
 
 . *Build Host (Maven Extension + JUnit `LauncherInterceptor`):* Opens a single build session on the coordinator (recording project name, Git branch, commit SHA, and changed workspace files), discovers JUnit Platform test descriptors per module, executes `@LocalOnly` tests locally, packages the test classpath and any declared external input paths into SHA-256 content-addressed blobs, uploads only missing digests, submits remote work units, streams live test and partition events over Server-Sent Events (SSE), writes standard `TEST-*.xml` Surefire/Failsafe reports, and atomically commits any declared output files back into the module.
 . *Coordinator (`DistributionCoordinatorServer`):* Persists sessions, partitions, worker leases, and historical test durations in JDBC (`HSQLDB` or `PostgreSQL`), schedules partitions on capability-matching workers and, when LPT is selected, balances work units using historical execution times (choosing an eligible idle worker by pool priority and then favoring workers least recently assigned), deduplicates classpath/workspace blobs on disk, monitors worker heartbeats, automatically requeues evicted or stalled partitions up to `maxRetries`, and serves the real-time Web UI and REST/SSE APIs.
-. *Workers (`DistributionWorkerClient`):* Maintain outbound WebSocket connections (`/ws/v1/worker`) to the coordinator, advertise auto-detected host capabilities (`os`, `arch`, `jdk`, `cpuCores`, `memoryMb`, `citrus.workspace.v1`) plus user tags, pull missing blobs into a local content-addressed cache, execute assigned partitions in a forked JVM (default) or, with `forkMode=AUTO`, an isolated child-first `ClassLoader` inside the worker JVM, stream per-test outcomes and captured Citrus endpoint names, and drain cleanly on `SIGTERM`.
+. *Workers (`DistributionWorkerClient`):* Maintain outbound WebSocket connections (`/ws/v1/worker`) to the coordinator, advertise auto-detected host capabilities (`os`, `arch`, `jdk`, `cpuCores`, `memoryMb`, `citrus.workspace.v1`) plus user tags, pull missing blobs into a local content-addressed cache, execute assigned partitions in a forked JVM (default) or, with `forkMode=AUTO`, an isolated child-first `ClassLoader` inside the worker JVM, stream per-test outcomes and captured Citrus endpoint names, capture each test's console output when the partition runs in its own JVM (see <<tools-test-distribution-output>>), and drain cleanly on `SIGTERM`.
 
 [[tools-test-distribution-maven]]
 == Maven Quickstart and Build Host Settings
@@ -118,6 +118,10 @@ TIP: Projects that do not use the Maven extension can add `org.citrusframework:c
 |`citrus.test.distribution.cacheDir` / `CITRUS_DIST_CACHE_DIR`
 |Local content-addressed staging/download cache directory (relative paths under Maven resolve inside `target/`).
 |`.citrus-dist/cache`
+
+|`citrus.test.distribution.output.capture` / `CITRUS_DIST_OUTPUT_CAPTURE`
+|Which tests have their console output (stdout and stderr) captured on workers and shown in the build report and Web UI: `ALL`, `FAILED` or `NONE`. The build machine reads the setting and sends it to the workers with each batch. See <<tools-test-distribution-output>>.
+|`ALL`
 |===
 
 Local bypass applies when the selection has no `@RemoteOnly` tests, remote capability requirements, declared workspace inputs or outputs, or explicit workspace fork. The launcher runs the discovered tests directly and reports the results to an existing Maven reactor session, when present. Scheduling and warm bypass use timing history scoped to the Maven root group ID and artifact ID. Set `citrus.test.distribution.projectKey` to distinguish builds that share coordinates. Older sessions without a project key retain their recorded timing history under their project name.
@@ -423,7 +427,7 @@ When `--auth-token` is configured, all `/api/*` and `/ws/v1/worker` endpoints re
 
 |`/health`
 |`GET`
-|Liveness probe returning `{"status":"UP"}`.
+|Liveness probe returning `{"status":"UP"}` and, among other counters, `sseSlowClientDisconnects`: the number of SSE clients disconnected for falling more than 1 MiB behind. Such a client resumes with `Last-Event-ID`.
 
 |`/` , `/ui` , `/ui/*`
 |`GET`
@@ -464,6 +468,18 @@ When `--auth-token` is configured, all `/api/*` and `/ws/v1/worker` endpoints re
 |`/api/v1/sessions/:sessionId/events`
 |`GET` (SSE)
 |Streams real-time session events (`session.created`, `work.submitted`, `partition.assigned`, `test.event`, `partition.requeued`, `partition.lost`, `partition.completed`, `session.completed`, `session.aborted`) with replay from sequence `0`.
+
+|`/api/v1/sessions/:sessionId/test-logs`
+|`GET`
+|Lists the failed test executions of a session whose captured output is stored (JSON).
+
+|`/api/v1/sessions/:sessionId/test-logs/:executionId`
+|`GET`
+|Returns the stored output of one failed test execution (JSON), or `404` if there is none.
+
+|`/api/v1/sessions/:sessionId/test-log-blobs/:sha256`
+|`PUT`, `GET`, `DELETE`
+|Uploads (limit 64 MiB), downloads or deletes a compressed per-batch log blob. Workers upload the blob and the build machine downloads it to replay the output into its reports.
 
 |`/api/v1/events/stream`
 |`GET` (SSE)
@@ -549,9 +565,11 @@ Lists build sessions, named after the root Maven project (hover the name for the
 Inspects a single build session across five session KPIs (`Passed Tests`, `Failed Tests`, `Flaky Recovered`, `Wall vs Serial Time`, `Blob Cache Hit`), an `✕ Abort Session` control while `RUNNING`, a banner with the failure reason of a `FAILED` session (for example the failing module and its failed test count), and four sub-tabs:
 
 * *Execution Waterfall (`waterfall`):* Renders an interactive worker-swimlane SVG Gantt chart of all partition attempts, colored by Maven module with a legend, alongside the *Partition Breakdown* table. When a worker disconnects or stalls mid-partition, attempt `#1` remains visible as `LOST` on the original worker swimlane while attempt `#2` renders on the recovery worker swimlane. Clicking any waterfall bar or partition row opens the *Partition Detail Modal* showing state, attempt number, worker assignment, required capabilities, Failure / Eviction Reason (`errorMessage`), *Workspace & External Test Resources* (`moduleName`, `forkWorkspace` isolation mode, `workingDirectory`, materialized `inputPaths`, declared `outputPaths`, and collected `producedOutputs`), work units, and executed tests.
-* *Test Executions (`tests`):* Lists every remote and `@LocalOnly` test execution with status pills (`ALL`, `FAILED`, `FLAKY`, `PASSED`, `SKIPPED`) and search across test class, method, worker ID, or *Citrus Endpoints*. During execution on both remote workers and local fallback runs, Citrus automatically hooks `CitrusInstanceManager` / `TestActionListener` to record the deduplicated Citrus endpoint names (or endpoint URIs) exercised by each test, displaying them as inline badges and in the *Test Execution Detail Modal*.
-* *Failing Tests (`failures`):* Surfaces full stack traces with one-click `Copy Trace` buttons for every `FAILED` test execution, *and* renders partition-level crash or eviction diagnostic cards whenever a partition fails or is lost (`FAILED` or `LOST` with `errorMessage`) — ensuring forked JVM crashes, `ClassNotFoundException`, undeclared working-directory writes (`cwdCheck=FAIL`), or aborted partitions are immediately visible even when zero individual JUnit tests completed.
+* *Test Executions (`tests`):* Lists every remote and `@LocalOnly` test execution with status pills (`ALL`, `FAILED`, `FLAKY`, `PASSED`, `SKIPPED`) and search across test class, method, worker ID, or *Citrus Endpoints*. During execution on both remote workers and local fallback runs, Citrus automatically hooks `CitrusInstanceManager` / `TestActionListener` to record the deduplicated Citrus endpoint names (or endpoint URIs) exercised by each test, displaying them as inline badges and in the *Test Execution Detail Modal*. A log icon marks executions with captured output; it opens the detail window on its *Logs* tab.
+* *Failing Tests (`failures`):* Surfaces full stack traces with one-click `Copy Trace` buttons and a *View logs* button for every `FAILED` test execution, *and* renders partition-level crash or eviction diagnostic cards whenever a partition fails or is lost (`FAILED` or `LOST` with `errorMessage`) — ensuring forked JVM crashes, `ClassNotFoundException`, undeclared working-directory writes (`cwdCheck=FAIL`), or aborted partitions are immediately visible even when zero individual JUnit tests completed.
 * *Changed Files (`files`):* Shows the status of each tracked workspace file captured when the Maven session started. Expand a file to see its captured Git diff preview and line counts where available. The coordinator stores at most 8 KiB of preview output per file and 32 KiB per session. Older sessions display the recorded file paths.
+
+The detail window of a failed test has a *Failure* tab (stack trace) and a *Logs* tab (captured output). Deep link: `#session/<sessionId>/tests/<executionId>/logs`. See <<tools-test-distribution-output>>.
 
 Long lists (build sessions, partitions, test executions and test history) are paginated; a table returns to its first page when the selected session or one of its filters changes.
 
@@ -738,6 +756,8 @@ Agent `http://localhost:8084`
 |`CITRUS_AGENT_MODE` |`citrus.agent.mode` |`standalone` (also accepts `worker`)
 |===
 
+The output capture mode (`CITRUS_DIST_OUTPUT_CAPTURE`) is not a worker setting. The build machine sends it to the worker with each batch.
+
 === Worker capabilities
 
 The worker detects `os`, `arch`, `jdk` (Java feature version), `cpuCores` (available processors) and `memoryMb`
@@ -798,6 +818,48 @@ logs one warning and keeps its HTTP service running. Check the coordinator's wor
 On `SIGTERM`, the worker signals `worker.draining` so the coordinator stops assigning it new partitions.
 The JBang worker gives an active partition up to 30 seconds to finish. Citrus Agent allows up to 15 seconds.
 The worker then closes the connection and releases the cache lock.
+
+[[tools-test-distribution-output]]
+== Per-test Output
+
+Test output is captured on the worker and shown in the build, in the Surefire/Failsafe reports and in the Web UI.
+
+=== Capture on workers
+
+A batch that runs in its own JVM (`forkMode=ALWAYS`, or `AUTO` for batches with inputs, outputs or `fork=true`) captures the stdout and stderr of every test. The worker writes one gzip log per batch and uploads it once to the coordinator after the batch finishes. The upload has a 30 second limit, and a failed upload never fails the batch. stdout no longer reaches the worker's own output; stderr still feeds the 50-line crash tail of a failed partition.
+
+Limits:
+
+* 1 MiB per test. A longer output keeps its beginning and end and contains `[output truncated, N bytes dropped]` in between.
+* 50 MiB compressed per batch.
+
+Output printed outside a running test is attached to its test class.
+
+Batches that run inside the worker JVM (`forkMode=AUTO`) are not captured. Their reports carry the note `output capture is not available for tests run inside the worker (forkMode=AUTO)`.
+
+=== Choosing what is captured
+
+Set `citrus.test.distribution.output.capture` (environment variable `CITRUS_DIST_OUTPUT_CAPTURE`) on the build machine:
+
+[cols="1,4",options="header"]
+|===
+|Value |Effect
+|`ALL` (default) |Capture the output of every test.
+|`FAILED` |Capture every test but keep the output of failed tests only.
+|`NONE` |Capture nothing.
+|===
+
+=== Build reports
+
+With the Maven extension, the build downloads the logs and replays the output into Surefire, so it lands in the `system-out` and `system-err` elements of the `TEST-*.xml` reports. Without the extension, the report writer writes those elements itself, and unexpected exceptions count as `<error>` instead of `<failure>`.
+
+Local tests on the build machine keep Surefire's own capture. The trimmed output (first 32 KiB and last 32 KiB) of a failed local test is also sent to the coordinator, so the Web UI can show it.
+
+=== Coordinator storage
+
+* Log blobs are stored under `<cacheDir>/test-logs/<sessionId>/`, separate from the blob cache. They are deleted after the build downloads them, when the session finishes or is deleted, and at coordinator startup.
+* The output of failed tests (first 32 KiB and last 32 KiB per test, at most 1 MiB per batch) is stored compressed in the database table `dist_test_failure_output` and is deleted with the session. This is what the Web UI shows once the blobs are gone.
+* All blob uploads stream to disk instead of being buffered in memory. The worker WebSocket accepts frames and messages of up to 2 MiB.
 
 [[tools-test-distribution-annotations]]
 == Placement Annotations
@@ -1022,7 +1084,7 @@ Agent `http://localhost:8084`
 |`citrus.test.distribution.worker.forkMode` / `CITRUS_DIST_WORKER_FORK_MODE`
 |`ALWAYS` runs every partition in a fresh JVM, so containers, system properties, static state and threads left behind
 by one partition cannot affect the next. `AUTO` runs partitions in the shared worker JVM (faster, less isolated) and forks
-only those with inputs, outputs or `fork=true`.
+only those with inputs, outputs or `fork=true`. Test output is captured only for forked partitions (see <<tools-test-distribution-output>>).
 |`ALWAYS`
 |`citrus.test.distribution.worker.forkJvmArgs` / `CITRUS_DIST_WORKER_FORK_JVM_ARGS`
 |Whitespace-separated JVM arguments for forked partitions (quoting is not interpreted). For short partitions,
