@@ -1130,9 +1130,9 @@ ignored). Use `WARN` when several
 daemons share a directory.
 |`FAIL`
 |`citrus.test.distribution.worker.drainTimeout` / `CITRUS_DIST_WORKER_DRAIN_TIMEOUT`
-|How long a standalone worker waits for its running batch after `SIGTERM` or a drain request. Use whole numbers with the
-units `h`, `m`, `s` or `ms` (`10m`, `90s`, `1h30m`, `500ms`), or `0`. Decimals such as `1.5m`, `us`, `ns`, and a number
-without a unit are rejected and the worker does not start. Use at least 2 minutes. With Docker, set the container's
+|How long a standalone worker waits for its running batch after `SIGTERM` or a drain request. Use the duration format Docker
+Compose accepts: numbers, optionally with a fraction, followed by `h`, `m`, `s`, `ms`, `us` (or `µs`) or `ns`, such as `10m`,
+`90s`, `1.5m` or `1h30m`, or `0`. A number without a unit, or a negative value, is rejected and the worker does not start. Use at least 2 minutes. With Docker, set the container's
 stop grace period to at least this value; a plain `docker stop` waits only 10 seconds unless you pass `-t`.
 Citrus Agent workers drain for a fixed 15 seconds on shutdown.
 |`10m`

@@ -89,9 +89,9 @@ Because of `restart: on-failure`, a drained worker stays stopped, and after a Do
 not started automatically either. To restore capacity, start the containers again with `docker compose up -d` or
 `docker compose up -d --scale worker=N`.
 
-`CITRUS_DIST_WORKER_DRAIN_TIMEOUT` (default `10m`) sets how long a worker waits for its batch. Use whole numbers with
-the units `h`, `m`, `s` or `ms`, such as `90s`, `10m`, or `1h30m`, or `0`. Decimals (`1.5m`), `us` and `ns` are rejected,
-and the worker then refuses to start, which with `restart: on-failure` becomes a restart loop. Closing the worker takes
+`CITRUS_DIST_WORKER_DRAIN_TIMEOUT` (default `10m`) sets how long a worker waits for its batch. It uses the same
+duration format as `stop_grace_period`: numbers, optionally with a fraction, followed by `h`, `m`, `s`, `ms`, `us` or `ns`,
+such as `90s`, `10m`, `1.5m` or `1h30m`, or `0`. A number without a unit is rejected, and the worker then refuses to start, which with `restart: on-failure` becomes a restart loop. Closing the worker takes
 up to about 18 seconds after the wait, so use at least 2 minutes. These rules describe the standalone worker used by
 this Compose stack. A Citrus Agent worker (`citrus-agent --mode worker`) drains for a fixed 15 seconds on shutdown, and
 on the Drain button it stops taking work and reconnecting but its process keeps running. Compose also uses this value as the container's `stop_grace_period`. Once the
@@ -180,7 +180,7 @@ stop, and cleanup when you select a project name.
 | `CITRUS_DIST_WORKER_HANDSHAKE_TIMEOUT_MS` | `90000` | Time allowed for a forked test JVM to connect to its worker during startup. |
 | `CITRUS_DIST_WORKER_MAX_SLOTS` | `1` | Set to `2` to allow a second partition when work is queued. |
 | `CITRUS_DIST_WORKERS` | `8` | Sets the number of worker replicas. |
-| `CITRUS_DIST_WORKER_DRAIN_TIMEOUT` | `10m` | How long a standalone worker waits for its running batch after `SIGTERM` or a drain. Whole numbers with `h`, `m`, `s` or `ms` only. Use at least 2 minutes. Also the container stop grace period. |
+| `CITRUS_DIST_WORKER_DRAIN_TIMEOUT` | `10m` | How long a standalone worker waits for its running batch after `SIGTERM` or a drain. Same duration format as `stop_grace_period` (`90s`, `1.5m`, `1h30m`). Use at least 2 minutes. Also the container stop grace period. |
 | `CITRUS_DIST_JDBC_PASSWORD` | `citrus` | Sets the initial PostgreSQL password and the coordinator's JDBC password. Configure it before creating the database volume. To change it later, update the PostgreSQL role as well. |
 | `CITRUS_DIST_AUTH_TOKEN` | Empty | Enables bearer authentication on the coordinator and supplies the token to the workers. Export the same value for Maven. |
 | `CITRUS_DIST_DOCKER_GID` | Detected by `start.sh` | Group that can access the Docker engine socket. |

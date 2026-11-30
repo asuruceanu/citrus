@@ -18,6 +18,8 @@ package org.citrusframework.distribution.config;
 
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -751,8 +753,10 @@ public final class DistributionSettings {
     }
 
     /**
-     * Parses a Compose-style duration: one or more {@code <digits><unit>} parts (units {@code h}, {@code m},
-     * {@code s}, {@code ms}, e.g. {@code 1h30m}), or the bare {@code 0}.
+     * Parses a duration in the format Docker Compose accepts: one or more {@code <number><unit>} parts, where the
+     * number may have a fraction (e.g. {@code 1.5m}, {@code .5s}) and the unit is {@code h}, {@code m}, {@code s},
+     * {@code ms}, {@code us}, {@code \u00b5s} or {@code ns} (e.g. {@code 1h30m}, {@code 2h45m30.5s}), or the bare
+     * {@code 0}. Signs are not accepted.
      *
      * @throws IllegalArgumentException naming {@code settingName} for any other value
      */
@@ -761,31 +765,35 @@ public final class DistributionSettings {
         if (trimmed.equals("0")) {
             return Duration.ZERO;
         }
-        Matcher whole = COMPOSE_DURATION.matcher(trimmed);
-        if (trimmed.isEmpty() || !whole.matches()) {
+        if (trimmed.isEmpty() || !COMPOSE_DURATION.matcher(trimmed).matches()) {
             throw new IllegalArgumentException("Invalid " + settingName + " '" + value
-                    + "': expected a duration like 10m, 90s, 1h30m or 500ms");
+                    + "': expected a duration like 10m, 90s, 1.5m, 1h30m or 500ms");
         }
         Matcher part = COMPOSE_DURATION_PART.matcher(trimmed);
-        Duration total = Duration.ZERO;
+        BigDecimal nanos = BigDecimal.ZERO;
+        while (part.find()) {
+            nanos = nanos.add(new BigDecimal(part.group(1)).multiply(BigDecimal.valueOf(switch (part.group(2)) {
+                case "h" -> 3_600_000_000_000L;
+                case "m" -> 60_000_000_000L;
+                case "s" -> 1_000_000_000L;
+                case "ms" -> 1_000_000L;
+                case "us", "\u00b5s" -> 1_000L;
+                default -> 1L;
+            })));
+        }
         try {
-            while (part.find()) {
-                long amount = Long.parseLong(part.group(1));
-                total = total.plus(switch (part.group(2)) {
-                    case "h" -> Duration.ofHours(amount);
-                    case "m" -> Duration.ofMinutes(amount);
-                    case "s" -> Duration.ofSeconds(amount);
-                    default -> Duration.ofMillis(amount);
-                });
-            }
-        } catch (NumberFormatException | ArithmeticException e) {
+            return Duration.ofNanos(nanos.setScale(0, RoundingMode.DOWN).longValueExact());
+        } catch (ArithmeticException e) {
             throw new IllegalArgumentException("Invalid " + settingName + " '" + value + "': value out of range", e);
         }
-        return total;
     }
 
-    private static final Pattern COMPOSE_DURATION = Pattern.compile("(\\d+(ms|h|m|s))+");
-    private static final Pattern COMPOSE_DURATION_PART = Pattern.compile("(\\d+)(ms|h|m|s)");
+    private static final String COMPOSE_DURATION_NUMBER = "(?:\\d+(?:\\.\\d*)?|\\.\\d+)";
+    private static final String COMPOSE_DURATION_UNIT = "(?:ns|us|\u00b5s|ms|h|m|s)";
+    private static final Pattern COMPOSE_DURATION = Pattern.compile(
+            "(?:" + COMPOSE_DURATION_NUMBER + COMPOSE_DURATION_UNIT + ")+");
+    private static final Pattern COMPOSE_DURATION_PART = Pattern.compile(
+            "(" + COMPOSE_DURATION_NUMBER + ")(" + COMPOSE_DURATION_UNIT + ")");
 
     public static Duration getWorkerDrainTimeout() {
         String raw = getString(WORKER_DRAIN_TIMEOUT_PROPERTY, WORKER_DRAIN_TIMEOUT_ENV, null);

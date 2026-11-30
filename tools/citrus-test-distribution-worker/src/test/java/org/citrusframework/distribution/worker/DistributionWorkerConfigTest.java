@@ -69,7 +69,15 @@ class DistributionWorkerConfigTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"10", "ten minutes", "-5m", "", "5x"})
+    @CsvSource({"1.5m,90000000000", "2h45m30.5s,9930500000000", ".5s,500000000", "300us,300000", "300µs,300000",
+            "10ns,10", "1m500ms,60500000000", "0.000000001s,1"})
+    void parsesDecimalAndSubMillisecondDurationsLikeCompose(String value, long nanos) {
+        assertThat(DistributionSettings.parseComposeDuration(value, "CITRUS_DIST_WORKER_DRAIN_TIMEOUT").toNanos())
+                .isEqualTo(nanos);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"10", "ten minutes", "-5m", "", "5x", "1.5", "1..5s", "+5m", ".s", "5 m"})
     void rejectsDrainTimeoutWithoutUnit(String value) {
         assertThatThrownBy(() -> DistributionSettings.parseComposeDuration(value, "CITRUS_DIST_WORKER_DRAIN_TIMEOUT"))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("CITRUS_DIST_WORKER_DRAIN_TIMEOUT");
