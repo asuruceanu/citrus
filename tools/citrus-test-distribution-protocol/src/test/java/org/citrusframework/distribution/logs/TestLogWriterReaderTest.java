@@ -61,14 +61,57 @@ class TestLogWriterReaderTest {
             TestLogReader.Entry a = reader.test("[engine:junit]/[class:A]/[method:a()]").orElseThrow();
             assertThat(a.text(false)).isEqualTo("A1 line\nA2 line\n");
             assertThat(a.text(true)).isEqualTo("A err\n");
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            ByteArrayOutputStream err = new ByteArrayOutputStream();
+            StringBuilder out = new StringBuilder();
+            StringBuilder err = new StringBuilder();
             a.copyTo(out, err);
-            assertThat(out.toString(StandardCharsets.UTF_8)).isEqualTo("A1 line\nA2 line\n");
-            assertThat(err.toString(StandardCharsets.UTF_8)).isEqualTo("A err\n");
+            assertThat(out).hasToString("A1 line\nA2 line\n");
+            assertThat(err).hasToString("A err\n");
             assertThat(reader.test("[engine:junit]/[class:B]/[method:b()]").orElseThrow().text(false))
                     .isEqualTo("B1 line\nB2 line\n");
             assertThat(reader.batchLimitReached()).isFalse();
+        }
+    }
+
+    @Test
+    void copiesMultibyteTextSplitAcrossReadsAndSegmentsAsDecodedCharacters() throws Exception {
+        Path log = tempDir.resolve("batch.log.gz");
+        String text = "\u00e4\u20ac\uD83D\uDE00 ".repeat(3_000);
+        String errText = "\u00f6\u20ac\uD83D\uDE01 ".repeat(1_000);
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        byte[] errBytes = errText.getBytes(StandardCharsets.UTF_8);
+        assertThat(bytes.length).isGreaterThan(8 * KIB);
+        assertThat((bytes.length + 1000) / 1001 * 347).isGreaterThanOrEqualTo(errBytes.length);
+        try (TestLogWriter writer = new TestLogWriter(log, OutputCaptureMode.ALL,
+                TestLogWriter.PER_ENTRY_CAP, TestLogWriter.BATCH_CAP)) {
+            int a = writer.open(EntryKind.TEST, "a", "C", "a()");
+            int other = writer.open(EntryKind.TEST, "other", "C", "other()");
+            // 1001-byte pieces split characters; the other test's writes in between end every segment mid-character
+            for (int off = 0, piece = 0; off < bytes.length; off += 1001, piece++) {
+                writer.write(a, false, bytes, off, Math.min(1001, bytes.length - off));
+                if (piece % 3 == 0) {
+                    write(writer, other, false, "x");
+                }
+                int errOff = piece * 347;
+                if (errOff < errBytes.length) {
+                    writer.write(a, true, errBytes, errOff, Math.min(347, errBytes.length - errOff));
+                }
+            }
+            writer.finish(a, false);
+            writer.finish(other, false);
+        }
+
+        try (TestLogReader reader = TestLogReader.index(log, tempDir)) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            ByteArrayOutputStream err = new ByteArrayOutputStream();
+            java.nio.charset.Charset utf16 = StandardCharsets.UTF_16LE;
+            java.io.PrintStream outStream = new java.io.PrintStream(out, true, utf16);
+            java.io.PrintStream errStream = new java.io.PrintStream(err, true, utf16);
+            reader.test("a").orElseThrow().copyTo(outStream, errStream);
+            outStream.flush();
+            errStream.flush();
+            assertThat(out.toString(utf16)).isEqualTo(text);
+            assertThat(err.toString(utf16)).isEqualTo(errText);
+            assertThat(reader.test("a").orElseThrow().text(false)).isEqualTo(text);
         }
     }
 
@@ -183,10 +226,12 @@ class TestLogWriterReaderTest {
         try (TestLogReader reader = TestLogReader.index(cut, spoolDir)) {
             assertThat(reader.test("a").orElseThrow().text(false))
                     .isEqualTo(new String(first, StandardCharsets.US_ASCII));
-            if (reader.test("b").isPresent()) {
-                assertThat(new String(second, StandardCharsets.US_ASCII))
-                        .startsWith(reader.test("b").get().text(false));
-            }
+            // only the end of the deflate stream is cut: b's entry record survives, its last chunk and finish do not
+            TestLogReader.Entry b = reader.test("b").orElseThrow();
+            assertThat(b.finished()).isFalse();
+            String partial = b.text(false);
+            assertThat(partial).hasSizeLessThan(second.length);
+            assertThat(new String(second, StandardCharsets.US_ASCII)).startsWith(partial);
         }
         assertThat(spoolDir).isEmptyDirectory();
     }

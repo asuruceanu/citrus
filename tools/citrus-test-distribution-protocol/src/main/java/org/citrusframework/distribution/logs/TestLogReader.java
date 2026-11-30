@@ -18,7 +18,6 @@ package org.citrusframework.distribution.logs;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.DataInputStream;
 import java.io.EOFException;
@@ -27,6 +26,9 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.CharBuffer;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -214,20 +216,25 @@ public final class TestLogReader implements Closeable {
             return totalBytes;
         }
 
-        /** Streams the entry's output in order; gap notes go to {@code out}. */
-        public void copyTo(OutputStream out, OutputStream err) throws IOException {
+        /**
+         * Streams the entry's output in order as text; gap notes go to {@code out}. Each stream is decoded as UTF-8 by
+         * one decoder that keeps its state across reads and segments, so a character split between two writes is
+         * printed whole, and a {@link java.io.PrintStream} target encodes it with its own charset. A character cut by
+         * a gap or by the end of the entry becomes U+FFFD.
+         */
+        public void copyTo(Appendable out, Appendable err) throws IOException {
             copy(out, err);
         }
 
         /** One stream as a String; the stdout text includes the gap notes. */
         public String text(boolean stderr) throws IOException {
-            ByteArrayOutputStream target = new ByteArrayOutputStream();
+            StringBuilder target = new StringBuilder();
             if (stderr) {
                 copy(null, target);
             } else {
                 copy(target, null);
             }
-            return target.toString(StandardCharsets.UTF_8);
+            return target.toString();
         }
 
         private void addChunk(boolean stderr, long offset, int length) {
@@ -241,20 +248,27 @@ public final class TestLogReader implements Closeable {
             segments.add(new Segment(stderr, offset, length, 0));
         }
 
-        private void copy(OutputStream out, OutputStream err) throws IOException {
+        private void copy(Appendable out, Appendable err) throws IOException {
             if (segments.isEmpty()) {
                 return;
             }
+            Utf8Text outText = out != null ? new Utf8Text(out) : null;
+            Utf8Text errText = err != null ? new Utf8Text(err) : null;
             try (FileChannel channel = FileChannel.open(reader.spool, StandardOpenOption.READ)) {
                 ByteBuffer buffer = ByteBuffer.allocate(BUFFER);
                 for (Segment segment : segments) {
                     if (segment.gap > 0) {
-                        if (out != null) {
-                            out.write(TestLogFormat.gapNote(segment.gap).getBytes(StandardCharsets.UTF_8));
+                        // the bytes around a gap do not belong together
+                        if (outText != null) {
+                            outText.end();
+                            out.append(TestLogFormat.gapNote(segment.gap));
+                        }
+                        if (errText != null) {
+                            errText.end();
                         }
                         continue;
                     }
-                    OutputStream target = segment.stderr ? err : out;
+                    Utf8Text target = segment.stderr ? errText : outText;
                     if (target == null) {
                         continue;
                     }
@@ -266,12 +280,71 @@ public final class TestLogReader implements Closeable {
                         if (n < 0) {
                             throw new EOFException("Test log spool ended early");
                         }
-                        target.write(buffer.array(), 0, n);
+                        target.write(buffer.array(), n);
                         position += n;
                         remaining -= n;
                     }
                 }
             }
+            if (outText != null) {
+                outText.end();
+            }
+            if (errText != null) {
+                errText.end();
+            }
+        }
+    }
+
+    /** Streaming UTF-8 decoder for one output stream; an incomplete character waits for the next write. */
+    private static final class Utf8Text {
+        private final Appendable target;
+        private final CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPLACE)
+                .onUnmappableCharacter(CodingErrorAction.REPLACE);
+        private final ByteBuffer bytes = ByteBuffer.allocate(BUFFER + 4);
+        private final CharBuffer chars = CharBuffer.allocate(BUFFER);
+
+        private Utf8Text(Appendable target) {
+            this.target = target;
+        }
+
+        void write(byte[] b, int len) throws IOException {
+            int off = 0;
+            while (off < len) {
+                int n = Math.min(bytes.remaining(), len - off);
+                bytes.put(b, off, n);
+                off += n;
+                bytes.flip();
+                decode(false);
+                bytes.compact();
+            }
+        }
+
+        /** Emits what is pending, an incomplete character as U+FFFD, and starts over. */
+        void end() throws IOException {
+            bytes.flip();
+            decode(true);
+            while (decoder.flush(chars).isOverflow()) {
+                drain();
+            }
+            drain();
+            decoder.reset();
+            bytes.clear();
+        }
+
+        private void decode(boolean endOfInput) throws IOException {
+            while (decoder.decode(bytes, chars, endOfInput).isOverflow()) {
+                drain();
+            }
+            drain();
+        }
+
+        private void drain() throws IOException {
+            chars.flip();
+            if (chars.hasRemaining()) {
+                target.append(chars);
+            }
+            chars.clear();
         }
     }
 
