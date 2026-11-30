@@ -318,6 +318,10 @@ public class DistributedLauncher implements Launcher {
             List<WorkUnitSpec> expectedUnits = new ArrayList<>(extracted.localUnits());
             expectedUnits.addAll(extracted.remoteUnits());
             RemoteResultReplayer replayer = new RemoteResultReplayer(testPlan, allListeners, expectedUnits);
+            // Partition logs stay open until the reports are written, only when a report directory is configured.
+            String reportDirProp = System.getProperty(DistributionSettings.REPORT_DIR_PROPERTY);
+            List<DownloadedTestLogs> retainedLogs = reportDirProp != null && !reportDirProp.isBlank()
+                    ? new ArrayList<>() : null;
             try {
                 notifyTestPlanExecutionStarted(allListeners, testPlan);
                 try {
@@ -334,7 +338,7 @@ public class DistributedLauncher implements Launcher {
                                 submitted.afterSequence(),
                                 DistributionSettings.getSessionTimeoutMs(),
                                 event -> handleCoordinatorEvent(event, replayer, reportWriter, submittedPartitions,
-                                        pendingPartitions, lostUnits, unitsByKey, outcomes, client, streamSessionId));
+                                        pendingPartitions, lostUnits, unitsByKey, outcomes, client, streamSessionId, retainedLogs));
                     }
                     if (!lostUnits.isEmpty()) {
                         if (!fallbackLocal || extracted.hasRemoteOnlyUnits()) {
@@ -353,8 +357,7 @@ public class DistributedLauncher implements Launcher {
                     notifyTestPlanExecutionFinished(allListeners, testPlan);
                 }
 
-                String reportDirProp = System.getProperty(DistributionSettings.REPORT_DIR_PROPERTY);
-                if (reportDirProp != null && !reportDirProp.isBlank()) {
+                if (retainedLogs != null) {
                     reportWriter.writeReports(Path.of(reportDirProp));
                 }
 
@@ -374,7 +377,11 @@ public class DistributedLauncher implements Launcher {
                     throw outputFailure;
                 }
             } finally {
-                // Every abort path (lost partitions, stream errors, failures in the event handler) drops staged outputs.
+                // Every abort path (lost partitions, stream errors, failures in the event handler) drops staged outputs
+                // and the partition logs kept for the reports.
+                if (retainedLogs != null) {
+                    retainedLogs.forEach(DownloadedTestLogs::close);
+                }
                 outcomes.committer().discardStaging();
             }
         } catch (RuntimeException | Error re) {
@@ -473,7 +480,8 @@ public class DistributedLauncher implements Launcher {
                                       Map<String, WorkUnitSpec> unitsByKey,
                                       PartitionOutcomes outcomes,
                                       CoordinatorHttpClient client,
-                                      String sessionId) {
+                                      String sessionId,
+                                      List<DownloadedTestLogs> retainedLogs) {
         boolean ownEvent = event.partitionId() != null && submittedPartitions.contains(event.partitionId());
         switch (event.type()) {
             case "test.event" -> {
@@ -485,12 +493,20 @@ public class DistributedLauncher implements Launcher {
                 if (ownEvent && pendingPartitions.remove(event.partitionId())) {
                     // Only the attempt that completed the partition is reported, once, with its final outcomes.
                     DownloadedTestLogs logs = downloadTestLogs(client, sessionId, event);
+                    boolean retained = false;
                     try {
-                        replayer.complete(event.partitionId(), attemptOf(event), unitKeysOf(event), logs.logs())
-                                .forEach(reportWriter::record);
+                        List<WorkerTestEventPayload> replayed =
+                                replayer.complete(event.partitionId(), attemptOf(event), unitKeysOf(event), logs.logs());
+                        reportWriter.recordPartition(replayed, logs.logs());
+                        if (retainedLogs != null) {
+                            // The report writer reads the output when the reports are written.
+                            retainedLogs.add(logs);
+                            retained = true;
+                        }
                     } finally {
-                        // The output is printed during the replay above; nothing reads the log afterwards.
-                        logs.close();
+                        if (!retained) {
+                            logs.close();
+                        }
                     }
                     outcomes.completed(event, client);
                 }
