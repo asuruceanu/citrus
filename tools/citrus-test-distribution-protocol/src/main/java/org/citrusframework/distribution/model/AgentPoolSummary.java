@@ -28,7 +28,8 @@ public record AgentPoolSummary(
         int idleWorkers,
         int activeKeyCount,
         long createdAt,
-        long updatedAt
+        long updatedAt,
+        int splitAheadWorkers
 ) {
 
     public AgentPoolSummary {

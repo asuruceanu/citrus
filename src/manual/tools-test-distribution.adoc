@@ -9,7 +9,7 @@ Citrus Test Distribution partitions and executes JUnit Platform and Citrus integ
 * `org.citrusframework:citrus-test-distribution-protocol` — Shared WebSocket/REST protocol DTOs, SHA-256 content-addressed blob cache, Citrus endpoint telemetry collector, capability matcher, and `@LocalOnly` / `@RemoteOnly` / `@AgentRequirement` annotations.
 * `org.citrusframework:citrus-test-distribution-ui` — Zero-Node monitoring Web UI served at `/ui/` (overview KPIs, live SVG Gantt partition waterfall, workspace/resource inspector, worker health, test history/flakiness, and failing test / partition crash diagnostics).
 * `org.citrusframework:citrus-test-distribution-coordinator` — Vert.x HTTP/WebSocket coordinator, Longest-Processing-Time (LPT) scheduler, SSE event hub, and JDBC persistence (file-backed `HSQLDB` or `PostgreSQL`).
-* `org.citrusframework:citrus-test-distribution-worker` — Standalone Java worker runtime with child-first `ClassLoader` or forked-JVM workspace isolation and graceful `SIGTERM` draining (`citrus dist worker start`).
+* `org.citrusframework:citrus-test-distribution-worker` — Standalone Java worker runtime with child-first `ClassLoader` or forked-JVM workspace isolation and a `SIGTERM` that finishes the running batch within the drain timeout (`citrus dist worker start`).
 * `org.citrusframework:citrus-test-distribution` — JUnit Platform launcher interceptor, `@LocalOnly` / lost-partition local fallback executor, Surefire XML writer, and `@CitrusTestFactory` declarative source splitter.
 * `org.citrusframework.mvn:citrus-test-distribution-maven-extension` — Opt-in Maven Core Extension (`-Dcitrus.test.distribution.enabled=true`) coordinating reactor-wide build sessions.
 
@@ -20,7 +20,7 @@ A distributed test run involves three components:
 
 . *Build Host (Maven Extension + JUnit `LauncherInterceptor`):* Opens a single build session on the coordinator (recording project name, Git branch, commit SHA, and changed workspace files), discovers JUnit Platform test descriptors per module, executes `@LocalOnly` tests locally, packages the test classpath and any declared external input paths into SHA-256 content-addressed blobs, uploads only missing digests, submits remote work units, streams live test and partition events over Server-Sent Events (SSE), writes standard `TEST-*.xml` Surefire/Failsafe reports, and atomically commits any declared output files back into the module.
 . *Coordinator (`DistributionCoordinatorServer`):* Persists sessions, partitions, worker leases, and historical test durations in JDBC (`HSQLDB` or `PostgreSQL`), schedules partitions on capability-matching workers and, when LPT is selected, balances work units using historical execution times (choosing an eligible idle worker by pool priority and then favoring workers least recently assigned), deduplicates classpath/workspace blobs on disk, monitors worker heartbeats, automatically requeues evicted or stalled partitions up to `maxRetries`, and serves the real-time Web UI and REST/SSE APIs.
-. *Workers (`DistributionWorkerClient`):* Maintain outbound WebSocket connections (`/ws/v1/worker`) to the coordinator, advertise auto-detected host capabilities (`os`, `arch`, `jdk`, `cpuCores`, `memoryMb`, `citrus.workspace.v1`) plus user tags, pull missing blobs into a local content-addressed cache, execute assigned partitions in a forked JVM (default) or, with `forkMode=AUTO`, an isolated child-first `ClassLoader` inside the worker JVM, stream per-test outcomes and captured Citrus endpoint names, capture each test's console output when the partition runs in its own JVM (see <<tools-test-distribution-output>>), and drain cleanly on `SIGTERM`.
+. *Workers (`DistributionWorkerClient`):* Maintain outbound WebSocket connections (`/ws/v1/worker`) to the coordinator, advertise auto-detected host capabilities (`os`, `arch`, `jdk`, `cpuCores`, `memoryMb`, `citrus.workspace.v1`) plus user tags, pull missing blobs into a local content-addressed cache, execute assigned partitions in a forked JVM (default) or, with `forkMode=AUTO`, an isolated child-first `ClassLoader` inside the worker JVM, stream per-test outcomes and captured Citrus endpoint names, capture each test's console output when the partition runs in its own JVM (see <<tools-test-distribution-output>>), and, on `SIGTERM`, finish the running batch within the drain timeout.
 
 [[tools-test-distribution-maven]]
 == Maven Quickstart and Build Host Settings
@@ -435,7 +435,7 @@ When `--auth-token` is configured, all `/api/*` and `/ws/v1/worker` endpoints re
 
 |`/ws/v1/worker`
 |`GET` (WS)
-|Bidirectional worker control channel (`worker.register`, `worker.registered`, `worker.heartbeat`, `worker.draining`, `partition.assign`, `partition.started`, `test.event`, `partition.completed`, `partition.cancel`).
+|Bidirectional worker control channel (`worker.register`, `worker.registered`, `worker.heartbeat`, `worker.draining`, `worker.drain`, `partition.assign`, `partition.started`, `test.event`, `partition.completed`, `partition.cancel`).
 
 |`/api/v1/sessions`
 |`POST`
@@ -497,13 +497,17 @@ When `--auth-token` is configured, all `/api/*` and `/ws/v1/worker` endpoints re
 |`GET`
 |Lists registered workers with state (`IDLE`, `BUSY`, `DRAINING`, `OFFLINE`), host, heartbeat timestamp, active partition, capability tags, version, pool ID, pool display name, and pool warnings.
 
+|`/api/v1/workers/:workerId/drain`
+|`POST`
+|Marks the worker `DRAINING` and sends it `worker.drain`. The worker finishes its running batch and exits with code 0 without reconnecting. Returns 404 for an unknown or offline worker. A drain cannot be undone.
+
 |`/api/v1/agent-pools`
 |`GET` / `POST`
-|List pools in priority order or create a pool. Set `generateRegistrationKey` to `true` to receive its first key.
+|List pools in priority order or create a pool. Set `generateRegistrationKey` to `true` to receive its first key. The optional `splitAheadWorkers` (0 to 100, default 0) sets the pool's split-ahead headroom.
 
 |`/api/v1/agent-pools/:poolId`
 |`GET` / `PUT` / `DELETE`
-|Read the pool and its key metadata, replace its display name and capability map, or delete it.
+|Read the pool and its key metadata, replace its display name, capability map, and `splitAheadWorkers`, or delete it.
 
 |`/api/v1/agent-pools/priority`
 |`PUT`
@@ -593,6 +597,17 @@ For a partition to run on a pooled worker, both the pool's declared capabilities
 must satisfy every partition requirement. Declare built-in capabilities on the pool when jobs require them. For example,
 include `citrus.workspace.v1=true` for jobs that declare workspace inputs or outputs. Workers may advertise extra
 capabilities. Capability values match without regard to case. Numeric `cpuCores` and `memoryMb` requirements are minimums.
+
+Set the *split-ahead headroom* (`splitAheadWorkers`, 0 to 100, default 0) to plan for workers that are not online yet.
+A submission is split for the online workers plus that many extra batches. A worker that connects later, or an existing
+worker once it is free, takes an extra batch. The setting takes effect at submission only, and a module's first run
+stays one batch. When several pools match a submission's capabilities, their headroom values are summed. Each shard of a
+run group adds the full headroom, so N shards can plan up to N × headroom extra batches.
+Headroom applies only with the default LPT partition policy, when the module has a measured run time and the duration
+target (`minPartitionDurationMs`) is above 0. It is ignored for the `AVAILABLE_WORKERS` policy and for an explicit batch
+size. A submission without capability requirements matches every pool, so the headroom of every pool is summed.
+After a coordinator restart, extra batches restored from the database cannot be taken by a worker that connected after
+the restart until the initial batches of the submission have finished.
 
 Drag a pool or use *Up* and *Down* to change the order. The coordinator checks the highest-priority pool first
 (`priorityOrder=0`). If its matching workers are busy or unavailable, an idle matching worker from the next pool can take
@@ -780,9 +795,19 @@ See <<tools-test-distribution-agent-pools>> for key rotation and grace periods.
 
 On registration rejection, the worker reports the reason and exits with a nonzero status. Check the coordinator's
 worker list to verify registration.
-On `SIGTERM`, the worker signals `worker.draining` so the coordinator stops assigning it new partitions.
-The worker gives an active partition up to 30 seconds to finish.
-The worker then closes the connection and releases the cache lock.
+On `SIGTERM`, the worker (`citrus dist worker start` or the Compose image) signals `worker.draining` so the
+coordinator stops assigning it new partitions. It waits for its running batch for up to
+`citrus.test.distribution.worker.drainTimeout` (default `10m`) minus a margin of min(20 seconds, timeout / 4). It then
+cancels the batch, closes the connection, and releases the cache lock. The coordinator retries a cancelled batch on
+another worker. Closing the worker can take up to about 18 seconds more, so the margin may not cover it with short
+timeouts. Use a drain timeout of at least 2 minutes. A second `SIGTERM` or `Ctrl+C` does not stop the worker at once
+because the JVM ignores further signals while it shuts down. Use `kill -9`, `docker kill`, or `docker compose kill`.
+
+To retire a worker without stopping its process from outside, call `POST /api/v1/workers/:workerId/drain` or use the
+*Drain* button in the Workers view. The coordinator sends `worker.drain`. The worker finishes its batch (within the drain
+timeout) and exits with code 0 without reconnecting. A worker with two slots
+(`CITRUS_DIST_WORKER_MAX_SLOTS=2`) registers both slots under one worker ID, so the drain reaches both, and the process
+exits once both slots have finished. A drain cannot be undone.
 
 [[tools-test-distribution-output]]
 == Per-test Output
@@ -1064,6 +1089,12 @@ into the worker's working directory (new entries, writes into existing top-level
 ignored). Use `WARN` when several
 daemons share a directory.
 |`FAIL`
+|`citrus.test.distribution.worker.drainTimeout` / `CITRUS_DIST_WORKER_DRAIN_TIMEOUT`
+|How long a worker waits for its running batch after `SIGTERM` or a drain request. Use the duration format Docker
+Compose accepts: numbers, optionally with a fraction, followed by `h`, `m`, `s`, `ms`, `us` (or `µs`) or `ns`, such as `10m`,
+`90s`, `1.5m` or `1h30m`, or `0`. A number without a unit, or a negative value, is rejected and the worker does not start. Use at least 2 minutes. With Docker, set the container's
+stop grace period to at least this value; a plain `docker stop` waits only 10 seconds unless you pass `-t`.
+|`10m`
 |`citrus.test.distribution.worker.handshakeTimeoutMs`
 |How long a forked JVM may take to connect back to its worker.
 |`15000`

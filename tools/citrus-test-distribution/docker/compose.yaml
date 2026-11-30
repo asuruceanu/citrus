@@ -78,6 +78,7 @@ services:
       CITRUS_DIST_WORKER_FORK_JVM_ARGS: ${CITRUS_DIST_WORKER_FORK_JVM_ARGS:-}
       CITRUS_DIST_WORKER_MAX_SLOTS: ${CITRUS_DIST_WORKER_MAX_SLOTS:-1}
       CITRUS_DIST_WORKER_HANDSHAKE_TIMEOUT_MS: ${CITRUS_DIST_WORKER_HANDSHAKE_TIMEOUT_MS:-90000}
+      CITRUS_DIST_WORKER_DRAIN_TIMEOUT: ${CITRUS_DIST_WORKER_DRAIN_TIMEOUT:-10m}
       CITRUS_DIST_SHARED_INPUTS_DIR: /var/lib/citrus/shared-base-inputs
       CITRUS_DIST_COMPOSE_WORKER: "true"
       CITRUS_DIST_COORDINATOR_URL: http://coordinator:8765
@@ -102,9 +103,9 @@ services:
       pool-init:
         condition: service_completed_successfully
     scale: ${CITRUS_DIST_WORKERS:-8}
-    stop_grace_period: 65s
+    stop_grace_period: ${CITRUS_DIST_WORKER_DRAIN_TIMEOUT:-10m}
     init: true
-    restart: unless-stopped
+    restart: on-failure
 
 volumes:
   postgres-data:

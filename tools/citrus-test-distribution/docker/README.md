@@ -58,6 +58,47 @@ wait for shared inputs. **Other startup** estimates the remaining time before it
 Compose uses the replica number as the registered ID (`worker-1` through `worker-8` by default). A replacement worker registers under the same ID and starts with a fresh cache. Use `CITRUS_DIST_WORKERS` to resize the pool and
 `CITRUS_DIST_WORKER_CAPABILITIES` to advertise tags required by your tests.
 
+### Add a worker during a run
+
+A submission is split into batches for the workers that are online when it arrives. To let a worker that you add
+later share the work, set the pool's **split-ahead headroom** first (Worker Pools, edit the pool, or
+`splitAheadWorkers` on `PUT /api/v1/agent-pools/:poolId`). The submission then also plans that many extra batches. The
+setting applies to submissions made after you change it, and a module's first run stays one batch. Headroom applies
+only with the default LPT partition policy, when the module has a measured run time and the duration target
+(`minPartitionDurationMs`) is above 0. It is ignored for the `AVAILABLE_WORKERS` policy and for an explicit batch size.
+A submission without capability requirements matches every pool, so every pool's headroom is summed. After a
+coordinator restart, extra batches restored from the database cannot be taken by a worker that connected after the
+restart until the initial batches of the submission have finished. Then add one worker by hand:
+
+```sh
+docker compose -f tools/citrus-test-distribution/docker/compose.yaml up -d --no-recreate --scale worker=9 worker
+```
+
+`--no-recreate` keeps the running replicas untouched, and the new replica takes the next free number.
+
+### Stop workers safely
+
+`docker compose stop` (or [stop.sh](stop.sh)) sends `SIGTERM`. Each worker stops taking new work, lets its running
+batch finish, and exits. To retire a single worker, use the **Drain** button in the Workers view or
+`POST /api/v1/workers/:workerId/drain`. The worker finishes its batch and exits with code 0, and Compose does not
+restart it (`restart: on-failure`). A drain cannot be undone. A worker with two slots
+(`CITRUS_DIST_WORKER_MAX_SLOTS=2`) registers both slots under one worker ID, so the drain reaches both and the
+container exits with code 0 once both slots have finished.
+
+Because of `restart: on-failure`, a drained worker stays stopped, and after a Docker daemon or VM restart the workers are
+not started automatically either. To restore capacity, start the containers again with `docker compose up -d` or
+`docker compose up -d --scale worker=N`.
+
+`CITRUS_DIST_WORKER_DRAIN_TIMEOUT` (default `10m`) sets how long a worker waits for its batch. It uses the same
+duration format as `stop_grace_period`: numbers, optionally with a fraction, followed by `h`, `m`, `s`, `ms`, `us` or `ns`,
+such as `90s`, `10m`, `1.5m` or `1h30m`, or `0`. A number without a unit is rejected, and the worker then refuses to start, which with `restart: on-failure` becomes a restart loop. Closing the worker takes
+up to about 18 seconds after the wait, so use at least 2 minutes. Compose also uses this value as the container's `stop_grace_period`. Once the
+timeout minus a short margin has passed, the worker cancels the batch and exits. The coordinator retries it on another
+worker. A plain `docker stop` outside Compose waits only 10 seconds unless you pass `-t <seconds>`.
+
+To stop at once, run `docker compose kill` (or `docker kill <container>`). The running batch is retried on another worker.
+A second `SIGTERM` or Ctrl+C does not stop a draining worker, because the JVM ignores further signals while it shuts down.
+
 The worker image includes Git, JBang, and the Docker CLI with its Compose and Buildx plugins. On Rancher Desktop, workers use the
 engine VM's Docker socket to start sibling containers for Testcontainers. The start script
 detects the socket group and adds it to each worker. Tests connect to published ports via
@@ -137,6 +178,7 @@ stop, and cleanup when you select a project name.
 | `CITRUS_DIST_WORKER_HANDSHAKE_TIMEOUT_MS` | `90000` | Time allowed for a forked test JVM to connect to its worker during startup. |
 | `CITRUS_DIST_WORKER_MAX_SLOTS` | `1` | Set to `2` to allow a second partition when work is queued. |
 | `CITRUS_DIST_WORKERS` | `8` | Sets the number of worker replicas. |
+| `CITRUS_DIST_WORKER_DRAIN_TIMEOUT` | `10m` | How long a worker waits for its running batch after `SIGTERM` or a drain. Same duration format as `stop_grace_period` (`90s`, `1.5m`, `1h30m`). Use at least 2 minutes. Also the container stop grace period. |
 | `CITRUS_DIST_JDBC_PASSWORD` | `citrus` | Sets the initial PostgreSQL password and the coordinator's JDBC password. Configure it before creating the database volume. To change it later, update the PostgreSQL role as well. |
 | `CITRUS_DIST_AUTH_TOKEN` | Empty | Enables bearer authentication on the coordinator and supplies the token to the workers. Export the same value for Maven. |
 | `CITRUS_DIST_DOCKER_GID` | Detected by `start.sh` | Group that can access the Docker engine socket. |
@@ -164,8 +206,8 @@ Use [stop.sh](stop.sh) to pause services and keep containers, images, and data.
 ./tools/citrus-test-distribution/docker/stop.sh
 ```
 
-The worker gives an active partition up to 30 seconds to finish. Compose allows a 65-second container
-shutdown grace period, including time to close connections and release resources. Run `start.sh` with
+The worker lets its running batch finish for up to `CITRUS_DIST_WORKER_DRAIN_TIMEOUT` (10 minutes by default), and
+Compose waits the same time before stopping the container. Use `docker compose kill` to stop at once. Run `start.sh` with
 the same source and settings to resume the stack. Named PostgreSQL and coordinator volumes also
 preserve their data when those containers are recreated.
 

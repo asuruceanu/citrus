@@ -272,7 +272,7 @@ public final class SessionCoordinator {
             }
             Loan loan = loans.computeIfAbsent(preference.initialPartitionIds(), ids -> {
                 List<PartitionRuntime> initial = ids.stream().map(partitions::get).filter(Objects::nonNull).toList();
-                return initial.isEmpty() ? null : new Loan(assignmentSequence, Set.copyOf(preference.busyWorkerIds()), initial);
+                return initial.isEmpty() ? null : new Loan(assignmentSequence, Set.copyOf(preference.busyWorkerIds()), null, initial);
             });
             batch.loan = loan;
         }
@@ -401,7 +401,9 @@ public final class SessionCoordinator {
 
         Map<Map<String, String>, Integer> initialWidths = new HashMap<>();
         Set<String> busyWorkers = new HashSet<>();
+        Set<String> connectedAtSubmission = new HashSet<>();
         for (WorkerConnection conn : workers.values()) {
+            connectedAtSubmission.add(conn.workerId);
             if (slotOccupied(conn)) {
                 busyWorkers.add(conn.workerId);
             }
@@ -464,7 +466,7 @@ public final class SessionCoordinator {
                     entry.getKey().equals(runtime.record.requiredCapabilities())).toList();
             int initial = entry.getValue();
             if (initial < group.size()) {
-                Loan loan = new Loan(assignmentSequence, busyWorkers, group.subList(0, initial));
+                Loan loan = new Loan(assignmentSequence, busyWorkers, connectedAtSubmission, group.subList(0, initial));
                 group.subList(initial, group.size()).forEach(runtime -> runtime.loan = loan);
             }
         }
@@ -905,6 +907,34 @@ public final class SessionCoordinator {
         return Deletion.DELETED;
     }
 
+    private void markDraining(WorkerConnection conn) {
+        conn.state = WorkerState.DRAINING;
+        persistWorker(conn);
+        eventHub.publish("worker.draining", null, conn.activePartitionId, conn.workerId, Map.of());
+    }
+
+    /**
+     * Operator-initiated drain: stops new assignments to every connection of the worker and tells it to finish up.
+     * Empty when the worker has no live connection.
+     */
+    public synchronized Optional<Map<String, Object>> drainWorker(String workerId) {
+        var connections = connectionsByWorker.get(workerId);
+        if (connections == null) {
+            return Optional.empty();
+        }
+        boolean known = false;
+        for (WorkerConnection conn : List.copyOf(connections)) {
+            if (conn.state == WorkerState.IDLE || conn.state == WorkerState.BUSY) {
+                known = true;
+                markDraining(conn);
+                conn.sender.accept(new WorkerWsMessage(WorkerWsMessage.WORKER_DRAIN, Map.of("workerId", workerId)));
+            } else if (conn.state == WorkerState.DRAINING) {
+                known = true;
+            }
+        }
+        return known ? Optional.of(Map.of("workerId", workerId, "draining", true)) : Optional.empty();
+    }
+
     synchronized Deletion deleteWorker(String workerId) {
         if (connectionsByWorker.containsKey(workerId)) {
             return Deletion.ACTIVE;
@@ -1045,7 +1075,8 @@ public final class SessionCoordinator {
         var keys = keyMetadata(poolId);
         int activeKeys = (int) keys.stream().filter(k -> k.revokedAt() == null).count();
         var summary = new AgentPoolSummary(live.poolId(), live.displayName(), live.capabilities(), live.priorityOrder(),
-                live.connectedWorkers(), live.busyWorkers(), live.idleWorkers(), activeKeys, live.createdAt(), live.updatedAt());
+                live.connectedWorkers(), live.busyWorkers(), live.idleWorkers(), activeKeys, live.createdAt(), live.updatedAt(),
+                live.splitAheadWorkers());
         return Optional.of(new AgentPoolDetail(summary, keys));
     }
 
@@ -1071,27 +1102,39 @@ public final class SessionCoordinator {
         }
         int activeKeys = (int) keys.stream().filter(k -> k.revokedAt() == null).count();
         return new AgentPoolSummary(pool.poolId(), pool.displayName(), pool.capabilities(), pool.priorityOrder(),
-                connected, busy, idle, activeKeys, pool.createdAt(), pool.updatedAt());
+                connected, busy, idle, activeKeys, pool.createdAt(), pool.updatedAt(), pool.splitAheadWorkers());
     }
 
     public synchronized CreatedAgentPool createAgentPool(String displayName, Map<String, String> capabilities,
                                                          boolean generateKey, String keyDescription) {
+        return createAgentPool(displayName, capabilities, 0, generateKey, keyDescription);
+    }
+
+    public synchronized CreatedAgentPool createAgentPool(String displayName, Map<String, String> capabilities,
+                                                         int splitAheadWorkers, boolean generateKey,
+                                                         String keyDescription) {
         long now = now();
-        AgentPoolRecord pool = pools.newPool(displayName, capabilities, now);
+        AgentPoolRecord pool = pools.newPool(displayName, capabilities, splitAheadWorkers, now);
         var key = generateKey ? AgentPoolRegistry.issueKey(pool.poolId(), keyDescription, now) : null;
         pools.insert(pool, key);
         poolUpdated(pool.poolId());
         return new CreatedAgentPool(summarize(pool), key == null ? null : key.generated());
     }
 
+    public Optional<AgentPoolSummary> updateAgentPool(String poolId, String displayName,
+                                                      Map<String, String> capabilities) {
+        return updateAgentPool(poolId, displayName, capabilities, null);
+    }
+
     public synchronized Optional<AgentPoolSummary> updateAgentPool(String poolId, String displayName,
-                                                                    Map<String, String> capabilities) {
+                                                                    Map<String, String> capabilities,
+                                                                    Integer splitAheadWorkers) {
         AgentPoolRecord previous = pools.get(poolId);
         if (previous == null) {
             return Optional.empty();
         }
         long now = now();
-        AgentPoolRecord updated = pools.update(previous, displayName, capabilities, now);
+        AgentPoolRecord updated = pools.update(previous, displayName, capabilities, splitAheadWorkers, now);
         var affected = workersInPool(poolId);
         for (WorkerConnection conn : affected) {
             if (conn.expiredWarning(now) == null) {
@@ -1401,9 +1444,7 @@ public final class SessionCoordinator {
                 persistWorker(conn);
             }
             case WorkerWsMessage.WORKER_DRAINING -> {
-                conn.state = WorkerState.DRAINING;
-                persistWorker(conn);
-                eventHub.publish("worker.draining", null, conn.activePartitionId, conn.workerId, Map.of());
+                markDraining(conn);
             }
             case WorkerWsMessage.PARTITION_STARTED -> {
                 String partitionId = stringField(message.payload(), "partitionId");
@@ -2143,20 +2184,30 @@ public final class SessionCoordinator {
 
     private int planLoanBatches(List<WorkUnitSpec> group, int initial, long wallMs,
             Map<Map<String, String>, Integer> initialWidths, Set<String> busyWorkers) {
-        if (busyWorkers.isEmpty()) {
+        var requirements = group.getFirst().requiredCapabilities();
+        // Workers a pool may still add are planned as extra batches, so a newcomer finds work in a running phase.
+        int headroom = splitAheadHeadroom(requirements);
+        if (busyWorkers.isEmpty() && headroom == 0) {
             return initial;
         }
-        var requirements = group.getFirst().requiredCapabilities();
         long timestamp = now();
         int eligibleLenders = (int) workers.values().stream()
                 .filter(conn -> busyWorkers.contains(conn.workerId) && eligible(conn, requirements, timestamp))
                 .map(conn -> conn.workerId).distinct().count();
-        int limit = Math.min(countEligibleOnlineWorkers(requirements), initial + eligibleLenders);
+        int limit = Math.min(countEligibleOnlineWorkers(requirements) + headroom, initial + eligibleLenders + headroom);
         int planned = LptPartitionScheduler.borrowedWidth(group, initial, limit, wallMs, config.minPartitionDurationMs());
         if (planned > initial) {
             initialWidths.put(requirements, initial);
         }
         return planned;
+    }
+
+    /** Workers that pools able to run these requirements may still add, as set by their split-ahead headroom. */
+    private int splitAheadHeadroom(Map<String, String> requirements) {
+        return pools.ordered().stream()
+                .filter(pool -> CapabilityMatcher.matches(requirements, pool.capabilities()))
+                .mapToInt(AgentPoolRecord::splitAheadWorkers)
+                .sum();
     }
 
     private long estimatedRemainingMs(SessionRuntime session, long timestamp) {
@@ -2218,12 +2269,19 @@ public final class SessionCoordinator {
                         || initial.record.state() == PartitionState.RUNNING)) {
             return siblings.stream().noneMatch(SessionCoordinator::slotOccupied)
                     && (partition.loan.busyAtSubmission.contains(candidate.workerId)
-                        || candidate.lastAssignedAt > partition.loan.sequence);
+                        || candidate.lastAssignedAt > partition.loan.sequence
+                        || (partition.loan.connectedAtSubmission != null
+                            && !partition.loan.connectedAtSubmission.contains(candidate.workerId)));
         }
         return true;
     }
 
-    private record Loan(long sequence, Set<String> busyAtSubmission, List<PartitionRuntime> initial) {
+    /**
+     * @param connectedAtSubmission workers connected when the loan was created; {@code null} when unknown
+     *                              (restored from the store), in which case newcomers are not admitted
+     */
+    private record Loan(long sequence, Set<String> busyAtSubmission, Set<String> connectedAtSubmission,
+                        List<PartitionRuntime> initial) {
 
         private DistributionStore.LendingPreference preference(PartitionRecord batch) {
             return new DistributionStore.LendingPreference(batch.partitionId(), batch.sessionId(),

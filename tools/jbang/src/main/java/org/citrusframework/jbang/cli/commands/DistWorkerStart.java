@@ -46,9 +46,6 @@ public class DistWorkerStart extends CitrusCommand {
     private static final Set<String> VALUE_OPTIONS = Set.of("--coordinator-url", "-u", "--worker-id", "-w",
             "--auth-token", "--pool", "-p", "--registration-key", "-k", "--capabilities", "-C", "--duration-seconds");
 
-    /** Drain timeout plus slack for closing the worker client after a shutdown request. */
-    private static final long SHUTDOWN_TIMEOUT_MILLIS = TimeUnit.SECONDS.toMillis(60);
-
     @ParentCommand
     DistWorker parent;
 
@@ -219,11 +216,12 @@ public class DistWorkerStart extends CitrusCommand {
 
         CountDownLatch stopLatch = new CountDownLatch(1);
         CountDownLatch closedLatch = new CountDownLatch(1);
-        Thread hook = shutdownHook(stopLatch, closedLatch, SHUTDOWN_TIMEOUT_MILLIS);
+        Thread hook = shutdownHook(stopLatch, closedLatch, config.drainTimeout().toMillis());
         Runtime.getRuntime().addShutdownHook(hook);
 
         try (DistributionWorkerClient client = new DistributionWorkerClient(config)) {
             client.onRejection(stopLatch::countDown);
+            client.onDrainRequested(stopLatch::countDown);
             client.start();
             printer().println("Citrus Test Distribution Worker " + config.workerId() + " connected to " + config.coordinatorUrl());
             if (durationSeconds > 0) {
@@ -239,7 +237,7 @@ public class DistWorkerStart extends CitrusCommand {
                 printer().println(key == null || key.isEmpty() ? message : message.replace(key, "[redacted]"));
                 return CommandResult.FAILURE;
             }
-            client.drain(30, TimeUnit.SECONDS);
+            client.drain(config.effectiveDrainWait().toMillis(), TimeUnit.MILLISECONDS);
             return CommandResult.SUCCESS;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();

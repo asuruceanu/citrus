@@ -35,7 +35,7 @@ class ProtocolModelSerializationTest {
         Map<String, String> capabilities = Map.of("docker", "true");
         var pool = new AgentPoolRecord("p1", "Linux workers", capabilities, 0, 400L, 500L);
         assertRoundTrip(pool, AgentPoolRecord.class);
-        assertRoundTrip(new AgentPoolSummary("p1", "Linux workers", capabilities, 0, 4, 1, 3, 2, 400L, 500L),
+        assertRoundTrip(new AgentPoolSummary("p1", "Linux workers", capabilities, 0, 4, 1, 3, 2, 400L, 500L, 2),
                 AgentPoolSummary.class);
 
         var key = new RegistrationKeyRecord("k1", "p1", "ctrk_12345678", "CI worker", 500L, 700L, "w1", null);

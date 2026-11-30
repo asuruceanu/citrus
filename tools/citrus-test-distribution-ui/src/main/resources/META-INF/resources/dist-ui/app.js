@@ -2297,6 +2297,23 @@ function renderWorkerWarning(warning, now) {
 
 const workerSlotHelp = '1/2 means one of two connected slots is running a partition. At 2/2, both are running partitions. The coordinator gives queued work to eligible idle workers first. If none are idle and this worker’s primary slot is busy, its standby slot can take a matching partition.';
 
+async function drainWorker(workerId) {
+  if (!window.confirm(`Drain ${workerId}? It finishes its current batch, then stops. This cannot be undone.`)) return;
+  try {
+    await apiPost(`/api/v1/workers/${encodeURIComponent(workerId)}/drain`);
+  } catch (err) {
+    if (err.status !== 404) {
+      window.alert(`Could not drain ${workerId} (${err.message}).`);
+      return;
+    }
+  }
+  try {
+    await refreshAll();
+  } catch {
+    // The drain was accepted; the next poll refreshes the list.
+  }
+}
+
 function renderWorkerRow(w, now) {
   const expanded = state.expandedWorkers.has(w.workerId);
   const active = w.activePartitionIds || (w.activePartitionId ? [w.activePartitionId] : []);
@@ -2328,6 +2345,9 @@ function renderWorkerRow(w, now) {
         </td>
         <td class="worker-activity">${w.state === 'IDLE' ? `Idle for ${compactElapsed(now - (w.stateUpdatedAt || now))}` : renderWorkerStatus(w, now)}
           <small class="muted">Last heartbeat ${formatAgo(w.lastHeartbeatAt)}</small>
+          ${w.state === 'IDLE' || w.state === 'BUSY' ? html`<button class="btn btn-sm" type="button" data-action="drain-worker"
+            data-focus-id=${`drain-${w.workerId}`} aria-label=${'Drain ' + w.workerId}
+            onClick=${() => drainWorker(w.workerId)}>Drain</button>` : null}
         </td>
       </tr>
       ${expanded ? html`<tr id=${detailId} class="worker-detail"><td colspan="4">
@@ -2336,7 +2356,11 @@ function renderWorkerRow(w, now) {
             <div><strong>Worker ID</strong> <span class="mono">${w.workerId}</span></div>
             <div><strong>Hostname</strong> <span class="mono">${w.host || '—'}</span></div>
             <div><strong>Version</strong> <span class="mono">${w.version || '—'}</span></div>
-            <div class="worker-mobile-activity">${renderWorkerStatus(w, now)} · Last heartbeat ${formatAgo(w.lastHeartbeatAt)}</div>
+            <div class="worker-mobile-activity">${renderWorkerStatus(w, now)} · Last heartbeat ${formatAgo(w.lastHeartbeatAt)}
+              ${w.state === 'IDLE' || w.state === 'BUSY' ? html`<button class="btn btn-sm" type="button" data-action="drain-worker"
+                data-focus-id=${`drain-mobile-${w.workerId}`} aria-label=${'Drain ' + w.workerId}
+                onClick=${() => drainWorker(w.workerId)}>Drain</button>` : null}
+            </div>
             ${active.length ? html`<div><strong>Partitions</strong> <span class="mono">${active.join(', ')}</span></div>` : null}
             <div class="worker-tags">${visibleCapabilities(w.capabilities).map(([k, v]) => html`<span class="tag mono">${k}=${v}</span>`)}</div>
             ${warningList(w).map(warning => renderWorkerWarning(warning, now))}
@@ -2451,6 +2475,7 @@ function newPoolDraft(pool) {
   return {
     displayName: pool?.displayName || '',
     edited: false,
+    splitAheadWorkers: String(pool?.splitAheadWorkers ?? 0),
     capabilities: { chips: { ...pool?.capabilities }, input: '', error: '' }
   };
 }
@@ -2611,7 +2636,13 @@ function saveAgentPool(e) {
     renderApp();
     return;
   }
-  const request = { displayName, capabilities: draft.capabilities.chips };
+  const headroom = Number(draft.splitAheadWorkers);
+  if (draft.splitAheadWorkers.trim() === '' || !Number.isInteger(headroom) || headroom < 0 || headroom > 100) {
+    state.poolMutationError = 'Split-ahead headroom must be a whole number from 0 to 100.';
+    renderApp();
+    return;
+  }
+  const request = { displayName, capabilities: draft.capabilities.chips, splitAheadWorkers: headroom };
   runPoolMutation('save worker pool', async isCurrent => {
     if (!poolId) {
       const created = await apiPost(AGENT_POOLS_API, { ...request, generateRegistrationKey: generate });
@@ -2707,7 +2738,7 @@ function renderAgentPoolTable() {
       <table class="agent-pool-table" aria-label="Worker pools in priority order">
         <thead><tr>
           <th scope="col">Priority</th><th scope="col">Display name</th><th scope="col">ID</th>
-          <th scope="col">Workers</th><th scope="col">Capabilities</th><th scope="col">Registration keys</th>
+          <th scope="col">Workers</th><th scope="col">Headroom</th><th scope="col">Capabilities</th><th scope="col">Registration keys</th>
           <th scope="col">Actions</th>
         </tr></thead>
         <tbody>${pools.map((pool, i) => {
@@ -2743,6 +2774,7 @@ function renderAgentPoolTable() {
                 </div>
               </td>
               <td>${pool.connectedWorkers} connected<br/><small class="muted">${pool.busyWorkers} busy · ${pool.idleWorkers} idle</small></td>
+              <td>${pool.splitAheadWorkers ?? 0}</td>
               <td>${caps.slice(0, 3).map(([key, value]) => html`<span class="tag mono">${key}=${value}</span>`)}
                 ${caps.length > 3 ? html`<span class="muted">+ ${caps.length - 3} more</span>` : null}
                 ${caps.length === 0 ? '—' : null}
@@ -2775,6 +2807,13 @@ function renderAgentPoolForm() {
           <input class="search-input" data-focus-id="pool-name" type="text" required
             value=${draft.displayName} disabled=${busy}
             onInput=${e => { draft.displayName = e.target.value; draft.edited = true; }} />
+        </label>
+        <label class="dashboard-label">Split-ahead headroom
+          <input class="search-input" data-focus-id="pool-split-ahead" type="number" name="splitAheadWorkers"
+            min="0" max="100" step="1" value=${draft.splitAheadWorkers} disabled=${busy}
+            aria-describedby="pool-split-ahead-help"
+            onInput=${e => { draft.splitAheadWorkers = e.target.value; draft.edited = true; }} />
+          <small class="muted" id="pool-split-ahead-help">Extra batches per submission for workers you plan to add. Set before the build starts. 0 = split as today.</small>
         </label>
         ${renderCapabilityEditor({
           label: 'Mandatory capabilities', id: 'pool-capabilities', editor: draft.capabilities, disabled: busy,

@@ -285,6 +285,24 @@ class DistCommandTest extends CommandTest {
     }
 
     @Test
+    @ResourceLock(Resources.SYSTEM_PROPERTIES)
+    void workerStartRejectsAnInvalidDrainTimeout() {
+        String property = DistributionSettings.WORKER_DRAIN_TIMEOUT_PROPERTY;
+        String previous = System.setProperty(property, "10");
+        try {
+            CitrusJBangMain main = createCitrusJBangMain(1);
+            assertThat(main.execute("dist", "worker", "start")).isEqualTo(1);
+            assertThat(printer.getOutput()).contains("Invalid Citrus Test Distribution Worker options");
+        } finally {
+            if (previous == null) {
+                System.clearProperty(property);
+            } else {
+                System.setProperty(property, previous);
+            }
+        }
+    }
+
+    @Test
     void shouldLeaveOtherCommandsUntouched() {
         String[] args = {"run", "--cache-foo"};
         assertThat(DistWorkerStart.normalizeWorkerStartArgs(args)).containsExactly("run", "--cache-foo");

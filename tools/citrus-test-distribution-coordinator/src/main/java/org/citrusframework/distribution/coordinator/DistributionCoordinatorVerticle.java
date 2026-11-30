@@ -189,6 +189,16 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                 () -> coordinator.deleteRunGroup(ctx.request().getParam("name"), ctx.request().getParam("expectedCounts")), "A shard in this group is still running"));
         router.delete("/api/v1/workers/:workerId").handler(ctx -> deleteRecord(ctx,
                 () -> coordinator.deleteWorker(ctx.pathParam("workerId")), "Only offline workers can be deleted"));
+        router.post("/api/v1/workers/:workerId/drain").handler(ctx -> {
+            String workerId = ctx.pathParam("workerId");
+            unordered(() -> coordinator.drainWorker(workerId).orElse(null)).onSuccess(result -> {
+                if (result == null) {
+                    writeJson(ctx, 404, Map.of("error", "Worker not found"));
+                } else {
+                    writeJson(ctx, 200, result);
+                }
+            }).onFailure(err -> writeError(ctx, err));
+        });
         router.post("/api/v1/sessions/:sessionId/work").handler(this::handleSubmitWork);
         router.post("/api/v1/sessions/:sessionId/local-tests").handler(this::handleReportLocalTests);
         router.post("/api/v1/sessions/:sessionId/complete").handler(this::handleCompleteSession);
@@ -315,7 +325,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
     }
 
     private record PoolRequest(String displayName, Map<String, String> capabilities, Boolean generateRegistrationKey,
-                               String keyDescription) {
+                               String keyDescription, Integer splitAheadWorkers) {
     }
 
     private record PoolPriorityRequest(List<String> poolIds) {
@@ -333,6 +343,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
             respond(ctx, 201, () -> {
                 var request = readPoolRequest(ctx, PoolRequest.class);
                 return coordinator.createAgentPool(request.displayName(), request.capabilities(),
+                        request.splitAheadWorkers() == null ? 0 : request.splitAheadWorkers(),
                         Boolean.TRUE.equals(request.generateRegistrationKey()), request.keyDescription());
             });
         });
@@ -342,8 +353,8 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                 coordinator.getAgentPoolDetail(ctx.pathParam("poolId")).orElse(null)));
         router.put(pool).handler(ctx -> respond(ctx, 200, () -> {
             var request = readPoolRequest(ctx, PoolRequest.class);
-            return coordinator.updateAgentPool(ctx.pathParam("poolId"), request.displayName(), request.capabilities())
-                    .orElse(null);
+            return coordinator.updateAgentPool(ctx.pathParam("poolId"), request.displayName(), request.capabilities(),
+                            request.splitAheadWorkers()).orElse(null);
         }));
         router.delete(pool).handler(ctx -> respond(ctx, 200, () -> {
             String poolId = ctx.pathParam("poolId");

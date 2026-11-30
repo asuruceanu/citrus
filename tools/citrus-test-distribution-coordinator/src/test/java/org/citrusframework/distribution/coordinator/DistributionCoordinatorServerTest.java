@@ -260,6 +260,40 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    void updatesSplitAheadWorkersOfAPoolWithoutChangingOtherFields() throws Exception {
+        try (var server = new DistributionCoordinatorServer(poolConfig().build())) {
+            server.start();
+            String pools = server.baseUrl() + "/api/v1/agent-pools";
+            var created = createPool(pools, "Local", Map.of()).pool();
+            assertThat(created.splitAheadWorkers()).isEqualTo(0);
+            String url = pools + "/" + created.poolId();
+            var raised = api("PUT", url, Map.of("displayName", "Local", "capabilities", Map.of(), "splitAheadWorkers", 2));
+            assertThat(raised.statusCode()).isEqualTo(200);
+            assertThat(DistributionJson.fromJson(raised.body(), AgentPoolSummary.class).splitAheadWorkers()).isEqualTo(2);
+            var renamed = api("PUT", url, Map.of("displayName", "Renamed", "capabilities", Map.of()));
+            assertThat(renamed.statusCode()).isEqualTo(200);
+            var summary = DistributionJson.fromJson(renamed.body(), AgentPoolSummary.class);
+            assertThat(summary.displayName()).isEqualTo("Renamed");
+            assertThat(summary.splitAheadWorkers()).isEqualTo(2);
+        }
+    }
+
+    @Test
+    void rejectsSplitAheadWorkersOutsideZeroToOneHundred() throws Exception {
+        try (var server = new DistributionCoordinatorServer(poolConfig().build())) {
+            server.start();
+            String pools = server.baseUrl() + "/api/v1/agent-pools";
+            String url = pools + "/" + createPool(pools, "Local", Map.of()).pool().poolId();
+            for (int invalid : new int[] {-1, 101}) {
+                assertThat(api("PUT", url, Map.of("displayName", "Local", "capabilities", Map.of(),
+                        "splitAheadWorkers", invalid)).statusCode()).isEqualTo(400);
+            }
+            assertThat(api("PUT", url, Map.of("displayName", "Local", "capabilities", Map.of(),
+                    "splitAheadWorkers", 100)).statusCode()).isEqualTo(200);
+        }
+    }
+
+    @Test
     void shouldQueryAndSampleFilteredHistoricalUsage() throws Exception {
         try (var server = new DistributionCoordinatorServer(poolConfig().usageSampleIntervalMs(100).build())) {
             server.start();
@@ -617,6 +651,34 @@ class DistributionCoordinatorServerTest {
                             .GET().build(),
                     HttpResponse.BodyHandlers.ofString());
             assertThat(validAuth.statusCode()).isEqualTo(200);
+        }
+    }
+
+    @Test
+    void drainEndpointReturns404ForUnknownWorkerAnd401WithoutToken() throws Exception {
+        DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder()
+                .port(0)
+                .authToken("top-secret-token")
+                .cacheDir(tempDir.resolve("cache"))
+                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_drain_" + System.nanoTime()) + ";shutdown=true")
+                .build();
+
+        try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(config)) {
+            server.start();
+            URI uri = URI.create(server.baseUrl() + "/api/v1/workers/nobody/drain");
+
+            HttpResponse<String> unauth = httpClient.send(
+                    HttpRequest.newBuilder(uri).POST(HttpRequest.BodyPublishers.noBody()).build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(unauth.statusCode()).isEqualTo(401);
+
+            HttpResponse<String> unknown = httpClient.send(
+                    HttpRequest.newBuilder(uri)
+                            .header("Authorization", "Bearer top-secret-token")
+                            .POST(HttpRequest.BodyPublishers.noBody()).build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(unknown.statusCode()).isEqualTo(404);
+            assertThat(unknown.body()).contains("Worker not found");
         }
     }
 

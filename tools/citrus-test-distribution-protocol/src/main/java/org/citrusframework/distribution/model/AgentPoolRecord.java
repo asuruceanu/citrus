@@ -24,8 +24,14 @@ public record AgentPoolRecord(
         Map<String, String> capabilities,
         int priorityOrder,
         long createdAt,
-        long updatedAt
+        long updatedAt,
+        int splitAheadWorkers
 ) {
+
+    public AgentPoolRecord(String poolId, String displayName, Map<String, String> capabilities, int priorityOrder,
+                           long createdAt, long updatedAt) {
+        this(poolId, displayName, capabilities, priorityOrder, createdAt, updatedAt, 0);
+    }
 
     public AgentPoolRecord {
         capabilities = capabilities == null ? Map.of() : Map.copyOf(capabilities);

@@ -107,7 +107,7 @@ public class JdbcDistributionStore implements DistributionStore {
     /** Largest compressed failure output kept; the HSQLDB column holds exactly this much. */
     static final int MAX_OUTPUT_GZ_BYTES = 4 * 1024 * 1024;
 
-    private static final String POOL_COLUMNS = "display_name, capabilities_json, priority_order, created_at, updated_at, pool_id";
+    private static final String POOL_COLUMNS = "display_name, capabilities_json, priority_order, created_at, updated_at, split_ahead_workers, pool_id";
     private static final String REGISTRATION_KEY_COLUMNS = "key_id, pool_id, key_prefix, description, created_at, "
             + "last_used_at, last_used_by, revoked_at, key_hash";
 
@@ -161,7 +161,8 @@ public class JdbcDistributionStore implements DistributionStore {
                         UpsertStatement.Column.keepIfNull("run_group", "VARCHAR(255)")));
         this.upsertAgentPoolSql = UpsertStatement.sql(dialect, "dist_agent_pools", List.of(col("pool_id", "VARCHAR(64)")),
                 List.of(col("display_name", "VARCHAR(255)"), col("capabilities_json", longText),
-                        col("priority_order", "INT"), col("created_at", "BIGINT"), col("updated_at", "BIGINT")));
+                        col("priority_order", "INT"), col("created_at", "BIGINT"), col("updated_at", "BIGINT"),
+                        col("split_ahead_workers", "INT")));
         this.upsertUsageSampleSql = UpsertStatement.sql(dialect, "dist_usage_samples",
                 List.of(col("sampled_at", "BIGINT")), List.of(col("payload_json", longText)));
         this.upsertWorkerSql = UpsertStatement.sql(dialect, "dist_workers", List.of(col("worker_id", "VARCHAR(128)")),
@@ -353,7 +354,8 @@ public class JdbcDistributionStore implements DistributionStore {
                         "display_name VARCHAR(255) NOT NULL, " +
                         "capabilities_json " + longText + " NOT NULL, " +
                         "priority_order INT NOT NULL, " +
-                        "created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL)",
+                        "created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL, " +
+                        "split_ahead_workers INT)",
                 "CREATE TABLE IF NOT EXISTS dist_registration_keys (" +
                         "key_id VARCHAR(64) PRIMARY KEY, " +
                         "pool_id VARCHAR(64) NOT NULL REFERENCES dist_agent_pools(pool_id) ON DELETE CASCADE, " +
@@ -501,6 +503,7 @@ public class JdbcDistributionStore implements DistributionStore {
                 "state_updated_at", "BIGINT", "warnings_json", longText));
         additions.put("dist_sessions", Map.of("failure_reason", "VARCHAR(4096)",
                 "run_group", "VARCHAR(255)", "requested_max_partition_size", "INT", "history_scope", "VARCHAR(1024)", "max_retries", "INT"));
+        additions.put("dist_agent_pools", Map.of("split_ahead_workers", "INT"));
         additions.put("dist_events", Map.of("delivery_id", "VARCHAR(64)", "partition_id", "VARCHAR(64)"));
         additions.put("dist_work_submissions", Map.of("request_json", longText, "max_retries", "INT"));
         additions.put("dist_test_executions", Map.of("unique_id", "VARCHAR(1024)"));
@@ -886,6 +889,7 @@ public class JdbcDistributionStore implements DistributionStore {
                 ps.setInt(4, pool.priorityOrder());
                 ps.setLong(5, pool.createdAt());
                 ps.setLong(6, pool.updatedAt());
+                ps.setInt(7, pool.splitAheadWorkers());
                 ps.executeUpdate();
             }
         } catch (SQLException e) {
@@ -907,7 +911,7 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     private static void insertPool(Connection conn, AgentPoolRecord pool) throws SQLException {
-        writePool(conn, "INSERT INTO dist_agent_pools (" + POOL_COLUMNS + ") VALUES (?, ?, ?, ?, ?, ?)", pool);
+        writePool(conn, "INSERT INTO dist_agent_pools (" + POOL_COLUMNS + ") VALUES (?, ?, ?, ?, ?, ?, ?)", pool);
     }
 
     private static int writePool(Connection conn, String sql, AgentPoolRecord pool) throws SQLException {
@@ -917,7 +921,8 @@ public class JdbcDistributionStore implements DistributionStore {
             ps.setInt(3, pool.priorityOrder());
             ps.setLong(4, pool.createdAt());
             ps.setLong(5, pool.updatedAt());
-            ps.setString(6, pool.poolId());
+            ps.setInt(6, pool.splitAheadWorkers());
+            ps.setString(7, pool.poolId());
             return ps.executeUpdate();
         }
     }
@@ -953,7 +958,8 @@ public class JdbcDistributionStore implements DistributionStore {
     private static AgentPoolRecord mapPool(ResultSet rs) throws SQLException {
         return new AgentPoolRecord(rs.getString("pool_id"), rs.getString("display_name"),
                 DistributionJson.fromJson(rs.getString("capabilities_json"), STRING_MAP_TYPE),
-                rs.getInt("priority_order"), rs.getLong("created_at"), rs.getLong("updated_at"));
+                rs.getInt("priority_order"), rs.getLong("created_at"), rs.getLong("updated_at"),
+                rs.getInt("split_ahead_workers"));
     }
 
     @Override
