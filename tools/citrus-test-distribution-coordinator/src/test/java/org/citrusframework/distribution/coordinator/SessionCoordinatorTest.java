@@ -364,6 +364,40 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void workerThatConnectsAfterSubmissionTakesALoanBatch() {
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder().cacheDir(tempDir.resolve("newcomer-cache"))
+                .minPartitionDurationMs(5_000).build(), store, hub);
+        var units = IntStream.range(0, 6).mapToObj(i -> new WorkUnitSpec("I" + i, "I" + i, null, null, Map.of(), 10_000L)).toList();
+        store.saveSession(new BuildSessionRecord("history", "loan", "main", "abc", SessionStatus.PASSED,
+                1, 60_001, 6, 6, 0, 0, 0, 0, 60_000, 60_000), 0, "name:loan");
+        store.savePartition(new PartitionRecord("previous", "history", "w", PartitionState.COMPLETED, 1,
+                60_000, 1, 60_001, Map.of(), units, "phase", false, "", List.of(), List.of(), List.of(), null));
+        String other = coordinator.createSession(new CreateSessionRequest("other", "main", "abc", List.of(), 0, 1)).sessionId();
+        Worker busy = register("busy-connection", "busy", Map.of());
+        coordinator.submitWork(other, new SubmitWorkRequest("other", "other", List.of(), Map.of(), List.of(unit("pkg.OtherIT")), 0, 0));
+        var otherBatch = busy.lastAssignment();
+        List<Worker> idle = IntStream.range(0, 3).mapToObj(i -> register("idle-connection-" + i, "idle-" + i, Map.of())).toList();
+
+        // The sibling shard keeps one idle worker reserved, so the phase starts on two and lends one more batch.
+        var request = new CreateSessionRequest("loan", "main", "abc", List.of(), 0, 1, List.of(), null, "shards");
+        String loaning = coordinator.createSession(request).sessionId();
+        coordinator.createSession(request);
+        coordinator.submitWork(loaning, new SubmitWorkRequest("phase", "phase", List.of(), Map.of(), units, 0, 0));
+        var batches = store.listPartitions(loaning);
+        assertThat(batches).extracting(PartitionRecord::state).containsExactlyInAnyOrder(
+                PartitionState.ASSIGNED, PartitionState.ASSIGNED, PartitionState.PENDING);
+        String extra = batches.stream().filter(p -> p.state() == PartitionState.PENDING).findFirst().orElseThrow().partitionId();
+        assertThat(store.listLendingPreferences(loaning)).singleElement().satisfies(preference -> {
+            assertThat(preference.partitionId()).isEqualTo(extra);
+            assertThat(preference.busyWorkerIds()).containsExactly("busy");
+        });
+
+        Worker newcomer = register("newcomer-connection", "newcomer", Map.of());
+        assertThat(newcomer.lastAssignment().partitionId()).isEqualTo(extra);
+        assertThat(newcomer.lastAssignment().sessionId()).isEqualTo(loaning);
+    }
+
+    @Test
     void readsSubmissionHistoryWithoutHoldingTheCoordinatorMonitor() {
         var owner = new java.util.concurrent.atomic.AtomicReference<SessionCoordinator>();
         var lockedReads = new CopyOnWriteArrayList<String>();

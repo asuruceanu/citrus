@@ -234,7 +234,7 @@ public final class SessionCoordinator {
             }
             Loan loan = loans.computeIfAbsent(preference.initialPartitionIds(), ids -> {
                 List<PartitionRuntime> initial = ids.stream().map(partitions::get).filter(Objects::nonNull).toList();
-                return initial.isEmpty() ? null : new Loan(assignmentSequence, Set.copyOf(preference.busyWorkerIds()), initial);
+                return initial.isEmpty() ? null : new Loan(assignmentSequence, Set.copyOf(preference.busyWorkerIds()), null, initial);
             });
             batch.loan = loan;
         }
@@ -363,7 +363,9 @@ public final class SessionCoordinator {
 
         Map<Map<String, String>, Integer> initialWidths = new HashMap<>();
         Set<String> busyWorkers = new HashSet<>();
+        Set<String> connectedAtSubmission = new HashSet<>();
         for (WorkerConnection conn : workers.values()) {
+            connectedAtSubmission.add(conn.workerId);
             if (slotOccupied(conn)) {
                 busyWorkers.add(conn.workerId);
             }
@@ -426,7 +428,7 @@ public final class SessionCoordinator {
                     entry.getKey().equals(runtime.record.requiredCapabilities())).toList();
             int initial = entry.getValue();
             if (initial < group.size()) {
-                Loan loan = new Loan(assignmentSequence, busyWorkers, group.subList(0, initial));
+                Loan loan = new Loan(assignmentSequence, busyWorkers, connectedAtSubmission, group.subList(0, initial));
                 group.subList(initial, group.size()).forEach(runtime -> runtime.loan = loan);
             }
         }
@@ -2119,12 +2121,19 @@ public final class SessionCoordinator {
                         || initial.record.state() == PartitionState.RUNNING)) {
             return siblings.stream().noneMatch(SessionCoordinator::slotOccupied)
                     && (partition.loan.busyAtSubmission.contains(candidate.workerId)
-                        || candidate.lastAssignedAt > partition.loan.sequence);
+                        || candidate.lastAssignedAt > partition.loan.sequence
+                        || (partition.loan.connectedAtSubmission != null
+                            && !partition.loan.connectedAtSubmission.contains(candidate.workerId)));
         }
         return true;
     }
 
-    private record Loan(long sequence, Set<String> busyAtSubmission, List<PartitionRuntime> initial) {
+    /**
+     * @param connectedAtSubmission workers connected when the loan was created; {@code null} when unknown
+     *                              (restored from the store), in which case newcomers are not admitted
+     */
+    private record Loan(long sequence, Set<String> busyAtSubmission, Set<String> connectedAtSubmission,
+                        List<PartitionRuntime> initial) {
 
         private DistributionStore.LendingPreference preference(PartitionRecord batch) {
             return new DistributionStore.LendingPreference(batch.partitionId(), batch.sessionId(),
