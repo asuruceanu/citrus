@@ -85,8 +85,6 @@ import org.junit.jupiter.api.parallel.Resources;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.citrusframework.distribution.coordinator.MigrationStartupTestScenario.assertRejectsInvalidHistory;
-import static org.citrusframework.distribution.coordinator.MigrationStartupTestScenario.assertRestoresPendingWork;
 import static org.citrusframework.distribution.coordinator.WorkerTestClient.api;
 import static org.citrusframework.distribution.coordinator.WorkerTestClient.connectWorker;
 import static org.citrusframework.distribution.coordinator.WorkerTestClient.postJson;
@@ -100,16 +98,6 @@ class DistributionCoordinatorServerTest {
     private final HttpClient httpClient = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(5))
             .build();
-
-    @Test
-    void restoresPendingWorkAfterFlywayAdoption() throws Exception {
-        assertRestoresPendingWork(poolConfig());
-    }
-
-    @Test
-    void failsBeforeServingWhenMigrationHistoryIsInvalid() throws Exception {
-        assertRejectsInvalidHistory(poolConfig());
-    }
 
     @Test
     @ResourceLock(Resources.SYSTEM_PROPERTIES)

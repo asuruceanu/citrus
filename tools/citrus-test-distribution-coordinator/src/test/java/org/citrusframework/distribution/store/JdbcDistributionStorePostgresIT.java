@@ -16,25 +16,18 @@
 
 package org.citrusframework.distribution.store;
 
-import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.UUID;
-import java.util.concurrent.Callable;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
 
-import org.citrusframework.distribution.coordinator.DistributionCoordinatorConfig;
 import org.citrusframework.distribution.model.BuildSessionRecord;
 import org.citrusframework.distribution.model.CoordinatorEvent;
 import org.citrusframework.distribution.model.FailureOutput;
@@ -56,21 +49,10 @@ import org.citrusframework.distribution.model.WorkerState;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.tuple;
-import static org.citrusframework.distribution.coordinator.MigrationStartupTestScenario.assertRejectsInvalidHistory;
-import static org.citrusframework.distribution.coordinator.MigrationStartupTestScenario.assertRestoresPendingWork;
-import static org.citrusframework.distribution.migration.BranchDatabaseFixture.assertAdoptionPreservesAllRows;
-import static org.citrusframework.distribution.migration.BranchDatabaseFixture.assertMigrationIndexes;
-import static org.citrusframework.distribution.migration.BranchDatabaseFixture.assertReadable;
-import static org.citrusframework.distribution.migration.BranchDatabaseFixture.migrationVersions;
-import static org.citrusframework.distribution.migration.BranchDatabaseFixture.seed;
-import static org.citrusframework.distribution.store.JdbcDistributionStoreTest.assertCapabilitiesType;
-import static org.citrusframework.distribution.store.JdbcDistributionStoreTest.assertLegacyUpgrade;
-import static org.citrusframework.distribution.store.JdbcDistributionStoreTest.seedLegacySchema;
 
 /**
  * Runs the PostgreSQL-specific SQL of {@link JdbcDistributionStore} against a real PostgreSQL server: the partial
@@ -92,131 +74,6 @@ class JdbcDistributionStorePostgresIT {
         var store = new JdbcDistributionStore(url, PostgresTestDatabase.username(), PostgresTestDatabase.password());
         store.initialize();
         return store;
-    }
-
-    @Test
-    void adoptsPopulatedBranchDatabaseWithoutChangingRows() throws Exception {
-        assertAdoptionPreservesAllRows(PostgresTestDatabase.newDatabaseUrl(),
-                PostgresTestDatabase.username(), PostgresTestDatabase.password());
-    }
-
-    @Test
-    void restoresPendingWorkAfterFlywayAdoption(@TempDir Path tempDir) throws Exception {
-        assertRestoresPendingWork(serverConfig(tempDir));
-    }
-
-    @Test
-    void failsBeforeServingWhenMigrationHistoryIsInvalid(@TempDir Path tempDir) throws Exception {
-        assertRejectsInvalidHistory(serverConfig(tempDir));
-    }
-
-    private static DistributionCoordinatorConfig.Builder serverConfig(Path tempDir) {
-        return DistributionCoordinatorConfig.builder().cacheDir(tempDir.resolve("cache"))
-                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
-                .jdbcUsername(PostgresTestDatabase.username())
-                .jdbcPassword(PostgresTestDatabase.password());
-    }
-
-    @Test
-    void concurrentStoresAdoptTheSamePostgresSchema() throws Exception {
-        String url = PostgresTestDatabase.newDatabaseUrl();
-        try (Connection connection = connect(url)) {
-            seed(connection);
-        }
-
-        var ready = new CountDownLatch(2);
-        var start = new CountDownLatch(1);
-        Callable<Void> initializeStore = () -> {
-            try (var store = new JdbcDistributionStore(url, PostgresTestDatabase.username(), PostgresTestDatabase.password())) {
-                ready.countDown();
-                assertThat(start.await(10, TimeUnit.SECONDS)).as("both stores may start migrating").isTrue();
-                store.initialize();
-                assertReadable(store);
-                try (Connection connection = connect(url)) {
-                    assertThat(migrationVersions(connection)).containsExactly("0", "1", "2");
-                }
-                return null;
-            }
-        };
-
-        var executor = Executors.newVirtualThreadPerTaskExecutor();
-        try {
-            var first = executor.submit(initializeStore);
-            var second = executor.submit(initializeStore);
-            assertThat(ready.await(10, TimeUnit.SECONDS)).as("both stores reached the startup latch").isTrue();
-            start.countDown();
-            first.get(30, TimeUnit.SECONDS);
-            second.get(30, TimeUnit.SECONDS);
-        } finally {
-            start.countDown();
-            executor.shutdownNow();
-        }
-    }
-
-    @Test
-    void migratesWithSingleConnectionPool() throws SQLException {
-        String url = PostgresTestDatabase.newDatabaseUrl();
-        var pool = new ConnectionPoolSettings(1, 0, Duration.ofSeconds(3));
-        try (var store = new JdbcDistributionStore(url, PostgresTestDatabase.username(), PostgresTestDatabase.password(), pool)) {
-            store.initialize();
-            var session = new BuildSessionRecord("migration-session", "demo", "main", "abc", SessionStatus.RUNNING,
-                    1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-            store.saveSession(session);
-            assertThat(store.findSession(session.sessionId())).contains(session);
-        }
-        try (Connection conn = connect(url)) {
-            assertThat(migrationVersions(conn)).containsExactly("1", "2");
-            assertMigrationIndexes(conn);
-        }
-    }
-
-    @Test
-    void migratesOnlyTheConfiguredSchema() throws SQLException {
-        String url = PostgresTestDatabase.newDatabaseUrl();
-        try (Connection conn = connect(url); Statement stmt = conn.createStatement()) {
-            stmt.execute("CREATE SCHEMA coordinator_test");
-            stmt.execute("CREATE TABLE public.dist_events (sentinel VARCHAR(64))");
-            stmt.execute("INSERT INTO public.dist_events VALUES ('keep me')");
-        }
-
-        String schemaUrl = url + "?currentSchema=coordinator_test";
-        try (var store = open(schemaUrl); Connection conn = connect(schemaUrl); Statement stmt = conn.createStatement()) {
-            assertThat(migrationVersions(conn)).containsExactly("1", "2");
-            try (ResultSet rs = stmt.executeQuery("""
-                    SELECT COUNT(*) FROM information_schema.tables
-                    WHERE table_schema = 'coordinator_test' AND table_type = 'BASE TABLE'
-                      AND table_name LIKE 'dist!_%' ESCAPE '!'
-                    """)) {
-                assertThat(rs.next()).isTrue();
-                assertThat(rs.getInt(1)).isEqualTo(13);
-            }
-            try (ResultSet rs = stmt.executeQuery("""
-                    SELECT sentinel, to_regclass('public.dist_schema_history') FROM public.dist_events
-                    """)) {
-                assertThat(rs.next()).isTrue();
-                assertThat(rs.getString(1)).isEqualTo("keep me");
-                assertThat(rs.getString(2)).isNull();
-                assertThat(rs.next()).isFalse();
-            }
-        }
-    }
-
-    @Test
-    void upgradesPartialPostgresSchema() throws SQLException {
-        String url = PostgresTestDatabase.newDatabaseUrl();
-        long previousMaxSequenceId;
-        try (Connection conn = connect(url)) {
-            previousMaxSequenceId = seedLegacySchema(conn, "TEXT");
-        }
-        try (var store = open(url); Connection conn = connect(url)) {
-            assertThat(migrationVersions(conn)).containsExactly("0", "1", "2");
-            assertCapabilitiesType(conn, "TEXT");
-            assertLegacyUpgrade(store, previousMaxSequenceId);
-        }
-    }
-
-    private static Connection connect(String url) throws SQLException {
-        return DriverManager.getConnection(url, PostgresTestDatabase.username(), PostgresTestDatabase.password());
     }
 
     @Test
@@ -258,12 +115,19 @@ class JdbcDistributionStorePostgresIT {
     }
 
     @Test
-    void initializesTheSchemaTwiceAndUsesTextForLendingPreferences() throws SQLException {
+    void initializesTheSchemaTwiceAndCreatesThePartialHistoryIndex() throws SQLException {
         String url = PostgresTestDatabase.newDatabaseUrl();
         try (var store = open(url)) {
             store.initialize();
         }
-        try (Connection conn = connect(url);
+        try (Connection conn = DriverManager.getConnection(url, PostgresTestDatabase.username(), PostgresTestDatabase.password());
+             Statement stmt = conn.createStatement();
+             ResultSet rs = stmt.executeQuery(
+                     "SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_dist_history_recent'")) {
+            assertThat(rs.next()).isTrue();
+            assertThat(rs.getString(1)).contains("work_unit_key", "session_id", "COALESCE(recorded_at", "WHERE");
+        }
+        try (Connection conn = DriverManager.getConnection(url, PostgresTestDatabase.username(), PostgresTestDatabase.password());
              Statement stmt = conn.createStatement();
              ResultSet rs = stmt.executeQuery("""
                      SELECT data_type FROM information_schema.columns

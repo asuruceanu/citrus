@@ -163,3 +163,18 @@ CREATE TABLE IF NOT EXISTS dist_test_failure_output (
     report_file VARCHAR(600),
     output_gz ${failureOutputType}
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_dist_events_delivery ON dist_events (delivery_id);
+CREATE INDEX IF NOT EXISTS idx_dist_events_session ON dist_events (session_id, sequence_id);
+CREATE INDEX IF NOT EXISTS idx_dist_events_partition ON dist_events (session_id, partition_id, sequence_id);
+CREATE INDEX IF NOT EXISTS idx_dist_reg_keys_pool ON dist_registration_keys (pool_id);
+CREATE INDEX IF NOT EXISTS idx_dist_tests_session ON dist_test_executions (session_id);
+CREATE INDEX IF NOT EXISTS idx_dist_tests_location ON dist_test_executions (session_id, partition_id);
+CREATE INDEX IF NOT EXISTS idx_dist_tests_unit ON dist_test_executions (work_unit_key);
+CREATE INDEX IF NOT EXISTS idx_dist_parts_module_finished ON dist_partitions (module_name, finished_at);
+CREATE INDEX IF NOT EXISTS idx_dist_parts_session ON dist_partitions (session_id);
+CREATE INDEX IF NOT EXISTS idx_dist_lending_session ON dist_lending_preferences (session_id);
+CREATE INDEX IF NOT EXISTS idx_dist_failure_output_session ON dist_test_failure_output (session_id);
+${postgresOnly}CREATE INDEX IF NOT EXISTS idx_dist_history_recent ON dist_test_executions
+${postgresOnly}    (work_unit_key, session_id, COALESCE(recorded_at, 0) DESC)
+${postgresOnly}    WHERE status IN ('PASSED', 'FAILED') OR (partition_id = 'local' AND status = 'SKIPPED');

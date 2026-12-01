@@ -260,18 +260,19 @@ The worker still enforces isolation during execution.
 The coordinator uses Flyway to migrate its database before serving requests. For PostgreSQL, create the database
 and login before starting the coordinator, and supply the login through `CITRUS_DIST_JDBC_USER` and
 `CITRUS_DIST_JDBC_PASSWORD`. The login needs `CONNECT` on the database and `USAGE` and `CREATE` on its current
-schema. For an upgrade, it also needs ownership of the existing coordinator tables, or the ability to act as
-their owning role, so that migrations can alter the tables and build indexes. Use the same schema when restarting
+schema. When adopting an existing database, it also needs ownership of the coordinator tables, or the ability to act as
+their owning role, so that Flyway can build any missing indexes. Use the same schema when restarting
 the coordinator.
 
-Flyway automatically adopts an existing nonempty schema without migration history by recording baseline version `0`.
-Version `1` creates the coordinator tables that are missing, and version `2` upgrades legacy tables and creates the
-indexes. This also initializes a new database. Flyway records the applied versions in `dist_schema_history` in the
-same schema and validates that history on later starts. For file-backed HSQLDB, startup also runs
+Flyway initializes an empty database or adopts an existing database whose coordinator tables already use the current
+schema. On adoption, Flyway records baseline version `0`. Version `1` creates missing tables and indexes. If your
+database uses an older layout, start the previous coordinator against it first to bring the schema up to date.
+Flyway records applied versions in `dist_schema_history` in the same schema and validates that history on later starts.
+For file-backed HSQLDB, startup also runs
 `SET FILES WRITE DELAY FALSE` after migration.
 
-On the first upgrade, adding `dist_events.partition_id` or building `idx_dist_events_partition` on PostgreSQL
-can block writes to `dist_events` until the migration commits. The index build can take time on a large event table.
+If PostgreSQL needs to build `idx_dist_events_partition`, writes to `dist_events` can be blocked until the migration
+commits. The index build can take time on a large event table.
 
 If startup fails during migration, check the Flyway error in the coordinator log for the failing version and
 database error. Inspect the recorded versions and success flags in `"dist_schema_history"`, if it exists, and compare

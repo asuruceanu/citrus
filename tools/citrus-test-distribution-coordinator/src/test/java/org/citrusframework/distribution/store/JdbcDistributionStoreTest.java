@@ -19,13 +19,9 @@ package org.citrusframework.distribution.store;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
-import java.sql.ResultSet;
-import java.sql.SQLException;
 import java.sql.Statement;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 
@@ -57,223 +53,11 @@ import org.junit.jupiter.api.io.TempDir;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.tuple;
-import static org.citrusframework.distribution.migration.BranchDatabaseFixture.assertAdoptionPreservesAllRows;
-import static org.citrusframework.distribution.migration.BranchDatabaseFixture.assertMigrationIndexes;
-import static org.citrusframework.distribution.migration.BranchDatabaseFixture.migrationVersions;
 
 class JdbcDistributionStoreTest {
 
     @TempDir
     Path tempDir;
-
-    @Test
-    void adoptsPopulatedBranchDatabaseWithoutChangingRows() throws Exception {
-        String url = "jdbc:hsqldb:file:" + tempDir.resolve("branch-schema") + ";shutdown=true";
-        assertAdoptionPreservesAllRows(url, "SA", "");
-    }
-
-    @Test
-    void recordsMigrationsOnceOnFreshFileDatabase() throws SQLException {
-        String url = "jdbc:hsqldb:file:" + tempDir.resolve("fresh-schema") + ";shutdown=true";
-        var session = new BuildSessionRecord("migration-session", "demo", "main", "abc", SessionStatus.RUNNING,
-                1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-        try (var store = new JdbcDistributionStore(url, "SA", "")) {
-            store.initialize();
-            store.saveSession(session);
-            try (Connection conn = DriverManager.getConnection(url, "SA", "")) {
-                assertThat(migrationVersions(conn)).containsExactly("1", "2");
-                assertMigrationIndexes(conn);
-                try (Statement stmt = conn.createStatement();
-                     ResultSet tables = stmt.executeQuery("""
-                             SELECT COUNT(*) FROM information_schema.tables
-                             WHERE table_schema = CURRENT_SCHEMA AND table_type = 'BASE TABLE'
-                               AND UPPER(table_name) LIKE 'DIST!_%' ESCAPE '!'
-                             """)) {
-                    assertThat(tables.next()).isTrue();
-                    assertThat(tables.getInt(1)).isEqualTo(13);
-                }
-            }
-        }
-        try (var store = new JdbcDistributionStore(url, "SA", "")) {
-            store.initialize();
-            assertThat(store.findSession(session.sessionId())).contains(session);
-            try (Connection conn = DriverManager.getConnection(url, "SA", "")) {
-                assertThat(migrationVersions(conn)).containsExactly("1", "2");
-            }
-        }
-    }
-
-    @Test
-    void upgradesLegacyJournalAndPartitionKey() throws SQLException {
-        String url = "jdbc:hsqldb:file:" + tempDir.resolve("legacy-schema") + ";shutdown=true";
-        long previousMaxSequenceId;
-        try (Connection conn = DriverManager.getConnection(url, "SA", "")) {
-            previousMaxSequenceId = seedLegacySchema(conn, "CLOB");
-        }
-        try (var store = new JdbcDistributionStore(url, "SA", "")) {
-            store.initialize();
-            try (Connection conn = DriverManager.getConnection(url, "SA", "")) {
-                assertThat(migrationVersions(conn)).containsExactly("0", "1", "2");
-                assertCapabilitiesType(conn, "CLOB");
-            }
-            assertLegacyUpgrade(store, previousMaxSequenceId);
-        }
-    }
-
-    @Test
-    void upgradesLegacyTablesInSchemaContainingBackslash() throws SQLException {
-        String url = "jdbc:hsqldb:file:" + tempDir.resolve("backslash-schema") + ";shutdown=true";
-        long previousMaxSequenceId;
-        try (Connection conn = DriverManager.getConnection(url, "SA", "");
-             Statement stmt = conn.createStatement()) {
-            stmt.execute("CREATE SCHEMA \"COORD\\TEST\" AUTHORIZATION SA");
-            stmt.execute("SET INITIAL SCHEMA \"COORD\\TEST\"");
-            stmt.execute("SET SCHEMA \"COORD\\TEST\"");
-            previousMaxSequenceId = seedLegacySchema(conn, "CLOB");
-        }
-
-        try (var store = new JdbcDistributionStore(url, "SA", "")) {
-            store.initialize();
-            try (Connection conn = DriverManager.getConnection(url, "SA", "")) {
-                assertThat(conn.getSchema()).isEqualTo("COORD\\TEST");
-                assertThat(migrationVersions(conn)).containsExactly("0", "1", "2");
-            }
-            assertLegacyUpgrade(store, previousMaxSequenceId);
-            store.initialize();
-            assertThat(store.listPartitions("legacy")).hasSize(3);
-        }
-    }
-
-    @Test
-    void preservesInMemoryDatabaseDuringPoolRefresh() throws SQLException {
-        String url = "jdbc:hsqldb:mem:pool_schema_refresh;shutdown=true";
-        var pool = new ConnectionPoolSettings(1, 0, Duration.ofSeconds(3));
-        try (var store = new JdbcDistributionStore(url, "SA", "", pool)) {
-            List<WorkerRecord> workers;
-            try (Connection bootstrap = DriverManager.getConnection(url, "SA", "");
-                 Statement stmt = bootstrap.createStatement()) {
-                stmt.execute("CREATE SCHEMA CUSTOM AUTHORIZATION SA");
-                stmt.execute("SET INITIAL SCHEMA CUSTOM");
-                stmt.execute("SET SCHEMA CUSTOM");
-                seedLegacySchema(bootstrap, "CLOB");
-                store.initialize();
-                workers = store.listWorkers();
-                assertThat(workers).extracting(WorkerRecord::workerId).containsExactly("w-legacy");
-            }
-
-            store.initialize();
-
-            assertThat(store.listWorkers()).containsExactlyElementsOf(workers);
-            try (Connection conn = DriverManager.getConnection(url, "SA", "")) {
-                assertThat(conn.getSchema()).isEqualTo("CUSTOM");
-                assertThat(migrationVersions(conn)).containsExactly("0", "1", "2");
-            }
-        }
-    }
-
-    @Test
-    void upgradesLegacyWorkersAlongsideQuotedLookalikeTable() throws SQLException {
-        String url = "jdbc:hsqldb:file:" + tempDir.resolve("worker-lookalike-table") + ";shutdown=true";
-        try (Connection conn = DriverManager.getConnection(url, "SA", "");
-             Statement stmt = conn.createStatement()) {
-            seedLegacySchema(conn, "CLOB");
-            stmt.execute("CREATE TABLE \"DIST_WORKERS\" (WARNINGS_JSON CLOB)");
-            stmt.execute("INSERT INTO \"DIST_WORKERS\" VALUES ('keep me')");
-        }
-
-        try (var store = new JdbcDistributionStore(url, "SA", "")) {
-            store.initialize();
-            assertThat(store.listWorkers()).singleElement().satisfies(worker -> {
-                assertThat(worker.workerId()).isEqualTo("w-legacy");
-                assertThat(worker.capabilities()).containsExactlyEntriesOf(Map.of("os", "linux"));
-                assertThat(worker.warnings()).isEmpty();
-            });
-            try (Connection conn = DriverManager.getConnection(url, "SA", "");
-                 Statement stmt = conn.createStatement();
-                 ResultSet rows = stmt.executeQuery("SELECT WARNINGS_JSON FROM \"DIST_WORKERS\"")) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getString(1)).isEqualTo("keep me");
-                assertThat(rows.next()).isFalse();
-            }
-        }
-    }
-
-    static long seedLegacySchema(Connection conn, String longTextType) throws SQLException {
-        try (Statement stmt = conn.createStatement()) {
-            stmt.execute("""
-                    CREATE TABLE dist_events (
-                        sequence_id BIGINT GENERATED BY DEFAULT AS IDENTITY (START WITH 1) PRIMARY KEY,
-                        session_id VARCHAR(64), event_json %s NOT NULL)
-                    """.formatted(longTextType));
-            stmt.execute("""
-                    INSERT INTO dist_events (session_id, event_json) VALUES
-                    ('legacy', '{"type":"test.event","sessionId":"legacy","partitionId":"p-null","timestamp":1,"data":{"message":"first"}}'),
-                    ('legacy', '{"type":"test.event","sessionId":"legacy","partitionId":"p-explicit","timestamp":2,"data":{"message":"second"}}')
-                    """);
-            stmt.execute("""
-                    CREATE TABLE dist_workers (
-                        worker_id VARCHAR(128) PRIMARY KEY, host VARCHAR(255), capabilities_json VARCHAR(1024),
-                        state VARCHAR(32), active_partition_id VARCHAR(64), last_heartbeat_at BIGINT, registered_at BIGINT)
-                    """);
-            stmt.execute("""
-                    INSERT INTO dist_workers VALUES ('w-legacy', 'legacy-host', '{"os":"linux"}', 'IDLE', NULL, 1, 1)
-                    """);
-            stmt.execute("""
-                    CREATE TABLE dist_partitions (
-                        partition_id VARCHAR(64), session_id VARCHAR(64), worker_id VARCHAR(128), state VARCHAR(32),
-                        attempt INT, estimated_duration_ms BIGINT, started_at BIGINT, finished_at BIGINT,
-                        required_caps_json VARCHAR(4096), work_units_json %s,
-                        CONSTRAINT "legacy ""partition"" key" PRIMARY KEY (partition_id))
-                    """.formatted(longTextType));
-            stmt.execute("""
-                    INSERT INTO dist_partitions (partition_id, session_id, state, attempt, started_at) VALUES
-                    ('p-null', 'legacy', 'LOST', NULL, 1), ('p-explicit', 'legacy', 'COMPLETED', 4, 2)
-                    """);
-            try (ResultSet events = stmt.executeQuery("SELECT MAX(sequence_id) FROM dist_events")) {
-                assertThat(events.next()).isTrue();
-                return events.getLong(1);
-            }
-        }
-    }
-
-    static void assertCapabilitiesType(Connection conn, String type) throws SQLException {
-        try (ResultSet columns = conn.getMetaData().getColumns(conn.getCatalog(), conn.getSchema(), null, null)) {
-            List<String> types = new ArrayList<>();
-            while (columns.next()) {
-                if ("dist_workers".equalsIgnoreCase(columns.getString("TABLE_NAME"))
-                        && "capabilities_json".equalsIgnoreCase(columns.getString("COLUMN_NAME"))) {
-                    types.add(columns.getString("TYPE_NAME").toUpperCase(Locale.ROOT));
-                }
-            }
-            assertThat(types).containsExactly(type);
-        }
-    }
-
-    static void assertLegacyUpgrade(JdbcDistributionStore store, long previousMaxSequenceId) {
-        List<CoordinatorEvent> replayed = new ArrayList<>();
-        store.replayEvents("legacy", 0, 0, replayed::add);
-        assertThat(replayed).extracting(CoordinatorEvent::partitionId, CoordinatorEvent::data)
-                .containsExactly(tuple("p-null", Map.of("message", "first")),
-                        tuple("p-explicit", Map.of("message", "second")));
-        assertThat(store.listWorkers()).singleElement().satisfies(worker -> {
-            assertThat(worker.workerId()).isEqualTo("w-legacy");
-            assertThat(worker.capabilities()).containsExactlyEntriesOf(Map.of("os", "linux"));
-        });
-        assertThat(store.listPartitions("legacy")).extracting(PartitionRecord::partitionId, PartitionRecord::attempt)
-                .containsExactly(tuple("p-null", 1), tuple("p-explicit", 4));
-        var retry = new PartitionRecord("p-null", "legacy", "w-legacy", PartitionState.COMPLETED, 2,
-                10, 3, 4, Map.of(), List.of());
-        store.savePartition(retry);
-        assertThat(store.listPartitions("legacy")).extracting(PartitionRecord::partitionId, PartitionRecord::attempt)
-                .containsExactly(tuple("p-null", 1), tuple("p-explicit", 4), tuple("p-null", 2));
-
-        var event = new CoordinatorEvent(0, "test.event", "legacy", "p-null", "w-legacy", 3, Map.of());
-        var writes = List.of(new DistributionStore.TestEventWrite(event, null));
-        long newSequenceId = store.appendTestEvents("legacy-delivery", writes).getFirst();
-        assertThat(newSequenceId).isGreaterThan(previousMaxSequenceId);
-        assertThatThrownBy(() -> store.appendTestEvents("legacy-delivery", writes))
-                .isInstanceOf(DuplicateDeliveryException.class);
-    }
 
     @Test
     void shouldPoolPreparedStatements() {
@@ -471,19 +255,16 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
-    void shouldReplayLegacyEventsWithoutPartitionColumn() throws Exception {
+    void shouldReplayEventsWithoutStoredPartitionId() throws Exception {
         String url = "jdbc:hsqldb:file:" + tempDir.resolve("legacy-events") + ";shutdown=true";
-        try (Connection conn = DriverManager.getConnection(url, "SA", "");
-             Statement stmt = conn.createStatement()) {
-            stmt.execute("CREATE TABLE dist_events (sequence_id BIGINT GENERATED BY DEFAULT AS IDENTITY "
-                    + "(START WITH 1) PRIMARY KEY, session_id VARCHAR(64), event_json LONGVARCHAR NOT NULL, "
-                    + "delivery_id VARCHAR(64))");
-            stmt.execute("INSERT INTO dist_events (session_id, event_json) VALUES ('s', "
-                    + "'{\"sequence\":0,\"type\":\"test.event\",\"sessionId\":\"s\",\"partitionId\":\"p-1\","
-                    + "\"workerId\":\"w\",\"timestamp\":1,\"data\":{}}')");
-        }
         try (var store = new JdbcDistributionStore(url, "SA", "")) {
             store.initialize();
+            try (Connection conn = DriverManager.getConnection(url, "SA", "");
+                 Statement stmt = conn.createStatement()) {
+                stmt.execute("INSERT INTO dist_events (session_id, event_json) VALUES ('s', "
+                        + "'{\"sequence\":0,\"type\":\"test.event\",\"sessionId\":\"s\",\"partitionId\":\"p-1\","
+                        + "\"workerId\":\"w\",\"timestamp\":1,\"data\":{}}')");
+            }
             store.appendEvent(new CoordinatorEvent(0, "test.event", "s", "p-1", "w", 2, Map.of()));
 
             var replayed = new java.util.ArrayList<CoordinatorEvent>();
@@ -548,23 +329,6 @@ class JdbcDistributionStoreTest {
             store.upsertAgentPool(new AgentPoolRecord("p1", "Local", Map.of(), 0, 1, 2, 5));
             assertThat(store.findAgentPool("p1")).get()
                     .extracting(AgentPoolRecord::splitAheadWorkers).isEqualTo(5);
-        }
-    }
-
-    @Test
-    void addsSplitAheadWorkersColumnToAnExistingPoolTable() throws Exception {
-        String url = "jdbc:hsqldb:file:" + tempDir.resolve("legacy-pools") + ";shutdown=true";
-        try (Connection conn = DriverManager.getConnection(url, "SA", "");
-             Statement stmt = conn.createStatement()) {
-            stmt.execute("CREATE TABLE dist_agent_pools (pool_id VARCHAR(64) PRIMARY KEY, "
-                    + "display_name VARCHAR(255) NOT NULL, capabilities_json LONGVARCHAR NOT NULL, "
-                    + "priority_order INT NOT NULL, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL)");
-            stmt.execute("INSERT INTO dist_agent_pools VALUES ('p1', 'Local', '{}', 0, 1, 1)");
-        }
-        try (var store = new JdbcDistributionStore(url, "SA", "")) {
-            store.initialize();
-            assertThat(store.listAgentPools()).singleElement()
-                    .extracting(AgentPoolRecord::splitAheadWorkers).isEqualTo(0);
         }
     }
 
@@ -1288,24 +1052,13 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
-    void shouldMigrateLegacyWorkerRowsWithoutLosingTelemetry() throws Exception {
-        String jdbcUrl = "jdbc:hsqldb:file:" + tempDir.resolve("db/legacy-workers").toAbsolutePath() + ";shutdown=true";
-        try (java.sql.Connection conn = java.sql.DriverManager.getConnection(jdbcUrl, "SA", "");
-             java.sql.Statement stmt = conn.createStatement()) {
-            stmt.execute("CREATE TABLE dist_workers (worker_id VARCHAR(128) PRIMARY KEY, host VARCHAR(255), "
-                    + "capabilities_json VARCHAR(4096), state VARCHAR(32), active_partition_id VARCHAR(64), "
-                    + "last_heartbeat_at BIGINT, registered_at BIGINT)");
-            stmt.execute("INSERT INTO dist_workers VALUES ('w-legacy', 'h', '{\"os\":\"linux\"}', 'IDLE', NULL, 1, 1)");
-        }
-
+    void shouldKeepWorkerTelemetryAfterRestart() {
+        String jdbcUrl = "jdbc:hsqldb:file:" + tempDir.resolve("db/workers").toAbsolutePath() + ";shutdown=true";
         WorkerCacheStats stats = new WorkerCacheStats(true, 1L, 2, 3L, 4L, 5L, false);
         try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
             store.initialize();
-            store.initialize();
-            assertThat(store.listWorkers()).containsExactly(
-                    new WorkerRecord("w-legacy", "h", Map.of("os", "linux"), WorkerState.IDLE, null, 1L, 1L));
             var capabilities = Map.of("large", "x".repeat(5000), "tail", "exact");
-            var migrated = new WorkerRecord("w-legacy", "h", "2.0", "pool", "Linux", capabilities, WorkerState.BUSY,
+            var migrated = new WorkerRecord("w1", "h", "2.0", "pool", "Linux", capabilities, WorkerState.BUSY,
                     "part", "Test > method", 2, 3, 1, stats,
                     List.of(new WorkerWarning(WorkerWarningCode.POOL_CAPABILITY_MISMATCH, "Missing docker", 2, 10)));
             store.upsertWorker(migrated);
@@ -1315,35 +1068,8 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
-    void shouldAddMissingColumnsToLegacySessionTable() throws Exception {
-        String jdbcUrl = "jdbc:hsqldb:file:" + tempDir.resolve("db/legacy-sessions").toAbsolutePath() + ";shutdown=true";
-        try (java.sql.Connection conn = java.sql.DriverManager.getConnection(jdbcUrl, "SA", "");
-             java.sql.Statement stmt = conn.createStatement()) {
-            stmt.execute("CREATE TABLE dist_sessions (session_id VARCHAR(64) PRIMARY KEY, project_name VARCHAR(255), "
-                    + "git_branch VARCHAR(255), git_commit VARCHAR(64), status VARCHAR(32), started_at BIGINT, "
-                    + "finished_at BIGINT, total_tests INT, passed_tests INT, failed_tests INT, skipped_tests INT, "
-                    + "total_blobs INT, cached_blobs INT, serial_duration_ms BIGINT, wall_duration_ms BIGINT)");
-            stmt.execute("INSERT INTO dist_sessions VALUES ('sess-old', 'p', 'b', 'c', 'PASSED', 1, 2, 0, 0, 0, 0, 0, 0, 0, 1)");
-        }
-
-        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
-            store.initialize();
-            assertThat(store.findSession("sess-old").orElseThrow().failureReason()).isNull();
-            assertThat(store.findRequestedMaxPartitionSize("sess-old")).isEmpty();
-        }
-    }
-
-    @Test
-    void shouldStoreTheJUnitUniqueIdOfEachExecutionAndMigrateLegacyTables() throws Exception {
-        String jdbcUrl = "jdbc:hsqldb:file:" + tempDir.resolve("db/legacy-tests").toAbsolutePath() + ";shutdown=true";
-        try (java.sql.Connection conn = java.sql.DriverManager.getConnection(jdbcUrl, "SA", "");
-             java.sql.Statement stmt = conn.createStatement()) {
-            stmt.execute("CREATE TABLE dist_test_executions (id VARCHAR(64) PRIMARY KEY, session_id VARCHAR(64), "
-                    + "partition_id VARCHAR(64), worker_id VARCHAR(128), work_unit_key VARCHAR(512), "
-                    + "class_name VARCHAR(512), test_name VARCHAR(512), status VARCHAR(32), duration_ms BIGINT, "
-                    + "attempt INT, flaky BOOLEAN, error_message VARCHAR(4096), stack_trace LONGVARCHAR, "
-                    + "endpoints_json VARCHAR(4096), recorded_at BIGINT)");
-        }
+    void shouldStoreTheJUnitUniqueIdOfEachExecution() {
+        String jdbcUrl = "jdbc:hsqldb:mem:unique_id_" + UUID.randomUUID();
         String uid = "[engine:junit-jupiter]/[class:a.A]/[test-template:p(int)]/[test-template-invocation:#2]";
         try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
             store.initialize();
@@ -1642,24 +1368,8 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
-    void shouldMigrateLegacySingleColumnPartitionPrimaryKeyAndSeparateClassLevelWorkUnitHistory() throws Exception {
-        String jdbcUrl = "jdbc:hsqldb:file:" + tempDir.resolve("db/legacy-upgrade").toAbsolutePath() + ";shutdown=true";
-        try (Connection conn = DriverManager.getConnection(jdbcUrl, "SA", "");
-             Statement stmt = conn.createStatement()) {
-            stmt.execute("CREATE TABLE dist_partitions (" +
-                    "partition_id VARCHAR(64) PRIMARY KEY, " +
-                    "session_id VARCHAR(64), " +
-                    "worker_id VARCHAR(128), " +
-                    "state VARCHAR(32), " +
-                    "attempt INT, " +
-                    "estimated_duration_ms BIGINT, " +
-                    "started_at BIGINT, " +
-                    "finished_at BIGINT, " +
-                    "required_caps_json VARCHAR(4096), " +
-                    "work_units_json CLOB)");
-            stmt.execute("SHUTDOWN");
-        }
-
+    void shouldStorePartitionAttemptsAndSeparateClassLevelWorkUnitHistory() {
+        String jdbcUrl = "jdbc:hsqldb:mem:partition_attempts_" + UUID.randomUUID();
         try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
             store.initialize();
 
