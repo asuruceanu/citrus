@@ -336,6 +336,9 @@ public class JdbcDistributionStore implements DistributionStore {
                 .load()
                 .migrate();
 
+        if (dialect == UpsertStatement.Dialect.HSQLDB) {
+            restoreHsqldbPoolSchema(schema);
+        }
         if (jdbcUrl.startsWith("jdbc:hsqldb:file:")) {
             try (Connection conn = connection();
                  Statement stmt = conn.createStatement()) {
@@ -343,6 +346,26 @@ public class JdbcDistributionStore implements DistributionStore {
             } catch (SQLException e) {
                 throw new IllegalStateException("Failed to set HSQLDB file write delay", e);
             }
+        }
+    }
+
+    private void restoreHsqldbPoolSchema(String schema) {
+        try {
+            String databaseDefault = null;
+            try (Connection conn = connection(); ResultSet schemas = conn.getMetaData().getSchemas()) {
+                while (schemas.next()) {
+                    if (schemas.getBoolean("IS_DEFAULT")) {
+                        databaseDefault = schemas.getString("TABLE_SCHEM");
+                        break;
+                    }
+                }
+            }
+            if (!schema.equals(databaseDefault)) {
+                // Flyway restores the database-wide default. Fresh connections use the login's initial schema.
+                dataSource.restart();
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to restore the HSQLDB connection pool schema", e);
         }
     }
 

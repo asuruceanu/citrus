@@ -18,6 +18,7 @@ package org.citrusframework.distribution.migration;
 
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -42,81 +43,79 @@ public class V2__upgrade_legacy_distribution_tables extends BaseJavaMigration {
         Connection conn = context.getConnection();
         DatabaseMetaData metadata = conn.getMetaData();
         boolean postgres = "PostgreSQL".equals(metadata.getDatabaseProductName());
-        String longText = postgres ? "TEXT" : "CLOB";
         String schema = conn.getSchema();
         boolean upperCaseIdentifiers = metadata.storesUpperCaseIdentifiers();
-        Map<String, Map<String, String>> columns = readColumns(conn, schema, upperCaseIdentifiers);
+        Map<String, Map<String, String>> columns = readColumns(conn, schema);
         try (Statement stmt = conn.createStatement()) {
-            upgradeColumns(stmt, columns, longText);
+            upgradeColumns(stmt, columns, postgres, upperCaseIdentifiers);
             upgradePartitionKey(conn, stmt, schema, upperCaseIdentifiers);
             createIndexes(stmt, postgres);
         }
     }
 
-    private static Map<String, Map<String, String>> readColumns(Connection conn, String schema,
-                                                               boolean upperCaseIdentifiers) throws SQLException {
-        DatabaseMetaData metadata = conn.getMetaData();
-        String escape = metadata.getSearchStringEscape();
-        // The JDBC schema argument is a pattern, even when the configured schema contains literal wildcards.
-        String schemaPattern = schema.replace(escape, escape + escape)
-                .replace("_", escape + "_").replace("%", escape + "%");
+    private static Map<String, Map<String, String>> readColumns(Connection conn, String schema) throws SQLException {
         Map<String, Map<String, String>> columns = new HashMap<>();
-        try (ResultSet rows = metadata.getColumns(conn.getCatalog(), schemaPattern, null, null)) {
-            while (rows.next()) {
-                String table = rows.getString("TABLE_NAME");
-                String column = rows.getString("COLUMN_NAME");
-                if (upperCaseIdentifiers) {
-                    // Store SQL uses unquoted names. Ignore separately quoted objects with a different case.
-                    if (!table.equals(table.toUpperCase(Locale.ROOT)) || !column.equals(column.toUpperCase(Locale.ROOT))) {
-                        continue;
+        try (PreparedStatement query = conn.prepareStatement("""
+                SELECT table_schema, table_name, column_name, data_type
+                FROM information_schema.columns
+                WHERE table_schema = ?
+                """)) {
+            query.setString(1, schema);
+            try (ResultSet rows = query.executeQuery()) {
+                while (rows.next()) {
+                    if (schema.equals(rows.getString("TABLE_SCHEMA"))) {
+                        columns.computeIfAbsent(rows.getString("TABLE_NAME"), key -> new HashMap<>())
+                                .put(rows.getString("COLUMN_NAME"), rows.getString("DATA_TYPE"));
                     }
-                    table = table.toLowerCase(Locale.ROOT);
-                    column = column.toLowerCase(Locale.ROOT);
                 }
-                columns.computeIfAbsent(table, key -> new HashMap<>()).put(column, rows.getString("TYPE_NAME"));
             }
         }
         return columns;
     }
 
-    private static void upgradeColumns(Statement stmt, Map<String, Map<String, String>> columns,
-                                       String longText) throws SQLException {
-        String capabilitiesType = columns.getOrDefault("dist_workers", Map.of()).get("capabilities_json");
-        if (capabilitiesType != null && !longText.equalsIgnoreCase(capabilitiesType)) {
+    private static void upgradeColumns(Statement stmt, Map<String, Map<String, String>> columns, boolean postgres,
+                                       boolean upperCaseIdentifiers) throws SQLException {
+        String longText = postgres ? "TEXT" : "CLOB";
+        String longTextDataType = postgres ? "text" : "CHARACTER LARGE OBJECT";
+        String capabilitiesType = columns.getOrDefault(physicalName("dist_workers", upperCaseIdentifiers), Map.of())
+                .get(physicalName("capabilities_json", upperCaseIdentifiers));
+        if (capabilitiesType != null && !longTextDataType.equals(capabilitiesType)) {
             stmt.execute("ALTER TABLE dist_workers ALTER COLUMN capabilities_json SET DATA TYPE " + longText);
         }
-        addMissingColumns(stmt, columns, "dist_sessions", Map.of(
-                "failure_reason", "VARCHAR(4096)", "run_group", "VARCHAR(255)", "requested_max_partition_size", "INT",
-                "history_scope", "VARCHAR(1024)", "max_retries", "INT"));
-        addMissingColumns(stmt, columns, "dist_session_changes", Map.of("change_json", longText));
-        addMissingColumns(stmt, columns, "dist_workers", Map.of(
-                "cache_stats_json", "VARCHAR(2048)", "version", "VARCHAR(64)", "pool_id", "VARCHAR(64)",
-                "pool_display_name", "VARCHAR(255)", "active_test_display", "VARCHAR(512)",
-                "state_updated_at", "BIGINT", "warnings_json", longText));
-        addMissingColumns(stmt, columns, "dist_agent_pools", Map.of("split_ahead_workers", "INT"));
-        addMissingColumns(stmt, columns, "dist_partitions", Map.of(
-                "module_name", "VARCHAR(255)", "fork_workspace", "BOOLEAN", "working_directory", "VARCHAR(1024)",
-                "inputs_json", longText, "outputs_json", longText, "produced_outputs_json", longText,
-                "input_preparation_json", longText, "error_message", "VARCHAR(4096)"));
-        addMissingColumns(stmt, columns, "dist_work_submissions", Map.of("request_json", longText, "max_retries", "INT"));
-        addMissingColumns(stmt, columns, "dist_events", Map.of("delivery_id", "VARCHAR(64)", "partition_id", "VARCHAR(64)"));
-        addMissingColumns(stmt, columns, "dist_test_executions", Map.of("unique_id", "VARCHAR(1024)"));
-    }
 
-    private static void addMissingColumns(Statement stmt, Map<String, Map<String, String>> columns, String table,
-                                           Map<String, String> additions) throws SQLException {
-        Map<String, String> existing = columns.getOrDefault(table, Map.of());
-        for (Map.Entry<String, String> column : additions.entrySet()) {
-            if (!existing.containsKey(column.getKey())) {
-                stmt.execute("ALTER TABLE " + table + " ADD COLUMN " + column.getKey() + " " + column.getValue());
+        Map<String, Map<String, String>> additions = Map.of(
+                "dist_sessions", Map.of("failure_reason", "VARCHAR(4096)", "run_group", "VARCHAR(255)",
+                        "requested_max_partition_size", "INT", "history_scope", "VARCHAR(1024)", "max_retries", "INT"),
+                "dist_session_changes", Map.of("change_json", longText),
+                "dist_workers", Map.of("cache_stats_json", "VARCHAR(2048)", "version", "VARCHAR(64)",
+                        "pool_id", "VARCHAR(64)", "pool_display_name", "VARCHAR(255)", "active_test_display", "VARCHAR(512)",
+                        "state_updated_at", "BIGINT", "warnings_json", longText),
+                "dist_agent_pools", Map.of("split_ahead_workers", "INT"),
+                "dist_partitions", Map.of("module_name", "VARCHAR(255)", "fork_workspace", "BOOLEAN",
+                        "working_directory", "VARCHAR(1024)", "inputs_json", longText, "outputs_json", longText,
+                        "produced_outputs_json", longText, "input_preparation_json", longText, "error_message", "VARCHAR(4096)"),
+                "dist_work_submissions", Map.of("request_json", longText, "max_retries", "INT"),
+                "dist_events", Map.of("delivery_id", "VARCHAR(64)", "partition_id", "VARCHAR(64)"),
+                "dist_test_executions", Map.of("unique_id", "VARCHAR(1024)"));
+        for (Map.Entry<String, Map<String, String>> table : additions.entrySet()) {
+            Map<String, String> existing = columns.getOrDefault(physicalName(table.getKey(), upperCaseIdentifiers), Map.of());
+            for (Map.Entry<String, String> column : table.getValue().entrySet()) {
+                if (!existing.containsKey(physicalName(column.getKey(), upperCaseIdentifiers))) {
+                    stmt.execute("ALTER TABLE " + table.getKey() + " ADD COLUMN " + column.getKey() + " " + column.getValue());
+                }
             }
         }
     }
 
+    private static String physicalName(String unquotedName, boolean upperCaseIdentifiers) {
+        // Fold only the fixed names in our SQL. Quoted names read from metadata must compare exactly.
+        return upperCaseIdentifiers ? unquotedName.toUpperCase(Locale.ROOT) : unquotedName;
+    }
+
     private static void upgradePartitionKey(Connection conn, Statement stmt, String schema,
                                             boolean upperCaseIdentifiers) throws SQLException {
-        String table = upperCaseIdentifiers ? "DIST_PARTITIONS" : "dist_partitions";
-        String partitionId = upperCaseIdentifiers ? "PARTITION_ID" : "partition_id";
+        String table = physicalName("dist_partitions", upperCaseIdentifiers);
+        String partitionId = physicalName("partition_id", upperCaseIdentifiers);
         String keyName;
         try (ResultSet key = conn.getMetaData().getPrimaryKeys(conn.getCatalog(), schema, table)) {
             if (!key.next() || !partitionId.equals(key.getString("COLUMN_NAME"))) {

@@ -109,6 +109,57 @@ class JdbcDistributionStoreTest {
         }
     }
 
+    @Test
+    void upgradesLegacyTablesInSchemaContainingBackslash() throws SQLException {
+        String url = "jdbc:hsqldb:file:" + tempDir.resolve("backslash-schema") + ";shutdown=true";
+        long previousMaxSequenceId;
+        try (Connection conn = DriverManager.getConnection(url, "SA", "");
+             Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE SCHEMA \"COORD\\TEST\" AUTHORIZATION SA");
+            stmt.execute("SET INITIAL SCHEMA \"COORD\\TEST\"");
+            stmt.execute("SET SCHEMA \"COORD\\TEST\"");
+            previousMaxSequenceId = seedLegacySchema(conn, "CLOB");
+        }
+
+        try (var store = new JdbcDistributionStore(url, "SA", "")) {
+            store.initialize();
+            try (Connection conn = DriverManager.getConnection(url, "SA", "")) {
+                assertThat(conn.getSchema()).isEqualTo("COORD\\TEST");
+                assertThat(migrationVersions(conn)).containsExactly("0", "1", "2");
+            }
+            assertLegacyUpgrade(store, previousMaxSequenceId);
+            store.initialize();
+            assertThat(store.listPartitions("legacy")).hasSize(3);
+        }
+    }
+
+    @Test
+    void upgradesLegacyWorkersAlongsideQuotedLookalikeTable() throws SQLException {
+        String url = "jdbc:hsqldb:file:" + tempDir.resolve("worker-lookalike-table") + ";shutdown=true";
+        try (Connection conn = DriverManager.getConnection(url, "SA", "");
+             Statement stmt = conn.createStatement()) {
+            seedLegacySchema(conn, "CLOB");
+            stmt.execute("CREATE TABLE \"DIST_WORKERS\" (WARNINGS_JSON CLOB)");
+            stmt.execute("INSERT INTO \"DIST_WORKERS\" VALUES ('keep me')");
+        }
+
+        try (var store = new JdbcDistributionStore(url, "SA", "")) {
+            store.initialize();
+            assertThat(store.listWorkers()).singleElement().satisfies(worker -> {
+                assertThat(worker.workerId()).isEqualTo("w-legacy");
+                assertThat(worker.capabilities()).containsExactlyEntriesOf(Map.of("os", "linux"));
+                assertThat(worker.warnings()).isEmpty();
+            });
+            try (Connection conn = DriverManager.getConnection(url, "SA", "");
+                 Statement stmt = conn.createStatement();
+                 ResultSet rows = stmt.executeQuery("SELECT WARNINGS_JSON FROM \"DIST_WORKERS\"")) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo("keep me");
+                assertThat(rows.next()).isFalse();
+            }
+        }
+    }
+
     static List<String> migrationVersions(Connection conn) throws SQLException {
         try (Statement stmt = conn.createStatement();
              ResultSet history = stmt.executeQuery("""
@@ -149,7 +200,7 @@ class JdbcDistributionStoreTest {
                         partition_id VARCHAR(64), session_id VARCHAR(64), worker_id VARCHAR(128), state VARCHAR(32),
                         attempt INT, estimated_duration_ms BIGINT, started_at BIGINT, finished_at BIGINT,
                         required_caps_json VARCHAR(4096), work_units_json %s,
-                        PRIMARY KEY (partition_id))
+                        CONSTRAINT "legacy ""partition"" key" PRIMARY KEY (partition_id))
                     """.formatted(longTextType));
             stmt.execute("""
                     INSERT INTO dist_partitions (partition_id, session_id, state, attempt, started_at) VALUES
