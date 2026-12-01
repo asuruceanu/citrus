@@ -81,6 +81,7 @@ import org.citrusframework.distribution.model.WorkerCacheStats;
 import org.citrusframework.distribution.model.WorkerRecord;
 import org.citrusframework.distribution.model.WorkerState;
 import org.citrusframework.distribution.model.WorkerWarning;
+import org.flywaydb.core.Flyway;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import tools.jackson.core.JacksonException;
@@ -308,265 +309,39 @@ public class JdbcDistributionStore implements DistributionStore {
 
     @Override
     public synchronized void initialize() {
-        String longText = resolveLongTextType(jdbcUrl);
-        List<String> ddl = List.of(
-                "CREATE TABLE IF NOT EXISTS dist_sessions (" +
-                        "session_id VARCHAR(64) PRIMARY KEY, " +
-                        "project_name VARCHAR(255), " +
-                        "git_branch VARCHAR(255), " +
-                        "git_commit VARCHAR(64), " +
-                        "status VARCHAR(32), " +
-                        "started_at BIGINT, " +
-                        "finished_at BIGINT, " +
-                        "total_tests INT, " +
-                        "passed_tests INT, " +
-                        "failed_tests INT, " +
-                        "skipped_tests INT, " +
-                        "total_blobs INT, " +
-                        "cached_blobs INT, " +
-                        "serial_duration_ms BIGINT, " +
-                        "wall_duration_ms BIGINT, " +
-                        "failure_reason VARCHAR(4096), " +
-                        "requested_max_partition_size INT, " +
-                        "history_scope VARCHAR(1024))",
-                "CREATE TABLE IF NOT EXISTS dist_session_changes (" +
-                        "session_id VARCHAR(64), " +
-                        "file_path VARCHAR(1024), " +
-                        "change_json " + longText + ", " +
-                        "PRIMARY KEY (session_id, file_path))",
-                "CREATE TABLE IF NOT EXISTS dist_workers (" +
-                        "worker_id VARCHAR(128) PRIMARY KEY, " +
-                        "host VARCHAR(255), " +
-                        "capabilities_json " + longText + ", " +
-                        "state VARCHAR(32), " +
-                        "active_partition_id VARCHAR(64), " +
-                        "last_heartbeat_at BIGINT, " +
-                        "registered_at BIGINT, " +
-                        "cache_stats_json VARCHAR(2048), " +
-                        "version VARCHAR(64), " +
-                        "pool_id VARCHAR(64), " +
-                        "pool_display_name VARCHAR(255), " +
-                        "active_test_display VARCHAR(512), " +
-                        "state_updated_at BIGINT, " +
-                        "warnings_json " + longText + ")",
-                "CREATE TABLE IF NOT EXISTS dist_agent_pools (" +
-                        "pool_id VARCHAR(64) PRIMARY KEY, " +
-                        "display_name VARCHAR(255) NOT NULL, " +
-                        "capabilities_json " + longText + " NOT NULL, " +
-                        "priority_order INT NOT NULL, " +
-                        "created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL, " +
-                        "split_ahead_workers INT)",
-                "CREATE TABLE IF NOT EXISTS dist_registration_keys (" +
-                        "key_id VARCHAR(64) PRIMARY KEY, " +
-                        "pool_id VARCHAR(64) NOT NULL REFERENCES dist_agent_pools(pool_id) ON DELETE CASCADE, " +
-                        "key_prefix VARCHAR(32) NOT NULL, key_hash VARCHAR(128) NOT NULL, " +
-                        "description VARCHAR(512), created_at BIGINT NOT NULL, " +
-                        "last_used_at BIGINT, last_used_by VARCHAR(255), revoked_at BIGINT)",
-                "CREATE TABLE IF NOT EXISTS dist_usage_samples (" +
-                        "sampled_at BIGINT PRIMARY KEY, payload_json " + longText + " NOT NULL)",
-                "CREATE TABLE IF NOT EXISTS dist_partitions (" +
-                        "partition_id VARCHAR(64) NOT NULL, " +
-                        "session_id VARCHAR(64), " +
-                        "worker_id VARCHAR(128), " +
-                        "state VARCHAR(32), " +
-                        "attempt INT NOT NULL, " +
-                        "estimated_duration_ms BIGINT, " +
-                        "started_at BIGINT, " +
-                        "finished_at BIGINT, " +
-                        "required_caps_json VARCHAR(4096), " +
-                        "work_units_json " + longText + ", " +
-                        "module_name VARCHAR(255), " +
-                        "fork_workspace BOOLEAN, " +
-                        "working_directory VARCHAR(1024), " +
-                        "inputs_json " + longText + ", " +
-                        "outputs_json " + longText + ", " +
-                        "produced_outputs_json " + longText + ", " +
-                        "error_message VARCHAR(4096), " +
-                        "PRIMARY KEY (partition_id, attempt))",
-                "CREATE TABLE IF NOT EXISTS dist_work_submissions (" +
-                        "session_id VARCHAR(64) NOT NULL, " +
-                        "submission_id VARCHAR(128) NOT NULL, " +
-                        "response_json " + longText + " NOT NULL, " +
-                        "recorded_at BIGINT NOT NULL, " +
-                        "PRIMARY KEY (session_id, submission_id))",
-                "CREATE TABLE IF NOT EXISTS dist_events (" +
-                        "sequence_id BIGINT GENERATED BY DEFAULT AS IDENTITY (START WITH 1) PRIMARY KEY, " +
-                        "session_id VARCHAR(64), " +
-                        "event_json " + longText + " NOT NULL)",
-                "CREATE TABLE IF NOT EXISTS dist_test_executions (" +
-                        "id VARCHAR(64) PRIMARY KEY, " +
-                        "session_id VARCHAR(64), " +
-                        "partition_id VARCHAR(64), " +
-                        "worker_id VARCHAR(128), " +
-                        "work_unit_key VARCHAR(512), " +
-                        "class_name VARCHAR(512), " +
-                        "test_name VARCHAR(512), " +
-                        "status VARCHAR(32), " +
-                        "duration_ms BIGINT, " +
-                        "attempt INT, " +
-                        "flaky BOOLEAN, " +
-                        "error_message VARCHAR(4096), " +
-                        "stack_trace " + longText + ", " +
-                        "endpoints_json VARCHAR(4096), " +
-                        "recorded_at BIGINT, " +
-                        "unique_id VARCHAR(1024))",
-                // Added with worker lending. Rows exist only for queued extra batches of adaptive LPT submissions.
-                "CREATE TABLE IF NOT EXISTS dist_lending_preferences (" +
-                        "partition_id VARCHAR(64) PRIMARY KEY, " +
-                        "session_id VARCHAR(64) NOT NULL, " +
-                        "initial_partition_ids_json " + longText + " NOT NULL, " +
-                        "busy_worker_ids_json " + longText + " NOT NULL, " +
-                        "recorded_at BIGINT NOT NULL)",
-                // Added with per-test logs. The trimmed output of failed tests, kept out of the event history.
-                "CREATE TABLE IF NOT EXISTS dist_test_failure_output (" +
-                        "execution_id VARCHAR(64) PRIMARY KEY, " +
-                        "session_id VARCHAR(64) NOT NULL, " +
-                        "state VARCHAR(32) NOT NULL, " +
-                        "total_bytes BIGINT, " +
-                        "kept_bytes BIGINT, " +
-                        "truncated BOOLEAN, " +
-                        "report_file VARCHAR(600), " +
-                        "output_gz " + resolveBinaryType(jdbcUrl) + ")"
-        );
+        String schema;
+        try (Connection conn = connection()) {
+            schema = conn.getSchema();
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to determine the distribution schema", e);
+        }
+        if (schema == null) {
+            throw new IllegalStateException("No default schema configured for the distribution database");
+        }
 
-        try (Connection conn = connection();
-             Statement stmt = conn.createStatement()) {
-            for (String sql : ddl) {
-                stmt.execute(sql);
-            }
-            ensureColumns(conn, stmt, longText);
-            // Lookups by session (session detail) and by work unit (historical durations for scheduling).
-            stmt.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_dist_events_delivery ON dist_events (delivery_id)");
-            if (jdbcUrl.startsWith("jdbc:hsqldb:file:")) {
+        var flyway = Flyway.configure(JdbcDistributionStore.class.getClassLoader());
+        if (dialect == UpsertStatement.Dialect.POSTGRESQL) {
+            // Session-level advisory locking lets Flyway migrate with a single pooled connection.
+            flyway.configuration(Map.of("flyway.postgresql.transactional.lock", "false"));
+        }
+        flyway.dataSource(dataSource)
+                .defaultSchema(schema)
+                .locations("classpath:org/citrusframework/distribution/migration")
+                .table("dist_schema_history")
+                .baselineOnMigrate(true)
+                .baselineVersion("0")
+                .validateOnMigrate(true)
+                .placeholders(Map.of("longTextType", resolveLongTextType(jdbcUrl),
+                        "failureOutputType", resolveBinaryType(jdbcUrl)))
+                .load()
+                .migrate();
+
+        if (jdbcUrl.startsWith("jdbc:hsqldb:file:")) {
+            try (Connection conn = connection();
+                 Statement stmt = conn.createStatement()) {
                 stmt.execute("SET FILES WRITE DELAY FALSE");
-            }
-            stmt.execute("CREATE INDEX IF NOT EXISTS idx_dist_events_session ON dist_events (session_id, sequence_id)");
-            stmt.execute("CREATE INDEX IF NOT EXISTS idx_dist_events_partition ON dist_events (session_id, partition_id, sequence_id)");
-            stmt.execute("CREATE INDEX IF NOT EXISTS idx_dist_reg_keys_pool ON dist_registration_keys (pool_id)");
-            stmt.execute("CREATE INDEX IF NOT EXISTS idx_dist_tests_session ON dist_test_executions (session_id)");
-            stmt.execute("CREATE INDEX IF NOT EXISTS idx_dist_tests_location ON dist_test_executions (session_id, partition_id)");
-            stmt.execute("CREATE INDEX IF NOT EXISTS idx_dist_tests_unit ON dist_test_executions (work_unit_key)");
-            if ("org.postgresql.Driver".equals(resolveDriverClassName(jdbcUrl))) {
-                stmt.execute("""
-                        CREATE INDEX IF NOT EXISTS idx_dist_history_recent ON dist_test_executions
-                        (work_unit_key, session_id, COALESCE(recorded_at, 0) DESC)
-                        WHERE status IN ('PASSED', 'FAILED') OR (partition_id = 'local' AND status = 'SKIPPED')
-                        """);
-            }
-            stmt.execute("CREATE INDEX IF NOT EXISTS idx_dist_parts_module_finished ON dist_partitions (module_name, finished_at)");
-            stmt.execute("CREATE INDEX IF NOT EXISTS idx_dist_parts_session ON dist_partitions (session_id)");
-            stmt.execute("CREATE INDEX IF NOT EXISTS idx_dist_lending_session ON dist_lending_preferences (session_id)");
-            stmt.execute("CREATE INDEX IF NOT EXISTS idx_dist_failure_output_session ON dist_test_failure_output (session_id)");
-        } catch (SQLException e) {
-            throw new IllegalStateException("Failed to initialize distribution schema on " + jdbcUrl, e);
-        }
-    }
-
-    /** Adds columns introduced after a table's first release, scanning the schema once. */
-    private static void ensureColumns(Connection conn, Statement stmt, String longText) throws SQLException {
-        Map<String, java.util.Set<String>> existing = new java.util.HashMap<>();
-        String partitionsTable = null;
-        boolean widenWorkerCapabilities = false;
-        try (ResultSet rs = conn.getMetaData().getColumns(conn.getCatalog(), conn.getSchema(), null, null)) {
-            while (rs.next()) {
-                String table = rs.getString("TABLE_NAME");
-                String col = rs.getString("COLUMN_NAME");
-                if (table != null && col != null) {
-                    existing.computeIfAbsent(table.toLowerCase(Locale.ROOT), k -> new java.util.HashSet<>())
-                            .add(col.toLowerCase(Locale.ROOT));
-                    if ("dist_workers".equalsIgnoreCase(table) && "capabilities_json".equalsIgnoreCase(col)) {
-                        widenWorkerCapabilities = !longText.equalsIgnoreCase(rs.getString("TYPE_NAME"));
-                    }
-                    if ("dist_partitions".equalsIgnoreCase(table)) {
-                        partitionsTable = table;
-                    }
-                }
-            }
-        }
-        if (widenWorkerCapabilities) {
-            stmt.execute("ALTER TABLE dist_workers ALTER COLUMN capabilities_json SET DATA TYPE " + longText);
-        }
-        Map<String, Map<String, String>> additions = new LinkedHashMap<>();
-        Map<String, String> partitionColumns = new LinkedHashMap<>();
-        partitionColumns.put("module_name", "VARCHAR(255)");
-        partitionColumns.put("fork_workspace", "BOOLEAN");
-        partitionColumns.put("working_directory", "VARCHAR(1024)");
-        partitionColumns.put("inputs_json", longText);
-        partitionColumns.put("outputs_json", longText);
-        partitionColumns.put("produced_outputs_json", longText);
-        partitionColumns.put("input_preparation_json", longText);
-        partitionColumns.put("error_message", "VARCHAR(4096)");
-        additions.put("dist_partitions", partitionColumns);
-        additions.put("dist_session_changes", Map.of("change_json", longText));
-        additions.put("dist_workers", Map.of("cache_stats_json", "VARCHAR(2048)", "version", "VARCHAR(64)",
-                "pool_id", "VARCHAR(64)", "pool_display_name", "VARCHAR(255)", "active_test_display", "VARCHAR(512)",
-                "state_updated_at", "BIGINT", "warnings_json", longText));
-        additions.put("dist_sessions", Map.of("failure_reason", "VARCHAR(4096)",
-                "run_group", "VARCHAR(255)", "requested_max_partition_size", "INT", "history_scope", "VARCHAR(1024)", "max_retries", "INT"));
-        additions.put("dist_agent_pools", Map.of("split_ahead_workers", "INT"));
-        additions.put("dist_events", Map.of("delivery_id", "VARCHAR(64)", "partition_id", "VARCHAR(64)"));
-        additions.put("dist_work_submissions", Map.of("request_json", longText, "max_retries", "INT"));
-        additions.put("dist_test_executions", Map.of("unique_id", "VARCHAR(1024)"));
-        for (Map.Entry<String, Map<String, String>> table : additions.entrySet()) {
-            java.util.Set<String> columns = existing.getOrDefault(table.getKey(), java.util.Set.of());
-            for (Map.Entry<String, String> column : table.getValue().entrySet()) {
-                if (!columns.contains(column.getKey())) {
-                    addColumn(conn, stmt, table.getKey(), column.getKey(), column.getValue());
-                }
-            }
-        }
-        ensurePartitionPrimaryKey(conn, stmt, partitionsTable);
-    }
-
-    /**
-     * Adds {@code column} to {@code table}. A failure is ignored when the column exists by now: another coordinator
-     * sharing the database added it between this one's schema scan and its {@code ALTER TABLE}.
-     */
-    static void addColumn(Connection conn, Statement stmt, String table, String column, String type) throws SQLException {
-        try {
-            stmt.execute("ALTER TABLE " + table + " ADD COLUMN " + column + " " + type);
-        } catch (SQLException e) {
-            if (!columnExists(conn, table, column)) {
-                throw e;
-            }
-        }
-    }
-
-    private static boolean columnExists(Connection conn, String table, String column) throws SQLException {
-        try (ResultSet rs = conn.getMetaData().getColumns(conn.getCatalog(), conn.getSchema(), null, null)) {
-            while (rs.next()) {
-                if (table.equalsIgnoreCase(rs.getString("TABLE_NAME")) && column.equalsIgnoreCase(rs.getString("COLUMN_NAME"))) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
-    private static void ensurePartitionPrimaryKey(Connection conn, Statement stmt, String actualTableName) throws SQLException {
-        if (actualTableName != null) {
-            java.util.Set<String> pkCols = new java.util.HashSet<>();
-            String pkName = null;
-            try (ResultSet pkRs = conn.getMetaData().getPrimaryKeys(conn.getCatalog(), conn.getSchema(), actualTableName)) {
-                while (pkRs.next()) {
-                    String col = pkRs.getString("COLUMN_NAME");
-                    if (col != null) {
-                        pkCols.add(col.toLowerCase(Locale.ROOT));
-                    }
-                    if (pkName == null) {
-                        pkName = pkRs.getString("PK_NAME");
-                    }
-                }
-            }
-            if (!pkCols.isEmpty() && !pkCols.contains("attempt")) {
-                stmt.execute("UPDATE dist_partitions SET attempt = 1 WHERE attempt IS NULL");
-                stmt.execute("ALTER TABLE dist_partitions ALTER COLUMN attempt SET NOT NULL");
-                if (pkName != null && pkName.matches("[A-Za-z0-9_]+")) {
-                    stmt.execute("ALTER TABLE dist_partitions DROP CONSTRAINT " + pkName);
-                } else {
-                    stmt.execute("ALTER TABLE dist_partitions DROP PRIMARY KEY");
-                }
-                stmt.execute("ALTER TABLE dist_partitions ADD PRIMARY KEY (partition_id, attempt)");
+            } catch (SQLException e) {
+                throw new IllegalStateException("Failed to set HSQLDB file write delay", e);
             }
         }
     }

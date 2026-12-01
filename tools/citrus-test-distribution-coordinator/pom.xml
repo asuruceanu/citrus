@@ -29,6 +29,10 @@
   <name>Citrus :: Tools :: Test Distribution :: Coordinator</name>
   <description>Vert.x WebSocket/HTTP coordinator, LPT partition scheduler, content-addressed cache, and JDBC store</description>
 
+  <properties>
+    <flyway.version>12.4.0</flyway.version>
+  </properties>
+
   <dependencies>
     <dependency>
       <groupId>org.citrusframework</groupId>
@@ -62,6 +66,21 @@
       <artifactId>postgresql</artifactId>
       <scope>compile</scope>
       <optional>true</optional>
+    </dependency>
+    <dependency>
+      <groupId>org.flywaydb</groupId>
+      <artifactId>flyway-core</artifactId>
+      <version>${flyway.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>org.flywaydb</groupId>
+      <artifactId>flyway-database-hsqldb</artifactId>
+      <version>${flyway.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>org.flywaydb</groupId>
+      <artifactId>flyway-database-postgresql</artifactId>
+      <version>${flyway.version}</version>
     </dependency>
     <dependency>
       <groupId>org.slf4j</groupId>
