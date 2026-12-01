@@ -255,30 +255,6 @@ The Maven host also marks work that requires the worker's JUnit isolation lock. 
 the coordinator avoids assigning it to another slot on a worker already running an isolated partition.
 The worker still enforces isolation during execution.
 
-=== Coordinator database schema upgrades
-
-The coordinator uses Flyway to migrate its database before serving requests. For PostgreSQL, create the database
-and login before starting the coordinator, and supply the login through `CITRUS_DIST_JDBC_USER` and
-`CITRUS_DIST_JDBC_PASSWORD`. The login needs `CONNECT` on the database and `USAGE` and `CREATE` on its current
-schema. When adopting an existing database, it also needs ownership of the coordinator tables, or the ability to act as
-their owning role, so that Flyway can build any missing indexes. Use the same schema when restarting
-the coordinator.
-
-Flyway initializes an empty database or adopts an existing database whose coordinator tables already use the current
-schema. On adoption, Flyway records baseline version `0`. Version `1` creates missing tables and indexes. If your
-database uses an older layout, start the previous coordinator against it first to bring the schema up to date.
-Flyway records applied versions in `dist_schema_history` in the same schema and validates that history on later starts.
-For file-backed HSQLDB, startup also runs
-`SET FILES WRITE DELAY FALSE` after migration.
-
-If PostgreSQL needs to build `idx_dist_events_partition`, writes to `dist_events` can be blocked until the migration
-commits. The index build can take time on a large event table.
-
-If startup fails during migration, check the Flyway error in the coordinator log for the failing version and
-database error. Inspect the recorded versions and success flags in `"dist_schema_history"`, if it exists, and compare
-the actual tables, columns, constraints, and indexes with the expected migration changes. Check the login's schema
-and permissions as well. Resolve the cause and reconcile any partial schema changes before retrying.
-
 === Recovering a distributed run after a process crash
 
 Use file-backed HSQLDB or PostgreSQL for the coordinator and keep its artifact cache on persistent storage.
@@ -287,10 +263,10 @@ After a coordinator restart, pending work becomes available to reconnecting work
 under the original policy, and the previous attempts remain visible in the session history.
 
 The lending preference of each queued extra LPT batch is stored with its submission in the
-`dist_lending_preferences` table. After a restart, an extra batch still waits while an initial batch of its submission
-is pending or running. It goes only to a fully idle worker that was busy at submission or that has received another
-assignment since the restart. Once all initial batches have finished, the extra batches drain normally. Deleting a
-session also deletes its preferences.
+`dist_lending_preferences` table, which the coordinator creates on startup on HSQLDB and PostgreSQL. After a restart,
+an extra batch still waits while an initial batch of its submission is pending or running. It goes only to a fully
+idle worker that was busy at submission or that has received another assignment since the restart. Once all initial
+batches have finished, the extra batches drain normally. Deleting a session also deletes its preferences.
 
 Use a persistent cache directory for each worker and keep the same worker identity when restarting it. The worker writes
 test events and partition completions to its on-disk journal and removes them after the coordinator acknowledges them.
@@ -304,7 +280,9 @@ after a lost acknowledgment can replay the whole batch using its original delive
 Test results and delivery receipts are committed to the database before the coordinator acknowledges them. Worker status
 and the running summary of a session are written asynchronously, so they can lag briefly, and a hard crash of the
 coordinator can lose their last update. Completing or aborting a session waits up to 30 seconds for results that are
-still being written.
+still being written. The first start after upgrading from an earlier release adds the `dist_events.partition_id` column
+and the `idx_dist_events_partition` index once. On a large PostgreSQL event table, this blocks writes to `dist_events`
+and makes that startup slower.
 
 If Maven or its test JVM exits abruptly, use the same checkout, Maven goals, selectors, and options, and add the existing
 running session ID from the log or dashboard:
