@@ -350,9 +350,9 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     private void restoreHsqldbPoolSchema(String schema) {
-        try {
+        try (Connection existing = connection()) {
             String databaseDefault = null;
-            try (Connection conn = connection(); ResultSet schemas = conn.getMetaData().getSchemas()) {
+            try (ResultSet schemas = existing.getMetaData().getSchemas()) {
                 while (schemas.next()) {
                     if (schemas.getBoolean("IS_DEFAULT")) {
                         databaseDefault = schemas.getString("TABLE_SCHEM");
@@ -362,7 +362,13 @@ public class JdbcDistributionStore implements DistributionStore {
             }
             if (!schema.equals(databaseDefault)) {
                 // Flyway restores the database-wide default. Fresh connections use the login's initial schema.
+                // Keep the old connection open until the new pool holds a connection to the same HSQLDB database.
                 dataSource.restart();
+                try (Connection replacement = connection()) {
+                    if (!schema.equals(replacement.getSchema())) {
+                        throw new IllegalStateException("HSQLDB connection pool reopened in an unexpected schema");
+                    }
+                }
             }
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to restore the HSQLDB connection pool schema", e);

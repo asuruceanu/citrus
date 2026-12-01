@@ -22,6 +22,7 @@ import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -130,6 +131,33 @@ class JdbcDistributionStoreTest {
             assertLegacyUpgrade(store, previousMaxSequenceId);
             store.initialize();
             assertThat(store.listPartitions("legacy")).hasSize(3);
+        }
+    }
+
+    @Test
+    void preservesInMemoryDatabaseDuringPoolRefresh() throws SQLException {
+        String url = "jdbc:hsqldb:mem:pool_schema_refresh;shutdown=true";
+        var pool = new ConnectionPoolSettings(1, 0, Duration.ofSeconds(3));
+        try (var store = new JdbcDistributionStore(url, "SA", "", pool)) {
+            List<WorkerRecord> workers;
+            try (Connection bootstrap = DriverManager.getConnection(url, "SA", "");
+                 Statement stmt = bootstrap.createStatement()) {
+                stmt.execute("CREATE SCHEMA CUSTOM AUTHORIZATION SA");
+                stmt.execute("SET INITIAL SCHEMA CUSTOM");
+                stmt.execute("SET SCHEMA CUSTOM");
+                seedLegacySchema(bootstrap, "CLOB");
+                store.initialize();
+                workers = store.listWorkers();
+                assertThat(workers).extracting(WorkerRecord::workerId).containsExactly("w-legacy");
+            }
+
+            store.initialize();
+
+            assertThat(store.listWorkers()).containsExactlyElementsOf(workers);
+            try (Connection conn = DriverManager.getConnection(url, "SA", "")) {
+                assertThat(conn.getSchema()).isEqualTo("CUSTOM");
+                assertThat(migrationVersions(conn)).containsExactly("0", "1", "2");
+            }
         }
     }
 
