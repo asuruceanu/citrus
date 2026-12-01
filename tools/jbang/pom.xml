@@ -15,6 +15,7 @@
   <description>Citrus JBang</description>
 
   <properties>
+    <maven.enforcer.plugin.version>3.6.2</maven.enforcer.plugin.version>
     <!-- Citrus Test Distribution: see the External Test Resources section of the user manual. -->
     <citrus.test.distribution.fork>true</citrus.test.distribution.fork>
   </properties>
@@ -64,16 +65,8 @@
       <groupId>org.citrusframework</groupId>
       <artifactId>citrus-test-distribution-protocol</artifactId>
       <version>${project.version}</version>
-    </dependency>
-    <dependency>
-      <groupId>org.citrusframework</groupId>
-      <artifactId>citrus-test-distribution-coordinator</artifactId>
-      <version>${project.version}</version>
-    </dependency>
-    <dependency>
-      <groupId>org.citrusframework</groupId>
-      <artifactId>citrus-test-distribution-worker</artifactId>
-      <version>${project.version}</version>
+      <!-- Placement annotations for jbang's own tests -->
+      <scope>test</scope>
     </dependency>
     <dependency>
       <groupId>org.junit.platform</groupId>
@@ -195,6 +188,33 @@
     </resources>
 
     <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-enforcer-plugin</artifactId>
+        <version>${maven.enforcer.plugin.version}</version>
+        <executions>
+          <execution>
+            <id>no-test-distribution-jars</id>
+            <phase>validate</phase>
+            <goals>
+              <goal>enforce</goal>
+            </goals>
+            <configuration>
+              <rules>
+                <bannedDependencies>
+                  <excludes>
+                    <exclude>org.citrusframework:citrus-test-distribution*:*:*:compile</exclude>
+                    <exclude>org.citrusframework:citrus-test-distribution*:*:*:runtime</exclude>
+                    <exclude>org.citrusframework:citrus-test-distribution*:*:*:provided</exclude>
+                  </excludes>
+                  <message>Citrus JBang must not depend on Test Distribution modules. Start the coordinator and workers with their runnable jars.</message>
+                </bannedDependencies>
+              </rules>
+              <fail>true</fail>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
       <plugin>
         <groupId>org.codehaus.mojo</groupId>
         <artifactId>exec-maven-plugin</artifactId>

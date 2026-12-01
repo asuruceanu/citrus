@@ -33,7 +33,8 @@ if [ "${CITRUS_DIST_COMPOSE_WORKER:-}" = true ]; then
     export CITRUS_DIST_WORKER_ID="worker-$replica"
 fi
 
-worker_command=("-Dcitrus.test.distribution.worker.handshakeTimeoutMs=${CITRUS_DIST_WORKER_HANDSHAKE_TIMEOUT_MS:-90000}" -cp '/opt/citrus/citrus-jbang.jar:/opt/citrus/lib/*' org.citrusframework.jbang.cli.CitrusJBangMain dist worker start)
+read -r -a java_opts <<< "${CITRUS_DIST_WORKER_JAVA_OPTS:-}"
+worker_command=("${java_opts[@]}" "-Dcitrus.test.distribution.worker.handshakeTimeoutMs=${CITRUS_DIST_WORKER_HANDSHAKE_TIMEOUT_MS:-90000}" -jar /opt/citrus/worker/citrus-test-distribution-worker.jar)
 case "${CITRUS_DIST_WORKER_MAX_SLOTS:-1}" in
     1) exec java "${worker_command[@]}" "$@" ;;
     2) ;;

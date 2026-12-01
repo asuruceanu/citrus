@@ -96,25 +96,6 @@
       <groupId>org.citrusframework</groupId>
       <artifactId>citrus-jbang</artifactId>
       <version>${project.version}</version>
-      <!-- The agent uses only jbang's Maven resolver and code analyzer. Test Distribution runs through citrus-jbang itself. -->
-      <exclusions>
-        <exclusion>
-          <groupId>org.citrusframework</groupId>
-          <artifactId>citrus-test-distribution-protocol</artifactId>
-        </exclusion>
-        <exclusion>
-          <groupId>org.citrusframework</groupId>
-          <artifactId>citrus-test-distribution-coordinator</artifactId>
-        </exclusion>
-        <exclusion>
-          <groupId>org.citrusframework</groupId>
-          <artifactId>citrus-test-distribution-ui</artifactId>
-        </exclusion>
-        <exclusion>
-          <groupId>org.citrusframework</groupId>
-          <artifactId>citrus-test-distribution-worker</artifactId>
-        </exclusion>
-      </exclusions>
     </dependency>
     <dependency>
       <groupId>org.citrusframework</groupId>
@@ -167,7 +148,7 @@
                   <excludes>
                     <exclude>org.citrusframework:citrus-test-distribution*</exclude>
                   </excludes>
-                  <message>The Citrus agent must not depend on Test Distribution modules. Workers are started with 'citrus dist worker start'.</message>
+                  <message>The Citrus agent must not depend on Test Distribution modules. Workers are started with 'java -jar citrus-test-distribution-worker.jar'.</message>
                 </bannedDependencies>
               </rules>
               <fail>true</fail>

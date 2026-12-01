@@ -31,15 +31,13 @@ import org.citrusframework.CitrusSettings;
 import org.citrusframework.CitrusVersion;
 import org.citrusframework.jbang.cli.commands.Agent;
 import org.citrusframework.jbang.cli.commands.Complete;
-import org.citrusframework.jbang.cli.commands.Dist;
-import org.citrusframework.jbang.cli.commands.DistWorkerStart;
 import org.citrusframework.jbang.cli.commands.Init;
 import org.citrusframework.jbang.cli.commands.Inspect;
 import org.citrusframework.jbang.cli.commands.ListTests;
 import org.citrusframework.jbang.cli.commands.Run;
 
 @CommandDefinition(name = "citrus", description = "Citrus JBang CLI", generateHelp = true,
-        groupCommands = {Init.class, Inspect.class, Run.class, ListTests.class, Agent.class, Dist.class, Complete.class})
+        groupCommands = {Init.class, Inspect.class, Run.class, ListTests.class, Agent.class, Complete.class})
 public class CitrusJBangMain implements GroupCommand<CommandInvocation> {
 
     private Printer out = new Printer.SystemOutPrinter();
@@ -61,21 +59,13 @@ public class CitrusJBangMain implements GroupCommand<CommandInvocation> {
     }
 
     public int execute(String... args) {
-        String[] normalizedArgs;
-        try {
-            normalizedArgs = DistWorkerStart.normalizeWorkerStartArgs(args);
-        } catch (IllegalArgumentException e) {
-            getOut().println(e.getMessage());
-            return CommandResult.FAILURE.getExitCode();
-        }
-
         // Dispatch through a canonical root so subclasses (e.g. test doubles
         // overriding quit/getOut, which do not inherit @CommandDefinition)
         // still resolve command metadata. Only mutable state is the printer.
         CitrusJBangMain root = new CitrusJBangMain().withPrinter(getOut());
         CommandResult result = AeshRuntimeRunner.builder()
                 .command(root)
-                .args(normalizedArgs)
+                .args(args)
                 .execute();
         return result.getExitCode();
     }
@@ -98,7 +88,6 @@ public class CitrusJBangMain implements GroupCommand<CommandInvocation> {
                 new Run(this),
                 new ListTests(this),
                 new Agent(this),
-                new Dist(this),
                 new Complete(this));
     }
 

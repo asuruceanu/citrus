@@ -8,8 +8,8 @@ Citrus Test Distribution partitions and executes JUnit Platform and Citrus integ
 
 * `org.citrusframework:citrus-test-distribution-protocol` — Shared WebSocket/REST protocol DTOs, SHA-256 content-addressed blob cache, Citrus endpoint telemetry collector, capability matcher, and `@LocalOnly` / `@RemoteOnly` / `@AgentRequirement` annotations.
 * `org.citrusframework:citrus-test-distribution-ui` — Zero-Node monitoring Web UI served at `/ui/` (overview KPIs, live SVG Gantt partition waterfall, workspace/resource inspector, worker health, test history/flakiness, and failing test / partition crash diagnostics).
-* `org.citrusframework:citrus-test-distribution-coordinator` — Vert.x HTTP/WebSocket coordinator, Longest-Processing-Time (LPT) scheduler, SSE event hub, and JDBC persistence (file-backed `HSQLDB` or `PostgreSQL`).
-* `org.citrusframework:citrus-test-distribution-worker` — Standalone Java worker runtime with child-first `ClassLoader` or forked-JVM workspace isolation and a `SIGTERM` that finishes the running batch within the drain timeout (`citrus dist worker start`).
+* `org.citrusframework:citrus-test-distribution-coordinator` — Vert.x HTTP/WebSocket coordinator, Longest-Processing-Time (LPT) scheduler, SSE event hub, and JDBC persistence (file-backed `HSQLDB` or `PostgreSQL`). Runnable jar: `java -jar citrus-test-distribution-coordinator.jar` (see <<tools-test-distribution-coordinator-run>>).
+* `org.citrusframework:citrus-test-distribution-worker` — Standalone Java worker runtime with child-first `ClassLoader` or forked-JVM workspace isolation and a `SIGTERM` that finishes the running batch within the drain timeout. Runnable jar: `java -jar citrus-test-distribution-worker.jar` (see <<tools-test-distribution-worker-installation>>).
 * `org.citrusframework:citrus-test-distribution` — JUnit Platform launcher interceptor, `@LocalOnly` / lost-partition local fallback executor, Surefire XML writer, and `@CitrusTestFactory` declarative source splitter.
 * `org.citrusframework.mvn:citrus-test-distribution-maven-extension` — Opt-in Maven Core Extension (`-Dcitrus.test.distribution.enabled=true`) coordinating reactor-wide build sessions.
 
@@ -38,12 +38,16 @@ Register the extension in `.mvn/extensions.xml`:
 </extensions>
 ----
 
-Start a coordinator and worker pool via `citrus-jbang`, then run Maven with distribution enabled:
+Build the coordinator and worker jars once from a Citrus checkout, start both, then run Maven with distribution
+enabled. Run the coordinator and the worker in separate terminals:
 
 [source,bash]
 ----
-citrus dist coordinator start --port=18080
-citrus dist worker start --coordinator-url=http://127.0.0.1:18080 --capabilities=docker=true
+./mvnw package -pl tools/citrus-test-distribution-coordinator,tools/citrus-test-distribution-worker -am -DskipTests
+
+java -jar tools/citrus-test-distribution-coordinator/target/citrus-test-distribution-coordinator.jar --port=18080
+java -jar tools/citrus-test-distribution-worker/target/citrus-test-distribution-worker.jar \
+  --coordinator-url=http://127.0.0.1:18080 --capabilities=docker=true
 
 ./mvnw verify \
   -Dcitrus.test.distribution.enabled=true \
@@ -144,14 +148,16 @@ available over HTTPS.
 [source,bash]
 ----
 docker build -f tools/citrus-test-distribution/docker/Dockerfile --target worker -t citrus-dist-worker .
-docker run -d --init --stop-timeout 65 \
+docker run -d --init --stop-timeout 600 \
   -e CITRUS_DIST_COORDINATOR_URL=https://coordinator.example.org \
   -e CITRUS_DIST_AUTH_TOKEN \
   citrus-dist-worker
 ----
 
 For a pooled worker, also pass `-e CITRUS_DIST_WORKER_POOL -e CITRUS_DIST_WORKER_REGISTRATION_KEY` after exporting
-the corresponding values. Use the same settings and CLI options as <<tools-test-distribution-workers>>.
+the corresponding values. The stop timeout of 600 seconds matches the default drain timeout of `10m`
+(see <<tools-test-distribution-worker-stopping>>). Use the same settings and CLI options as
+<<tools-test-distribution-workers>>; <<tools-test-distribution-worker-docker>> shows both forms.
 For workloads that require another JDK or tools, extend the worker image with the required software.
 
 [[tools-test-distribution-coordinator]]
@@ -294,81 +300,182 @@ execution and reads their stored events to recreate test reports. Launcher-manag
 Event replay is available for events written after the upgrade. Existing session, partition, and test result records stay
 available in the dashboard. Saved dispatch instructions include the system properties forwarded to the test JVM.
 
-=== JBang CLI Commands
+[[tools-test-distribution-coordinator-run]]
+=== Running the coordinator
 
-`citrus-jbang` ships built-in subcommands under `citrus dist` for starting and inspecting a distribution cluster:
+The coordinator is a runnable jar. Start it on a host with Java, or use the `coordinator` image target.
+
+[[tools-test-distribution-coordinator-jar]]
+==== JAR
+
+The coordinator needs Java 21 or later on Linux or macOS. Test Distribution is not published as a download yet, so
+build the jar from a Citrus checkout:
 
 [source,bash]
 ----
-# Start coordinator and Web UI on port 8765
-citrus dist coordinator start --port=8765
-
-# Start coordinator backed by PostgreSQL and Bearer token auth
-citrus dist coordinator start \
-  --host=0.0.0.0 \
-  --port=8765 \
-  --jdbc-url=jdbc:postgresql://db.internal:5432/citrus_dist \
-  --cache-dir=/var/lib/citrus/blobs \
-  --auth-token=secret-ci-token
-
-# Check coordinator health and connected worker pool
-citrus dist status --coordinator-url=http://localhost:8765 --auth-token=secret-ci-token
-
-# List recent build sessions (table or --json)
-citrus dist sessions --coordinator-url=http://localhost:8765 --limit=20
+./mvnw package -pl tools/citrus-test-distribution-coordinator,tools/citrus-test-distribution-worker -am -DskipTests
 ----
 
-.`citrus dist coordinator start` options
-[cols="2,4,1",options="header"]
+The build writes `tools/citrus-test-distribution-coordinator/target/citrus-test-distribution-coordinator.jar` and its
+runtime dependencies to `target/lib/`. The jar's manifest finds `lib/` next to the jar, so copy both together when
+you move the coordinator to another host.
+
+[source,bash]
+----
+# Coordinator and Web UI on port 8765, embedded HSQLDB under ~/.citrus
+java -jar citrus-test-distribution-coordinator.jar
+
+# Coordinator backed by PostgreSQL, with Bearer token authentication
+export CITRUS_DIST_JDBC_USER=citrus
+export CITRUS_DIST_JDBC_PASSWORD=...
+export CITRUS_DIST_AUTH_TOKEN=secret-ci-token
+java -jar citrus-test-distribution-coordinator.jar \
+  --port=8765 \
+  --jdbc-url=jdbc:postgresql://db.internal:5432/citrus_dist \
+  --cache-dir=/var/lib/citrus/blobs
+----
+
+Once the server is up, the coordinator prints its address and the Web UI address:
+
+[source,text]
+----
+Citrus Test Distribution Coordinator listening on http://127.0.0.1:8765 (UI: http://127.0.0.1:8765/ui/)
+----
+
+Pass JVM options before `-jar`, for example `java -Xmx2g -jar citrus-test-distribution-coordinator.jar`.
+`java -jar citrus-test-distribution-coordinator.jar --help` lists the options.
+
+The coordinator runs until it is stopped. `SIGTERM` (`kill <pid>`, `docker stop`, a service manager) or `Ctrl+C`
+closes the server and the process exits with `0`. It also exits with `0` after `--duration-seconds` and for `--help`.
+It exits with `1` for invalid options or when the server fails to start, for example because the port is in use or
+the database is unreachable. Run it under a service manager such as systemd or launchd, and let it restart the
+coordinator on a nonzero exit.
+
+To check a running coordinator, open the Web UI at `http://<host>:<port>/ui/` (<<tools-test-distribution-ui>>):
+the *Workers* view lists connected workers and the *Sessions* view lists build sessions. The same data is
+available from the REST API:
+
+[source,bash]
+----
+# Health probe, no token needed
+curl http://localhost:8765/health
+
+# Connected workers
+curl -H "Authorization: Bearer $CITRUS_DIST_AUTH_TOKEN" http://localhost:8765/api/v1/workers
+
+# The 20 most recent build sessions
+curl -H "Authorization: Bearer $CITRUS_DIST_AUTH_TOKEN" "http://localhost:8765/api/v1/sessions?limit=20"
+----
+
+Leave out the `Authorization` header when the coordinator has no token.
+
+[[tools-test-distribution-coordinator-docker]]
+==== Docker
+
+The `coordinator` target of `tools/citrus-test-distribution/docker/Dockerfile` runs the same jar. Arguments after the
+image name are coordinator options. The image runs as user `citrus` and uses `/var/lib/citrus` as its working
+directory, so mount a volume there and point the cache and database at it:
+
+[source,bash]
+----
+docker build -f tools/citrus-test-distribution/docker/Dockerfile --target coordinator -t citrus-dist-coordinator .
+docker run -d --init -p 8765:8765 \
+  -v citrus-dist-coordinator:/var/lib/citrus \
+  -e CITRUS_DIST_JDBC_USER -e CITRUS_DIST_JDBC_PASSWORD -e CITRUS_DIST_AUTH_TOKEN \
+  citrus-dist-coordinator \
+  --jdbc-url=jdbc:postgresql://db.internal:5432/citrus_dist \
+  --cache-dir=/var/lib/citrus/blobs
+----
+
+Set JVM options for the coordinator with the standard `JAVA_TOOL_OPTIONS` variable, for example
+`-e JAVA_TOOL_OPTIONS=-Xmx2g`. The coordinator starts no other JVMs, so the variable affects only the coordinator.
+For a complete stack with PostgreSQL, a coordinator and workers, use the Compose files and the README in
+`tools/citrus-test-distribution/docker/`.
+
+[[tools-test-distribution-coordinator-configuration]]
+==== Configuration
+
+Each setting is a command-line option, an environment variable or JVM system property, or both. An option given on
+the command line wins. Without it, the coordinator reads the JVM system property (`-D...` before `-jar`), then the
+environment variable, then uses the default. Give a value that starts with `-` with an equals sign, for example
+`--auth-token=-abc`. In the form `--auth-token -abc`, the coordinator reads `-abc` as the next option and reports a
+missing value.
+
+.Coordinator settings
+[cols="2,3,2,4",options="header"]
 |===
-|Option |Description |Default
+|Option |Environment variable / system property |Default |Description
 
 |`--host`
-|Bind address for HTTP, WebSocket, and Web UI traffic.
+|-
 |`0.0.0.0`
+|Bind address for HTTP, WebSocket, and Web UI traffic.
 
 |`-p`, `--port`
-|HTTP and WebSocket listen port.
+|-
 |`8765`
+|HTTP and WebSocket listen port.
 
 |`--jdbc-url`
-|JDBC URL for session, partition, worker, and test history persistence (`jdbc:hsqldb:file:...` or `jdbc:postgresql://...`).
+|-
 |`jdbc:hsqldb:file:~/.citrus/dist-db/citrus_dist`
+|JDBC URL for session, partition, worker, and test history persistence (`jdbc:hsqldb:file:...` or
+`jdbc:postgresql://...`).
+
+|-
+|`CITRUS_DIST_JDBC_USER` / `citrus.test.distribution.jdbcUser`
+|`SA`
+|Database user.
+
+|-
+|`CITRUS_DIST_JDBC_PASSWORD` / `citrus.test.distribution.jdbcPassword`
+|Empty
+|Database password.
 
 |`--cache-dir`
-|Directory storing SHA-256 content-addressed classpath and workspace blobs.
+|-
 |`~/.citrus/dist-coordinator-cache`
+|Directory storing SHA-256 content-addressed classpath and workspace blobs.
 
 |`--auth-token`
+|`CITRUS_DIST_AUTH_TOKEN` / `citrus.test.distribution.authToken`
+|None
 |Shared Bearer token protecting `/api/*` and `/ws/v1/worker`.
-|none
 
 |`--max-partition-size`
-|Default maximum work units per LPT partition when not specified by the client.
+|-
 |`10`
+|Default maximum work units per LPT partition when not specified by the client.
 
 |`--max-retries`
-|Default maximum partition retries when a worker disconnects or its lease expires.
+|-
 |`1`
+|Default maximum partition retries when a worker disconnects or its lease expires.
 
 |`--duration-seconds`
-|Optional bounded run duration in seconds (`0` runs until `Ctrl+C` / `SIGTERM`).
+|-
 |`0`
+|Stop after the given number of seconds. `0` runs until stopped.
+
+|`-h`, `--help`
+|-
+|-
+|Print the options and exit.
 |===
 
-The CLI reads `citrus.test.distribution.jdbcUser` (`CITRUS_DIST_JDBC_USER`, default `SA`) and
-`citrus.test.distribution.jdbcPassword` (`CITRUS_DIST_JDBC_PASSWORD`) for JDBC authentication. If
-`--auth-token` is omitted, the CLI reads `citrus.test.distribution.authToken` (`CITRUS_DIST_AUTH_TOKEN`).
-When embedding `DistributionCoordinatorConfig.fromSettings()`, the coordinator also reads the JDBC URL and cache
-directory from `citrus.test.distribution.jdbcUrl` (`CITRUS_DIST_JDBC_URL`) and
-`citrus.test.distribution.cacheDir` (`CITRUS_DIST_CACHE_DIR`).
+The scheduling settings at the start of <<tools-test-distribution-coordinator>> and the
+<<test-distribution-coordinator-connection-pool,connection pool settings>> have no command-line option; set them as
+environment variables or system properties. When embedding `DistributionCoordinatorConfig.fromSettings()`, the
+coordinator also reads the JDBC URL and cache directory from `citrus.test.distribution.jdbcUrl`
+(`CITRUS_DIST_JDBC_URL`) and `citrus.test.distribution.cacheDir` (`CITRUS_DIST_CACHE_DIR`). The jar does not read
+these two; use `--jdbc-url` and `--cache-dir`.
 
 [[test-distribution-coordinator-connection-pool]]
 ==== Database connection pool
 
 The coordinator keeps its JDBC connections in an Apache Commons DBCP2 pool that caches prepared statements per
 connection (up to 128 each). The following settings size the pool and bound how long a call waits for a connection.
-The CLI and `DistributionCoordinatorConfig.builder()` read them as system properties or environment variables;
+The coordinator jar and `DistributionCoordinatorConfig.builder()` read them as system properties or environment variables;
 embedded coordinators can also set them on the builder (`jdbcPoolMaxTotal`, `jdbcPoolMinIdle`, `jdbcPoolMaxWaitMs`).
 
 .Coordinator connection pool settings
@@ -538,7 +645,7 @@ The optional `filter` accepts comma-separated capabilities.
 [[tools-test-distribution-ui]]
 == Distribution Web UI
 
-Whenever `citrus-test-distribution-ui` is on the coordinator classpath (included automatically by `citrus-test-distribution-coordinator` and `citrus-jbang`), the coordinator serves the Distribution Web UI at `http://<host>:<port>/ui/`.
+Whenever `citrus-test-distribution-ui` is on the coordinator classpath (included automatically by `citrus-test-distribution-coordinator`), the coordinator serves the Distribution Web UI at `http://<host>:<port>/ui/`.
 
 The UI is a zero-Node ES module single-page application built with lightweight `htm` virtual DOM templates and SVG charts, requiring no external build toolchain or CDN access.
 
@@ -665,54 +772,135 @@ grouped by build session and open the session that recorded a recovery.
 == Test Distribution Workers
 
 A worker connects to a coordinator over an outbound WebSocket, downloads the files it needs, executes one test
-partition at a time and streams results back. Run a worker with `citrus dist worker start`, for example in a CI
-job or container. Citrus Agent does not run as a Test Distribution worker.
+partition at a time and streams results back. The worker is a runnable jar; run it on a build machine, in a CI job
+or in a container. Citrus Agent does not run as a Test Distribution worker.
 
-=== Start a worker
+For a pooled worker, create a <<tools-test-distribution-agent-pools,worker pool>> first and copy its ID and a
+registration key from the pool page in the Web UI. The examples read those values from the environment. If your
+coordinator accepts unpooled workers, you can omit both settings. A coordinator with bearer authentication also
+requires `CITRUS_DIST_AUTH_TOKEN` or `--auth-token`.
 
-Start the coordinator separately with `citrus dist coordinator start`. It listens on port `8765` by default.
-For a pooled worker, create a <<tools-test-distribution-agent-pools,worker pool>> and supply its ID and registration
-key. The examples read those values from the environment. If your coordinator accepts unpooled workers, you can
-omit both settings. A coordinator with bearer authentication also requires `CITRUS_DIST_AUTH_TOKEN` or `--auth-token`.
+[[tools-test-distribution-worker-installation]]
+=== Installation
 
-.JBang worker
+[[tools-test-distribution-worker-jar]]
+==== JAR
+
+The worker needs Java 21 or later on Linux or macOS, plus whatever the tests it runs need, for example Docker for
+Testcontainers or JBang for JBang-based tests. Test Distribution is not published as a download yet, so build the
+jar from a Citrus checkout:
+
 [source,bash]
 ----
-citrus dist worker start \
-  --coordinator-url=http://localhost:8765 \
+./mvnw package -pl tools/citrus-test-distribution-coordinator,tools/citrus-test-distribution-worker -am -DskipTests
+----
+
+The build writes `tools/citrus-test-distribution-worker/target/citrus-test-distribution-worker.jar` and its runtime
+dependencies to `target/lib/`. The jar's manifest finds `lib/` next to the jar, so copy both together when you
+install the worker on another machine. Start the worker with the coordinator address and the pool credentials:
+
+[source,bash]
+----
+java -jar citrus-test-distribution-worker.jar \
+  --coordinator-url=http://coordinator.example.org:8765 \
   --pool="$CITRUS_DIST_WORKER_POOL" \
   --registration-key="$CITRUS_DIST_WORKER_REGISTRATION_KEY"
 ----
 
-The worker defaults to `http://localhost:8765`. To point it at another coordinator, set `-u` / `--coordinator-url`,
-`citrus.test.distribution.coordinatorUrl` or `CITRUS_DIST_COORDINATOR_URL`. In a container, use the coordinator's
-reachable hostname.
+Once the worker has connected, it prints its ID and the coordinator address:
 
-=== Command-line options
+[source,text]
+----
+Citrus Test Distribution Worker worker-c70b8209-4ef3-3f99-8607-aedbb3064c9d connected to http://coordinator.example.org:8765
+----
 
-.Options for citrus dist worker start
-[cols="2,3",options="header"]
+The worker defaults to `http://localhost:8765`. In a container, use the coordinator's reachable hostname. Pass JVM
+options for the worker before `-jar`, for example `java -Xmx2g -jar citrus-test-distribution-worker.jar ...`.
+`java -jar citrus-test-distribution-worker.jar --help` lists the options.
+
+The worker exits with one of these codes:
+
+[cols="1,5",options="header"]
 |===
-|Option |Purpose
+|Exit code |When
 
-|`-u`, `--coordinator-url URL` |Coordinator address. Accepts HTTP, HTTPS, WS and WSS URLs.
-|`-w`, `--worker-id ID` |Unique worker ID. The default is stable for a given hostname and cache directory.
-|`--auth-token TOKEN` |Bearer token for a coordinator that requires authentication.
-|`-p`, `--pool ID` |Pool to join.
-|`-k`, `--registration-key KEY` |Registration key issued by that pool.
-|`-C`, `--capabilities TAGS` |Comma-separated capability tags, such as `zone=east,large-fixtures`.
-|`--cache-dir DIR` |Worker's local file cache directory.
-|`--[no-]cache-cleanup[=true\|false]` |Enable or disable automatic cache eviction. Enabled by default.
-|`--cache-free-space-buffer-size SIZE` |Amount of disk space cleanup tries to keep free. Defaults to `2GiB`.
-|`--duration-seconds N` |Run for the given number of seconds, then drain. The default, `0`, runs until stopped.
+|`0`
+|The worker stopped: on `SIGTERM` or `Ctrl+C` after its running batch has finished (see
+<<tools-test-distribution-worker-stopping>>), after a drain request from the coordinator, after
+`--duration-seconds`, or for `--help`.
+
+|`1`
+|The options are invalid, the worker failed to start, or the coordinator rejected its registration or a renewal.
+
+|128 + signal
+|A second `SIGTERM` (`143`) or `Ctrl+C` (`130`) arrived while the worker was draining.
 |===
 
-=== Environment variables and JVM system properties
+Run the worker under a service manager such as systemd or launchd, and let it restart the worker on a nonzero exit
+only, so a drained worker stays stopped. A systemd unit could look like this:
 
-Explicit worker options override inherited settings. The worker uses the following lookup order.
+[source,ini]
+----
+[Service]
+EnvironmentFile=/etc/citrus/worker.env
+ExecStart=/usr/bin/java -jar /opt/citrus/worker/citrus-test-distribution-worker.jar
+Restart=on-failure
+KillMode=mixed
+TimeoutStopSec=10min
+----
 
-* For coordinator URL, bearer token and cache settings, the worker checks the JVM system property, then the
-  `CITRUS_DIST_*` environment variable, then uses the default. Cache settings also accept the existing
+`/etc/citrus/worker.env` holds `CITRUS_DIST_COORDINATOR_URL`, `CITRUS_DIST_WORKER_POOL` and
+`CITRUS_DIST_WORKER_REGISTRATION_KEY`. `KillMode=mixed` sends `SIGTERM` to the worker process only, not to the test
+JVMs it forked, and `TimeoutStopSec` gives the worker its full drain timeout. With launchd, use `KeepAlive` with
+`SuccessfulExit` set to `false`, and an `ExitTimeOut` of at least the drain timeout.
+
+[[tools-test-distribution-worker-docker]]
+==== Docker
+
+The `worker` target of `tools/citrus-test-distribution/docker/Dockerfile` runs the same jar through an entrypoint
+script. Arguments after the image name are worker options:
+
+[source,bash]
+----
+docker build -f tools/citrus-test-distribution/docker/Dockerfile --target worker -t citrus-dist-worker .
+docker run -d --init --stop-timeout 600 citrus-dist-worker \
+  --coordinator-url=https://coordinator.example.org \
+  --pool="$CITRUS_DIST_WORKER_POOL" \
+  --registration-key="$CITRUS_DIST_WORKER_REGISTRATION_KEY"
+----
+
+Instead of options, you can pass the environment variables from <<tools-test-distribution-worker-configuration>>:
+
+[source,bash]
+----
+docker run -d --init --stop-timeout 600 \
+  -e CITRUS_DIST_COORDINATOR_URL=https://coordinator.example.org \
+  -e CITRUS_DIST_WORKER_POOL -e CITRUS_DIST_WORKER_REGISTRATION_KEY -e CITRUS_DIST_AUTH_TOKEN \
+  citrus-dist-worker
+----
+
+Set JVM options for the worker with `CITRUS_DIST_WORKER_JAVA_OPTS`, for example
+`-e CITRUS_DIST_WORKER_JAVA_OPTS="-Xmx2g -XX:+UseZGC"`. The entrypoint splits the value on whitespace (quoting is not
+supported) and puts it before `-jar` for the worker JVM, and for both slot JVMs when `CITRUS_DIST_WORKER_MAX_SLOTS=2`.
+It does not reach the forked test JVMs; set their options with `CITRUS_DIST_WORKER_FORK_JVM_ARGS`
+(see <<tools-test-distribution-external-resources-worker>>).
+
+WARNING: Do not use `JAVA_TOOL_OPTIONS` for worker JVM options. The worker passes its environment to every test JVM
+it forks, so the options would also apply to the tests.
+
+The image sets `CITRUS_DIST_WORKER_CACHE_DIR=/var/lib/citrus/cache`. For the Compose stack with a coordinator,
+PostgreSQL and two workers, and for the settings only the image reads (`CITRUS_DIST_WORKER_MAX_SLOTS` and others), see
+`tools/citrus-test-distribution/docker/README.md`.
+
+[[tools-test-distribution-worker-configuration]]
+=== Configuration
+
+Each setting is a command-line option, an environment variable or JVM system property, or both. An option given on
+the command line wins over the environment variable and the system property. Without it, the worker uses this
+lookup order:
+
+* For coordinator URL, bearer token, cache settings and drain timeout, the worker checks the JVM system property,
+  then the `CITRUS_DIST_*` environment variable, then uses the default. Cache settings also accept the existing
   `TEST_DISTRIBUTION_AGENT_*` aliases listed under <<tools-test-distribution-external-resources-worker>>
   after the Citrus environment variable.
 * For pool ID, registration key, worker ID and capabilities, the worker checks the `CITRUS_DIST_WORKER_*`
@@ -720,24 +908,98 @@ Explicit worker options override inherited settings. The worker uses the followi
   default. Existing environment aliases are checked after the Citrus variable and before the system property.
   The pool and registration key aliases are `TEST_DISTRIBUTION_AGENT_POOL` and `TEST_DISTRIBUTION_AGENT_REGISTRATION_KEY`.
 
-[cols="3,3,2",options="header"]
-|===
-|Environment variable |JVM system property |Default
+Set system properties with `-D...` before `-jar`. Give a value that starts with `-` with an equals sign, for example
+`--registration-key=-k3y`. In the form `--registration-key -k3y`, the worker reads `-k3y` as the next option and
+reports a missing value.
 
-|`CITRUS_DIST_COORDINATOR_URL` |`citrus.test.distribution.coordinatorUrl`
+.Registration
+[cols="2,3,2,4",options="header"]
+|===
+|Option |Environment variable / system property |Default |Description
+
+|`-u`, `--coordinator-url`
+|`CITRUS_DIST_COORDINATOR_URL` / `citrus.test.distribution.coordinatorUrl`
 |`http://localhost:8765`
-|`CITRUS_DIST_AUTH_TOKEN` |`citrus.test.distribution.authToken` |Empty
-|`CITRUS_DIST_WORKER_POOL` |`citrus.test.distribution.worker.pool` |Unpooled
-|`CITRUS_DIST_WORKER_REGISTRATION_KEY` |`citrus.test.distribution.worker.registrationKey` |Empty
-|`CITRUS_DIST_WORKER_ID` |`citrus.test.distribution.worker.id` |Generated from hostname and cache path
-|`CITRUS_DIST_WORKER_CAPABILITIES` |`citrus.test.distribution.worker.capabilities` |Detected capabilities
-|`CITRUS_DIST_WORKER_CACHE_DIR` |`citrus.test.distribution.worker.cacheDir` |`${user.home}/.citrus-test-distribution-agent/file-cache`
-|`CITRUS_DIST_WORKER_CACHE_CLEANUP` |`citrus.test.distribution.worker.cacheCleanup` |`true`
-|`CITRUS_DIST_WORKER_CACHE_FREE_SPACE_BUFFER_SIZE` |`citrus.test.distribution.worker.cacheFreeSpaceBufferSize` |`2GiB`
+|Coordinator address. Accepts HTTP, HTTPS, WS and WSS URLs.
+
+|`-w`, `--worker-id`
+|`CITRUS_DIST_WORKER_ID` / `citrus.test.distribution.worker.id`
+|Generated from hostname and cache path
+|Unique worker ID. The default is stable for a given hostname and cache directory.
+
+|`-p`, `--pool`
+|`CITRUS_DIST_WORKER_POOL` / `citrus.test.distribution.worker.pool`
+|Unpooled
+|Pool to join.
+
+|`-k`, `--registration-key`
+|`CITRUS_DIST_WORKER_REGISTRATION_KEY` / `citrus.test.distribution.worker.registrationKey`
+|Empty
+|Registration key issued by that pool.
+
+|`--auth-token`
+|`CITRUS_DIST_AUTH_TOKEN` / `citrus.test.distribution.authToken`
+|Empty
+|Bearer token for a coordinator that requires authentication.
+|===
+
+.Capabilities
+[cols="2,3,2,4",options="header"]
+|===
+|Option |Environment variable / system property |Default |Description
+
+|`-C`, `--capabilities`
+|`CITRUS_DIST_WORKER_CAPABILITIES` / `citrus.test.distribution.worker.capabilities`
+|Detected capabilities
+|Comma-separated capability tags, such as `zone=east,large-fixtures`. See <<tools-test-distribution-worker-capabilities>>.
+|===
+
+.Local file cache
+[cols="2,3,2,4",options="header"]
+|===
+|Option |Environment variable / system property |Default |Description
+
+|`--cache-dir`
+|`CITRUS_DIST_WORKER_CACHE_DIR` / `citrus.test.distribution.worker.cacheDir`
+|`${user.home}/.citrus-test-distribution-agent/file-cache`
+|Worker's local file cache directory.
+
+|`--[no-]cache-cleanup[=true\|false]`
+|`CITRUS_DIST_WORKER_CACHE_CLEANUP` / `citrus.test.distribution.worker.cacheCleanup`
+|`true`
+|Enable or disable automatic cache eviction.
+
+|`--cache-free-space-buffer-size`
+|`CITRUS_DIST_WORKER_CACHE_FREE_SPACE_BUFFER_SIZE` / `citrus.test.distribution.worker.cacheFreeSpaceBufferSize`
+|`2GiB`
+|Amount of disk space cleanup tries to keep free.
+|===
+
+.Lifecycle
+[cols="2,3,2,4",options="header"]
+|===
+|Option |Environment variable / system property |Default |Description
+
+|-
+|`CITRUS_DIST_WORKER_DRAIN_TIMEOUT` / `citrus.test.distribution.worker.drainTimeout`
+|`10m`
+|How long a stopping worker waits for its running batch. Takes a duration such as `90s`, `10m` or `1h30m`.
+See <<tools-test-distribution-worker-stopping>>.
+
+|`--duration-seconds`
+|-
+|`0`
+|Run for the given number of seconds, then drain. `0` runs until stopped.
+
+|`-h`, `--help`
+|-
+|-
+|Print the options and exit.
 |===
 
 The output capture mode (`CITRUS_DIST_OUTPUT_CAPTURE`) is not a worker setting. The build machine sends it to the worker with each batch.
 
+[[tools-test-distribution-worker-capabilities]]
 === Worker capabilities
 
 The worker detects `os`, `arch`, `jdk` (Java feature version), `cpuCores` (available processors) and `memoryMb`
@@ -793,18 +1055,32 @@ See <<tools-test-distribution-agent-pools>> for key rotation and grace periods.
 |`WORKER_REJECTED` |The worker received a rejection without a specific reason. Check the coordinator logs.
 |===
 
-On registration rejection, the worker reports the reason and exits with a nonzero status. Check the coordinator's
-worker list to verify registration.
-On `SIGTERM`, the worker (`citrus dist worker start` or the Compose image) signals `worker.draining` so the
-coordinator stops assigning it new partitions. It waits for its running batch for up to
-`citrus.test.distribution.worker.drainTimeout` (default `10m`) minus a margin of min(20 seconds, timeout / 4). It then
-cancels the batch, closes the connection, and releases the cache lock. The coordinator retries a cancelled batch on
-another worker. Closing the worker can take up to about 18 seconds more, so the margin may not cover it with short
-timeouts. Use a drain timeout of at least 2 minutes. A second `SIGTERM` or `Ctrl+C` does not stop the worker at once
-because the JVM ignores further signals while it shuts down. Use `kill -9`, `docker kill`, or `docker compose kill`.
+On registration rejection, the worker reports the reason and exits with `1`. Check the coordinator's worker list to
+verify registration.
+
+[[tools-test-distribution-worker-stopping]]
+==== Stopping gracefully
+
+Stop a worker by sending `SIGTERM` to its process: `kill <pid>`, `docker stop`, `docker compose stop` or a service
+manager. The worker tells the coordinator to stop assigning it new partitions. It waits for its
+running batch for up to `CITRUS_DIST_WORKER_DRAIN_TIMEOUT` (default `10m`) minus a margin of min(20 seconds,
+timeout / 4). It then cancels the batch if it is still running, closes the connection, releases the cache lock and
+exits with `0`. The coordinator retries a cancelled batch on another worker. Keep the drain timeout at 2 minutes or
+more.
+
+Set the stop timeout of whatever stops the worker to at least the drain timeout, otherwise the worker is killed while
+it waits: `stop_grace_period` in Compose (the bundled `compose.yaml` uses the drain timeout),
+`--stop-timeout` for `docker run`, `TimeoutStopSec` in systemd, `ExitTimeOut` in launchd.
+
+`Ctrl+C` in a terminal also stops the worker with exit code `0`, but the terminal sends it to the whole process group,
+including the forked test JVMs, so the running tests are interrupted rather than finished. Prefer `SIGTERM` to the
+worker's process ID. A second `SIGTERM` or `Ctrl+C` stops the worker without waiting: forked test JVMs are ended at
+once and their batch is retried on another worker; the exit code is 128 + signal number (`143` or `130`). A batch that
+runs inside the worker's own JVM (class loader isolation) is still waited for, up to the drain timeout. To stop at once
+in every case, use `kill -9`, `docker kill`, or `docker compose kill`.
 
 To retire a worker without stopping its process from outside, call `POST /api/v1/workers/:workerId/drain` or use the
-*Drain* button in the Workers view. The coordinator sends `worker.drain`. The worker finishes its batch (within the drain
+*Drain* button in the Workers view. The worker finishes its batch (within the drain
 timeout) and exits with code 0 without reconnecting. A worker with two slots
 (`CITRUS_DIST_WORKER_MAX_SLOTS=2`) registers both slots under one worker ID, so the drain reaches both, and the process
 exits once both slots have finished. A drain cannot be undone.
