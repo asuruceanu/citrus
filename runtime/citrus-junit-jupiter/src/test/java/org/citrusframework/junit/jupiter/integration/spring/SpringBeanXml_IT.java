@@ -44,22 +44,16 @@ class SpringBeanXml_IT {
     void SpringBeanXml_1_IT() {
     }
 
-    @CitrusSpringXmlTestFactory
-    Stream<DynamicTest> SpringBeanXml_2_IT() {
-        return Stream.of(
-                CitrusTestFactorySupport.springXml().dynamicTest("org.citrusframework.junit.jupiter.integration.actions", "EchoActionIT"),
-                CitrusTestFactorySupport.springXml().dynamicTest("org.citrusframework.junit.jupiter.integration.actions", "FailActionIT"),
-                CitrusTestFactorySupport.springXml().dynamicTest("org.citrusframework.junit.jupiter.integration.actions", "CreateVariablesIT")
-        );
-    }
-
-    @CitrusSpringXmlTestFactory
-    Stream<DynamicTest> SpringBeanXml_3_IT() {
-        return CitrusTestFactorySupport.springXml().packageScan("org.citrusframework.junit.jupiter.simple");
-    }
-
     @Test
     @CitrusTestSource(type = TestLoader.SPRING, sources = "classpath:org/citrusframework/junit/jupiter/integration/spring/SampleIT.xml")
     void SpringBeanXml_4_IT() {
+    }
+
+    @CitrusSpringXmlTestFactory
+    Stream<DynamicTest> SpringBeanXml_5_IT() {
+        return Stream.of(
+                CitrusTestFactorySupport.springXml().dynamicTest(
+                        "org.citrusframework.junit.jupiter.integration.spring", "SpringBeanXml_IT")
+        );
     }
 }

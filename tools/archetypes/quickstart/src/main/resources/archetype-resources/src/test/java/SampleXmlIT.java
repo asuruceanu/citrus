@@ -3,7 +3,7 @@ package ${package};
 import org.testng.annotations.Test;
 
 import org.citrusframework.annotations.CitrusTestSource;
-import org.citrusframework.common.TestLoader;
+import org.citrusframework.api.common.TestLoader;
 import org.citrusframework.testng.spring.TestNGCitrusSpringSupport;
 
 /**
@@ -13,6 +13,6 @@ import org.citrusframework.testng.spring.TestNGCitrusSpringSupport;
 @Test
 public class SampleXmlIT extends TestNGCitrusSpringSupport {
 
-    @CitrusTestSource(type = TestLoader.SPRING, name = "SampleXmlIT")
+    @CitrusTestSource(type = TestLoader.XML, name = "SampleXmlIT")
     public void sampleXml() {}
 }
