@@ -16,6 +16,7 @@
 
 package org.citrusframework.distribution.store;
 
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -28,7 +29,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
+import org.citrusframework.distribution.coordinator.DistributionCoordinatorConfig;
 import org.citrusframework.distribution.model.BuildSessionRecord;
 import org.citrusframework.distribution.model.CoordinatorEvent;
 import org.citrusframework.distribution.model.FailureOutput;
@@ -50,13 +56,19 @@ import org.citrusframework.distribution.model.WorkerState;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.tuple;
+import static org.citrusframework.distribution.coordinator.MigrationStartupTestScenario.assertRejectsInvalidHistory;
+import static org.citrusframework.distribution.coordinator.MigrationStartupTestScenario.assertRestoresPendingWork;
+import static org.citrusframework.distribution.migration.BranchDatabaseFixture.assertAdoptionPreservesAllRows;
+import static org.citrusframework.distribution.migration.BranchDatabaseFixture.assertReadable;
+import static org.citrusframework.distribution.migration.BranchDatabaseFixture.migrationVersions;
+import static org.citrusframework.distribution.migration.BranchDatabaseFixture.seed;
 import static org.citrusframework.distribution.store.JdbcDistributionStoreTest.assertCapabilitiesType;
 import static org.citrusframework.distribution.store.JdbcDistributionStoreTest.assertLegacyUpgrade;
-import static org.citrusframework.distribution.store.JdbcDistributionStoreTest.migrationVersions;
 import static org.citrusframework.distribution.store.JdbcDistributionStoreTest.seedLegacySchema;
 
 /**
@@ -79,6 +91,65 @@ class JdbcDistributionStorePostgresIT {
         var store = new JdbcDistributionStore(url, PostgresTestDatabase.username(), PostgresTestDatabase.password());
         store.initialize();
         return store;
+    }
+
+    @Test
+    void adoptsPopulatedBranchDatabaseWithoutChangingRows() throws Exception {
+        assertAdoptionPreservesAllRows(PostgresTestDatabase.newDatabaseUrl(),
+                PostgresTestDatabase.username(), PostgresTestDatabase.password());
+    }
+
+    @Test
+    void restoresPendingWorkAfterFlywayAdoption(@TempDir Path tempDir) throws Exception {
+        assertRestoresPendingWork(serverConfig(tempDir));
+    }
+
+    @Test
+    void failsBeforeServingWhenMigrationHistoryIsInvalid(@TempDir Path tempDir) throws Exception {
+        assertRejectsInvalidHistory(serverConfig(tempDir));
+    }
+
+    private static DistributionCoordinatorConfig.Builder serverConfig(Path tempDir) {
+        return DistributionCoordinatorConfig.builder().cacheDir(tempDir.resolve("cache"))
+                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+                .jdbcUsername(PostgresTestDatabase.username())
+                .jdbcPassword(PostgresTestDatabase.password());
+    }
+
+    @Test
+    void concurrentStoresAdoptTheSamePostgresSchema() throws Exception {
+        String url = PostgresTestDatabase.newDatabaseUrl();
+        try (Connection connection = connect(url)) {
+            seed(connection);
+        }
+
+        var ready = new CountDownLatch(2);
+        var start = new CountDownLatch(1);
+        Callable<Void> initializeStore = () -> {
+            try (var store = new JdbcDistributionStore(url, PostgresTestDatabase.username(), PostgresTestDatabase.password())) {
+                ready.countDown();
+                assertThat(start.await(10, TimeUnit.SECONDS)).as("both stores may start migrating").isTrue();
+                store.initialize();
+                assertReadable(store);
+                try (Connection connection = connect(url)) {
+                    assertThat(migrationVersions(connection)).containsExactly("0", "1", "2");
+                }
+                return null;
+            }
+        };
+
+        var executor = Executors.newVirtualThreadPerTaskExecutor();
+        try {
+            var first = executor.submit(initializeStore);
+            var second = executor.submit(initializeStore);
+            assertThat(ready.await(10, TimeUnit.SECONDS)).as("both stores reached the startup latch").isTrue();
+            start.countDown();
+            first.get(30, TimeUnit.SECONDS);
+            second.get(30, TimeUnit.SECONDS);
+        } finally {
+            start.countDown();
+            executor.shutdownNow();
+        }
     }
 
     @Test

@@ -57,11 +57,19 @@ import org.junit.jupiter.api.io.TempDir;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.tuple;
+import static org.citrusframework.distribution.migration.BranchDatabaseFixture.assertAdoptionPreservesAllRows;
+import static org.citrusframework.distribution.migration.BranchDatabaseFixture.migrationVersions;
 
 class JdbcDistributionStoreTest {
 
     @TempDir
     Path tempDir;
+
+    @Test
+    void adoptsPopulatedBranchDatabaseWithoutChangingRows() throws Exception {
+        String url = "jdbc:hsqldb:file:" + tempDir.resolve("branch-schema") + ";shutdown=true";
+        assertAdoptionPreservesAllRows(url, "SA", "");
+    }
 
     @Test
     void recordsMigrationsOnceOnFreshFileDatabase() throws SQLException {
@@ -185,21 +193,6 @@ class JdbcDistributionStoreTest {
                 assertThat(rows.getString(1)).isEqualTo("keep me");
                 assertThat(rows.next()).isFalse();
             }
-        }
-    }
-
-    static List<String> migrationVersions(Connection conn) throws SQLException {
-        try (Statement stmt = conn.createStatement();
-             ResultSet history = stmt.executeQuery("""
-                     SELECT "version" FROM "dist_schema_history"
-                     WHERE "success" = TRUE AND "version" IS NOT NULL AND "type" <> 'SCHEMA'
-                     ORDER BY "installed_rank"
-                     """)) {
-            List<String> versions = new ArrayList<>();
-            while (history.next()) {
-                versions.add(history.getString(1));
-            }
-            return versions;
         }
     }
 
