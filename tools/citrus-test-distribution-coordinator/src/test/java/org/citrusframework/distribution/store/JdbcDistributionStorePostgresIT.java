@@ -64,6 +64,7 @@ import static org.assertj.core.api.Assertions.tuple;
 import static org.citrusframework.distribution.coordinator.MigrationStartupTestScenario.assertRejectsInvalidHistory;
 import static org.citrusframework.distribution.coordinator.MigrationStartupTestScenario.assertRestoresPendingWork;
 import static org.citrusframework.distribution.migration.BranchDatabaseFixture.assertAdoptionPreservesAllRows;
+import static org.citrusframework.distribution.migration.BranchDatabaseFixture.assertMigrationIndexes;
 import static org.citrusframework.distribution.migration.BranchDatabaseFixture.assertReadable;
 import static org.citrusframework.distribution.migration.BranchDatabaseFixture.migrationVersions;
 import static org.citrusframework.distribution.migration.BranchDatabaseFixture.seed;
@@ -165,14 +166,7 @@ class JdbcDistributionStorePostgresIT {
         }
         try (Connection conn = connect(url)) {
             assertThat(migrationVersions(conn)).containsExactly("1", "2");
-            try (Statement stmt = conn.createStatement();
-                 ResultSet rs = stmt.executeQuery("""
-                         SELECT indexdef FROM pg_indexes
-                         WHERE schemaname = CURRENT_SCHEMA AND indexname = 'idx_dist_history_recent'
-                         """)) {
-                assertThat(rs.next()).isTrue();
-                assertThat(rs.getString(1)).contains("WHERE");
-            }
+            assertMigrationIndexes(conn);
         }
     }
 
@@ -264,19 +258,12 @@ class JdbcDistributionStorePostgresIT {
     }
 
     @Test
-    void initializesTheSchemaTwiceAndCreatesThePartialHistoryIndex() throws SQLException {
+    void initializesTheSchemaTwiceAndUsesTextForLendingPreferences() throws SQLException {
         String url = PostgresTestDatabase.newDatabaseUrl();
         try (var store = open(url)) {
             store.initialize();
         }
-        try (Connection conn = DriverManager.getConnection(url, PostgresTestDatabase.username(), PostgresTestDatabase.password());
-             Statement stmt = conn.createStatement();
-             ResultSet rs = stmt.executeQuery(
-                     "SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_dist_history_recent'")) {
-            assertThat(rs.next()).isTrue();
-            assertThat(rs.getString(1)).contains("work_unit_key", "session_id", "COALESCE(recorded_at", "WHERE");
-        }
-        try (Connection conn = DriverManager.getConnection(url, PostgresTestDatabase.username(), PostgresTestDatabase.password());
+        try (Connection conn = connect(url);
              Statement stmt = conn.createStatement();
              ResultSet rs = stmt.executeQuery("""
                      SELECT data_type FROM information_schema.columns

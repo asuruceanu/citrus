@@ -19,6 +19,7 @@ package org.citrusframework.distribution.migration;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -32,6 +33,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 
+import org.assertj.core.groups.Tuple;
 import org.citrusframework.distribution.model.CoordinatorEvent;
 import org.citrusframework.distribution.model.OutputChunk;
 import org.citrusframework.distribution.store.DistributionStore;
@@ -40,6 +42,7 @@ import org.citrusframework.distribution.store.JdbcDistributionStore;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
 
 /** The populated schema captured from the coordinator before migration history was introduced. */
 public final class BranchDatabaseFixture {
@@ -50,6 +53,14 @@ public final class BranchDatabaseFixture {
     public static final String LENDER_ID = "seed-lender";
 
     private static final String DELIVERY_ID = "seed-delivery";
+    private static final Map<String, List<String>> MIGRATION_INDEXES = Map.of(
+            "dist_events", List.of("idx_dist_events_delivery", "idx_dist_events_session", "idx_dist_events_partition"),
+            "dist_registration_keys", List.of("idx_dist_reg_keys_pool"),
+            "dist_test_executions", List.of("idx_dist_tests_session", "idx_dist_tests_location", "idx_dist_tests_unit"),
+            "dist_partitions", List.of("idx_dist_parts_module_finished", "idx_dist_parts_session"),
+            "dist_lending_preferences", List.of("idx_dist_lending_session"),
+            "dist_test_failure_output", List.of("idx_dist_failure_output_session"));
+
     private static final Map<String, List<String>> KEYS = Map.ofEntries(
             Map.entry("dist_sessions", List.of("session_id")),
             Map.entry("dist_session_changes", List.of("session_id", "file_path")),
@@ -94,6 +105,8 @@ public final class BranchDatabaseFixture {
             try (Connection connection = DriverManager.getConnection(url, username, password)) {
                 assertThat(snapshot(connection)).isEqualTo(before);
                 assertThat(migrationVersions(connection)).containsExactly("0", "1", "2");
+                assertMigrationIndexes(connection);
+                assertRegistrationAndPartitionKeys(connection);
             }
         }
 
@@ -110,6 +123,73 @@ public final class BranchDatabaseFixture {
                     List.of(new DistributionStore.TestEventWrite(event, null))))
                     .isInstanceOf(DuplicateDeliveryException.class);
         }
+    }
+
+    public static void assertMigrationIndexes(Connection connection) throws SQLException {
+        DatabaseMetaData metadata = connection.getMetaData();
+        boolean uppercase = metadata.storesUpperCaseIdentifiers();
+        boolean postgres = metadata.getDatabaseProductName().equals("PostgreSQL");
+        for (var table : MIGRATION_INDEXES.entrySet()) {
+            String tableName = physicalName(table.getKey(), uppercase);
+            Map<String, Boolean> indexes = new HashMap<>();
+            try (ResultSet rows = metadata.getIndexInfo(connection.getCatalog(), connection.getSchema(), tableName, false, false)) {
+                while (rows.next()) {
+                    if (rows.getShort("TYPE") != DatabaseMetaData.tableIndexStatistic) {
+                        indexes.put(rows.getString("INDEX_NAME"), !rows.getBoolean("NON_UNIQUE"));
+                    }
+                }
+            }
+            assertThat(indexes).as("migration indexes on %s", tableName)
+                    .containsKeys(table.getValue().stream().map(name -> physicalName(name, uppercase)).toArray(String[]::new));
+            if (table.getKey().equals("dist_events")) {
+                assertThat(indexes).containsEntry(physicalName("idx_dist_events_delivery", uppercase), true);
+            }
+            if (!postgres && table.getKey().equals("dist_test_executions")) {
+                assertThat(indexes).doesNotContainKey(physicalName("idx_dist_history_recent", uppercase));
+            }
+        }
+        if (postgres) {
+            try (Statement statement = connection.createStatement();
+                 ResultSet rows = statement.executeQuery("""
+                         SELECT indexdef FROM pg_indexes
+                         WHERE schemaname = CURRENT_SCHEMA AND tablename = 'dist_test_executions'
+                           AND indexname = 'idx_dist_history_recent'
+                         """)) {
+                assertThat(rows.next()).as("PostgreSQL partial history index").isTrue();
+                assertThat(rows.getString(1)).contains("(work_unit_key, session_id, COALESCE(recorded_at", "DESC", "WHERE",
+                        "'PASSED'", "'FAILED'", "'local'", "'SKIPPED'");
+            }
+        }
+    }
+
+    private static void assertRegistrationAndPartitionKeys(Connection connection) throws SQLException {
+        DatabaseMetaData metadata = connection.getMetaData();
+        boolean uppercase = metadata.storesUpperCaseIdentifiers();
+        String catalog = connection.getCatalog();
+        String schema = connection.getSchema();
+        String poolId = physicalName("pool_id", uppercase);
+        try (ResultSet key = metadata.getImportedKeys(catalog, schema, physicalName("dist_registration_keys", uppercase))) {
+            assertThat(key.next()).as("registration key foreign key").isTrue();
+            assertThat(key.getString("FKCOLUMN_NAME")).isEqualTo(poolId);
+            assertThat(key.getString("PKTABLE_SCHEM")).isEqualTo(schema);
+            assertThat(key.getString("PKTABLE_NAME")).isEqualTo(physicalName("dist_agent_pools", uppercase));
+            assertThat(key.getString("PKCOLUMN_NAME")).isEqualTo(poolId);
+            assertThat(key.getInt("DELETE_RULE")).isEqualTo(DatabaseMetaData.importedKeyCascade);
+            assertThat(key.next()).isFalse();
+        }
+
+        try (ResultSet key = metadata.getPrimaryKeys(catalog, schema, physicalName("dist_partitions", uppercase))) {
+            List<Tuple> columns = new ArrayList<>();
+            while (key.next()) {
+                columns.add(tuple(key.getInt("KEY_SEQ"), key.getString("COLUMN_NAME")));
+            }
+            assertThat(columns).as("partition primary key columns and positions").containsExactlyInAnyOrder(
+                    tuple(1, physicalName("partition_id", uppercase)), tuple(2, physicalName("attempt", uppercase)));
+        }
+    }
+
+    private static String physicalName(String unquotedName, boolean uppercase) {
+        return uppercase ? unquotedName.toUpperCase(Locale.ROOT) : unquotedName;
     }
 
     public static void assertReadable(DistributionStore store) {

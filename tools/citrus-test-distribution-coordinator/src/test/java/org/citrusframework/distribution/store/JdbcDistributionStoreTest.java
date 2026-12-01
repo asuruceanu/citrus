@@ -58,6 +58,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.tuple;
 import static org.citrusframework.distribution.migration.BranchDatabaseFixture.assertAdoptionPreservesAllRows;
+import static org.citrusframework.distribution.migration.BranchDatabaseFixture.assertMigrationIndexes;
 import static org.citrusframework.distribution.migration.BranchDatabaseFixture.migrationVersions;
 
 class JdbcDistributionStoreTest {
@@ -81,6 +82,7 @@ class JdbcDistributionStoreTest {
             store.saveSession(session);
             try (Connection conn = DriverManager.getConnection(url, "SA", "")) {
                 assertThat(migrationVersions(conn)).containsExactly("1", "2");
+                assertMigrationIndexes(conn);
                 try (Statement stmt = conn.createStatement();
                      ResultSet tables = stmt.executeQuery("""
                              SELECT COUNT(*) FROM information_schema.tables
