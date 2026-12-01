@@ -1,0 +1,204 @@
+/*
+ * Copyright the original author or authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.citrusframework.distribution.worker;
+
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Properties;
+
+import org.citrusframework.distribution.config.DistributionSettings;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class DistributionWorkerConfigTest {
+
+    private static final String[] CACHE_PROPERTIES = {
+            DistributionSettings.WORKER_CACHE_DIR_PROPERTY,
+            DistributionSettings.WORKER_CACHE_CLEANUP_PROPERTY,
+            DistributionSettings.WORKER_CACHE_FREE_SPACE_BUFFER_SIZE_PROPERTY
+    };
+
+    private final Map<String, String> savedProperties = new HashMap<>();
+
+    @BeforeEach
+    void saveProperties() {
+        for (String key : CACHE_PROPERTIES) {
+            savedProperties.put(key, System.getProperty(key));
+        }
+    }
+
+    @AfterEach
+    void restoreProperties() {
+        savedProperties.forEach((key, value) -> {
+            if (value == null) {
+                System.clearProperty(key);
+            } else {
+                System.setProperty(key, value);
+            }
+        });
+    }
+
+    @ParameterizedTest
+    @CsvSource({"10m,600000", "90s,90000", "1h30m,5400000", "10m30s,630000", "500ms,500", "0,0"})
+    void parsesComposeDurations(String value, long millis) {
+        assertThat(DistributionSettings.parseComposeDuration(value, "CITRUS_DIST_WORKER_DRAIN_TIMEOUT").toMillis())
+                .isEqualTo(millis);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"1.5m,90000000000", "2h45m30.5s,9930500000000", ".5s,500000000", "300us,300000", "300µs,300000",
+            "10ns,10", "1m500ms,60500000000", "0.000000001s,1"})
+    void parsesDecimalAndSubMillisecondDurationsLikeCompose(String value, long nanos) {
+        assertThat(DistributionSettings.parseComposeDuration(value, "CITRUS_DIST_WORKER_DRAIN_TIMEOUT").toNanos())
+                .isEqualTo(nanos);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"10", "ten minutes", "-5m", "", "5x", "1.5", "1..5s", "+5m", ".s", "5 m"})
+    void rejectsDrainTimeoutWithoutUnit(String value) {
+        assertThatThrownBy(() -> DistributionSettings.parseComposeDuration(value, "CITRUS_DIST_WORKER_DRAIN_TIMEOUT"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("CITRUS_DIST_WORKER_DRAIN_TIMEOUT");
+    }
+
+    @Test
+    void drainTimeoutDefaultsToTenMinutesAndKeepsATwentySecondMargin() {
+        var config = DistributionWorkerConfig.builder().coordinatorUrl("http://localhost:8765").build();
+        assertThat(config.drainTimeout()).isEqualTo(Duration.ofMinutes(10));
+        assertThat(config.effectiveDrainWait()).isEqualTo(Duration.ofSeconds(580));
+    }
+
+    @Test
+    void effectiveDrainWaitKeepsAQuarterForShortTimeouts() {
+        var config = DistributionWorkerConfig.builder().coordinatorUrl("http://localhost:8765")
+                .drainTimeout(Duration.ofSeconds(20)).build();
+        assertThat(config.effectiveDrainWait()).isEqualTo(Duration.ofSeconds(15));
+    }
+
+    @Test
+    void shouldResolvePoolIdentityAndCapabilitiesFromEnvironmentAliases() {
+        var builder = new DistributionWorkerConfig.Builder(new Properties(), Map.of(
+                "TEST_DISTRIBUTION_AGENT_POOL", "pool1", "TEST_DISTRIBUTION_AGENT_REGISTRATION_KEY", "test-key",
+                "TEST_DISTRIBUTION_AGENT_NAME", "build-agent", "TEST_DISTRIBUTION_AGENT_CAPABILITIES", "docker,zone=eu"));
+        var config = builder.build();
+        assertThat(config.poolId()).isEqualTo("pool1");
+        assertThat(config.registrationKey()).isEqualTo("test-key");
+        assertThat(config.workerId()).isEqualTo("build-agent");
+        assertThat(config.capabilities()).containsEntry("docker", "true").containsEntry("zone", "eu");
+        assertThat(config.version()).isNotBlank();
+        assertThat(config.registrationRenewalIntervalMs()).isEqualTo(3_600_000L);
+
+        var override = builder.poolId("other").registrationKey("other-key").workerId("explicit").version("5.1").build();
+        assertThat(override.poolId()).isEqualTo("other");
+        assertThat(override.registrationKey()).isEqualTo("other-key");
+        assertThat(override.workerId()).isEqualTo("explicit");
+        assertThat(override.version()).isEqualTo("5.1");
+    }
+
+    @Test
+    void shouldLetExplicitCacheCleanupOverrideAnInvalidSystemProperty() {
+        System.setProperty(DistributionSettings.WORKER_CACHE_CLEANUP_PROPERTY, "yes");
+
+        DistributionWorkerConfig config = DistributionWorkerConfig.builder().cacheCleanup(true).build();
+
+        assertThat(config.cacheCleanup()).isTrue();
+    }
+
+    @Test
+    void shouldLetExplicitFreeSpaceBufferOverrideAnInvalidSystemProperty() {
+        System.setProperty(DistributionSettings.WORKER_CACHE_FREE_SPACE_BUFFER_SIZE_PROPERTY, "2GB");
+
+        DistributionWorkerConfig config = DistributionWorkerConfig.builder()
+                .cacheFreeSpaceBufferBytes(67_108_864L).build();
+
+        assertThat(config.cacheFreeSpaceBufferBytes()).isEqualTo(67_108_864L);
+    }
+
+    @Test
+    void shouldRejectAnInvalidSystemPropertyThatIsNotOverridden() {
+        System.setProperty(DistributionSettings.WORKER_CACHE_CLEANUP_PROPERTY, "yes");
+        DistributionWorkerConfig.Builder cleanupBuilder = DistributionWorkerConfig.builder();
+        assertThatThrownBy(cleanupBuilder::build)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(DistributionSettings.WORKER_CACHE_CLEANUP_PROPERTY)
+                .hasMessageContaining("yes");
+
+        System.clearProperty(DistributionSettings.WORKER_CACHE_CLEANUP_PROPERTY);
+        System.setProperty(DistributionSettings.WORKER_CACHE_FREE_SPACE_BUFFER_SIZE_PROPERTY, "2GB");
+        DistributionWorkerConfig.Builder bufferBuilder = DistributionWorkerConfig.builder().cacheCleanup(false);
+        assertThatThrownBy(bufferBuilder::build)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(DistributionSettings.WORKER_CACHE_FREE_SPACE_BUFFER_SIZE_PROPERTY);
+    }
+
+    @Test
+    void shouldResolveUnsetCacheSettingsFromSystemPropertiesAtBuildTime() {
+        DistributionWorkerConfig.Builder builder = DistributionWorkerConfig.builder();
+        System.setProperty(DistributionSettings.WORKER_CACHE_DIR_PROPERTY, "/tmp/late-cache");
+        System.setProperty(DistributionSettings.WORKER_CACHE_CLEANUP_PROPERTY, "false");
+        System.setProperty(DistributionSettings.WORKER_CACHE_FREE_SPACE_BUFFER_SIZE_PROPERTY, "1KiB");
+
+        DistributionWorkerConfig config = builder.build();
+
+        assertThat(config.cacheDir()).isEqualTo(Path.of("/tmp/late-cache"));
+        assertThat(config.cacheCleanup()).isFalse();
+        assertThat(config.cacheFreeSpaceBufferBytes()).isEqualTo(1024L);
+    }
+
+    @Test
+    void shouldPreferExplicitCacheDirAndRejectNull() {
+        System.setProperty(DistributionSettings.WORKER_CACHE_DIR_PROPERTY, "/tmp/from-property");
+
+        assertThat(DistributionWorkerConfig.builder().cacheDir(Path.of("/tmp/explicit")).build().cacheDir())
+                .isEqualTo(Path.of("/tmp/explicit"));
+        DistributionWorkerConfig.Builder builder = DistributionWorkerConfig.builder();
+        assertThatThrownBy(() -> builder.cacheDir(null))
+                .isInstanceOf(NullPointerException.class)
+                .hasMessageContaining("cacheDir");
+    }
+
+    @Test
+    void shouldParseExplicitFreeSpaceBufferSizeExpression() {
+        System.setProperty(DistributionSettings.WORKER_CACHE_FREE_SPACE_BUFFER_SIZE_PROPERTY, "2GB");
+
+        assertThat(DistributionWorkerConfig.builder().cacheFreeSpaceBufferSize("64MiB").build()
+                .cacheFreeSpaceBufferBytes()).isEqualTo(67_108_864L);
+        assertThat(DistributionWorkerConfig.builder().cacheFreeSpaceBufferSize(" 1 KiB ").build()
+                .cacheFreeSpaceBufferBytes()).isEqualTo(1024L);
+        assertThat(DistributionWorkerConfig.builder().cacheFreeSpaceBufferSize("0").build()
+                .cacheFreeSpaceBufferBytes()).isZero();
+    }
+
+    @Test
+    void shouldRejectMissingOrInvalidFreeSpaceBufferSizeExpression() {
+        DistributionWorkerConfig.Builder builder = DistributionWorkerConfig.builder();
+        for (String invalid : new String[] {null, "", "  ", "2GB", "-1", "1.5GiB"}) {
+            assertThatThrownBy(() -> builder.cacheFreeSpaceBufferSize(invalid))
+                    .as("cacheFreeSpaceBufferSize(%s)", invalid)
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("cacheFreeSpaceBufferSize");
+        }
+    }
+}

@@ -1,0 +1,383 @@
+/*
+ * Copyright the original author or authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.citrusframework.distribution.junit;
+
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.Predicate;
+
+import org.citrusframework.distribution.cache.ClasspathPackager;
+import org.citrusframework.distribution.config.DistributionJson;
+import org.citrusframework.distribution.model.CoordinatorEvent;
+import org.citrusframework.distribution.model.BuildSessionRecord;
+import org.citrusframework.distribution.model.BuildSessionResponse;
+import org.citrusframework.distribution.model.CompleteSessionRequest;
+import org.citrusframework.distribution.model.CreateSessionRequest;
+import org.citrusframework.distribution.model.HistoricalDurationsRequest;
+import org.citrusframework.distribution.model.HistoricalDurationsResponse;
+import org.citrusframework.distribution.model.MissingDigestsRequest;
+import org.citrusframework.distribution.model.MissingDigestsResponse;
+import org.citrusframework.distribution.model.ReportLocalTestsRequest;
+import org.citrusframework.distribution.model.SessionDetailResponse;
+import org.citrusframework.distribution.model.SubmitWorkRequest;
+import org.citrusframework.distribution.model.SubmitWorkResponse;
+import tools.jackson.core.JacksonException;
+
+/**
+ * HTTP/SSE client used by the JUnit Platform launcher and Maven extension to communicate with the coordinator.
+ */
+public class CoordinatorHttpClient {
+
+    private static final System.Logger LOG = System.getLogger(CoordinatorHttpClient.class.getName());
+    /** The coordinator refuses log blobs above this size, so a larger download is not a test log. */
+    static final long MAX_TEST_LOG_BYTES = 64L * 1024L * 1024L;
+
+    private final String baseUrl;
+    private final String authToken;
+    private final HttpClient httpClient;
+    private final Duration optionalRequestTimeout;
+
+    public CoordinatorHttpClient(String baseUrl, String authToken, long connectTimeoutMs) {
+        this.baseUrl = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
+        this.authToken = authToken;
+        this.optionalRequestTimeout = Duration.ofMillis(Math.max(500L, connectTimeoutMs));
+        this.httpClient = HttpClient.newBuilder()
+                .connectTimeout(optionalRequestTimeout)
+                .build();
+    }
+
+    String baseUrl() {
+        return baseUrl;
+    }
+
+    public BuildSessionResponse createSession(CreateSessionRequest request) throws IOException, InterruptedException {
+        HttpResponse<String> resp = sendJsonPost("/api/v1/sessions", request);
+        ensureSuccess(resp, "createSession");
+        return DistributionJson.fromJson(resp.body(), BuildSessionResponse.class);
+    }
+
+    public BuildSessionRecord getSession(String sessionId) throws IOException, InterruptedException {
+        if (!sessionId.matches("sess-[A-Za-z0-9-]+")) {
+            throw new IllegalArgumentException("Invalid distribution session ID");
+        }
+        HttpResponse<String> response = httpClient.send(requestBuilder("/api/v1/sessions/" + sessionId).GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+        ensureSuccess(response, "getSession");
+        return DistributionJson.fromJson(response.body(), SessionDetailResponse.class).session();
+    }
+
+    public Optional<Map<String, Long>> findHistoricalDurations(List<String> workUnitKeys, int recentLimit) {
+        return findHistoricalDurations(workUnitKeys, recentLimit, null);
+    }
+
+    public Optional<Map<String, Long>> findHistoricalDurations(List<String> workUnitKeys, int recentLimit,
+                                                                String historyScope) {
+        if (workUnitKeys == null || workUnitKeys.isEmpty()) {
+            return Optional.of(Map.of());
+        }
+        try {
+            var response = sendJsonPostWithDeadline("/api/v1/history/durations",
+                    new HistoricalDurationsRequest(workUnitKeys, recentLimit, historyScope));
+            if (response.statusCode() == 200) {
+                var history = DistributionJson.fromJson(response.body(), HistoricalDurationsResponse.class);
+                if (history != null) {
+                    return Optional.of(history.durationsMs());
+                }
+                LOG.log(System.Logger.Level.DEBUG, "Historical test durations unavailable (empty coordinator response)");
+            } else {
+                LOG.log(System.Logger.Level.DEBUG, "Historical test durations unavailable (coordinator HTTP {0})", response.statusCode());
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            LOG.log(System.Logger.Level.DEBUG, "Historical test duration lookup interrupted", e);
+        } catch (IOException | JacksonException | IllegalArgumentException e) {
+            LOG.log(System.Logger.Level.DEBUG, "Historical test durations unavailable", e);
+        }
+        return Optional.empty();
+    }
+
+    public List<String> findMissingDigests(List<String> digests) throws IOException, InterruptedException {
+        if (digests.isEmpty()) {
+            return List.of();
+        }
+        HttpResponse<String> resp = sendJsonPost("/api/v1/cache/missing", new MissingDigestsRequest(digests));
+        ensureSuccess(resp, "findMissingDigests");
+        MissingDigestsResponse body = DistributionJson.fromJson(resp.body(), MissingDigestsResponse.class);
+        return body.missing() != null ? body.missing() : List.of();
+    }
+
+    public void uploadArtifact(ClasspathPackager.PackagedArtifact artifact) throws IOException, InterruptedException {
+        HttpRequest.BodyPublisher publisher = artifact.sourceFile() != null
+                ? HttpRequest.BodyPublishers.ofFile(artifact.sourceFile())
+                : HttpRequest.BodyPublishers.ofByteArray(artifact.bytes());
+        HttpRequest.Builder req = requestBuilder("/api/v1/cache/blobs/" + artifact.ref().sha256())
+                .header("Content-Type", "application/octet-stream")
+                .PUT(publisher);
+        HttpResponse<String> resp = httpClient.send(req.build(), HttpResponse.BodyHandlers.ofString());
+        ensureSuccess(resp, "uploadBlob(" + artifact.ref().sha256() + ")");
+    }
+
+    /**
+     * Streams a blob from the coordinator into {@code target} (created or truncated), without holding it in memory.
+     */
+    public void downloadBlobToFile(String sha256, Path target) throws IOException, InterruptedException {
+        HttpResponse<InputStream> resp = httpClient.send(requestBuilder("/api/v1/cache/blobs/" + sha256)
+                        .timeout(Duration.ofMinutes(5))
+                        .GET()
+                        .build(),
+                HttpResponse.BodyHandlers.ofInputStream());
+        try (InputStream body = resp.body()) {
+            if (resp.statusCode() != 200) {
+                throw new IOException("Coordinator HTTP " + resp.statusCode() + " during downloadBlob " + sha256);
+            }
+            long limit = ClasspathPackager.MAX_BLOB_BYTES;
+            if (resp.headers().firstValueAsLong("Content-Length").orElse(0L) > limit) {
+                throw new IOException("Blob " + sha256 + " exceeds the maximum of " + limit + " bytes");
+            }
+            // Bounded while streaming: a misbehaving coordinator cannot fill the disk.
+            try (java.io.OutputStream out = Files.newOutputStream(target)) {
+                byte[] buffer = new byte[64 * 1024];
+                long total = 0;
+                int read;
+                while ((read = body.read(buffer)) != -1) {
+                    total += read;
+                    if (total > limit) {
+                        throw new IOException("Blob " + sha256 + " exceeds the maximum of " + limit + " bytes");
+                    }
+                    out.write(buffer, 0, read);
+                }
+            }
+        }
+    }
+
+    /**
+     * Streams a session's test log blob into {@code target} (created or truncated).
+     *
+     * @return {@code false} when the coordinator no longer (or never) had the blob (HTTP 404)
+     */
+    public boolean downloadTestLog(String sessionId, String sha256, Path target) throws IOException, InterruptedException {
+        HttpResponse<InputStream> resp = httpClient.send(requestBuilder(testLogPath(sessionId, sha256))
+                        .timeout(Duration.ofMinutes(2))
+                        .GET()
+                        .build(),
+                HttpResponse.BodyHandlers.ofInputStream());
+        try (InputStream body = resp.body()) {
+            if (resp.statusCode() == 404) {
+                return false;
+            }
+            if (resp.statusCode() != 200) {
+                throw new IOException("Coordinator HTTP " + resp.statusCode() + " during downloadTestLog " + sha256);
+            }
+            // Bounded while streaming, like the coordinator's own upload limit for log blobs.
+            try (java.io.OutputStream out = Files.newOutputStream(target)) {
+                byte[] buffer = new byte[64 * 1024];
+                long total = 0;
+                int read;
+                while ((read = body.read(buffer)) != -1) {
+                    total += read;
+                    if (total > MAX_TEST_LOG_BYTES) {
+                        throw new IOException("Test log " + sha256 + " exceeds the maximum of " + MAX_TEST_LOG_BYTES + " bytes");
+                    }
+                    out.write(buffer, 0, read);
+                }
+            }
+            return true;
+        }
+    }
+
+    /** Deletes a session's test log blob on the coordinator; best effort, a failure is only logged. */
+    public void deleteTestLog(String sessionId, String sha256) {
+        try {
+            HttpResponse<Void> resp = httpClient.send(requestBuilder(testLogPath(sessionId, sha256))
+                            .timeout(optionalRequestTimeout)
+                            .DELETE()
+                            .build(),
+                    HttpResponse.BodyHandlers.discarding());
+            if (resp.statusCode() >= 300 && resp.statusCode() != 404) {
+                LOG.log(System.Logger.Level.DEBUG, "Coordinator HTTP {0} deleting test log {1}", resp.statusCode(), sha256);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (IOException | RuntimeException e) {
+            LOG.log(System.Logger.Level.DEBUG, "Could not delete test log {0}: {1}", sha256, e.toString());
+        }
+    }
+
+    private static String testLogPath(String sessionId, String sha256) {
+        return "/api/v1/sessions/" + sessionId + "/test-log-blobs/" + sha256;
+    }
+
+    public SubmitWorkResponse submitWork(String sessionId, SubmitWorkRequest request)
+            throws IOException, InterruptedException {
+        HttpResponse<String> resp = sendJsonPost("/api/v1/sessions/" + sessionId + "/work", request);
+        ensureSuccess(resp, "submitWork");
+        return DistributionJson.fromJson(resp.body(), SubmitWorkResponse.class);
+    }
+
+    public BuildSessionResponse completeSession(String sessionId, CompleteSessionRequest request)
+            throws IOException, InterruptedException {
+        HttpResponse<String> resp = sendJsonPost("/api/v1/sessions/" + sessionId + "/complete", request);
+        ensureSuccess(resp, "completeSession");
+        return DistributionJson.fromJson(resp.body(), BuildSessionResponse.class);
+    }
+
+    public void reportLocalTests(String sessionId, ReportLocalTestsRequest request)
+            throws IOException, InterruptedException {
+        reportLocalTests(sessionId, request, false);
+    }
+
+    void reportLocalTestsWithDeadline(String sessionId, ReportLocalTestsRequest request)
+            throws IOException, InterruptedException {
+        reportLocalTests(sessionId, request, true);
+    }
+
+    private void reportLocalTests(String sessionId, ReportLocalTestsRequest request, boolean useDeadline)
+            throws IOException, InterruptedException {
+        if (request == null || request.executions() == null || request.executions().isEmpty()) {
+            return;
+        }
+        String path = "/api/v1/sessions/" + sessionId + "/local-tests";
+        HttpResponse<String> resp = useDeadline ? sendJsonPostWithDeadline(path, request) : sendJsonPost(path, request);
+        ensureSuccess(resp, "reportLocalTests");
+    }
+
+    public void abortSession(String sessionId, String reason) throws IOException, InterruptedException {
+        HttpResponse<String> resp = sendJsonPost(
+                "/api/v1/sessions/" + sessionId + "/abort",
+                java.util.Map.of("reason", reason != null ? reason : "Aborted"));
+        ensureSuccess(resp, "abortSession");
+    }
+
+    /**
+     * Streams SSE events from {@code /api/v1/sessions/:sessionId/events}, reconnecting with
+     * {@code Last-Event-ID} on transient drop until {@code shouldStop} returns {@code true} or timeout expires.
+     */
+    public long streamSessionEvents(String sessionId,
+                                    long initialAfterSeq,
+                                    long timeoutMs,
+                                    Predicate<CoordinatorEvent> shouldStop) throws IOException, InterruptedException {
+        long lastSeq = initialAfterSeq;
+        long deadline = System.currentTimeMillis() + Math.max(2_000L, timeoutMs);
+
+        while (System.currentTimeMillis() < deadline) {
+            long remainingMs = deadline - System.currentTimeMillis();
+            if (remainingMs <= 0) {
+                break;
+            }
+            HttpRequest.Builder req = requestBuilder(
+                    "/api/v1/sessions/" + sessionId + "/events?afterSeq=" + lastSeq)
+                    .header("Accept", "text/event-stream")
+                    .header("Last-Event-ID", Long.toString(lastSeq))
+                    .timeout(Duration.ofMillis(remainingMs))
+                    .GET();
+            try {
+                HttpResponse<InputStream> resp = httpClient.send(
+                        req.build(), HttpResponse.BodyHandlers.ofInputStream());
+                ensureSuccess(resp, "streamSessionEvents");
+                try (BufferedReader reader = new BufferedReader(
+                        new InputStreamReader(resp.body(), StandardCharsets.UTF_8))) {
+                    StringBuilder dataLines = new StringBuilder();
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        if (line.startsWith("data:")) {
+                            if (!dataLines.isEmpty()) {
+                                dataLines.append('\n');
+                            }
+                            dataLines.append(line.substring(5).trim());
+                        } else if (line.isEmpty() && !dataLines.isEmpty()) {
+                            String json = dataLines.toString();
+                            dataLines.setLength(0);
+                            CoordinatorEvent event = DistributionJson.fromJson(json, CoordinatorEvent.class);
+                            if (event.sequence() <= lastSeq) {
+                                continue;
+                            }
+                            lastSeq = event.sequence();
+                            if (shouldStop.test(event)) {
+                                return lastSeq;
+                            }
+                        }
+                    }
+                }
+            } catch (IOException e) {
+                if (System.currentTimeMillis() >= deadline) {
+                    throw e;
+                }
+                Thread.sleep(200L);
+            }
+        }
+        throw new IOException("Timed out waiting for distributed partitions in session " + sessionId);
+    }
+
+    private HttpResponse<String> sendJsonPostWithDeadline(String path, Object body)
+            throws IOException, InterruptedException {
+        var pending = httpClient.sendAsync(jsonPost(path, body), HttpResponse.BodyHandlers.ofString());
+        try {
+            // An HTTP request timeout alone does not bound the time spent reading the response body.
+            return pending.get(optionalRequestTimeout.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (ExecutionException e) {
+            throw new IOException(e.getCause());
+        } catch (TimeoutException e) {
+            throw new HttpTimeoutException("Timed out waiting for coordinator response to " + path);
+        } finally {
+            if (!pending.isDone()) {
+                pending.cancel(true);
+            }
+        }
+    }
+
+    private HttpResponse<String> sendJsonPost(String path, Object body) throws IOException, InterruptedException {
+        return httpClient.send(jsonPost(path, body), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private HttpRequest jsonPost(String path, Object body) {
+        return requestBuilder(path)
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(DistributionJson.toJson(body)))
+                .build();
+    }
+
+    private HttpRequest.Builder requestBuilder(String path) {
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(baseUrl + path));
+        if (authToken != null && !authToken.isBlank()) {
+            builder.header("Authorization", "Bearer " + authToken);
+        }
+        return builder;
+    }
+
+    private static void ensureSuccess(HttpResponse<?> resp, String op) throws IOException {
+        if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+            throw new IOException("Coordinator HTTP " + resp.statusCode() + " during " + op + ": " + resp.body());
+        }
+    }
+}

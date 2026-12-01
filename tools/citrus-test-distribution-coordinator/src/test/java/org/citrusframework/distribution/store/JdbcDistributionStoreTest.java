@@ -1,0 +1,1496 @@
+/*
+ * Copyright the original author or authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.citrusframework.distribution.store;
+
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+import org.citrusframework.distribution.model.AgentPoolRecord;
+import org.citrusframework.distribution.model.BuildSessionRecord;
+import org.citrusframework.distribution.model.CoordinatorEvent;
+import org.citrusframework.distribution.model.FailureOutput;
+import org.citrusframework.distribution.model.OutputChunk;
+import org.citrusframework.distribution.model.PartitionRecord;
+import org.citrusframework.distribution.model.PartitionState;
+import org.citrusframework.distribution.model.RegistrationKeyRecord;
+import org.citrusframework.distribution.model.SessionStatus;
+import org.citrusframework.distribution.model.SessionSummary;
+import org.citrusframework.distribution.model.TestExecutionRecord;
+import org.citrusframework.distribution.model.TestHistorySummary;
+import org.citrusframework.distribution.model.TestLogRecord;
+import org.citrusframework.distribution.model.TestOutcomeStatus;
+import org.citrusframework.distribution.model.TestOutputState;
+import org.citrusframework.distribution.model.UsageSampleRecord;
+import org.citrusframework.distribution.model.WorkUnitSpec;
+import org.citrusframework.distribution.model.WorkerCacheStats;
+import org.citrusframework.distribution.model.WorkerRecord;
+import org.citrusframework.distribution.model.WorkerState;
+import org.citrusframework.distribution.model.WorkerWarning;
+import org.citrusframework.distribution.model.WorkerWarningCode;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
+
+class JdbcDistributionStoreTest {
+
+    @TempDir
+    Path tempDir;
+
+    @Test
+    void shouldPoolPreparedStatements() {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:pool_prepared_statements", "SA", "")) {
+            assertThat(store.dataSource().isPoolPreparedStatements()).isTrue();
+            assertThat(store.dataSource().getMaxOpenPreparedStatements()).isEqualTo(128);
+        }
+    }
+
+    @Test
+    void calibratesWallTimeOnlyForTheSameCompleteWorkSelection() {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:lpt_wall", "SA", "")) {
+            store.initialize();
+            store.saveSession(new BuildSessionRecord("s", "shared", "main", "abc", SessionStatus.PASSED,
+                    1, 2, 2, 2, 0, 0, 0, 0, 10, 10), 0, "key:project");
+            var units = List.of(new WorkUnitSpec("A", "A", null, null, Map.of(), 500L),
+                    new WorkUnitSpec("B", "B", null, null, Map.of(), 500L));
+            store.savePartition(new PartitionRecord("p", "s", "w", PartitionState.COMPLETED, 1, 1000,
+                    1, 101, Map.of(), units, "core", true, "target", List.of(), List.of(), List.of(), null));
+            assertThat(store.recentPartitionWallMs("key:project", "core", true, "target", units.reversed())).hasValue(100);
+            assertThat(store.recentPartitionWallMs("key:other", "core", true, "target", units)).isEmpty();
+            assertThat(store.recentPartitionWallMs("key:project", "core", true, "target",
+                    List.of(unit("X", 500L), unit("Y", 500L)))).isEmpty();
+        }
+    }
+
+    @Test
+    void estimatesWallTimeFromPerClassHistoryWhenAClassIsAddedOrRenamed() {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:lpt_wall_added", "SA", "")) {
+            store.initialize();
+            passedSession(store, "s1", 1_000);
+            var previous = List.of(unit("A", 3_000L), unit("B", 1_000L), unit("C", 1_000L), unit("D", 1_000L));
+            completedPartition(store, "p1", "s1", previous, 1_000, 61_000);
+
+            // One class renamed: three of four classes keep their share, the new one counts as an average class.
+            var renamed = List.of(unit("A", 3_000L), unit("B", 1_000L), unit("C", 1_000L), unit("E", 1_000L));
+            assertThat(store.recentPartitionWallMs("key:project", "core", true, "target", renamed))
+                    .hasValue(30_000 + 10_000 + 10_000 + 50_000 / 3);
+            // One class added on top of the previous selection.
+            var added = new java.util.ArrayList<>(previous);
+            added.add(unit("F", 1_000L));
+            assertThat(store.recentPartitionWallMs("key:project", "core", true, "target", added))
+                    .hasValue(60_000 + 15_000);
+            // Too little overlap to extrapolate: measure the phase in one partition again.
+            assertThat(store.recentPartitionWallMs("key:project", "core", true, "target",
+                    List.of(unit("A", 3_000L), unit("X", 1_000L), unit("Y", 1_000L), unit("Z", 1_000L)))).isEmpty();
+        }
+    }
+
+    @Test
+    void estimatesWallTimeAfterAShardFailure() {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:lpt_wall_failed", "SA", "")) {
+            store.initialize();
+            store.saveSession(new BuildSessionRecord("s1", "shared", "main", "abc", SessionStatus.FAILED,
+                    1, 2, 2, 1, 1, 0, 0, 0, 10, 10), 0, "key:project");
+            var units = List.of(unit("A", 1_000L), unit("B", 1_000L));
+            store.savePartition(new PartitionRecord("p1", "s1", "w", PartitionState.FAILED, 1, 1000,
+                    1_000, 41_000, Map.of(), units, "core", true, "target", List.of(), List.of(), List.of(), null));
+            assertThat(store.recentPartitionWallMs("key:project", "core", true, "target", units)).hasValue(40_000);
+        }
+    }
+
+    @Test
+    void prefersCompletedPartitionsOverAMoreRecentFailFastPartition() {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:lpt_wall_fail_fast", "SA", "")) {
+            store.initialize();
+            var units = List.of(unit("A", 1_000L), unit("B", 1_000L), unit("C", 1_000L));
+            // An older split run completed A and B in 40s.
+            store.saveSession(new BuildSessionRecord("old", "shared", "main", "abc", SessionStatus.FAILED,
+                    1, 3, 3, 2, 1, 0, 0, 0, 10, 10), 0, "key:project");
+            completedPartition(store, "old-a", "old", units.subList(0, 2), 1_000, 41_000);
+            // The latest run stopped after 3s on an early failure; its share is truncated.
+            store.saveSession(new BuildSessionRecord("new", "shared", "main", "abc", SessionStatus.FAILED,
+                    1, 3, 3, 0, 1, 0, 0, 0, 10, 10), 0, "key:project");
+            store.savePartition(new PartitionRecord("new-p", "new", "w", PartitionState.FAILED, 1, 1000,
+                    100_000, 103_000, Map.of(), units, "core", true, "target", List.of(), List.of(), List.of(), null));
+            // A and B come from the completed run; only C, which no completed partition ran, uses the failed share.
+            assertThat(store.recentPartitionWallMs("key:project", "core", true, "target", units))
+                    .hasValue(20_000 + 20_000 + 1_000);
+        }
+    }
+
+    @Test
+    void keepsTheSplitWidthOnceTheSerialBaselineAgesOut() {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:lpt_wall_split", "SA", "")) {
+            store.initialize();
+            var units = List.of(unit("A", 1_000L), unit("B", 1_000L), unit("C", 1_000L), unit("D", 1_000L));
+            // Only split runs remain: no partition holds the complete selection any more.
+            for (int run = 0; run < 3; run++) {
+                String session = "split" + run;
+                passedSession(store, session, run * 100_000L);
+                completedPartition(store, session + "-a", session, units.subList(0, 2), run * 100_000L, run * 100_000L + 21_000);
+                completedPartition(store, session + "-b", session, units.subList(2, 4), run * 100_000L, run * 100_000L + 19_000);
+            }
+            assertThat(store.recentPartitionWallMs("key:project", "core", true, "target", units)).hasValue(40_000);
+        }
+    }
+
+    @Test
+    void matchesHistoryOfASubmissionWithoutModuleName() {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:lpt_wall_no_module", "SA", "")) {
+            store.initialize();
+            passedSession(store, "s1", 1_000);
+            var units = List.of(unit("A", 1_000L), unit("B", 1_000L));
+            store.savePartition(new PartitionRecord("p1", "s1", "w", PartitionState.COMPLETED, 1, 1000,
+                    1_000, 31_000, Map.of(), units, null, false, null, List.of(), List.of(), List.of(), null));
+            assertThat(store.recentPartitionWallMs("key:project", null, false, null, units)).hasValue(30_000);
+            assertThat(store.recentPartitionWallMs("key:project", "core", false, null, units)).isEmpty();
+        }
+    }
+
+    @Test
+    void persistsLendingPreferencesWithTheSubmissionAndDeletesThemWithTheSession() {
+        String url = "jdbc:hsqldb:file:" + tempDir.resolve("lending") + ";shutdown=true";
+        var request = new org.citrusframework.distribution.model.SubmitWorkRequest("sub", "core", List.of(), Map.of(),
+                List.of(unit("A", 1L), unit("B", 1L)), 0, 0);
+        var response = new org.citrusframework.distribution.model.SubmitWorkResponse("sub", 2, List.of("initial", "extra"), 0, 0);
+        var preference = new DistributionStore.LendingPreference("extra", "s", List.of("initial"), List.of("busy-a", "busy-b"));
+        try (DistributionStore store = new JdbcDistributionStore(url, "SA", "")) {
+            store.initialize();
+            store.saveSession(new BuildSessionRecord("s", "shared", "main", "abc", SessionStatus.RUNNING,
+                    1, 0, 0, 0, 0, 0, 0, 0, 0, 0), 0, "key:project");
+            store.saveWorkSubmission(new DistributionStore.RecoverableWork("s", request, response, 1), List.of(),
+                    List.of(preference), new CoordinatorEvent(0, "work.submitted", "s", null, null, 1, Map.of()));
+        }
+        try (DistributionStore store = new JdbcDistributionStore(url, "SA", "")) {
+            store.initialize();
+            assertThat(store.listLendingPreferences("s")).containsExactly(preference);
+            assertThat(store.listLendingPreferences("other")).isEmpty();
+            store.updateSessionStatus("s", SessionStatus.ABORTED, 2, new SessionSummary(0, 0, 0, 0, 0, 0, 0L, 0L), "done");
+            store.deleteFinishedSessions(List.of("s"));
+            assertThat(store.listLendingPreferences("s")).isEmpty();
+        }
+    }
+
+    @Test
+    void shouldNotReopenAFinishedSession() {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:running_summary_" + UUID.randomUUID(), "SA", "")) {
+            store.initialize();
+            store.saveSession(new BuildSessionRecord("running", "shared", "main", "abc", SessionStatus.RUNNING,
+                    1, 0, 4, 0, 0, 0, 0, 0, 0, 0), 0, "key:project");
+            passedSession(store, "finished", 1);
+            var summary = new SessionSummary(7, 5, 1, 1, 3, 2, 900L, 0L);
+
+            assertThat(store.updateRunningSessionSummary("running", summary)).isTrue();
+            assertThat(store.findSession("running").orElseThrow()).satisfies(session -> {
+                assertThat(session.status()).isEqualTo(SessionStatus.RUNNING);
+                assertThat(session.totalTests()).isEqualTo(7);
+                assertThat(session.passedTests()).isEqualTo(5);
+                assertThat(session.failedTests()).isEqualTo(1);
+                assertThat(session.skippedTests()).isEqualTo(1);
+                assertThat(session.totalBlobs()).isEqualTo(3);
+                assertThat(session.cachedBlobs()).isEqualTo(2);
+                assertThat(session.serialDurationMs()).isEqualTo(900L);
+            });
+
+            var before = store.findSession("finished").orElseThrow();
+            assertThat(store.updateRunningSessionSummary("finished", summary)).isFalse();
+            assertThat(store.findSession("finished").orElseThrow()).isEqualTo(before);
+            assertThat(store.updateRunningSessionSummary("missing", summary)).isFalse();
+        }
+    }
+
+    private static WorkUnitSpec unit(String key, long estimate) {
+        return new WorkUnitSpec(key, key, null, null, Map.of(), estimate);
+    }
+
+    private static void passedSession(DistributionStore store, String sessionId, long startedAt) {
+        store.saveSession(new BuildSessionRecord(sessionId, "shared", "main", "abc", SessionStatus.PASSED,
+                startedAt, startedAt + 1, 0, 0, 0, 0, 0, 0, 0, 0), 0, "key:project");
+    }
+
+    private static void completedPartition(DistributionStore store, String partitionId, String sessionId,
+                                           List<WorkUnitSpec> units, long startedAt, long finishedAt) {
+        store.savePartition(new PartitionRecord(partitionId, sessionId, "w", PartitionState.COMPLETED, 1, 1000,
+                startedAt, finishedAt, Map.of(), units, "core", true, "target", List.of(), List.of(), List.of(), null));
+    }
+
+    @Test
+    void shouldStorePartitionIdOnEvents() {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:event_partition_column", "SA", "")) {
+            store.initialize();
+            store.appendEvent(new CoordinatorEvent(0, "test.event", "s", "p-1", "w", 1, Map.of()));
+            store.appendEvent(new CoordinatorEvent(0, "test.event", "s", "p-10", "w", 2, Map.of()));
+            store.appendTestEvents(null, List.of(new DistributionStore.TestEventWrite(
+                    new CoordinatorEvent(0, "test.event", "s", "p-1", "w", 3, Map.of()), null)));
+            store.appendEvent(new CoordinatorEvent(0, "session.updated", "s", null, null, 4, Map.of()));
+
+            var replayed = new java.util.ArrayList<CoordinatorEvent>();
+            store.replayPartitionEvents("s", "p-1", replayed::add);
+
+            assertThat(replayed).extracting(CoordinatorEvent::partitionId).containsExactly("p-1", "p-1");
+            assertThat(replayed).extracting(CoordinatorEvent::timestamp).containsExactly(1L, 3L);
+        }
+    }
+
+    @Test
+    void shouldReplayLegacyEventsWithoutPartitionColumn() throws Exception {
+        String url = "jdbc:hsqldb:file:" + tempDir.resolve("legacy-events") + ";shutdown=true";
+        try (Connection conn = DriverManager.getConnection(url, "SA", "");
+             Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE TABLE dist_events (sequence_id BIGINT GENERATED BY DEFAULT AS IDENTITY "
+                    + "(START WITH 1) PRIMARY KEY, session_id VARCHAR(64), event_json LONGVARCHAR NOT NULL, "
+                    + "delivery_id VARCHAR(64))");
+            stmt.execute("INSERT INTO dist_events (session_id, event_json) VALUES ('s', "
+                    + "'{\"sequence\":0,\"type\":\"test.event\",\"sessionId\":\"s\",\"partitionId\":\"p-1\","
+                    + "\"workerId\":\"w\",\"timestamp\":1,\"data\":{}}')");
+        }
+        try (var store = new JdbcDistributionStore(url, "SA", "")) {
+            store.initialize();
+            store.appendEvent(new CoordinatorEvent(0, "test.event", "s", "p-1", "w", 2, Map.of()));
+
+            var replayed = new java.util.ArrayList<CoordinatorEvent>();
+            store.replayPartitionEvents("s", "p-1", replayed::add);
+
+            assertThat(replayed).extracting(CoordinatorEvent::timestamp).containsExactly(1L, 2L);
+            assertThat(replayed).extracting(CoordinatorEvent::partitionId).containsOnly("p-1");
+        }
+    }
+
+    @Test
+    void shouldThrowDuplicateDeliveryForAReusedDeliveryId() {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:duplicate_delivery", "SA", "")) {
+            store.initialize();
+            var first = new DistributionStore.TestEventWrite(new CoordinatorEvent(0, "test.event", "s", "p", "w", 1, Map.of()),
+                    new TestExecutionRecord("first", "s", "p", "w", "key", "Test", "one",
+                            TestOutcomeStatus.PASSED, 1, 1, false, null, null, List.of(), 1, "one"));
+            var second = new DistributionStore.TestEventWrite(new CoordinatorEvent(0, "test.event", "s", "p", "w", 2, Map.of()),
+                    new TestExecutionRecord("second", "s", "p", "w", "key", "Test", "two",
+                            TestOutcomeStatus.PASSED, 1, 1, false, null, null, List.of(), 2, "two"));
+            store.appendTestEvents("delivery", List.of(first));
+
+            assertThatThrownBy(() -> store.appendTestEvents("delivery", List.of(second, first)))
+                    .isInstanceOf(DuplicateDeliveryException.class);
+            List<CoordinatorEvent> events = new ArrayList<>();
+            store.replayEvents("s", 0, 0, events::add);
+            assertThat(events).hasSize(1);
+            assertThat(store.listTestExecutions("s")).extracting(TestExecutionRecord::id).containsExactly("first");
+
+            // A clash on another key is an ordinary failure, not a duplicate delivery.
+            assertThatThrownBy(() -> store.appendTestEvents("other-delivery", List.of(first)))
+                    .isInstanceOf(IllegalStateException.class)
+                    .isNotInstanceOf(DuplicateDeliveryException.class);
+        }
+    }
+
+    @Test
+    void rollsBackBatchReceiptAndEventsWhenAResultInsertFails() {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:event_batch_rollback", "SA", "")) {
+            store.initialize();
+            var event = new CoordinatorEvent(0, "test.event", "s", "p", "w", 1, Map.of());
+            var result = new TestExecutionRecord("id", "s", "p", "w", "key", "Test", "one",
+                    TestOutcomeStatus.PASSED, 1, 1, false, null, null, List.of(), 1, "one");
+            var entry = new DistributionStore.TestEventWrite(event, result);
+            assertThatThrownBy(() -> store.appendTestEvents("delivery", List.of(entry, entry)))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThat(store.hasDelivery("delivery")).isFalse();
+            assertThat(store.listTestExecutions("s")).isEmpty();
+            store.replayEvents("s", 0, 0, ignored -> { throw new AssertionError("Partial event batch"); });
+            assertThat(store.appendTestEvents("delivery", List.of(entry))).hasSize(1);
+            assertThat(store.listTestExecutions("s")).containsExactly(result);
+        }
+    }
+
+    @Test
+    void persistsSplitAheadWorkersOfAPool() {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:pool_split_ahead", "SA", "")) {
+            store.initialize();
+            store.insertAgentPool(new AgentPoolRecord("p1", "Local", Map.of(), 0, 1, 1, 2), null);
+            assertThat(store.listAgentPools()).singleElement()
+                    .extracting(AgentPoolRecord::splitAheadWorkers).isEqualTo(2);
+            store.upsertAgentPool(new AgentPoolRecord("p1", "Local", Map.of(), 0, 1, 2, 5));
+            assertThat(store.findAgentPool("p1")).get()
+                    .extracting(AgentPoolRecord::splitAheadWorkers).isEqualTo(5);
+        }
+    }
+
+    @Test
+    void addsSplitAheadWorkersColumnToAnExistingPoolTable() throws Exception {
+        String url = "jdbc:hsqldb:file:" + tempDir.resolve("legacy-pools") + ";shutdown=true";
+        try (Connection conn = DriverManager.getConnection(url, "SA", "");
+             Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE TABLE dist_agent_pools (pool_id VARCHAR(64) PRIMARY KEY, "
+                    + "display_name VARCHAR(255) NOT NULL, capabilities_json LONGVARCHAR NOT NULL, "
+                    + "priority_order INT NOT NULL, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL)");
+            stmt.execute("INSERT INTO dist_agent_pools VALUES ('p1', 'Local', '{}', 0, 1, 1)");
+        }
+        try (var store = new JdbcDistributionStore(url, "SA", "")) {
+            store.initialize();
+            assertThat(store.listAgentPools()).singleElement()
+                    .extracting(AgentPoolRecord::splitAheadWorkers).isEqualTo(0);
+        }
+    }
+
+    @Test
+    void savesFailureOutputCompressedAndDeletesWithSession() throws Exception {
+        String url = "jdbc:hsqldb:mem:failure_output_" + UUID.randomUUID();
+        try (var store = new JdbcDistributionStore(url, "SA", "")) {
+            store.initialize();
+            store.saveSession(new BuildSessionRecord("s", "p", "main", "abc", SessionStatus.RUNNING,
+                    1, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+            String text = "line of output\n".repeat(700);
+            var output = new FailureOutput(TestOutputState.CAPTURED,
+                    List.of(OutputChunk.out(text), OutputChunk.gap(42), OutputChunk.err("boom")), 20_000, 10_546, true);
+            var failed = new DistributionStore.TestEventWrite(new CoordinatorEvent(0, "test.event", "s", "p", "w", 1, Map.of()),
+                    new TestExecutionRecord("exec-1", "s", "p", "w", "key", "pkg.FailingIT", "fails",
+                            TestOutcomeStatus.FAILED, 1, 1, false, "boom", null, List.of(), 1, "u"), output);
+
+            store.appendTestEvents("delivery-1", List.of(failed));
+            // A duplicate delivery rolls the output insert back with the rest of the batch.
+            assertThatThrownBy(() -> store.appendTestEvents("delivery-1", List.of(failed)))
+                    .isInstanceOf(DuplicateDeliveryException.class);
+
+            assertThat(store.findTestLog("s", "exec-1")).hasValueSatisfying(log -> {
+                assertThat(log.executionId()).isEqualTo("exec-1");
+                assertThat(log.state()).isEqualTo(TestOutputState.CAPTURED);
+                assertThat(log.totalBytes()).isEqualTo(20_000);
+                assertThat(log.keptBytes()).isEqualTo(10_546);
+                assertThat(log.truncated()).isTrue();
+                assertThat(log.reportFile()).isEqualTo("TEST-pkg.FailingIT.xml");
+                assertThat(log.chunks()).containsExactlyElementsOf(output.chunks());
+            });
+            assertThat(store.findTestLog("other", "exec-1")).as("scoped to its session").isEmpty();
+            assertThat(store.findTestLog("s", "missing")).isEmpty();
+            try (Connection conn = DriverManager.getConnection(url, "SA", "");
+                 Statement stmt = conn.createStatement();
+                 var rs = stmt.executeQuery("SELECT output_gz FROM dist_test_failure_output WHERE execution_id='exec-1'")) {
+                assertThat(rs.next()).isTrue();
+                byte[] stored = rs.getBytes(1);
+                assertThat(stored.length).as("compressed").isLessThan(text.length() / 4);
+                assertThat(new String(new java.util.zip.GZIPInputStream(new java.io.ByteArrayInputStream(stored))
+                        .readAllBytes(), java.nio.charset.StandardCharsets.UTF_8)).contains("line of output");
+            }
+            List<CoordinatorEvent> events = new ArrayList<>();
+            store.replayEvents("s", 0, 0, events::add);
+            assertThat(events).hasSize(1);
+
+            store.updateSessionStatus("s", SessionStatus.FAILED, 2, new SessionSummary(1, 0, 1, 0, 0, 0, 0L, 0L), "done");
+            store.deleteFinishedSessions(List.of("s"));
+            assertThat(store.findTestLog("s", "exec-1")).isEmpty();
+            assertThat(store.listTestLogs("s")).isEmpty();
+        }
+    }
+
+    @Test
+    void trimsOversizedFailureOutputFromAClientToHeadAndTail() throws Exception {
+        String url = "jdbc:hsqldb:mem:failure_output_trim_" + UUID.randomUUID();
+        try (var store = new JdbcDistributionStore(url, "SA", "")) {
+            store.initialize();
+            store.saveSession(new BuildSessionRecord("s", "p", "main", "abc", SessionStatus.RUNNING,
+                    1, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+            // A misbehaving client sends 300 KiB (with its own gap) instead of at most 64 KiB.
+            String head = "h".repeat(100 * 1024);
+            String middle = "\u20ac".repeat(20 * 1024);
+            String tail = "t".repeat(100 * 1024);
+            var output = new FailureOutput(TestOutputState.CAPTURED, List.of(OutputChunk.out(head),
+                    OutputChunk.gap(7), OutputChunk.err(middle), OutputChunk.out(tail)), 400_000, 260 * 1024, true);
+            var failed = new DistributionStore.TestEventWrite(new CoordinatorEvent(0, "test.event", "s", "p", "w", 1, Map.of()),
+                    new TestExecutionRecord("exec-1", "s", "p", "w", "key", "pkg.FailingIT", "fails",
+                            TestOutcomeStatus.FAILED, 1, 1, false, "boom", null, List.of(), 1, "u"), output);
+
+            store.appendTestEvents("delivery-1", List.of(failed));
+
+            long dropped = 100 * 1024 - 32 * 1024 + 7 + 60 * 1024 + 100 * 1024 - 32 * 1024;
+            assertThat(store.findTestLog("s", "exec-1")).hasValueSatisfying(log -> {
+                assertThat(log.chunks()).containsExactly(OutputChunk.out("h".repeat(32 * 1024)),
+                        OutputChunk.gap(dropped), OutputChunk.out("t".repeat(32 * 1024)));
+                assertThat(log.keptBytes()).isEqualTo(64 * 1024);
+                assertThat(log.totalBytes()).isEqualTo(400_000);
+                assertThat(log.truncated()).isTrue();
+            });
+        }
+    }
+
+    @Test
+    void keepsFailureOutputWithinTheLimitAsSent() {
+        var output = new FailureOutput(TestOutputState.CAPTURED, List.of(OutputChunk.out("a".repeat(32 * 1024)),
+                OutputChunk.gap(5), OutputChunk.err("\u00e4".repeat(16 * 1024))), 100_000, 64 * 1024, true);
+        assertThat(JdbcDistributionStore.trimForStorage(output)).isSameAs(output);
+        // A trimmed edge never splits a character: 3-byte characters, the head ends before the one that does not fit.
+        var euros = new FailureOutput(TestOutputState.CAPTURED, List.of(OutputChunk.out("\u20ac".repeat(30_000))),
+                90_000, 90_000, false);
+        var trimmed = JdbcDistributionStore.trimForStorage(euros);
+        assertThat(trimmed.chunks()).hasSize(3);
+        assertThat(trimmed.chunks().get(0).text()).isEqualTo("\u20ac".repeat(32 * 1024 / 3));
+        assertThat(trimmed.chunks().get(2).text()).isEqualTo("\u20ac".repeat(32 * 1024 / 3));
+        assertThat(trimmed.chunks().get(1).droppedBytes()).isEqualTo(90_000 - 2L * 3 * (32 * 1024 / 3));
+        assertThat(trimmed.keptBytes()).isEqualTo(2L * 3 * (32 * 1024 / 3));
+    }
+
+    @Test
+    void listTestLogsReturnsSummariesWithoutChunks() {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:failure_output_list_" + UUID.randomUUID(), "SA", "")) {
+            store.initialize();
+            var captured = new FailureOutput(TestOutputState.CAPTURED, List.of(OutputChunk.out("hello")), 5, 5, false);
+            var budget = FailureOutput.of(TestOutputState.BUDGET_EXCEEDED);
+            var event = new CoordinatorEvent(0, "test.event", "s", "p", "w", 1, Map.of());
+            store.appendTestEvents("delivery", List.of(
+                    new DistributionStore.TestEventWrite(event, failedResult("a", "s"), captured),
+                    new DistributionStore.TestEventWrite(event, failedResult("b", "s"), budget)));
+            // The local-test path writes through appendEvent.
+            store.appendEvent(new CoordinatorEvent(0, "test.event", "s", "local", "host", 2, Map.of()), null,
+                    failedResult("c", "s"), List.of(), FailureOutput.of(TestOutputState.EMPTY));
+            store.appendEvent(new CoordinatorEvent(0, "test.event", "t", "local", "host", 3, Map.of()), null,
+                    failedResult("d", "t"), List.of(), captured);
+
+            assertThat(store.listTestLogs("s"))
+                    .extracting(TestLogRecord::executionId, TestLogRecord::state, TestLogRecord::totalBytes,
+                            TestLogRecord::reportFile, TestLogRecord::chunks)
+                    .containsExactlyInAnyOrder(
+                            tuple("a", TestOutputState.CAPTURED, 5L, null, null),
+                            tuple("b", TestOutputState.BUDGET_EXCEEDED, 0L, null, null),
+                            tuple("c", TestOutputState.EMPTY, 0L, null, null));
+            assertThat(store.listTestLogs("t")).extracting(TestLogRecord::executionId).containsExactly("d");
+            assertThat(store.listTestLogs("unknown")).isEmpty();
+            assertThat(store.findTestLog("s", "b")).hasValueSatisfying(log -> assertThat(log.chunks()).isEmpty());
+        }
+    }
+
+    private static TestExecutionRecord failedResult(String id, String sessionId) {
+        return new TestExecutionRecord(id, sessionId, "p", "w", "key-" + id, "pkg.Test", id,
+                TestOutcomeStatus.FAILED, 1, 1, false, "boom", null, List.of(), 1, id);
+    }
+
+    @Test
+    void shouldPersistPoolEditsAndPrioritiesAndDeleteOnlyTheOwnedKeys() {
+        String url = "jdbc:hsqldb:file:" + tempDir.resolve("pools") + ";shutdown=true";
+        var older = new AgentPoolRecord("pool1", "Older", Map.of("jdk", "21"), 0, 10, 10);
+        var newer = new AgentPoolRecord("pool2", "Newer", Map.of(), 0, 20, 20);
+        var edited = new AgentPoolRecord("pool2", "Updated", Map.of("docker", "true"), 0, 20, 30);
+        var firstKey = registrationKey("key1", "pool1");
+        var secondKey = registrationKey("key2", "pool2");
+        try (DistributionStore store = new JdbcDistributionStore(url, "SA", "")) {
+            store.initialize();
+            store.upsertAgentPool(newer);
+            store.insertAgentPool(older, firstKey);
+            store.insertRegistrationKey(secondKey);
+            store.upsertAgentPool(edited);
+            assertThat(store.listAgentPools()).containsExactly(older, edited);
+            assertThat(store.findAgentPool("pool2")).contains(edited);
+            store.updateAgentPoolPriorities(List.of("pool2", "pool1"), 40);
+        }
+        try (DistributionStore store = new JdbcDistributionStore(url, "SA", "")) {
+            store.initialize();
+            assertThat(store.listAgentPools())
+                    .extracting(AgentPoolRecord::poolId, AgentPoolRecord::priorityOrder, AgentPoolRecord::updatedAt)
+                    .containsExactly(tuple("pool2", 0, 40L), tuple("pool1", 1, 40L));
+            assertThat(store.findRegistrationKey("key1")).contains(firstKey);
+            assertThat(store.deleteAgentPool("pool1")).isTrue();
+            assertThat(store.deleteAgentPool("pool1")).isFalse();
+            assertThat(store.findAgentPool("pool1")).isEmpty();
+            assertThat(store.findRegistrationKey("key1")).isEmpty();
+            assertThat(store.listRegistrationKeys("pool2")).containsExactly(secondKey);
+            assertThatThrownBy(() -> store.insertRegistrationKey(firstKey)).isInstanceOf(IllegalStateException.class);
+        }
+    }
+
+    @Test
+    void shouldRollBackPoolCreationIfTheInitialKeyCannotBeInserted() {
+        var first = new AgentPoolRecord("pool1", "First", Map.of(), 0, 1, 1);
+        var second = new AgentPoolRecord("pool2", "Second", Map.of(), 1, 2, 2);
+        var originalKey = registrationKey("key1", "pool1");
+        try (DistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:pool_insert_rollback", "SA", "")) {
+            store.initialize();
+            store.insertAgentPool(first, originalKey);
+            assertThatThrownBy(() -> store.insertAgentPool(second, registrationKey("key1", "pool2")))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> store.insertAgentPool(second, registrationKey("key2", "pool1")))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThat(store.listAgentPools()).containsExactly(first);
+            assertThat(store.listRegistrationKeys("pool1")).containsExactly(originalKey);
+            assertThat(store.listRegistrationKeys("pool2")).isEmpty();
+        }
+    }
+
+    @Test
+    void shouldRollBackAllPriorityChangesIfReorderingFails() {
+        var first = new AgentPoolRecord("pool1", "First", Map.of(), 0, 1, 1);
+        var second = new AgentPoolRecord("pool2", "Second", Map.of(), 1, 2, 2);
+        try (DistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:priority_rollback", "SA", "")) {
+            store.initialize();
+            store.insertAgentPool(first, null);
+            store.insertAgentPool(second, null);
+            assertThatThrownBy(() -> store.updateAgentPoolPriorities(List.of("pool2", "missing"), 40))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> store.updateAgentPoolPriorities(List.of("pool2", "pool2"), 40))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> store.updateAgentPoolPriorities(List.of("pool2"), 40))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThat(store.listAgentPools()).containsExactly(first, second);
+        }
+    }
+
+    private static StoredRegistrationKey registrationKey(String keyId, String poolId) {
+        var metadata = new RegistrationKeyRecord(keyId, poolId, "ctrk_1234abcd", "Build agents", 1, null, null, null);
+        return new StoredRegistrationKey(metadata, "12".repeat(32));
+    }
+
+    @Test
+    void shouldRecordUsageForActiveKeysAndPreserveTheFirstRevocation() {
+        var key = registrationKey("key", "pool");
+        try (DistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:key_usage", "SA", "")) {
+            store.initialize();
+            store.insertAgentPool(new AgentPoolRecord("pool", "Build agents", Map.of(), 0, 1, 1), null);
+            assertThatThrownBy(() -> new StoredRegistrationKey(key.metadata(), "ctrk_" + "a".repeat(8) + "_" + "b".repeat(32)))
+                    .isInstanceOf(IllegalArgumentException.class);
+            store.insertRegistrationKey(key);
+            assertThat(store.listRegistrationKeys("pool")).containsExactly(key);
+            assertThat(store.revokeRegistrationKey("other", "key", 10)).isFalse();
+            store.touchRegistrationKeyUsage("key", 20, "worker");
+            store.touchRegistrationKeyUsage("key", 15, "earlier");
+            assertThat(store.findRegistrationKey("key").orElseThrow().metadata())
+                    .isEqualTo(new RegistrationKeyRecord("key", "pool", "ctrk_1234abcd", "Build agents",
+                            1, 20L, "worker", null));
+            assertThat(store.revokeRegistrationKey("pool", "key", 30)).isTrue();
+            assertThat(store.revokeRegistrationKey("pool", "key", 35)).isTrue();
+            store.touchRegistrationKeyUsage("key", 40, "later");
+            var revoked = new RegistrationKeyRecord("key", "pool", "ctrk_1234abcd", "Build agents",
+                    1, 20L, "worker", 30L);
+            assertThat(store.findRegistrationKey("key")).contains(new StoredRegistrationKey(revoked, key.keyHash()));
+        }
+    }
+
+    @Test
+    void shouldPersistUsageSamplesAndReadInclusiveRangesInTimeOrder() {
+        String url = "jdbc:hsqldb:file:" + tempDir.resolve("usage") + ";shutdown=true";
+        var capabilities = Map.of("docker", "true", "jdk", "21");
+        var earlier = new UsageSampleRecord(20,
+                List.of(new UsageSampleRecord.JobDemandBucket(capabilities, 2, 1, 1)),
+                List.of(new UsageSampleRecord.PoolSampleBucket("pool", "Original name", 0, capabilities, 2, 1)),
+                List.of(new UsageSampleRecord.UnpooledWorkerBucket(Map.of(), 1, 1)));
+        var later = new UsageSampleRecord(30, List.of(), List.of(), List.of());
+        try (DistributionStore store = new JdbcDistributionStore(url, "SA", "")) {
+            store.initialize();
+            store.recordUsageSample(new UsageSampleRecord(10, List.of(), List.of(), List.of()), 0);
+            store.recordUsageSample(later, 0);
+            store.recordUsageSample(earlier, 20);
+            store.recordUsageSample(earlier, 20);
+        }
+        try (DistributionStore store = new JdbcDistributionStore(url, "SA", "")) {
+            store.initialize();
+            assertThat(store.listUsageSamples(0, 19)).isEmpty();
+            assertThat(store.listUsageSamples(20, 30)).containsExactly(earlier, later);
+            assertThat(store.listUsageSamples(20, 20)).containsExactly(earlier);
+            assertThat(store.listUsageSamples(21, 29)).isEmpty();
+        }
+    }
+
+    @Test
+    void shouldRollBackUsageSampleIfPruningFails() throws Exception {
+        String url = "jdbc:hsqldb:mem:usage_rollback";
+        var earlier = new UsageSampleRecord(1, List.of(), List.of(), List.of());
+        try (DistributionStore store = new JdbcDistributionStore(url, "SA", "")) {
+            store.initialize();
+            store.recordUsageSample(earlier, 0);
+            try (Connection conn = DriverManager.getConnection(url, "SA", ""); Statement stmt = conn.createStatement()) {
+                stmt.execute("CREATE TABLE pinned_sample (sampled_at BIGINT REFERENCES dist_usage_samples(sampled_at))");
+                stmt.execute("INSERT INTO pinned_sample VALUES (1)");
+            }
+            var later = new UsageSampleRecord(10, List.of(), List.of(), List.of());
+            assertThatThrownBy(() -> store.recordUsageSample(later, 5)).isInstanceOf(IllegalStateException.class);
+            assertThat(store.listUsageSamples(0, 10)).containsExactly(earlier);
+        }
+    }
+
+    @Test
+    void shouldPersistAndClearWorkerPoolMetadataAndWarnings() {
+        var warnings = List.of(new WorkerWarning(WorkerWarningCode.KEY_REVOKED, "Key revoked", 2, 8),
+                new WorkerWarning(WorkerWarningCode.POOL_DELETED, "Pool deleted", 3, 9));
+        var pooled = new WorkerRecord("worker", "host", "1.0", "pool", "Build agents", Map.of("jdk", "21"),
+                WorkerState.BUSY, "part", "OrderTest > create", 3, 4, 1, null, warnings);
+        var unpooled = new WorkerRecord("worker", "host", "1.1", null, null, Map.of(), WorkerState.IDLE,
+                null, null, 5, 6, 1, null, List.of());
+        try (DistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:worker_pool", "SA", "")) {
+            store.initialize();
+            store.upsertWorker(pooled);
+            assertThat(store.listWorkers()).containsExactly(pooled);
+            store.upsertWorker(unpooled);
+            assertThat(store.listWorkers()).containsExactly(unpooled);
+        }
+    }
+
+    @Test
+    void shouldKeepSessionSettingsButOverwriteOtherColumnsWithNull() {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:upsert_session_settings", "SA", "")) {
+            store.initialize();
+            store.saveSession(new BuildSessionRecord("s", "shared", "main", "abc", SessionStatus.FAILED,
+                    1, 2, 1, 0, 1, 0, 0, 0, 5, 5, "boom", List.of(), "g"), 5, "git:x", 2);
+            store.saveSession(new BuildSessionRecord("s", "shared", "main", "abc", SessionStatus.RUNNING,
+                    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, List.of(), null));
+            assertThat(store.findRequestedMaxPartitionSize("s")).hasValue(5);
+            assertThat(store.findSessionHistoryScope("s")).hasValue("git:x");
+            assertThat(store.findSessionMaxRetries("s")).hasValue(2);
+            var session = store.findSession("s").orElseThrow();
+            assertThat(session.runGroup()).isEqualTo("g");
+            assertThat(session.failureReason()).isNull();
+            assertThat(session.status()).isEqualTo(SessionStatus.RUNNING);
+        }
+    }
+
+    @Test
+    void shouldUpsertTheSameNewWorkerConcurrently() throws Exception {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:upsert_worker_concurrent", "SA", "")) {
+            store.initialize();
+            int threads = 8;
+            var ready = new java.util.concurrent.CountDownLatch(1);
+            var executor = java.util.concurrent.Executors.newFixedThreadPool(threads);
+            try {
+                var futures = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+                for (int t = 0; t < threads; t++) {
+                    futures.add(executor.submit(() -> {
+                        ready.await();
+                        for (int i = 0; i < 50; i++) {
+                            store.upsertWorker(new WorkerRecord("same-worker", "host", Map.of(), WorkerState.IDLE,
+                                    null, i, i));
+                        }
+                        return null;
+                    }));
+                }
+                ready.countDown();
+                for (var future : futures) {
+                    future.get(60, java.util.concurrent.TimeUnit.SECONDS);
+                }
+            } finally {
+                executor.shutdownNow();
+            }
+            assertThat(store.listWorkers()).extracting(WorkerRecord::workerId).containsExactly("same-worker");
+        }
+    }
+
+    @Test
+    void shouldSaveDistinctPartitionsAndResultsConcurrently() throws Exception {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:partitions_concurrent", "SA", "")) {
+            store.initialize();
+            passedSession(store, "concurrent", 1L);
+            int threads = 8;
+            var ready = new java.util.concurrent.CountDownLatch(1);
+            var executor = java.util.concurrent.Executors.newFixedThreadPool(threads);
+            try {
+                var futures = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+                for (int t = 0; t < threads; t++) {
+                    int thread = t;
+                    futures.add(executor.submit(() -> {
+                        ready.await();
+                        for (int i = 0; i < 100; i++) {
+                            String id = "t" + thread + "-" + i;
+                            for (int attempt = 1; attempt <= 2; attempt++) {
+                                store.savePartition(new PartitionRecord(id, "concurrent", "w", PartitionState.COMPLETED,
+                                        attempt, 1000, 1, 2, Map.of(), List.of(unit(id, 1)), "core", true, "target",
+                                        List.of(), List.of(), List.of(), null));
+                            }
+                            store.saveTestExecution(new TestExecutionRecord("e-" + id, "concurrent", id, "w", id,
+                                    "a.T", "t()", TestOutcomeStatus.PASSED, 1, 1, false, null, null, List.of(), 1, id));
+                        }
+                        return null;
+                    }));
+                }
+                ready.countDown();
+                for (var future : futures) {
+                    future.get(120, java.util.concurrent.TimeUnit.SECONDS);
+                }
+            } finally {
+                executor.shutdownNow();
+            }
+            assertThat(store.listPartitions("concurrent")).hasSize(1600);
+            assertThat(store.listTestExecutions("concurrent")).hasSize(800);
+        }
+    }
+
+    @Test
+    void shouldBoundWorkerVersionOnInsert() {
+        String prefix = "v".repeat(64);
+        try (DistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:long_version", "SA", "")) {
+            store.initialize();
+            store.upsertWorker(workerWithTelemetry(prefix + "-snapshot", "Suite > test"));
+            assertThat(store.listWorkers()).containsExactly(workerWithTelemetry(prefix, "Suite > test"));
+        }
+    }
+
+    @Test
+    void shouldBoundWorkerTestDisplayOnUpdateWithoutSplittingACharacter() {
+        String prefix = "t".repeat(511);
+        try (DistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:long_test_display", "SA", "")) {
+            store.initialize();
+            store.upsertWorker(new WorkerRecord("worker", "host", Map.of(), WorkerState.IDLE, null, 1, 1));
+            store.upsertWorker(workerWithTelemetry("2.0", prefix + "🧪 parameterized case"));
+            assertThat(store.listWorkers()).containsExactly(workerWithTelemetry("2.0", prefix));
+        }
+    }
+
+    private static WorkerRecord workerWithTelemetry(String version, String display) {
+        var warning = new WorkerWarning(WorkerWarningCode.POOL_CAPABILITY_MISMATCH, "Missing docker", 2, 10);
+        return new WorkerRecord("worker", "host", version, "pool", "Build agents", Map.of("jdk", "21"), WorkerState.BUSY,
+                "part", display, 3, 4, 1, new WorkerCacheStats(true, 1, 2, 3, 4, 5, false), List.of(warning));
+    }
+
+    @Test
+    void keepsTimingHistorySeparateForProjectsWithTheSameDisplayNameAndTestClass() {
+        String key = "pkg.SharedTest";
+        String jdbcUrl = "jdbc:hsqldb:file:" + tempDir.resolve("scoped-history");
+        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+            store.initialize();
+            store.saveSession(new BuildSessionRecord("first", "shared", "main", "abc123", SessionStatus.PASSED,
+                    1, 2, 1, 1, 0, 0, 0, 0, 8, 8), 0, "key:example.first:shared");
+            store.saveSession(new BuildSessionRecord("second", "shared", "main", "def456", SessionStatus.PASSED,
+                    1, 2, 1, 1, 0, 0, 0, 0, 4000, 4000), 0, "key:example.second:shared");
+            saveDuration(store, key, "first", 1, TestOutcomeStatus.PASSED, 8, 1);
+            saveDuration(store, key, "second", 1, TestOutcomeStatus.PASSED, 4000, 2);
+        }
+        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+            store.initialize();
+            assertThat(store.findSessionHistoryScope("first")).contains("key:example.first:shared");
+            assertThat(store.findHistoricalDurationsMs(List.of(key), 10, "key:example.first:shared"))
+                    .containsEntry(key, 8L);
+            assertThat(store.findHistoricalDurationsMs(List.of(key), 10, "key:example.second:shared"))
+                    .containsEntry(key, 4000L);
+            assertThat(store.findHistoricalDurationsMs(List.of(key), 10, "name:shared")).isEmpty();
+            assertThat(store.listTestHistoryRuns("key:example.first:shared", key, key, "test", 30))
+                    .singleElement().satisfies(run -> {
+                        assertThat(run.sessionId()).isEqualTo("first");
+                        assertThat(run.gitCommit()).isEqualTo("abc123");
+                        assertThat(run.durationMs()).isEqualTo(8);
+                    });
+            assertThat(store.listTestHistory(10)).extracting(h -> h.projectScope(), h -> h.avgDurationMs(), h -> h.totalRuns())
+                    .containsExactly(tuple("key:example.second:shared", 4000L, 1),
+                            tuple("key:example.first:shared", 8L, 1));
+        }
+    }
+
+    @Test
+    void shouldSumMethodDurationsPerSessionAndKeepOnlyLatestAttemptWhenComputingHistoricalDurations() {
+        String key = "pkg.MultiMethodTest";
+        try (JdbcDistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:duration_history", "SA", "")) {
+            store.initialize();
+            saveDuration(store, key, "sess-1", 1, TestOutcomeStatus.FAILED, 100L, 1L);
+            saveDuration(store, key, "sess-1", 2, TestOutcomeStatus.PASSED, 400L, 2L);
+            saveDuration(store, key, "sess-1", 2, TestOutcomeStatus.PASSED, 600L, 3L);
+            saveDuration(store, key, "sess-2", 1, TestOutcomeStatus.PASSED, 700L, 4L);
+            saveDuration(store, key, "sess-2", 1, TestOutcomeStatus.PASSED, 800L, 5L);
+            saveDuration(store, key, "sess-2", 1, TestOutcomeStatus.SKIPPED, 0L, 6L);
+
+            assertThat(store.findHistoricalDurationsMs(List.of(key), 10)).containsEntry(key, 1_250L);
+            assertThat(store.findHistoricalDurationsMs(List.of(key), 1)).containsEntry(key, 1_500L);
+
+            // More attempts in the most recent session must not consume the sample limit.
+            saveDuration(store, key, "sess-2", 2, TestOutcomeStatus.PASSED, 3_000L, 5L);
+            assertThat(store.findHistoricalDurationsMs(List.of(key), 2)).containsEntry(key, 2_000L);
+        }
+    }
+
+    @Test
+    void shouldKeepHighestRemoteAttemptAndRankSessionsBySelectedRunRecency() {
+        String key = "pkg.RetryTest";
+        try (JdbcDistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:retry_history", "SA", "")) {
+            store.initialize();
+            saveDuration(store, key, "sess-retry", 2, TestOutcomeStatus.PASSED, 600L, 2L);
+            saveDuration(store, key, "sess-new", 1, TestOutcomeStatus.PASSED, 800L, 3L);
+            saveDuration(store, key, "sess-retry", 1, TestOutcomeStatus.FAILED, 10L, 4L);
+            assertThat(store.findHistoricalDurationsMs(List.of(key), 1)).containsEntry(key, 800L);
+            assertThat(store.findHistoricalDurationsMs(List.of(key), 2)).containsEntry(key, 700L);
+        }
+    }
+
+    @Test
+    void shouldFindRecentTimedSessionsBeyondTheFirstCandidatePageIncludingTies() {
+        String key = "pkg.PagedHistoryTest";
+        try (JdbcDistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:paged_history", "SA", "")) {
+            store.initialize();
+            // The stale attempts fill two pages with the same raw timestamp, but never enter the average.
+            for (int i = 0; i < 64; i++) {
+                String session = "sess-stale-" + i;
+                saveDuration(store, key, session, 2, TestOutcomeStatus.PASSED, 600L, 50L);
+                saveDuration(store, key, session, 1, TestOutcomeStatus.FAILED, 10L, 100L);
+            }
+            // This session's selected run ties on timestamp and wins on session ID.
+            saveDuration(store, key, "sess-first", 1, TestOutcomeStatus.PASSED, 800L, 50L);
+            saveDuration(store, key, null, 1, TestOutcomeStatus.PASSED, 80L, 49L);
+            assertThat(store.findHistoricalDurationsMs(List.of(key), 1)).containsEntry(key, 800L);
+            assertThat(store.findHistoricalDurationsMs(List.of(key), 2)).containsEntry(key, 700L);
+        }
+    }
+
+    @Test
+    void shouldOnlySumLatestLocalResultsForDistinctTestIdentities() {
+        String key = "pkg.LocalHistoryTest";
+        try (JdbcDistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:local_history", "SA", "")) {
+            store.initialize();
+            saveLocalDuration(store, key, "same-name", null, 1, TestOutcomeStatus.FAILED, 20L, 1L);
+            saveLocalDuration(store, key, "same-name", "first-id", 2, TestOutcomeStatus.PASSED, 100L, 2L);
+            saveLocalDuration(store, key, "same-name", "second-id", 1, TestOutcomeStatus.PASSED, 200L, 3L);
+            saveLocalDuration(store, key, "skipped-later", null, 1, TestOutcomeStatus.PASSED, 30L, 4L);
+            saveLocalDuration(store, key, "skipped-later", null, 2, TestOutcomeStatus.SKIPPED, 0L, 5L);
+            saveDuration(store, key, "sess-local", 1, TestOutcomeStatus.PASSED, 500L, 4L);
+            assertThat(store.findHistoricalDurationsMs(List.of(key), 10)).containsEntry(key, 300L);
+
+            saveDuration(store, key, "sess-local", 2, TestOutcomeStatus.PASSED, 800L, 6L);
+            assertThat(store.findHistoricalDurationsMs(List.of(key), 10)).containsEntry(key, 800L);
+        }
+    }
+
+    private static void saveLocalDuration(JdbcDistributionStore store, String key, String test, String uniqueId,
+                                          int attempt, TestOutcomeStatus status, long duration, long recordedAt) {
+        store.saveTestExecution(new TestExecutionRecord(UUID.randomUUID().toString(), "sess-local", "local",
+                "local-host", key, key, test, status, duration, attempt, false, null, null, List.of(), recordedAt,
+                uniqueId));
+    }
+
+    @Test
+    void shouldKeepLegacyRowsSeparateAndAverageLargeDurationsWithoutOverflow() {
+        String key = "pkg.LegacyTest";
+        try (JdbcDistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:legacy_history", "SA", "")) {
+            store.initialize();
+            saveDuration(store, key, null, 1, TestOutcomeStatus.PASSED, Long.MAX_VALUE, 1L);
+            saveDuration(store, key, "", 1, TestOutcomeStatus.PASSED, Long.MAX_VALUE - 2, 2L);
+            saveDuration(store, key, " ", 1, TestOutcomeStatus.PASSED, Long.MAX_VALUE - 4, 3L);
+            assertThat(store.findHistoricalDurationsMs(List.of(key), 2)).containsEntry(key, Long.MAX_VALUE - 3);
+
+            String sessionKey = "pkg.LargeTest";
+            saveDuration(store, sessionKey, "sess-1", 1, TestOutcomeStatus.PASSED, Long.MAX_VALUE, 1L);
+            saveDuration(store, sessionKey, "sess-1", 1, TestOutcomeStatus.PASSED, Long.MAX_VALUE, 2L);
+            saveDuration(store, sessionKey, "sess-2", 1, TestOutcomeStatus.PASSED, 3L, 3L);
+            assertThat(store.findHistoricalDurationsMs(List.of(sessionKey), 2)).containsEntry(sessionKey, Long.MAX_VALUE);
+        }
+    }
+
+    @Test
+    void shouldLookUpHistoryForManyKeysQuickly() {
+        String scope = "key:example.many:shared";
+        List<String> keys = new java.util.ArrayList<>();
+        for (int k = 0; k < 2_000; k++) {
+            keys.add("pkg.ManyKeysTest" + k);
+        }
+        try (JdbcDistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:many_key_history", "SA", "")) {
+            store.initialize();
+            for (int s = 0; s < 20; s++) {
+                store.saveSession(new BuildSessionRecord("many-" + s, "shared", "main", "abc123", SessionStatus.PASSED,
+                        1, 2, 1, 1, 0, 0, 0, 0, 8, 8), 0, scope);
+                for (String key : keys) {
+                    saveDuration(store, key, "many-" + s, 1, TestOutcomeStatus.PASSED, 100L + s, 1_000L + s);
+                }
+            }
+
+            Map<String, Long> durations = org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(
+                    java.time.Duration.ofSeconds(5), () -> store.findHistoricalDurationsMs(keys, 10, scope));
+
+            assertThat(durations).hasSize(2_000);
+        }
+    }
+
+    private static void saveDuration(JdbcDistributionStore store, String key, String session, int attempt,
+                                     TestOutcomeStatus status, long duration, long recordedAt) {
+        store.saveTestExecution(new TestExecutionRecord(UUID.randomUUID().toString(), session, "part",
+                "worker", key, key, "test", status, duration, attempt, false, null, null, List.of(), recordedAt));
+    }
+
+    @Test
+    void shouldPersistSessionsWorkersPartitionsAndTestDurationsAcrossRestart() {
+        String jdbcUrl = "jdbc:hsqldb:file:" + tempDir.resolve("db/telemetry").toAbsolutePath() + ";shutdown=true";
+
+        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+            store.initialize();
+
+            store.saveSession(new BuildSessionRecord(
+                    "sess-100",
+                    "citrus-demo",
+                    "main",
+                    "abc1234",
+                    SessionStatus.RUNNING,
+                    1_000L,
+                    0L,
+                    2, 0, 0, 0,
+                    5, 4,
+                    0L, 0L
+            ));
+            store.saveChangedFiles("sess-100", List.of("src/main/java/App.java", "pom.xml"));
+
+            store.upsertWorker(new WorkerRecord(
+                    "worker-1",
+                    "node-a",
+                    Map.of("docker", "true", "os", "linux"),
+                    WorkerState.IDLE,
+                    null,
+                    1_500L,
+                    1_000L
+            ));
+
+            store.savePartition(new PartitionRecord(
+                    "part-1",
+                    "sess-100",
+                    "worker-1",
+                    PartitionState.COMPLETED,
+                    1,
+                    1_200L,
+                    1_100L,
+                    2_300L,
+                    Map.of("docker", "true"),
+                    List.of(new WorkUnitSpec("OrderIT#createOrder", "com.acme.OrderIT", "createOrder", null, Map.of("docker", "true"), 1_200L))
+            ));
+
+            store.saveTestExecution(new TestExecutionRecord(
+                    "exec-1",
+                    "sess-100",
+                    "part-1",
+                    "worker-1",
+                    "OrderIT#createOrder",
+                    "com.acme.OrderIT",
+                    "createOrder",
+                    TestOutcomeStatus.PASSED,
+                    1_450L,
+                    1,
+                    false,
+                    null,
+                    null,
+                    List.of("ordersHttpClient", "ordersKafkaEndpoint"),
+                    2_300L
+            ));
+
+            store.updateSessionStatus("sess-100", SessionStatus.PASSED, 2_500L,
+                    new SessionSummary(1, 1, 0, 0, 5, 4, 1_450L, 1_500L));
+        }
+
+        // Reopen store from disk to verify persistence across coordinator restart
+        try (JdbcDistributionStore reopened = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+            reopened.initialize();
+
+            BuildSessionRecord session = reopened.findSession("sess-100").orElseThrow();
+            assertThat(session.status()).isEqualTo(SessionStatus.PASSED);
+            assertThat(session.cachedBlobs()).isEqualTo(4);
+            assertThat(reopened.findChangedFiles("sess-100"))
+                    .containsExactlyInAnyOrder("src/main/java/App.java", "pom.xml");
+
+            assertThat(reopened.listWorkers()).hasSize(1);
+            assertThat(reopened.listWorkers().get(0).capabilities()).containsEntry("docker", "true");
+
+            assertThat(reopened.listPartitions("sess-100")).hasSize(1);
+            List<TestExecutionRecord> executions = reopened.listTestExecutions("sess-100");
+            assertThat(executions).hasSize(1);
+            assertThat(executions.get(0).endpoints()).containsExactly("ordersHttpClient", "ordersKafkaEndpoint");
+
+            Map<String, Long> durations = reopened.findHistoricalDurationsMs(List.of("OrderIT#createOrder"), 5);
+            assertThat(durations).containsEntry("OrderIT#createOrder", 1_450L);
+        }
+    }
+
+    @Test
+    void shouldPersistSessionFailureReasonAcrossRestartAndClearItWhenUnset() {
+        String jdbcUrl = "jdbc:hsqldb:file:" + tempDir.resolve("db/reason").toAbsolutePath() + ";shutdown=true";
+        SessionSummary summary = new SessionSummary(0, 0, 0, 0, 0, 0, 0L, 926L);
+
+        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+            store.initialize();
+            store.saveSession(new BuildSessionRecord("sess-fail", "citrus-api", "main", "abc", SessionStatus.RUNNING,
+                    1_000L, 0L, 0, 0, 0, 0, 0, 0, 0L, 0L));
+            store.saveSession(new BuildSessionRecord("sess-ok", "citrus-api", "main", "abc", SessionStatus.RUNNING,
+                    2_000L, 0L, 0, 0, 0, 0, 0, 0, 0L, 0L));
+
+            store.updateSessionStatus("sess-fail", SessionStatus.FAILED, 1_926L, summary,
+                    "citrus-api: NoClassDefFoundError: org/citrusframework/junit/jupiter/CitrusTestFactory");
+            store.updateSessionStatus("sess-ok", SessionStatus.PASSED, 2_926L, summary);
+        }
+
+        try (JdbcDistributionStore reopened = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+            reopened.initialize();
+            assertThat(reopened.findSession("sess-fail").orElseThrow().failureReason())
+                    .isEqualTo("citrus-api: NoClassDefFoundError: org/citrusframework/junit/jupiter/CitrusTestFactory");
+            assertThat(reopened.findSession("sess-ok").orElseThrow().failureReason()).isNull();
+            assertThat(reopened.listSessions(10))
+                    .extracting(BuildSessionRecord::sessionId, BuildSessionRecord::failureReason)
+                    .contains(org.assertj.core.groups.Tuple.tuple("sess-fail",
+                            "citrus-api: NoClassDefFoundError: org/citrusframework/junit/jupiter/CitrusTestFactory"));
+        }
+    }
+
+    @Test
+    void shouldRoundTripNullAndNonNullWorkerCacheStats() {
+        WorkerCacheStats stats = new WorkerCacheStats(true, 2_048L, 7, 4_096L, 9_999L, 3L, true);
+        try (JdbcDistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:cachestats_" + System.nanoTime(), "SA", "")) {
+            store.initialize();
+            store.upsertWorker(new WorkerRecord("w-old", "h", Map.of(), WorkerState.IDLE, null, 1L, 1L));
+            store.upsertWorker(new WorkerRecord("w-new", "h", Map.of(), WorkerState.IDLE, null, 1L, 2L, stats));
+
+            assertThat(store.listWorkers()).extracting(WorkerRecord::workerId, WorkerRecord::cacheStats)
+                    .containsExactly(tuple("w-old", null), tuple("w-new", stats));
+
+            WorkerCacheStats updated = new WorkerCacheStats(false, 0L, 1, 2L, -1L, 0L, false);
+            store.upsertWorker(new WorkerRecord("w-new", "h", Map.of(), WorkerState.IDLE, null, 2L, 2L, updated));
+            store.upsertWorker(new WorkerRecord("w-old", "h", Map.of(), WorkerState.IDLE, null, 2L, 1L, stats));
+            assertThat(store.listWorkers()).extracting(WorkerRecord::workerId, WorkerRecord::cacheStats)
+                    .containsExactly(tuple("w-old", stats), tuple("w-new", updated));
+        }
+    }
+
+    @Test
+    void shouldListWorkersWhenOneRowContainsMalformedTelemetry() throws Exception {
+        String jdbcUrl = "jdbc:hsqldb:mem:malformed_worker_telemetry_" + System.nanoTime();
+        WorkerCacheStats stats = new WorkerCacheStats(true, 1L, 2, 3L, 4L, 5L, false);
+        Map<String, String> capabilities = Map.of("os", "linux");
+        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+            store.initialize();
+            store.upsertWorker(new WorkerRecord("broken", "h", capabilities, WorkerState.IDLE, null, 1L, 1L, stats));
+            store.upsertWorker(new WorkerRecord("healthy", "h", capabilities, WorkerState.IDLE, null, 1L, 2L, stats));
+            try (Connection conn = DriverManager.getConnection(jdbcUrl, "SA", "");
+                 Statement stmt = conn.createStatement()) {
+                assertThat(stmt.executeUpdate("UPDATE dist_workers SET capabilities_json='{', cache_stats_json='[', "
+                        + "warnings_json='[null]' WHERE worker_id='broken'")).isEqualTo(1);
+            }
+
+            assertThat(store.listWorkers())
+                    .extracting(WorkerRecord::workerId, WorkerRecord::capabilities, WorkerRecord::cacheStats, WorkerRecord::warnings)
+                    .containsExactly(tuple("broken", Map.of(), null, List.of()), tuple("healthy", capabilities, stats, List.of()));
+        }
+    }
+
+    @Test
+    void shouldMigrateLegacyWorkerRowsWithoutLosingTelemetry() throws Exception {
+        String jdbcUrl = "jdbc:hsqldb:file:" + tempDir.resolve("db/legacy-workers").toAbsolutePath() + ";shutdown=true";
+        try (java.sql.Connection conn = java.sql.DriverManager.getConnection(jdbcUrl, "SA", "");
+             java.sql.Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE TABLE dist_workers (worker_id VARCHAR(128) PRIMARY KEY, host VARCHAR(255), "
+                    + "capabilities_json VARCHAR(4096), state VARCHAR(32), active_partition_id VARCHAR(64), "
+                    + "last_heartbeat_at BIGINT, registered_at BIGINT)");
+            stmt.execute("INSERT INTO dist_workers VALUES ('w-legacy', 'h', '{\"os\":\"linux\"}', 'IDLE', NULL, 1, 1)");
+        }
+
+        WorkerCacheStats stats = new WorkerCacheStats(true, 1L, 2, 3L, 4L, 5L, false);
+        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+            store.initialize();
+            store.initialize();
+            assertThat(store.listWorkers()).containsExactly(
+                    new WorkerRecord("w-legacy", "h", Map.of("os", "linux"), WorkerState.IDLE, null, 1L, 1L));
+            var capabilities = Map.of("large", "x".repeat(5000), "tail", "exact");
+            var migrated = new WorkerRecord("w-legacy", "h", "2.0", "pool", "Linux", capabilities, WorkerState.BUSY,
+                    "part", "Test > method", 2, 3, 1, stats,
+                    List.of(new WorkerWarning(WorkerWarningCode.POOL_CAPABILITY_MISMATCH, "Missing docker", 2, 10)));
+            store.upsertWorker(migrated);
+            store.initialize();
+            assertThat(store.listWorkers()).containsExactly(migrated);
+        }
+    }
+
+    @Test
+    void shouldAddMissingColumnsToLegacySessionTable() throws Exception {
+        String jdbcUrl = "jdbc:hsqldb:file:" + tempDir.resolve("db/legacy-sessions").toAbsolutePath() + ";shutdown=true";
+        try (java.sql.Connection conn = java.sql.DriverManager.getConnection(jdbcUrl, "SA", "");
+             java.sql.Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE TABLE dist_sessions (session_id VARCHAR(64) PRIMARY KEY, project_name VARCHAR(255), "
+                    + "git_branch VARCHAR(255), git_commit VARCHAR(64), status VARCHAR(32), started_at BIGINT, "
+                    + "finished_at BIGINT, total_tests INT, passed_tests INT, failed_tests INT, skipped_tests INT, "
+                    + "total_blobs INT, cached_blobs INT, serial_duration_ms BIGINT, wall_duration_ms BIGINT)");
+            stmt.execute("INSERT INTO dist_sessions VALUES ('sess-old', 'p', 'b', 'c', 'PASSED', 1, 2, 0, 0, 0, 0, 0, 0, 0, 1)");
+        }
+
+        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+            store.initialize();
+            assertThat(store.findSession("sess-old").orElseThrow().failureReason()).isNull();
+            assertThat(store.findRequestedMaxPartitionSize("sess-old")).isEmpty();
+        }
+    }
+
+    @Test
+    void shouldTolerateAColumnAnotherCoordinatorAddedAfterTheSchemaScan() throws Exception {
+        String jdbcUrl = "jdbc:hsqldb:file:" + tempDir.resolve("db/race").toAbsolutePath() + ";shutdown=true";
+        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+            store.initialize();
+        }
+        try (java.sql.Connection conn = java.sql.DriverManager.getConnection(jdbcUrl, "SA", "");
+             java.sql.Statement stmt = conn.createStatement()) {
+            // The column exists already, as if a concurrently starting coordinator won the race.
+            JdbcDistributionStore.addColumn(conn, stmt, "dist_sessions", "failure_reason", "VARCHAR(4096)");
+        }
+    }
+
+    @Test
+    void shouldStoreTheJUnitUniqueIdOfEachExecutionAndMigrateLegacyTables() throws Exception {
+        String jdbcUrl = "jdbc:hsqldb:file:" + tempDir.resolve("db/legacy-tests").toAbsolutePath() + ";shutdown=true";
+        try (java.sql.Connection conn = java.sql.DriverManager.getConnection(jdbcUrl, "SA", "");
+             java.sql.Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE TABLE dist_test_executions (id VARCHAR(64) PRIMARY KEY, session_id VARCHAR(64), "
+                    + "partition_id VARCHAR(64), worker_id VARCHAR(128), work_unit_key VARCHAR(512), "
+                    + "class_name VARCHAR(512), test_name VARCHAR(512), status VARCHAR(32), duration_ms BIGINT, "
+                    + "attempt INT, flaky BOOLEAN, error_message VARCHAR(4096), stack_trace LONGVARCHAR, "
+                    + "endpoints_json VARCHAR(4096), recorded_at BIGINT)");
+        }
+        String uid = "[engine:junit-jupiter]/[class:a.A]/[test-template:p(int)]/[test-template-invocation:#2]";
+        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+            store.initialize();
+            store.saveTestExecution(new org.citrusframework.distribution.model.TestExecutionRecord("e1", "s1", "p1",
+                    "worker-1", "a.A", "a.A", "[2] 2", org.citrusframework.distribution.model.TestOutcomeStatus.PASSED,
+                    5L, 1, false, null, null, List.of(), 10L, uid));
+            assertThat(store.listTestExecutions("s1")).singleElement()
+                    .satisfies(e -> assertThat(e.uniqueId()).isEqualTo(uid));
+        }
+    }
+
+    @Test
+    void shouldCountDistinctTestsNotRetriedAttemptsAndIncludeOlderSiblingsWhenListingCompleteGroups() {
+        try (JdbcDistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:split_" + System.nanoTime(), "SA", "")) {
+            store.initialize();
+            for (int i = 1; i <= 3; i++) {
+                store.saveSession(new BuildSessionRecord("s" + i, "demo", "main", "abc", SessionStatus.RUNNING,
+                        i, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, List.of(), i == 2 ? null : "group"));
+            }
+            saveDuration(store, "test", "s1", 1, TestOutcomeStatus.PASSED, 10, 20);
+            store.saveTestExecution(new TestExecutionRecord("local-id", "s1", "local", null, "unit", "Test",
+                    "local", TestOutcomeStatus.PASSED, 1, 1, false, null, null, List.of(), 20));
+            store.saveTestExecution(new TestExecutionRecord("retry-id", "s1", "p1", "w1", "unit", "Test",
+                    "retried", TestOutcomeStatus.FAILED, 1, 1, false, null, null, List.of(), 21));
+            store.saveTestExecution(new TestExecutionRecord("retry-id-2", "s1", "p1", "w1", "unit", "Test",
+                    "retried", TestOutcomeStatus.PASSED, 1, 2, true, null, null, List.of(), 22));
+            // The same test also ran on a worker: it counts once per location, as in the session detail.
+            store.saveTestExecution(new TestExecutionRecord("both-id", "s1", "p1", "w1", "unit", "Test",
+                    "local", TestOutcomeStatus.PASSED, 1, 1, false, null, null, List.of(), 23));
+            assertThat(store.listSessions(1)).extracting(BuildSessionRecord::sessionId).containsExactly("s3");
+            List<BuildSessionRecord> group = store.listSessions(1, true);
+            assertThat(group).extracting(BuildSessionRecord::sessionId).containsExactly("s3", "s1");
+            assertThat(group).extracting(BuildSessionRecord::executionCounts).containsExactly(
+                    new BuildSessionRecord.ExecutionCounts(0, 0), new BuildSessionRecord.ExecutionCounts(1, 3));
+        }
+    }
+
+    @Test
+    void shouldListTheModulesOfEachSessionInTheOrderTheyStarted() {
+        String jdbcUrl = "jdbc:hsqldb:mem:modules_" + System.nanoTime();
+        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+            store.initialize();
+            store.saveSession(new BuildSessionRecord("sess-m", "citrus", "main", "abc", SessionStatus.RUNNING,
+                    1_000L, 0L, 0, 0, 0, 0, 0, 0, 0L, 0L));
+            store.savePartition(partition("p-base-1", "citrus-base", 3_000L));
+            store.savePartition(partition("p-api", "citrus-api", 1_000L));
+            store.savePartition(partition("p-base-2", "citrus-base", 3_500L));
+            store.savePartition(partition("p-spring", "citrus-spring", 9_000L));
+
+            assertThat(store.findSession("sess-m").orElseThrow().modules())
+                    .containsExactly("citrus-api", "citrus-base", "citrus-spring");
+            assertThat(store.listSessions(5).getFirst().modules())
+                    .containsExactly("citrus-api", "citrus-base", "citrus-spring");
+        }
+    }
+
+    private static PartitionRecord partition(String id, String module, long startedAt) {
+        return new PartitionRecord(id, "sess-m", "worker-1", PartitionState.COMPLETED, 1, 100L, startedAt,
+                startedAt + 100L, Map.of(), List.of(new WorkUnitSpec(id, "a.A", null, null, Map.of(), 100L)), module,
+                true, "target", List.of(), List.of(), List.of(), null);
+    }
+
+    @Test
+    void shouldSummarizeLargeTestHistoriesQuicklyWithTheLatestOutcomePerTest() {
+        try (JdbcDistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:history_" + System.nanoTime(), "SA", "")) {
+            store.initialize();
+            int tests = 800;
+            int runs = 50;
+            for (int run = 0; run < runs; run++) {
+                for (int t = 0; t < tests; t++) {
+                    // The last run of every 10th test failed; all other runs passed.
+                    boolean failed = run == runs - 1 && t % 10 == 0;
+                    store.saveTestExecution(new org.citrusframework.distribution.model.TestExecutionRecord(
+                            "e-" + run + "-" + t, "s-" + run, "p", "worker-1", "u" + t, "a.T" + t, "t()",
+                            failed ? TestOutcomeStatus.FAILED : TestOutcomeStatus.PASSED,
+                            t, 1, false, null, null, List.of(), 1_000L * run + t, null));
+                }
+            }
+
+            List<org.citrusframework.distribution.model.TestHistorySummary> history =
+                    org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(2),
+                            () -> store.listTestHistory(tests));
+
+            assertThat(history).hasSize(tests);
+            assertThat(history).filteredOn(h -> h.workUnitKey().equals("u10")).singleElement()
+                    .satisfies(h -> assertThat(h.lastStatus()).isEqualTo(TestOutcomeStatus.FAILED));
+            assertThat(history).filteredOn(h -> h.workUnitKey().equals("u11")).singleElement()
+                    .satisfies(h -> assertThat(h.lastStatus()).isEqualTo(TestOutcomeStatus.PASSED));
+
+            long startedAt = System.nanoTime();
+            List<TestHistorySummary> slowest = store.listTestHistory(10);
+            long elapsedMs = java.time.Duration.ofNanos(System.nanoTime() - startedAt).toMillis();
+            assertThat(slowest).hasSize(10);
+            assertThat(elapsedMs).isLessThan(2_000L);
+        }
+    }
+
+    @Test
+    void shouldPickLatestStatusByAttemptThenIdOnRecordedAtTies() {
+        try (JdbcDistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:ties_" + System.nanoTime(), "SA", "")) {
+            store.initialize();
+            // Same recorded_at: the higher attempt wins.
+            store.saveTestExecution(new TestExecutionRecord("x-1", "s", "p", "w", "byAttempt", "a.T", "t()",
+                    TestOutcomeStatus.FAILED, 10L, 1, false, null, null, List.of(), 5_000L));
+            store.saveTestExecution(new TestExecutionRecord("x-2", "s", "p", "w", "byAttempt", "a.T", "t()",
+                    TestOutcomeStatus.PASSED, 10L, 2, false, null, null, List.of(), 5_000L));
+            // Same recorded_at and attempt: the higher id wins.
+            store.saveTestExecution(new TestExecutionRecord("a", "s", "p", "w", "byId", "a.T", "t()",
+                    TestOutcomeStatus.FAILED, 10L, 1, false, null, null, List.of(), 5_000L));
+            store.saveTestExecution(new TestExecutionRecord("b", "s", "p", "w", "byId", "a.T", "t()",
+                    TestOutcomeStatus.PASSED, 10L, 1, false, null, null, List.of(), 5_000L));
+
+            List<TestHistorySummary> history = store.listTestHistory(10);
+
+            assertThat(history).hasSize(2);
+            assertThat(history).extracting(TestHistorySummary::lastStatus)
+                    .containsOnly(TestOutcomeStatus.PASSED);
+        }
+    }
+
+    @Test
+    void shouldKeepTestsWhoseRunsHaveNoRecordedTime() throws Exception {
+        String jdbcUrl = "jdbc:hsqldb:mem:norecorded_" + System.nanoTime();
+        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+            store.initialize();
+            // Legacy rows without a recorded_at, inserted directly so that the store's binding is bypassed.
+            try (Connection conn = DriverManager.getConnection(jdbcUrl, "SA", "");
+                 Statement stmt = conn.createStatement()) {
+                stmt.execute("INSERT INTO dist_test_executions (id, session_id, partition_id, worker_id, work_unit_key, "
+                        + "class_name, test_name, status, duration_ms, attempt, flaky) VALUES "
+                        + "('n-1', 's', 'p', 'w', 'legacy', 'a.Legacy', 't()', 'FAILED', 100, 1, FALSE), "
+                        + "('n-2', 's', 'p', 'w', 'legacy', 'a.Legacy', 't()', 'FAILED', 300, 2, FALSE)");
+            }
+            store.saveTestExecution(new TestExecutionRecord("r-1", "s", "p", "w", "recent", "a.Recent", "t()",
+                    TestOutcomeStatus.FAILED, 50L, 1, false, null, null, List.of(), 5_000L));
+
+            List<TestHistorySummary> history = store.listTestHistory(10);
+
+            assertThat(history).extracting(TestHistorySummary::workUnitKey).containsExactly("legacy", "recent");
+            assertThat(history.get(0)).satisfies(h -> {
+                assertThat(h.lastStatus()).isEqualTo(TestOutcomeStatus.PASSED);
+                assertThat(h.totalRuns()).isEqualTo(2);
+                assertThat(h.failedRuns()).isEqualTo(2);
+                assertThat(h.avgDurationMs()).isEqualTo(200L);
+                assertThat(h.maxDurationMs()).isEqualTo(300L);
+            });
+            assertThat(history.get(1).lastStatus()).isEqualTo(TestOutcomeStatus.FAILED);
+        }
+    }
+
+    @Test
+    void shouldReturnOnlyTheSlowestTestsWithTheirLatestStatus() {
+        try (JdbcDistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:slowest_" + System.nanoTime(), "SA", "")) {
+            store.initialize();
+            for (int t = 0; t < 50; t++) {
+                // Average duration is 100 + t; the first run fails, the last run passes, except for every 5th test.
+                store.saveTestExecution(new TestExecutionRecord("e1-" + t, "s", "p", "w", "u" + t, "a.T" + t, "t()",
+                        t % 5 == 0 ? TestOutcomeStatus.PASSED : TestOutcomeStatus.FAILED, 90L + t, 1, false,
+                        null, null, List.of(), 1_000L));
+                store.saveTestExecution(new TestExecutionRecord("e2-" + t, "s", "p", "w", "u" + t, "a.T" + t, "t()",
+                        t % 5 == 0 ? TestOutcomeStatus.FAILED : TestOutcomeStatus.PASSED, 110L + t, 1, false,
+                        null, null, List.of(), 2_000L));
+            }
+
+            List<TestHistorySummary> history = store.listTestHistory(5);
+
+            assertThat(history).extracting(TestHistorySummary::workUnitKey)
+                    .containsExactly("u49", "u48", "u47", "u46", "u45");
+            assertThat(history).extracting(TestHistorySummary::lastStatus)
+                    .containsExactly(TestOutcomeStatus.PASSED, TestOutcomeStatus.PASSED, TestOutcomeStatus.PASSED,
+                            TestOutcomeStatus.PASSED, TestOutcomeStatus.FAILED);
+        }
+    }
+
+    @Test
+    void shouldResolveDialectLongTextTypeForPostgresAndHsqldb() {
+        assertThat(JdbcDistributionStore.resolveLongTextType("jdbc:postgresql://localhost:5432/citrus"))
+                .isEqualTo("TEXT");
+        assertThat(JdbcDistributionStore.resolveLongTextType("jdbc:hsqldb:mem:test"))
+                .isEqualTo("CLOB");
+    }
+
+    @Test
+    void shouldPersistMultiplePartitionAttemptsWithExternalResourceMetadataAndComputeRichTestHistory() {
+        String jdbcUrl = "jdbc:hsqldb:file:" + tempDir.resolve("db/history-and-attempts").toAbsolutePath() + ";shutdown=true";
+
+        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+            store.initialize();
+
+            WorkUnitSpec unit = new WorkUnitSpec(
+                    "OrderIT#createOrder", "com.acme.OrderIT", "createOrder", null, Map.of("docker", "true"), 500L);
+
+            store.savePartition(new PartitionRecord(
+                    "part-retry",
+                    "sess-200",
+                    "worker-1",
+                    PartitionState.LOST,
+                    1,
+                    500L,
+                    1_000L,
+                    1_400L,
+                    Map.of("docker", "true"),
+                    List.of(unit),
+                    "citrus-http",
+                    true,
+                    "sub-module",
+                    List.of("src/test/resources/payload.json"),
+                    List.of("target/generated-reports"),
+                    List.of(),
+                    "Worker heartbeat lease expired"
+            ));
+
+            store.savePartition(new PartitionRecord(
+                    "part-retry",
+                    "sess-200",
+                    "worker-2",
+                    PartitionState.COMPLETED,
+                    2,
+                    500L,
+                    1_450L,
+                    1_950L,
+                    Map.of("docker", "true"),
+                    List.of(unit),
+                    "citrus-http",
+                    true,
+                    "sub-module",
+                    List.of("src/test/resources/payload.json"),
+                    List.of("target/generated-reports"),
+                    List.of("target/generated-reports/summary.xml"),
+                    null
+            ));
+
+            // Attempt 1 failed, Attempt 2 passed (flaky), and another test skipped
+            store.saveTestExecution(new TestExecutionRecord(
+                    "z-exec-1", "sess-200", "part-retry", "worker-1",
+                    "OrderIT#createOrder", "com.acme.OrderIT", "createOrder",
+                    TestOutcomeStatus.FAILED, 300L, 1, false,
+                    "Connection reset", "trace", List.of("httpOrderClient"), 1_350L
+            ));
+            store.saveTestExecution(new TestExecutionRecord(
+                    "a-exec-2", "sess-200", "part-retry", "worker-2",
+                    "OrderIT#createOrder", "com.acme.OrderIT", "createOrder",
+                    TestOutcomeStatus.PASSED, 900L, 2, true,
+                    null, null, List.of("httpOrderClient"), 1_900L
+            ));
+            store.saveTestExecution(new TestExecutionRecord(
+                    "exec-skip", "sess-200", "part-retry", "worker-2",
+                    "OrderIT#skipOrder", "com.acme.OrderIT", "skipOrder",
+                    TestOutcomeStatus.SKIPPED, 5L, 1, false,
+                    null, null, List.of(), 1_910L
+            ));
+
+            List<PartitionRecord> partitions = store.listPartitions("sess-200");
+            assertThat(partitions).hasSize(2);
+            assertThat(partitions.get(0).attempt()).isEqualTo(1);
+            assertThat(partitions.get(0).state()).isEqualTo(PartitionState.LOST);
+            assertThat(partitions.get(0).workerId()).isEqualTo("worker-1");
+            assertThat(partitions.get(0).errorMessage()).isEqualTo("Worker heartbeat lease expired");
+            assertThat(partitions.get(0).moduleName()).isEqualTo("citrus-http");
+            assertThat(partitions.get(0).forkWorkspace()).isTrue();
+            assertThat(partitions.get(0).workingDirectory()).isEqualTo("sub-module");
+            assertThat(partitions.get(0).inputPaths()).containsExactly("src/test/resources/payload.json");
+            assertThat(partitions.get(0).outputPaths()).containsExactly("target/generated-reports");
+
+            assertThat(partitions.get(1).attempt()).isEqualTo(2);
+            assertThat(partitions.get(1).state()).isEqualTo(PartitionState.COMPLETED);
+            assertThat(partitions.get(1).workerId()).isEqualTo("worker-2");
+            assertThat(partitions.get(1).producedOutputs()).containsExactly("target/generated-reports/summary.xml");
+            assertThat(partitions.get(1).errorMessage()).isNull();
+
+            List<TestHistorySummary> history = store.listTestHistory(10);
+            assertThat(history).hasSize(2);
+
+            TestHistorySummary createHistory = history.stream()
+                    .filter(h -> h.workUnitKey().equals("OrderIT#createOrder"))
+                    .findFirst()
+                    .orElseThrow();
+            assertThat(createHistory.totalRuns()).isEqualTo(2);
+            assertThat(createHistory.passedRuns()).isEqualTo(1);
+            assertThat(createHistory.failedRuns()).isEqualTo(1);
+            assertThat(createHistory.flakyRuns()).isEqualTo(1);
+            assertThat(createHistory.avgDurationMs()).isEqualTo(600L);
+            assertThat(createHistory.maxDurationMs()).isEqualTo(900L);
+            // Note: latest recorded_at is 1_900L (id "a-exec-2", alphabetically before "z-exec-1"), status must be PASSED
+            assertThat(createHistory.lastStatus()).isEqualTo(TestOutcomeStatus.PASSED);
+
+            TestHistorySummary skipHistory = history.stream()
+                    .filter(h -> h.workUnitKey().equals("OrderIT#skipOrder"))
+                    .findFirst()
+                    .orElseThrow();
+            assertThat(skipHistory.totalRuns()).isEqualTo(1);
+            assertThat(skipHistory.passedRuns()).isEqualTo(0);
+            assertThat(skipHistory.failedRuns()).isEqualTo(0);
+            assertThat(skipHistory.lastStatus()).isEqualTo(TestOutcomeStatus.SKIPPED);
+        }
+    }
+
+    @Test
+    void shouldMigrateLegacySingleColumnPartitionPrimaryKeyAndSeparateClassLevelWorkUnitHistory() throws Exception {
+        String jdbcUrl = "jdbc:hsqldb:file:" + tempDir.resolve("db/legacy-upgrade").toAbsolutePath() + ";shutdown=true";
+        try (Connection conn = DriverManager.getConnection(jdbcUrl, "SA", "");
+             Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE TABLE dist_partitions (" +
+                    "partition_id VARCHAR(64) PRIMARY KEY, " +
+                    "session_id VARCHAR(64), " +
+                    "worker_id VARCHAR(128), " +
+                    "state VARCHAR(32), " +
+                    "attempt INT, " +
+                    "estimated_duration_ms BIGINT, " +
+                    "started_at BIGINT, " +
+                    "finished_at BIGINT, " +
+                    "required_caps_json VARCHAR(4096), " +
+                    "work_units_json CLOB)");
+            stmt.execute("SHUTDOWN");
+        }
+
+        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+            store.initialize();
+
+            WorkUnitSpec suiteUnit = new WorkUnitSpec("com.acme.SuiteIT", "com.acme.SuiteIT", null, null, Map.of(), 400L);
+            store.savePartition(new PartitionRecord(
+                    "part-legacy", "sess-legacy", "w1", PartitionState.LOST, 1,
+                    400L, 1_000L, 1_200L, Map.of(), List.of(suiteUnit)));
+            store.savePartition(new PartitionRecord(
+                    "part-legacy", "sess-legacy", "w2", PartitionState.COMPLETED, 2,
+                    400L, 1_250L, 1_650L, Map.of(), List.of(suiteUnit)));
+
+            assertThat(store.listPartitions("sess-legacy")).hasSize(2);
+
+            store.saveTestExecution(new TestExecutionRecord(
+                    "suite-1", "sess-legacy", "part-legacy", "w2",
+                    "com.acme.SuiteIT", "com.acme.SuiteIT", "first()",
+                    TestOutcomeStatus.PASSED, 150L, 2, false,
+                    null, null, List.of(), 1_500L));
+            store.saveTestExecution(new TestExecutionRecord(
+                    "suite-2", "sess-legacy", "part-legacy", "w2",
+                    "com.acme.SuiteIT", "com.acme.SuiteIT", "second()",
+                    TestOutcomeStatus.FAILED, 250L, 2, false,
+                    "boom", "trace", List.of(), 1_600L));
+
+            List<TestHistorySummary> history = store.listTestHistory(10);
+            assertThat(history).hasSize(2);
+            assertThat(history)
+                    .filteredOn(h -> "first()".equals(h.testName()))
+                    .singleElement()
+                    .satisfies(h -> assertThat(h.lastStatus()).isEqualTo(TestOutcomeStatus.PASSED));
+            assertThat(history)
+                    .filteredOn(h -> "second()".equals(h.testName()))
+                    .singleElement()
+                    .satisfies(h -> assertThat(h.lastStatus()).isEqualTo(TestOutcomeStatus.FAILED));
+        }
+    }
+}

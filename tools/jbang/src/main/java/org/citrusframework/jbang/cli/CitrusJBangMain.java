@@ -45,6 +45,10 @@ public class CitrusJBangMain implements GroupCommand<CommandInvocation> {
     @Option(name = "version", shortName = 'V', hasValue = false, description = "Display version information")
     boolean versionRequested;
 
+    public static void main(String... args) {
+        run(args);
+    }
+
     public static void run(String... args) {
         run(new CitrusJBangMain(), args);
     }

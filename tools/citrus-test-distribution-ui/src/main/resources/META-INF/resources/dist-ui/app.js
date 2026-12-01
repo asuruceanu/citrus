@@ -1,0 +1,4053 @@
+/*
+ * Copyright the original author or authors.
+ * Licensed under the Apache License, Version 2.0.
+ *
+ * Citrus Test Distribution Dashboard — Zero-Node ESM SPA (htm-mini).
+ */
+
+import { html } from './vendor/htm-mini.js';
+import { openPicker } from './search-picker.js';
+import { renderUsageChart } from './usage-chart.js';
+
+const STORAGE_THEME_KEY = 'citrus.dist.theme';
+const STORAGE_LOG_WRAP_KEY = 'citrus.dist.logWrap';
+const POLL_INTERVAL_MS = 4000;
+const AGENT_POOLS_API = '/api/v1/agent-pools';
+const USAGE_INTERVAL_HEADER = 'X-Citrus-Usage-Sample-Interval-Ms';
+const DEFAULT_USAGE_REFRESH_INTERVAL_MS = 15_000;
+const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+// Full session detail can be several MB for large suites: reload it at most this often during live updates.
+const DETAIL_MIN_INTERVAL_MS = 2000;
+const VALID_DETAIL_TABS = new Set(['waterfall', 'tests', 'failures', 'files']);
+const INTERNAL_WORKSPACE_CAPABILITIES = new Set(['citrus.workspace.v1', 'citrus.workspace.quarkus.v1', 'citrus.workspace.jvm-options.v1', 'citrus.workspace.jvm-layout.v1']);
+
+function visibleCapabilities(capabilities) {
+  return Object.entries(capabilities || {}).filter(([key]) => !INTERNAL_WORKSPACE_CAPABILITIES.has(key));
+}
+
+const state = {
+  view: 'overview', // 'overview' | 'sessions' | 'session-detail' | 'workers' | 'history' | 'pools' | 'usage'
+  detailTab: 'waterfall', // 'waterfall' | 'tests' | 'failures' | 'files'
+  sidebarCollapsed: false,
+  mobileMenuOpen: false,
+  theme: localStorage.getItem(STORAGE_THEME_KEY) || 'light',
+  authError: '',
+  sseConnected: false,
+  toastMessage: '',
+
+  sessions: [],
+  selectedSessionId: null,
+  sessionDetail: null,
+  sessionDetailError: null,
+  workers: [],
+  history: [],
+  pools: null,
+  poolListError: '',
+  selectedPoolId: null,
+  poolDetail: null,
+  poolDetailError: '',
+  poolDraft: null,
+  poolKeyDescription: '',
+  poolMutationError: '',
+  poolMutationInFlight: false,
+  poolSecret: null,
+  draggedPoolId: null,
+  usageWindow: '1h',
+  usageFilter: { chips: {}, input: '', error: '' },
+  usage: null,
+  usageError: '',
+  usageSelections: new Map(),
+
+  // Filters
+  sessionQuery: '',
+  expandedRunGroups: new Set(),
+  sessionStatusFilter: 'ALL',
+  testQuery: '',
+  testStatusFilter: 'ALL',
+  localTestsSession: null,
+  workerQuery: '',
+  workerStateFilter: 'ALL',
+  expandedWorkers: new Set(),
+  historyQuery: '',
+  historyOutcome: 'all',
+  historyProject: '',
+  historySort: 'attention',
+  historyRunDetails: null,
+
+  // Modals
+  selectedPartition: null,
+  waterfallExpanded: false,
+  showMavenBuildTime: true,
+  pages: {}, // current page per paginated table
+  pageContexts: {}, // session and filters each table's current page belongs to
+  selectedTestExecution: null,
+  testExecutionTab: 'failure', // 'failure' | 'logs', only for failed tests
+  linkedTestExecution: null, // { sessionId, executionId, tab } from a shared link until its session has loaded
+  testLogSummaries: null, // { sessionId, captured: Set<executionId> }
+  logFilter: 'ALL', // 'ALL' | 'OUT' | 'ERR'
+  logQuery: '',
+  logMatchIndex: 0,
+  logWrap: localStorage.getItem(STORAGE_LOG_WRAP_KEY) === 'true',
+  expandedWorkspaceChange: null
+};
+
+document.documentElement.setAttribute('data-theme', state.theme);
+
+let eventSource = null;
+let toastTimer = null;
+let refreshTimer = null;
+let refreshInFlight = false;
+let overviewRefreshing = false;
+let refreshPending = false;
+let activityPending = false;
+let lastDetailLoadAt = 0;
+let detailTimer = null;
+// A new request or leaving the detail view invalidates earlier responses.
+let detailRequestSeq = 0;
+let detailRequestInFlight = null;
+let workerRequestSeq = 0;
+let poolDataRevision = 0;
+let poolRefreshInFlight = false;
+let poolRefreshPending = false;
+let poolViewSeq = 0;
+let poolRefreshTimer = null;
+let usageRefreshTimer = null;
+let usageRequest = null;
+let usageRefreshIntervalMs = DEFAULT_USAGE_REFRESH_INTERVAL_MS;
+let workerPollInFlight = false;
+let pollTimer = null;
+let suppressHashChange = false;
+// Saved test output per execution id while the test window stays open: { status, data, lines }.
+const testLogCache = new Map();
+let testLogSummarySeq = 0;
+let logMatchCount = 0;
+// Applied after the next render: 'bottom' | 'match' scrolls the log, a focus id moves focus.
+let pendingLogScroll = null;
+let pendingFocusId = null;
+
+function showToast(msg) {
+  state.toastMessage = msg;
+  renderApp();
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    state.toastMessage = '';
+    renderApp();
+  }, 3200);
+}
+
+function buildHash() {
+  if (state.view === 'session-detail' && state.selectedSessionId) {
+    const detailHash = `#session/${encodeURIComponent(state.selectedSessionId)}/${state.detailTab || 'waterfall'}`;
+    const execution = testExecutionRoute();
+    return execution ? `${detailHash}/${execution}` : detailHash;
+  }
+  if (state.view === 'history' && state.historyOutcome !== 'all') {
+    return `#history?outcome=${state.historyOutcome}`;
+  }
+  if (state.view === 'pools' && state.selectedPoolId) {
+    return `#pools/${encodeURIComponent(state.selectedPoolId)}`;
+  }
+  return `#${state.view || 'overview'}`;
+}
+
+// '<executionId>' opens a test on its Failure tab, '<executionId>/logs' on its Logs tab.
+function testExecutionRoute() {
+  const link = state.linkedTestExecution;
+  if (link?.sessionId === state.selectedSessionId) {
+    return `${encodeURIComponent(link.executionId)}${link.tab === 'logs' ? '/logs' : ''}`;
+  }
+  const t = state.selectedTestExecution;
+  if (!t?.id) return '';
+  return `${encodeURIComponent(t.id)}${t.status === 'FAILED' && state.testExecutionTab === 'logs' ? '/logs' : ''}`;
+}
+
+// The session and tab part of a hash, without an open test window.
+function detailRouteOf(hash) {
+  return hash.split('/').slice(0, 3).join('/');
+}
+
+function syncHash() {
+  const target = buildHash();
+  if (window.location.hash !== target) {
+    suppressHashChange = true;
+    window.history.replaceState(null, '', target);
+    suppressHashChange = false;
+  }
+}
+
+function safeDecodeSegment(val) {
+  if (!val) return null;
+  try {
+    return decodeURIComponent(val);
+  } catch (_) {
+    return val;
+  }
+}
+
+function applyHashFromLocation() {
+  const raw = (window.location.hash || '').replace(/^#/, '').trim();
+  if (!raw) return false;
+  if (raw.startsWith('session/')) {
+    const parts = raw.split('/');
+    const sid = safeDecodeSegment(parts[1]);
+    const tab = parts[2] && VALID_DETAIL_TABS.has(parts[2]) ? parts[2] : 'waterfall';
+    if (sid) {
+      const executionId = safeDecodeSegment(parts[3]);
+      const executionTab = parts[4] === 'logs' ? 'logs' : 'failure';
+      if (executionId && state.selectedTestExecution?.id === executionId && state.selectedSessionId === sid) {
+        state.linkedTestExecution = null;
+        const tab = state.selectedTestExecution.status === 'FAILED' ? executionTab : 'failure';
+        if (state.testExecutionTab !== tab) selectTestExecutionTab(tab, false);
+      } else {
+        resetTestExecution();
+        state.linkedTestExecution = executionId ? { sessionId: sid, executionId, tab: executionTab } : null;
+      }
+      state.selectedSessionId = sid;
+      state.detailTab = tab;
+      changeView('session-detail');
+      resolveLinkedTestExecution();
+      return true;
+    }
+  }
+  resetTestExecution();
+  state.linkedTestExecution = null;
+  const [view, query] = raw.split('?', 2);
+  if (view === 'history') {
+    const outcome = new URLSearchParams(query).get('outcome');
+    state.historyOutcome = ['failed', 'flaky'].includes(outcome) ? outcome : 'all';
+    state.historyProject = '';
+    state.historyQuery = '';
+    state.historyRunDetails = null;
+    changeView('history');
+    return true;
+  }
+  if (raw.startsWith('pools/')) {
+    changeView('pools', safeDecodeSegment(raw.slice('pools/'.length)));
+    return true;
+  }
+  if (['overview', 'sessions', 'session-detail', 'workers', 'pools', 'usage'].includes(raw)) {
+    changeView(raw);
+    return true;
+  }
+  return false;
+}
+
+function changeView(view, poolId = null) {
+  if (view === state.view && poolId === state.selectedPoolId) return;
+  if (state.view === 'usage') stopUsageRefresh();
+  if (state.view === 'session-detail') {
+    detailRequestSeq++;
+    detailRequestInFlight = null;
+    clearTimeout(detailTimer);
+    detailTimer = null;
+  }
+  if (state.view === 'pools' || view === 'pools') {
+    poolViewSeq++;
+    state.selectedPoolId = poolId;
+    state.poolDetail = null;
+    state.poolDetailError = '';
+    state.poolDraft = null;
+    state.poolKeyDescription = '';
+    state.poolMutationError = '';
+    state.poolSecret = null;
+    state.draggedPoolId = null;
+  }
+  state.view = view;
+}
+
+function refreshCurrentView() {
+  if (['sessions', 'overview'].includes(state.view) && activityPending) scheduleRefresh();
+  loadPools();
+  if (state.view === 'usage') loadUsage(true);
+}
+
+function setView(view, detailTab = null, poolId = null) {
+  state.waterfallExpanded = false;
+  changeView(view, poolId);
+  if (detailTab && VALID_DETAIL_TABS.has(detailTab)) {
+    state.detailTab = detailTab;
+  }
+  state.mobileMenuOpen = false;
+  syncHash();
+  refreshCurrentView();
+  renderApp();
+  if (HISTORY_VIEWS.has(view)) {
+    loadHistory(true);
+  }
+}
+
+function openFlakyHistory() {
+  state.historyOutcome = 'flaky';
+  state.historyProject = '';
+  state.historyQuery = '';
+  state.historyRunDetails = null;
+  setView('history');
+}
+
+function requireApiAccess(response) {
+  if (response.status !== 401) return;
+  state.authError = 'The dashboard needs authenticated access to the coordinator API.';
+  state.poolSecret = null;
+  renderApp();
+  throw new Error('Unauthorized');
+}
+
+async function apiGetResponse(path, signal) {
+  const res = await fetch(path, { headers: { 'Accept': 'application/json' }, signal });
+  signal?.throwIfAborted();
+  requireApiAccess(res);
+  if (!res.ok) {
+    throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
+  }
+  return res;
+}
+
+async function apiGet(path, signal) {
+  return (await apiGetResponse(path, signal)).json();
+}
+
+async function apiWrite(method, path, body) {
+  const headers = { 'Accept': 'application/json' };
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  const res = await fetch(path, { method, headers, body: JSON.stringify(body), cache: 'no-store' });
+  requireApiAccess(res);
+  if (!res.ok) {
+    throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
+  }
+  return res.json();
+}
+
+function apiPost(path, body = {}) {
+  return apiWrite('POST', path, body);
+}
+
+function apiPut(path, body) {
+  return apiWrite('PUT', path, body);
+}
+
+function apiDelete(path) {
+  return apiWrite('DELETE', path);
+}
+
+function scheduleRefresh(delayMs = 140) {
+  if (refreshTimer) return;
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null;
+    refreshAll();
+  }, delayMs);
+}
+
+let historyInFlight = false;
+let lastHistoryLoadAt = 0;
+// Test history aggregates every recorded execution: refresh it at most this often, and only where it is shown.
+const HISTORY_MIN_INTERVAL_MS = 10000;
+const HISTORY_VIEWS = new Set(['overview', 'history']);
+
+async function loadHistory(force = false) {
+  if (historyInFlight) return;
+  if (!force && (!HISTORY_VIEWS.has(state.view) || Date.now() - lastHistoryLoadAt < HISTORY_MIN_INTERVAL_MS)) {
+    return;
+  }
+  historyInFlight = true;
+  lastHistoryLoadAt = Date.now();
+  try {
+    const history = await apiGet('/api/v1/tests/history?limit=2000');
+    state.history = Array.isArray(history) ? history : [];
+    if (HISTORY_VIEWS.has(state.view)) renderApp();
+  } catch (err) {
+    if (err.message !== 'Unauthorized') {
+      console.warn('History refresh error:', err.message);
+    }
+  } finally {
+    historyInFlight = false;
+  }
+}
+
+async function loadWorkers() {
+  const requestSeq = ++workerRequestSeq;
+  const workers = await apiGet('/api/v1/workers');
+  // An event can start a full refresh while a worker poll is already in progress.
+  if (requestSeq !== workerRequestSeq) return false;
+  state.workers = Array.isArray(workers) ? workers : [];
+  return true;
+}
+
+async function pollWorkers() {
+  if (refreshInFlight || workerPollInFlight) return;
+  workerPollInFlight = true;
+  try {
+    if (await loadWorkers() && shouldPollWorkers()) {
+      renderApp();
+    }
+  } catch (err) {
+    if (err.message !== 'Unauthorized') {
+      console.warn('Worker refresh error:', err.message);
+    }
+  } finally {
+    workerPollInFlight = false;
+  }
+}
+
+async function refreshAll(includeWorkers = true) {
+  // One refresh at a time: events arriving meanwhile coalesce into a single follow-up refresh.
+  if (refreshInFlight) {
+    refreshPending = true;
+    return;
+  }
+  refreshInFlight = true;
+  activityPending = false;
+  try {
+    const [sessions] = await Promise.all([
+      apiGet('/api/v1/sessions?limit=500&completeGroups=true'),
+      includeWorkers ? loadWorkers() : Promise.resolve()
+    ]);
+    state.sessions = Array.isArray(sessions) ? sessions : [];
+    loadHistory(); // independent: a slow history query must not hold back sessions and workers
+    state.authError = '';
+
+    // The heavy session detail is only needed on the session page.
+    if (state.selectedSessionId && state.view === 'session-detail') {
+      const current = state.sessionDetail && state.sessionDetail.session
+        && state.sessionDetail.session.sessionId === state.selectedSessionId;
+      const summary = state.sessions.find(s => s.sessionId === state.selectedSessionId);
+      if (!current || state.sessionDetail.session.status === 'RUNNING') {
+        const delay = DETAIL_MIN_INTERVAL_MS - (Date.now() - lastDetailLoadAt);
+        if (!current || (summary && summary.status !== 'RUNNING') || delay <= 0) {
+          clearTimeout(detailTimer);
+          detailTimer = null;
+          await loadSessionDetail(state.selectedSessionId, false);
+          return; // The detail loader renders the new snapshot.
+        }
+        if (!detailTimer) {
+          detailTimer = setTimeout(() => {
+            detailTimer = null;
+            if (state.view === 'session-detail' && state.selectedSessionId) loadSessionDetail(state.selectedSessionId, false);
+          }, delay);
+        }
+      }
+    } else if (state.selectedSessionId) {
+      // keep the selection; its detail is loaded when the session page is shown
+    } else if (state.sessions.length > 0) {
+      state.selectedSessionId = state.sessions[0].sessionId;
+      if (state.view === 'session-detail') {
+        await loadSessionDetail(state.selectedSessionId, false);
+      }
+    }
+    renderApp();
+  } catch (err) {
+    if (err.message !== 'Unauthorized') {
+      console.warn('Refresh error:', err.message);
+    }
+  } finally {
+    refreshInFlight = false;
+    if (overviewRefreshing) {
+      overviewRefreshing = false;
+      if (state.view === 'overview') renderApp();
+    }
+    if (refreshPending) {
+      refreshPending = false;
+      scheduleRefresh();
+    }
+  }
+}
+
+async function loadSessionDetail(sessionId, switchView = true) {
+  if (switchView) {
+    if (state.linkedTestExecution?.sessionId !== sessionId) state.linkedTestExecution = null;
+    state.selectedSessionId = sessionId;
+    changeView('session-detail');
+    state.mobileMenuOpen = false;
+    syncHash();
+    renderApp();
+  }
+  const selectionAtStart = state.selectedSessionId;
+  const hashAtStart = location.hash;
+  if (detailRequestInFlight?.sessionId === sessionId && detailRequestInFlight.isCurrent()) return;
+  const requestSeq = ++detailRequestSeq;
+  // Opening or closing a test window changes only the end of the hash and keeps the response current.
+  const isCurrent = () => requestSeq === detailRequestSeq && detailRouteOf(location.hash) === detailRouteOf(hashAtStart)
+    && state.view === 'session-detail' && state.selectedSessionId === selectionAtStart;
+  detailRequestInFlight = { sessionId, isCurrent };
+  try {
+    const detail = await apiGet(`/api/v1/sessions/${encodeURIComponent(sessionId)}`);
+    if (!isCurrent()) return;
+    lastDetailLoadAt = Date.now();
+    state.selectedSessionId = sessionId;
+    state.sessionDetail = detail;
+    state.sessionDetailError = null;
+
+    if (state.selectedPartition && Array.isArray(detail.partitions)) {
+      const exact = detail.partitions.find(
+        p => p.partitionId === state.selectedPartition.partitionId
+          && p.attempt === state.selectedPartition.attempt
+      );
+      const fallback = detail.partitions.find(p => p.partitionId === state.selectedPartition.partitionId);
+      state.selectedPartition = exact || fallback || null;
+    }
+    if (state.selectedTestExecution && Array.isArray(detail.tests)) {
+      const refreshed = detail.tests.find(t => t.id === state.selectedTestExecution.id);
+      if (refreshed) state.selectedTestExecution = refreshed;
+      else resetTestExecution();
+    }
+    resolveLinkedTestExecution();
+    refreshMissingTestLog();
+    loadTestLogSummaries(sessionId, Array.isArray(detail.tests) ? detail.tests : []);
+
+    syncHash();
+    renderApp();
+  } catch (err) {
+    if (!isCurrent() || err.message === 'Unauthorized') return;
+    if (err.status === 404 && state.sessionDetail?.session?.sessionId === sessionId) state.sessionDetail = null;
+    if (sessionId === state.selectedSessionId && state.sessionDetail?.session?.sessionId !== sessionId) {
+      state.sessionDetailError = { sessionId, message: `Could not load build session (${err.message}).` };
+      renderApp();
+    }
+    console.warn('Failed to load session detail:', err.message);
+  } finally {
+    if (requestSeq === detailRequestSeq) detailRequestInFlight = null;
+  }
+}
+
+function ensurePollingLoop() {
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = setInterval(() => {
+    if (!state.sseConnected && !state.authError) {
+      if (!eventSource || eventSource.readyState === EventSource.CLOSED) {
+        connectSse();
+      }
+      refreshAll();
+      if (showsPoolData()) schedulePoolRefresh();
+    } else if (activityPending && (state.view === 'sessions' || state.view === 'overview' ||
+        (state.view === 'session-detail' && state.sessionDetail?.session.status === 'RUNNING'))) {
+      refreshAll(state.view === 'overview');
+    } else if (shouldPollWorkers()) {
+      // Heartbeats update worker telemetry without publishing a lifecycle event.
+      pollWorkers();
+    } else if (state.view === 'sessions' && state.sessions.some(s => s.status === 'RUNNING')) {
+      renderApp();
+    }
+  }, POLL_INTERVAL_MS);
+}
+
+function shouldPollWorkers() {
+  return state.sseConnected && !state.authError && (state.view === 'overview' || state.view === 'workers');
+}
+
+function connectSse() {
+  if (eventSource) {
+    eventSource.close();
+  }
+  eventSource = new EventSource('/api/v1/events/stream?mode=dashboard');
+  eventSource.onopen = () => {
+    state.sseConnected = true;
+    if (showsPoolData()) schedulePoolRefresh();
+    renderApp();
+    // Reconcile a cached session that may have been deleted while disconnected.
+    if (state.view === 'session-detail' && state.sessionDetail?.session.sessionId === state.selectedSessionId) {
+      loadSessionDetail(state.selectedSessionId, false);
+    }
+    scheduleRefresh();
+  };
+  eventSource.onerror = () => {
+    state.sseConnected = false;
+    renderApp();
+  };
+  eventSource.addEventListener('dashboard.updated', event => {
+    const changes = JSON.parse(event.data);
+    const sessionListChanged = changes.some(type => ['session.created', 'session.completed', 'session.aborted', 'session.deleted'].includes(type));
+    const workerListChanged = changes.some(type => ['worker.registered', 'worker.offline', 'worker.deleted'].includes(type));
+    activityPending = true;
+    if (sessionListChanged || workerListChanged) {
+      scheduleRefresh();
+      // A deleted session can be outside the limited session list.
+      if (state.view === 'session-detail' && changes.includes('session.deleted') && state.selectedSessionId) {
+        loadSessionDetail(state.selectedSessionId, false);
+      }
+    } else if (!['workers', 'sessions', 'overview', 'session-detail'].includes(state.view)) {
+      scheduleRefresh();
+    }
+    if ((showsPoolData() && changes.some(type => type.startsWith('pool.')))
+        || (state.view === 'pools' && changes.some(type => type.startsWith('worker.')))) {
+      schedulePoolRefresh();
+    }
+  });
+}
+
+function toggleTheme() {
+  state.theme = state.theme === 'light' ? 'dark' : 'light';
+  localStorage.setItem(STORAGE_THEME_KEY, state.theme);
+  document.documentElement.setAttribute('data-theme', state.theme);
+  renderApp();
+}
+
+async function handleAbortSession(sessionId) {
+  try {
+    await apiPost(`/api/v1/sessions/${encodeURIComponent(sessionId)}/abort`, {
+      reason: 'Aborted from Citrus Distribution UI'
+    });
+    await refreshAll();
+    showToast(`Aborted session ${sessionId}`);
+  } catch (err) {
+    if (err.message !== 'Unauthorized') {
+      showToast(`Failed to abort session: ${err.message}`);
+    }
+  }
+}
+
+function formatDuration(ms) {
+  if (!ms || ms <= 0) return '0ms';
+  if (ms < 1000) return `${ms}ms`;
+  const sec = ms / 1000;
+  if (sec < 60) return `${sec.toFixed(1)}s`;
+  const m = Math.floor(sec / 60);
+  const rem = (sec % 60).toFixed(0);
+  return `${m}m ${rem}s`;
+}
+
+function formatAgo(epochMs) {
+  if (!epochMs || epochMs <= 0) return '—';
+  const diffSec = Math.max(0, Math.floor((Date.now() - epochMs) / 1000));
+  if (diffSec < 5) return 'just now';
+  if (diffSec < 60) return `${diffSec}s ago`;
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  return new Date(epochMs).toLocaleDateString();
+}
+
+function shortClass(fqcn) {
+  if (!fqcn) return '';
+  const parts = fqcn.split('.');
+  return parts[parts.length - 1];
+}
+
+function statusBadge(status) {
+  const s = (status || 'UNKNOWN').toUpperCase();
+  return html`<span class=${`badge badge-${s.toLowerCase()}`}>${s}</span>`;
+}
+
+function citrusLogoSvg() {
+  return html`
+    <svg class="brand-logo" viewBox="0 0 64 64" aria-hidden="true">
+      <circle cx="32" cy="32" r="30" fill="#f5921d" />
+      <circle cx="32" cy="32" r="24" fill="#fff7ed" />
+      <g fill="#f7ad19">
+        <path d="M32 10 A22 22 0 0 1 46 16 L33 30 Z" />
+        <path d="M48 18 A22 22 0 0 1 54 31 L34 31 Z" fill="#f5921d" />
+        <path d="M54 33 A22 22 0 0 1 48 46 L34 33 Z" />
+        <path d="M46 48 A22 22 0 0 1 33 54 L33 34 Z" fill="#f15a24" />
+        <path d="M31 54 A22 22 0 0 1 18 48 L31 34 Z" />
+        <path d="M16 46 A22 22 0 0 1 10 33 L30 33 Z" fill="#f5921d" />
+        <path d="M10 31 A22 22 0 0 1 16 18 L30 31 Z" />
+        <path d="M18 16 A22 22 0 0 1 31 10 L31 30 Z" fill="#f15a24" />
+      </g>
+    </svg>
+  `;
+}
+
+function renderTopbar() {
+  return html`
+    <header class="topbar">
+      <div class="topbar-left">
+        <button
+          class="icon-btn mobile-only"
+          aria-label="Toggle navigation menu"
+          onClick=${() => { state.mobileMenuOpen = !state.mobileMenuOpen; renderApp(); }}
+        >
+          ☰ Menu
+        </button>
+        <button
+          class="icon-btn desktop-only"
+          aria-label="Collapse sidebar"
+          title="Collapse / expand sidebar"
+          onClick=${() => { state.sidebarCollapsed = !state.sidebarCollapsed; renderApp(); }}
+        >
+          ${state.sidebarCollapsed ? '»' : '«'}
+        </button>
+        <div class="brand" onClick=${() => setView('overview')}>
+          ${citrusLogoSvg()}
+          <span class="brand-title">Citrus</span>
+          <span class="brand-subtitle">Test Distribution</span>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <span class="connection-help">
+          <span class=${`sse-pill ${state.sseConnected ? '' : 'offline'}`} tabindex="0"
+              data-focus-id="connection-status" aria-describedby="connection-tooltip">
+            <span class="sse-dot" aria-hidden="true"></span>
+            ${state.sseConnected ? 'Live SSE' : 'Polling'}
+          </span>
+          <span id="connection-tooltip" role="tooltip">
+            ${state.sseConnected
+              ? 'The coordinator sends updates to this dashboard as tests run.'
+              : 'While the live connection is unavailable, the dashboard checks the coordinator for updates.'}
+          </span>
+        </span>
+        <button class="icon-btn" onClick=${toggleTheme} aria-label="Toggle dark or light theme">
+          ${state.theme === 'light' ? '☾ Dark' : '☀ Light'}
+        </button>
+      </div>
+    </header>
+  `;
+}
+
+function renderSidebar() {
+  const activeWorkers = state.workers.filter(w => w.state !== 'OFFLINE').length;
+  const flakyCount = state.history.filter(h => h.flakyRuns > 0).length;
+  const classes = [
+    'sidebar',
+    state.sidebarCollapsed ? 'collapsed' : '',
+    state.mobileMenuOpen ? 'mobile-open' : ''
+  ].filter(Boolean).join(' ');
+
+  const navItem = (id, label, iconPath, badgeVal, onOpen) => html`
+    <button
+      data-view=${id}
+      aria-current=${state.view === id ? 'page' : undefined}
+      class=${`nav-btn ${state.view === id ? 'active' : ''}`}
+      aria-label=${label}
+      data-nav-label=${label}
+      title=${state.sidebarCollapsed ? undefined : onOpen ? 'Show tests recovered on retry' : label}
+      onClick=${() => {
+        if (onOpen) {
+          onOpen();
+          return;
+        }
+        if (id === 'session-detail') {
+          const sessionId = state.selectedSessionId || state.sessions[0]?.sessionId;
+          if (sessionId && state.sessionDetail?.session?.sessionId !== sessionId) {
+            loadSessionDetail(sessionId);
+            return;
+          }
+        }
+        setView(id);
+      }}
+    >
+      <span class="nav-btn-left">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+          stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d=${iconPath} />
+        </svg>
+        <span class="nav-label">${label}</span>
+      </span>
+      ${badgeVal !== null && badgeVal !== undefined ? html`<span class="nav-badge">${badgeVal}</span>` : null}
+    </button>
+  `;
+
+  return html`
+    <aside class=${classes}>
+      <div class="nav-group">
+        <div class="nav-section-label">Observability</div>
+        ${navItem('overview', 'Overview', 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z', null)}
+        ${navItem('sessions', 'Build Sessions', 'M4 4h16v16H4z M8 9h8 M8 15h8', state.sessions.length)}
+        ${navItem('session-detail', 'Session Waterfall', 'M3 4v16h18 M6 7h6 M10 11h7 M15 15h5', state.sessionDetail ? state.sessionDetail.session.status : null)}
+        ${navItem('usage', 'Historical Usage', 'M12 3a9 9 0 1 0 9 9h-9z M15 3.5a8 8 0 0 1 5.5 5.5H15z', null)}
+        <div class="nav-section-label" style="margin-top:10px">Infrastructure & Quality</div>
+        ${navItem('workers', 'Workers', 'M3 4h18v6H3z M3 14h18v6H3z M6.5 7h1 M6.5 17h1', `${activeWorkers}/${state.workers.length}`)}
+        ${navItem('pools', 'Worker Pools', 'M8 3h8v5H8z M12 8v4 M6 16v-4h12v4 M3 16h6v5H3z M15 16h6v5h-6z', null)}
+        ${navItem('history', 'Test History & Flakiness', 'M3 12h4l3-8 4 16 3-8h4',
+          flakyCount > 0 ? `${flakyCount} flaky` : (lastHistoryLoadAt ? state.history.length : null), flakyCount > 0 ? openFlakyHistory : null)}
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="sidebar-footer-text">Citrus Framework 5.3 · Apache-2.0</div>
+      </div>
+    </aside>
+  `;
+}
+
+function refreshOverview() {
+  if (overviewRefreshing) return;
+  overviewRefreshing = true;
+  renderApp();
+  refreshAll();
+}
+
+function groupWorkersByPool(workers) {
+  const groups = new Map((state.pools || []).map(pool =>
+    [pool.poolId, { name: pool.displayName, workers: [] }]));
+  const unpooled = { name: 'Unpooled Workers', workers: [] };
+  for (const worker of workers) {
+    if (!worker.poolId) {
+      unpooled.workers.push(worker);
+      continue;
+    }
+    if (!groups.has(worker.poolId)) {
+      groups.set(worker.poolId, { name: worker.poolDisplayName || worker.poolId, workers: [] });
+    }
+    const group = groups.get(worker.poolId);
+    group.workers.push(worker);
+    if (warningList(worker).some(w => w.code === 'POOL_DELETED')) group.deleted = true;
+  }
+  return [...groups.values(), ...(unpooled.workers.length ? [unpooled] : [])];
+}
+
+function renderPoolHealth({ name, workers, deleted }) {
+  const online = workers.filter(w => w.state !== 'OFFLINE');
+  const offline = workers.length - online.length;
+  const draining = online.filter(w => w.state === 'DRAINING').length;
+  const lowDisk = online.filter(isLowDisk).length;
+  const warnings = online.filter(w => warningList(w).length).length;
+  const slots = online.reduce((sum, w) => sum + (w.connectedSlots ?? 1), 0);
+  const active = online.reduce((sum, w) => sum + (w.activePartitionIds?.length ?? Number(Boolean(w.activePartitionId))), 0);
+  return html`<li class="pool-health-row">
+    <div class="pool-health-heading">
+      <span class="pool-health-symbol" aria-hidden="true">▦</span><strong>${name}</strong>
+    </div>
+    ${workers.length ? html`<div class="pool-health-metrics">
+      <div>
+        <span>Workers online</span><strong>${online.length}<small> / ${workers.length}</small></strong>
+        <progress aria-label="Workers online" value=${online.length} max=${workers.length}></progress>
+      </div>
+      <div>
+        <span>Slots in use</span><strong>${active}<small> / ${slots}</small></strong>
+        <progress aria-label="Slots in use" value=${active} max=${slots || 1}></progress>
+      </div>
+    </div>` : html`<span class="muted">No registered workers</span>`}
+    <div class="overview-worker-badges">
+      ${deleted ? html`<span class="badge badge-offline">Pool deleted</span>` : null}
+      ${offline ? html`<span class="badge badge-offline">${offline} offline</span>` : null}
+      ${draining ? html`<span class="badge badge-warning">${draining} draining</span>` : null}
+      ${lowDisk ? html`<span class="badge badge-failed">${lowDisk} low disk</span>` : null}
+      ${warnings ? html`<span class="badge badge-warning">${warnings} with warnings</span>` : null}
+    </div>
+  </li>`;
+}
+
+function renderOverview() {
+  const workerGroups = groupWorkersByPool(state.workers);
+  const totalSessions = state.sessions.length;
+  const passedSessions = state.sessions.filter(s => s.status === 'PASSED').length;
+  const failedSessions = state.sessions.filter(s => s.status === 'FAILED').length;
+  const runningSessions = state.sessions.filter(s => s.status === 'RUNNING').length;
+  const completedCount = passedSessions + failedSessions;
+  const passRate = completedCount > 0 ? Math.round((passedSessions / completedCount) * 100) : 100;
+
+  const onlineWorkers = state.workers.filter(w => w.state !== 'OFFLINE').length;
+  const busyWorkers = state.workers.filter(w => w.state === 'BUSY').length;
+
+  let totalBlobs = 0;
+  let cachedBlobs = 0;
+  let totalSerial = 0;
+  let totalWall = 0;
+  for (const s of state.sessions) {
+    totalBlobs += s.totalBlobs || 0;
+    cachedBlobs += s.cachedBlobs || 0;
+    if (s.serialDurationMs > 0 && s.wallDurationMs > 0) {
+      totalSerial += s.serialDurationMs;
+      totalWall += s.wallDurationMs;
+    }
+  }
+  const cacheHitPct = totalBlobs > 0 ? ((cachedBlobs / totalBlobs) * 100).toFixed(1) : '0.0';
+  const avgSpeedup = totalWall > 0 ? `${(totalSerial / totalWall).toFixed(1)}x` : '1.0x';
+  const flakySuites = state.history.filter(h => h.flakyRuns > 0).length;
+
+  return html`
+    <div>
+      <div class="page-header overview-header">
+        <div>
+          <h1 class="page-title">Test Distribution Control Plane</h1>
+          <p class="page-subtitle">Real-time LPT partition scheduling, content-addressed classpath & workspace caching, and Citrus execution telemetry.</p>
+        </div>
+        <button type="button" class="btn overview-refresh" aria-busy=${String(overviewRefreshing)}
+            onClick=${refreshOverview}>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+               stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20 7v5h-5 M19.5 12a7.5 7.5 0 1 0-2.2 5.3"></path>
+          </svg>
+          ${overviewRefreshing ? 'Refreshing…' : 'Refresh'}
+        </button>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">Build Sessions</div>
+          <div class="kpi-value">${totalSessions}</div>
+          <div class="kpi-meta">${runningSessions} active · ${failedSessions} failed</div>
+        </div>
+        <div class="kpi-card accent-emerald">
+          <div class="kpi-label">Session Pass Rate</div>
+          <div class="kpi-value">${passRate}%</div>
+          <div class="kpi-meta">${passedSessions} passed completed runs</div>
+        </div>
+        <div class="kpi-card accent-blue">
+          <div class="kpi-label">Online Workers</div>
+          <div class="kpi-value">${onlineWorkers} / ${state.workers.length}</div>
+          <div class="kpi-meta">${busyWorkers} executing partitions now</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Distribution Speedup</div>
+          <div class="kpi-value">${avgSpeedup}</div>
+          <div class="kpi-meta">${formatDuration(totalSerial)} serial vs ${formatDuration(totalWall)} wall</div>
+        </div>
+        <div class="kpi-card accent-emerald">
+          <div class="kpi-label">Blob Cache Efficiency</div>
+          <div class="kpi-value">${cacheHitPct}%</div>
+          <div class="kpi-meta">${cachedBlobs} / ${totalBlobs} SHA-256 artifacts reused</div>
+        </div>
+        <div class="kpi-card accent-amber">
+          <div class="kpi-label">Flaky Tests Detected</div>
+          <div class="kpi-value">${flakySuites}</div>
+          <div class="kpi-meta">Passed on automatic worker retry</div>
+        </div>
+      </div>
+
+      <div class="overview-grid">
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">Recent Build Sessions</h2>
+            <button class="btn btn-sm" onClick=${() => setView('sessions')}>View All →</button>
+          </div>
+          ${renderSessionsTable(groupSessions(state.sessions).slice(0, 6))}
+        </div>
+
+        <div class="card pool-health-card">
+          <div class="card-header">
+            <h2 class="card-title">Worker Health by Pool</h2>
+            <button class="btn btn-sm" onClick=${() => setView('workers')}>View Workers →</button>
+          </div>
+          <div class="card-body">
+            ${state.poolListError ? html`<p role="status">${state.poolListError}</p>` : null}
+            ${workerGroups.length
+              ? html`<ul class="pool-health-list">${workerGroups.map(renderPoolHealth)}</ul>`
+              : html`<div class="empty-state">No workers registered yet.</div>`}
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function trashIcon() {
+  return html`<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+        stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M4 7h16m-11 0V4h6v3M6.5 7l1 13h9l1-13M10 10.5v6m4-6v6"/>
+      </svg>`;
+}
+
+const deleteTargets = {
+  worker: {
+    title: 'Delete offline worker?',
+    detail: 'This worker will be removed from the worker list.',
+    conflict: 'The worker is online. Wait for it to go offline before deleting it.',
+    path: id => `/api/v1/workers/${encodeURIComponent(id)}`
+  },
+  session: {
+    title: 'Delete session?',
+    detail: 'This session and its test results will be permanently deleted.',
+    conflict: 'Wait for the session to finish before deleting it.',
+    path: id => `/api/v1/sessions/${encodeURIComponent(id)}`
+  },
+  group: {
+    title: 'Delete shard group?',
+    detail: 'All sessions in this group and their test results will be permanently deleted.',
+    conflict: 'Wait for every shard to finish before deleting this group.',
+    path: id => `/api/v1/run-groups?name=${encodeURIComponent(id)}`
+  }
+};
+
+function deleteRecordButton(type, id, running = false) {
+  const label = 'Delete ' + type;
+  const focusId = `delete-${type}-${id}`;
+  return html`<button class="record-delete" type="button" disabled=${running}
+    aria-label=${label + ' ' + id} data-focus-id=${focusId}
+    title=${running ? 'Wait for all shards to finish' : label}
+    onClick=${event => {
+      event.stopPropagation();
+      openDeleteDialog(type, id, focusId, label);
+    }}>${trashIcon()}</button>`;
+}
+
+function openDeleteDialog(type, id, focusId, action) {
+  const target = deleteTargets[type];
+  const dialog = html`<dialog class="record-delete-dialog" aria-labelledby="delete-title" aria-describedby="delete-target delete-detail">
+    <div class="delete-content">
+      <header class="delete-heading">
+        <span class="delete-emblem">${trashIcon()}</span>
+        <h2 id="delete-title">${target.title}</h2>
+      </header>
+      <p id="delete-detail" aria-live="polite">${type === 'group' ? 'Counting shards and test results…' : target.detail}</p>
+      <div id="delete-target" class="delete-target mono">${id}</div>
+      <p role="alert" hidden></p>
+    </div>
+    <div class="delete-actions">
+      <button class="btn" type="button" autofocus onClick=${() => dialog.close()}>Cancel</button>
+      <button class="btn btn-danger" type="button" disabled=${type === 'group'} onClick=${confirmDeletion}>${action}</button>
+    </div>
+  </dialog>`;
+  let pending = false;
+  let preview;
+  async function loadGroupPreview() {
+    const detail = dialog.querySelector('#delete-detail');
+    const confirm = dialog.querySelector('.btn-danger');
+    confirm.disabled = true;
+    try {
+      preview = await apiGet(target.path(id));
+      const { shardCount, resultCount, running } = preview;
+      if (!shardCount || running) {
+        detail.textContent = running ? target.conflict : 'This shard group has already been deleted.';
+        return;
+      }
+      detail.textContent = `This will permanently delete ${shardCount.toLocaleString()} ${shardCount === 1 ? 'shard' : 'shards'} and ${resultCount.toLocaleString()} test ${resultCount === 1 ? 'result' : 'results'}.`;
+      confirm.disabled = false;
+    } catch {
+      detail.textContent = 'Could not load the deletion counts. Close this dialog and try again.';
+    }
+  }
+  async function confirmDeletion() {
+    if (pending) return;
+    pending = true;
+    const buttons = dialog.querySelectorAll('button');
+    const error = dialog.querySelector('[role="alert"]');
+    error.hidden = true;
+    buttons.forEach(button => { button.disabled = true; });
+    buttons[1].textContent = 'Deleting…';
+    try {
+      const counts = type === 'group' ? `&expectedCounts=${preview.shardCount}:${preview.resultCount}` : '';
+      await apiDelete(target.path(id) + counts);
+    } catch (err) {
+      if (err.status !== 404) {
+        pending = false;
+        error.textContent = err.status === 409 ? target.conflict : `Deletion failed. ${err.message}`;
+        error.hidden = false;
+        buttons.forEach(button => { button.disabled = false; });
+        buttons[1].textContent = action;
+        buttons[0].focus();
+        if (type === 'group' && err.status === 412) {
+          error.textContent = 'This group changed. Review the updated counts before deleting.';
+          await loadGroupPreview();
+        }
+        return;
+      }
+    }
+    if (type === 'group') state.expandedRunGroups.delete(id);
+    try {
+      await refreshAll();
+    } finally {
+      // The record is already deleted; a failed refresh must not leave the dialog locked.
+      pending = false;
+      dialog.close();
+    }
+  }
+  dialog.addEventListener('cancel', event => { if (pending) event.preventDefault(); });
+  dialog.addEventListener('close', () => {
+    dialog.remove();
+    const trigger = document.querySelector(`[data-focus-id="${CSS.escape(focusId)}"]`);
+    const searchId = type === 'worker' ? 'workers-search' : 'sessions-search';
+    (trigger || document.querySelector(`[data-focus-id="${searchId}"]`))?.focus();
+  }, { once: true });
+  document.body.append(dialog);
+  dialog.showModal();
+  if (type === 'group') loadGroupPreview();
+}
+
+// Preserve newest-first order and paginate whole groups, so a shard stays with its siblings.
+function groupSessions(sessions) {
+  const rows = [];
+  const groups = new Map();
+  for (const session of sessions) {
+    if (!session.runGroup) {
+      rows.push(session);
+      continue;
+    }
+    if (!groups.has(session.runGroup)) {
+      const group = { runGroup: session.runGroup, shards: [] };
+      groups.set(session.runGroup, group);
+      rows.push(group);
+    }
+    groups.get(session.runGroup).shards.push(session);
+  }
+  return rows;
+}
+
+function renderLocationCounts(counts) {
+  return counts?.local > 0 ? html`<div class="kpi-meta">Distinct tests · ${counts.local.toLocaleString()} local · ${counts.workers.toLocaleString()} on workers</div>` : null;
+}
+
+function renderRunGroup(group, showActions) {
+  const expanded = state.expandedRunGroups.has(group.runGroup);
+  const shards = group.shards;
+  const counts = new Map();
+  for (const shard of shards) counts.set(shard.status, (counts.get(shard.status) || 0) + 1);
+  const locations = shards.every(s => s.executionCounts) ? shards.reduce((sum, s) => ({
+    local: sum.local + s.executionCounts.local,
+    workers: sum.workers + s.executionCounts.workers
+  }), { local: 0, workers: 0 }) : null;
+  const tests = shards.reduce((sum, shard) => sum + shard.totalTests, 0);
+  const startedAt = Math.min(...shards.map(s => s.startedAt));
+  const finishedAt = counts.has('RUNNING') ? Date.now() : Math.max(...shards.map(s => s.finishedAt));
+  const branches = new Set(shards.map(s => s.gitBranch || 'local'));
+  const commits = new Set(shards.map(s => s.gitCommit));
+  const action = expanded ? 'Hide' : 'Show';
+  return html`<tr class="shard-group-row">
+    <td>
+      <strong>Sharded build</strong>
+      <div class="shard-group-id mono">${group.runGroup}</div>
+      <button class="btn btn-sm" type="button" data-focus-id=${'run-group-' + group.runGroup}
+        aria-label=${action + ' shards for ' + group.runGroup}
+        aria-expanded=${String(expanded)} onClick=${() => {
+          if (expanded) state.expandedRunGroups.delete(group.runGroup);
+          else state.expandedRunGroups.add(group.runGroup);
+          renderApp();
+        }}>${action} ${shards.length} ${shards.length === 1 ? 'shard' : 'shards'}</button>
+    </td>
+    <td>${branches.size === 1 ? shards[0].gitBranch || 'local' : 'Multiple branches'}
+      <div class="shard-group-id mono">${commits.size === 1 ? (shards[0].gitCommit || '').slice(0, 10) : 'Multiple commits'}</div>
+    </td>
+    <td><div class="shard-status-list">${[...counts].map(([status, count]) => html`
+      <span class=${'badge badge-' + status.toLowerCase()}>${count} ${status.toLowerCase()}</span>
+    `)}</div></td>
+    <td><strong>${tests.toLocaleString()}</strong>${renderLocationCounts(locations)}</td>
+    <td>—</td>
+    <td class="mono">${formatDuration(Math.max(0, finishedAt - startedAt))}</td>
+    <td>${formatAgo(startedAt)}</td>
+    ${showActions ? html`<td>${deleteRecordButton('group', group.runGroup, counts.has('RUNNING'))}</td>` : null}
+  </tr>`;
+}
+
+function renderSessionsTable(rows, showActions = false) {
+  if (!rows || rows.length === 0) {
+    return html`<div class="empty-state">No matching build sessions found.</div>`;
+  }
+  return html`
+    <div class="table-wrap" data-scroll-key="sessions">
+      <table>
+        <thead>
+          <tr>
+            <th>Session</th>
+            <th>Branch / Commit</th>
+            <th>Status</th>
+            <th>Tests</th>
+            <th>Cache Hit</th>
+            <th>Wall / Speedup</th>
+            <th>Started</th>
+            ${showActions ? html`<th>Actions</th>` : null}
+          </tr>
+        </thead>
+        ${rows.map(row => html`<tbody class=${row.shards ? 'shard-group' : undefined}
+            aria-label=${row.shards ? row.runGroup : undefined}>
+          ${(row.shards && state.expandedRunGroups.has(row.runGroup) ? [row, ...row.shards] : [row]).map(s => {
+            if (s.shards) return renderRunGroup(s, showActions);
+            const total = Math.max(1, s.totalTests || (s.passedTests + s.failedTests + s.skippedTests));
+            const passPct = Math.round(((s.passedTests || 0) / total) * 100);
+            const failPct = Math.round(((s.failedTests || 0) / total) * 100);
+            const skipPct = Math.max(0, 100 - passPct - failPct);
+            const cachePct = s.totalBlobs > 0 ? `${Math.round((s.cachedBlobs / s.totalBlobs) * 100)}%` : '—';
+            const speedup = (s.serialDurationMs > 0 && s.wallDurationMs > 0)
+              ? `${(s.serialDurationMs / s.wallDurationMs).toFixed(1)}x`
+              : null;
+            const wallLabel = s.wallDurationMs > 0
+              ? formatDuration(s.wallDurationMs)
+              : (s.status === 'RUNNING' ? `live · ${formatDuration(Math.max(0, Date.now() - s.startedAt))}` : '—');
+            return html`
+              <tr class="clickable-row" onClick=${() => loadSessionDetail(s.sessionId, true)}>
+                <td>
+                  ${s.runGroup ? html`<div class="shard-child">
+                    <strong>${s.projectName || 'Shard'}</strong>
+                    <div class="mono shard-group-id">${s.sessionId}</div>
+                  </div>` : html`
+                    <div class="mono" style="font-weight:700;color:var(--citrus-orange-deep)">${s.sessionId}</div>
+                    <div style="font-size:11.5px;color:var(--text-muted)">${s.projectName || 'citrus'}</div>
+                  `}
+                  ${Array.isArray(s.modules) && s.modules.length > 0 ? html`
+                    <div class="session-modules" title=${s.modules.join('\n')}>${modulesLabel(s)}</div>
+                  ` : null}
+                </td>
+                <td>
+                  <div style="font-weight:600">${s.gitBranch || 'local'}</div>
+                  <div class="mono" style="font-size:11.5px;color:var(--text-muted)">${(s.gitCommit || '').slice(0, 10) || 'working-tree'}</div>
+                </td>
+                <td title=${s.failureReason || ''}>${statusBadge(s.status)}</td>
+                <td>
+                  <div style="font-size:12.5px;font-weight:600;margin-bottom:4px">
+                    <span style="color:var(--emerald-text)">${s.passedTests}✓</span> ·
+                    <span style="color:var(--rose-text)"> ${s.failedTests}✗</span> ·
+                    <span style="color:var(--text-muted)"> ${s.skippedTests}↷</span>
+                    ${s.totalTests > 0 ? html` <span style="color:var(--text-muted);font-weight:500">/ ${s.totalTests}</span>` : null}
+                  </div>
+                  <div class="progress-mini">
+                    <span class="progress-seg-pass" style=${`width:${passPct}%`}></span>
+                    <span class="progress-seg-fail" style=${`width:${failPct}%`}></span>
+                    <span class="progress-seg-skip" style=${`width:${skipPct}%`}></span>
+                  </div>
+                  ${renderLocationCounts(s.executionCounts)}
+                </td>
+                <td class="mono">${cachePct}</td>
+                <td>
+                  <span class="mono">${wallLabel}</span>
+                  ${speedup ? html` <span class="speedup-badge">${speedup}</span>` : null}
+                </td>
+                <td style="color:var(--text-muted);font-size:12.5px">${formatAgo(s.startedAt)}</td>
+                ${showActions ? html`<td>${s.status !== 'RUNNING' ? deleteRecordButton('session', s.sessionId) : null}</td>` : null}
+              </tr>
+            `;
+          })}
+        </tbody>`)}
+      </table>
+    </div>
+  `;
+}
+
+function renderSessionResults() {
+  const q = state.sessionQuery.trim().toLowerCase();
+  const matches = s => {
+    if (state.sessionStatusFilter !== 'ALL' && s.status !== state.sessionStatusFilter) return false;
+    if (!q) return true;
+    return (s.sessionId || '').toLowerCase().includes(q)
+      || (s.gitBranch || '').toLowerCase().includes(q)
+      || (s.gitCommit || '').toLowerCase().includes(q)
+      || (s.projectName || '').toLowerCase().includes(q)
+      || (s.runGroup || '').toLowerCase().includes(q);
+  };
+  const filtered = groupSessions(state.sessions).filter(row => row.shards ? row.shards.some(matches) : matches(row));
+
+  const page = paginate('sessions', filtered, 25, `${state.sessionStatusFilter}|${q}`);
+  return html`<div class="card" id="session-results">${renderSessionsTable(page.items, true)}${page.controls}</div>`;
+}
+
+function renderSessionsExplorer() {
+  const statuses = ['ALL', 'RUNNING', 'PASSED', 'FAILED', 'ABORTED'];
+  return html`
+    <div>
+      <div class="page-header">
+        <div>
+          <h1 class="page-title">Build Sessions Explorer</h1>
+          <p class="page-subtitle">Inspect distributed build sessions, artifact cache hit rates, and test outcomes.</p>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <input
+          class="search-input explorer-search"
+          data-focus-id="sessions-search"
+          type="search"
+          aria-label="Filter sessions by session ID, run group, branch, commit, or project"
+          placeholder="Session, group, branch, commit, or project"
+          value=${state.sessionQuery}
+          onInput=${e => {
+            state.sessionQuery = e.target.value;
+            document.getElementById('session-results').replaceWith(renderSessionResults());
+          }}
+        />
+        <div class="pill-group">
+          ${statuses.map(st => html`
+            <button
+              class=${`filter-pill ${state.sessionStatusFilter === st ? 'active' : ''}`}
+              onClick=${() => { state.sessionStatusFilter = st; renderApp(); }}
+            >${st}</button>
+          `)}
+        </div>
+      </div>
+
+      ${renderSessionResults()}
+    </div>
+  `;
+}
+
+// One color per module, stable for a session: modules in the order they started (reactor order).
+const MODULE_PALETTE = ['#10b981', '#6366f1', '#f97316', '#0ea5e9', '#d946ef', '#84cc16', '#eab308', '#14b8a6', '#f43f5e', '#8b5cf6'];
+
+function moduleOrder(session, partitions) {
+  const ordered = Array.isArray(session.modules) ? [...session.modules] : [];
+  const byStart = [...partitions].sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
+  for (const p of byStart) {
+    const m = p.moduleName || 'default';
+    if (!ordered.includes(m)) ordered.push(m);
+  }
+  return ordered;
+}
+
+function moduleColor(modules, moduleName) {
+  const idx = modules.indexOf(moduleName || 'default');
+  return MODULE_PALETTE[(idx < 0 ? 0 : idx) % MODULE_PALETTE.length];
+}
+
+function modulesLabel(session) {
+  const modules = Array.isArray(session.modules) ? session.modules : [];
+  return modules.length === 1 ? modules[0] : `${modules.length} modules`;
+}
+
+// Client-side pagination: one page of items plus pager controls; the page is remembered per table and clamped when
+// filters shrink the list. `context` names the session and filters the list depends on: when it changes, the table
+// returns to its first page.
+function paginate(key, items, pageSize = 25, context = '') {
+  if (state.pageContexts[key] !== context) {
+    state.pageContexts[key] = context;
+    state.pages[key] = 0;
+  }
+  const total = items.length;
+  const pageCount = Math.max(1, Math.ceil(total / pageSize));
+  const page = Math.min(Math.max(0, state.pages[key] || 0), pageCount - 1);
+  const go = target => { state.pages[key] = target; renderApp(); };
+  const from = total === 0 ? 0 : page * pageSize + 1;
+  const to = Math.min(total, (page + 1) * pageSize);
+  return {
+    items: items.slice(page * pageSize, (page + 1) * pageSize),
+    controls: total <= pageSize ? null : html`
+      <div class="pager">
+        <span>Showing ${from}–${to} of ${total}</span>
+        <button class="btn btn-sm" disabled=${page === 0} onClick=${() => go(0)}>« First</button>
+        <button class="btn btn-sm" disabled=${page === 0} onClick=${() => go(page - 1)}>‹ Prev</button>
+        <span class="mono">Page ${page + 1} / ${pageCount}</span>
+        <button class="btn btn-sm" disabled=${page >= pageCount - 1} onClick=${() => go(page + 1)}>Next ›</button>
+        <button class="btn btn-sm" disabled=${page >= pageCount - 1} onClick=${() => go(pageCount - 1)}>Last »</button>
+      </div>
+    `
+  };
+}
+
+// Where a partition's time went: before its first test (worker setup: classpath, JVM or class loader, JUnit and
+// framework bootstrap), running tests, and after its last test (reporting, workspace cleanup). Derived from the
+// recorded test timestamps; null when no test of the partition has finished yet.
+function partitionTiming(p, tests) {
+  if (!(p.startedAt > 0)) return null;
+  const end = p.finishedAt > 0 ? p.finishedAt : Date.now();
+  const own = (tests || []).filter(t => t.partitionId === p.partitionId && (!t.attempt || t.attempt === p.attempt)
+    && t.status !== 'STARTED' && t.recordedAt > 0);
+  if (own.length === 0) return null;
+  const firstStart = Math.max(p.startedAt, Math.min(...own.map(t => t.recordedAt - (t.durationMs || 0))));
+  const lastEnd = Math.min(end, Math.max(...own.map(t => t.recordedAt)));
+  return {
+    total: end - p.startedAt,
+    setup: Math.max(0, firstStart - p.startedAt),
+    tests: Math.max(0, lastEnd - firstStart),
+    wrapUp: Math.max(0, end - lastEnd),
+    testTime: own.reduce((sum, t) => sum + (t.durationMs || 0), 0)
+  };
+}
+
+// Bar labels always stay inside their bar: shortened with an ellipsis to fit, or omitted when nothing readable fits.
+// The full partition id is always in the bar's tooltip.
+const BAR_LABEL_CHAR_PX = 6.8;
+const BAR_LABEL_PADDING_PX = 16;
+
+function fitBarLabel(label, barWidth) {
+  const maxChars = Math.floor((barWidth - BAR_LABEL_PADDING_PX) / BAR_LABEL_CHAR_PX);
+  if (label.length <= maxChars) {
+    return label;
+  }
+  const distinctive = label.replace(/^part-/, '');  // every partition id shares this prefix
+  if (distinctive.length <= maxChars) {
+    return distinctive;
+  }
+  return maxChars >= 5 ? `${distinctive.slice(0, maxChars - 1)}…` : '';
+}
+
+function fitWorkerLaneLabel(label) {
+  const characters = Array.from(label);
+  return characters.length <= 16 ? label : `${characters.slice(0, 15).join('')}…`;
+}
+
+// The session records worker activity, so Maven build time is inferred from idle time between modules.
+function mavenBuildGaps(partitions, endOf) {
+  const started = partitions.filter(p => p.startedAt > 0).sort((a, b) => a.startedAt - b.startedAt);
+  const gaps = [];
+  let latest = null;
+  for (const p of started) {
+    const previousEnd = latest ? endOf(latest) : 0;
+    if (latest?.finishedAt > 0 && latest.moduleName && p.moduleName &&
+        latest.moduleName !== p.moduleName && previousEnd < p.startedAt) {
+      gaps.push({ start: previousEnd, end: p.startedAt, from: latest.moduleName, to: p.moduleName });
+    }
+    if (endOf(p) > previousEnd) {
+      latest = p;
+    }
+  }
+  return gaps;
+}
+
+function toggleWaterfall() {
+  state.waterfallExpanded = !state.waterfallExpanded;
+  renderApp();
+  document.querySelector('[data-focus-id="waterfall-toggle"]')?.focus();
+}
+
+function renderModuleLegend(modules, filters) {
+  function select(module) {
+    filters.module = filters.module === module ? '' : module;
+    renderApp();
+  }
+  function moduleButton(name) {
+    return html`<button type="button" class="legend-item module-filter" data-focus-id=${'waterfall-module-' + name}
+        aria-pressed=${String(filters.module === name)} onClick=${() => select(name)}>
+      <span class="legend-swatch" style=${`background:${moduleColor(modules, name)}`}></span> ${name}</button>`;
+  }
+  function choices() {
+    const query = filters.moduleQuery.trim().toLowerCase();
+    const matches = modules.filter(name => name.toLowerCase().includes(query));
+    return html`<div class="waterfall-legend module-choices">
+      <button type="button" class="legend-item module-filter" data-focus-id="waterfall-all-modules"
+          aria-pressed=${String(!filters.module)} onClick=${() => select('')}>All modules</button>
+      ${filters.module && !matches.includes(filters.module) ? moduleButton(filters.module) : null}
+      ${matches.map(moduleButton)}
+      ${query && !matches.length ? html`<span role="status">No matching modules</span>` : null}
+    </div>`;
+  }
+  return html`
+      <div class="module-legend">
+        <input class="search-input module-legend-search" type="search" data-focus-id="waterfall-module-search"
+            aria-label="Search modules" placeholder="Search modules…" value=${filters.moduleQuery}
+            onInput=${event => {
+              filters.moduleQuery = event.target.value;
+              event.target.parentElement.querySelector('.module-choices').replaceWith(choices());
+            }} />
+        ${choices()}
+      </div>
+      <div class="waterfall-legend">
+        <span class="legend-item legend-outline"><span class="legend-swatch legend-swatch-outline" style="border-color:#ef4444"></span> Failed</span>
+        <span class="legend-item legend-outline"><span class="legend-swatch legend-swatch-outline" style="border-color:#3b82f6;border-style:dashed"></span> Running</span>
+        <span class="legend-item legend-outline"><span class="legend-swatch legend-swatch-outline" style="border-color:#f59e0b;border-style:dashed"></span> Lost / Requeued</span>
+        <span style="margin-left:auto;font-size:12px;color:var(--text-muted)">Hover a bar for details · click to inspect</span>
+      </div>
+
+  `;
+}
+
+function renderWaterfallSvg(session, partitions, modules, selectedModule) {
+  if (!partitions || partitions.length === 0) {
+    return html`<div class="empty-state">${selectedModule ? 'No partitions recorded for this module.' : 'No partitions recorded for this session yet.'}</div>`;
+  }
+
+  const minStart = Math.min(...partitions.map(p => p.startedAt > 0 ? p.startedAt : session.startedAt));
+  const nowMs = Date.now();
+  const estOf = p => Math.max(300, p.estimatedDurationMs || 1000);
+  const startOf = p => p.startedAt > 0 ? p.startedAt : minStart;
+  const endOf = p => p.finishedAt > 0
+    ? p.finishedAt
+    : ((p.state === 'RUNNING' || p.state === 'ASSIGNED') ? Math.max(startOf(p), nowMs) : startOf(p) + estOf(p));
+  const maxEnd = Math.max(
+    minStart + 1000,
+    !selectedModule && session.finishedAt > 0 ? session.finishedAt : 0,
+    ...partitions.map(endOf)
+  );
+  const totalSpan = Math.max(1000, maxEnd - minStart);
+
+  // Group partitions by worker swimlane
+  const lanes = new Map();
+  for (const p of partitions) {
+    const laneKey = p.workerId || null;
+    if (!lanes.has(laneKey)) lanes.set(laneKey, []);
+    lanes.get(laneKey).push(p);
+  }
+
+  const laneEntries = [];
+  for (const [workerId, parts] of lanes) {
+    if (!workerId) {
+      laneEntries.push({ workerId, parts });
+      continue;
+    }
+    // Session history records the worker and interval, but no physical slot identifier.
+    const tracks = [];
+    const untimed = [];
+    for (const part of parts.sort((a, b) => startOf(a) - startOf(b)
+        || a.partitionId.localeCompare(b.partitionId) || a.attempt - b.attempt)) {
+      if (!(part.startedAt > 0) || !(part.finishedAt > 0 || part.state === 'RUNNING')) {
+        untimed.push(part);
+        continue;
+      }
+      const track = tracks.find(items => endOf(items[items.length - 1]) <= startOf(part));
+      if (track) track.push(part);
+      else tracks.push([part]);
+    }
+    const preparations = new Map();
+    for (const part of parts) {
+      const prep = part.inputPreparation;
+      if (!prep) continue;
+      const key = prep.startedAt + '/' + prep.readyAt;
+      const interval = preparations.get(key) || { ...prep, partitionCount: 0 };
+      interval.partitionCount++;
+      preparations.set(key, interval);
+    }
+    if (preparations.size) laneEntries.push({ workerId, parts: [], preparations: [...preparations.values()] });
+    const liveWorker = session.status === 'RUNNING' && state.workers.find(worker => worker.workerId === workerId);
+    const labelSlots = tracks.length > 1 || liveWorker?.connectedSlots > 1;
+    tracks.forEach((parts, index) => laneEntries.push({ workerId, parts, slot: labelSlots ? index + 1 : null }));
+    if (untimed.length) laneEntries.push({ workerId, parts: untimed, untimed: true });
+  }
+  const notes = [];
+  if (laneEntries.some(lane => lane.slot)) {
+    notes.push('Slot lanes are inferred from partition times. Bars aligned vertically on the same worker show concurrent work.');
+  }
+  if (laneEntries.some(lane => lane.preparations)) {
+    notes.push('The Inputs lane shows shared preparation. An amber underline marks each partition’s wait for those inputs.');
+  }
+  const labelWidth = 205;
+  const chartWidth = 760;
+  const svgWidth = labelWidth + chartWidth + 30;
+  const rowHeight = 46;
+  const testsByPartition = new Map();
+  for (const test of state.sessionDetail?.tests || []) {
+    if (!testsByPartition.has(test.partitionId)) testsByPartition.set(test.partitionId, []);
+    testsByPartition.get(test.partitionId).push(test);
+  }
+  const buildGaps = state.showMavenBuildTime ? mavenBuildGaps(partitions, endOf) : [];
+  const headerHeight = buildGaps.length > 0 ? 60 : 34;
+  const svgHeight = headerHeight + laneEntries.length * rowHeight + 16;
+  const timeToX = time => labelWidth + ((time - minStart) / totalSpan) * chartWidth;
+  let lastGapLabelEnd = labelWidth;
+
+  // Fill shows the module; the outline shows the state.
+  const outlineFor = st => {
+    switch (st) {
+      case 'FAILED': return { stroke: '#ef4444', width: 3, dash: '' };
+      case 'LOST': return { stroke: '#f59e0b', width: 3, dash: '5,3' };
+      case 'RUNNING':
+      case 'ASSIGNED': return { stroke: '#3b82f6', width: 2, dash: '4,3' };
+      default: return { stroke: 'none', width: 0, dash: '' };
+    }
+  };
+
+  const ticks = [0, 0.25, 0.5, 0.75, 1];
+
+  return html`
+    <div>
+      ${notes.length ? html`<p class="waterfall-slot-note">${notes.join(' ')}</p>` : null}
+      <div class="waterfall-scroll" data-scroll-key="waterfall" tabindex="0" aria-label="Worker partition timeline">
+        <svg style="width:100%;height:auto;display:block" viewBox=${`0 0 ${svgWidth} ${svgHeight}`}>
+          <defs>
+            <clipPath id="waterfall-worker-label-clip">
+              <rect x="14" width=${labelWidth - 84} height=${svgHeight} />
+            </clipPath>
+          </defs>
+          ${ticks.map((t, tIdx) => {
+            const x = labelWidth + Math.round(t * chartWidth);
+            const label = formatDuration(Math.round(t * totalSpan));
+            const anchor = tIdx === ticks.length - 1 ? 'end' : 'middle';
+            return html`
+              <g>
+                <line x1=${x} y1="28" x2=${x} y2=${svgHeight - 8} stroke="#94a3b8" stroke-opacity="0.25" stroke-dasharray="3,3" />
+                <text x=${x} y="20" text-anchor=${anchor} font-size="11" fill="#64748b">${label}</text>
+              </g>
+            `;
+          })}
+
+          ${buildGaps.length > 0 ? html`
+            <text class="waterfall-gap-heading" x="14" y="45">Maven build time (estimated)</text>
+          ` : null}
+          ${buildGaps.map(gap => {
+            const x = timeToX(gap.start);
+            const endX = timeToX(gap.end);
+            const width = endX - x;
+            const center = x + width / 2;
+            const duration = formatDuration(gap.end - gap.start);
+            const chipWidth = Math.max(32, duration.length * 6 + 12);
+            const labelX = center - chipWidth / 2;
+            const showLabel = labelX >= lastGapLabelEnd && labelX + chipWidth <= svgWidth - 8;
+            if (showLabel) {
+              lastGapLabelEnd = labelX + chipWidth + 6;
+            }
+            const tooltip = `Maven build time (estimated) · ${gap.from} → ${gap.to} · ${duration}`;
+            return html`
+              <g class="waterfall-build-gap" role="img" aria-label=${tooltip}>
+                <title>${tooltip}</title>
+                <rect class="waterfall-gap-band" x=${x} y="52" width=${width} height=${svgHeight - 60} />
+                <path class="waterfall-gap-edges" d=${`M ${x} ${svgHeight - 8} V 52 H ${endX} V ${svgHeight - 8}`} />
+                ${showLabel ? html`
+                  <rect class="waterfall-gap-chip" x=${labelX} y="32" width=${chipWidth} height="17" rx="8.5" />
+                  <text class="waterfall-gap-duration" x=${center} y="44" text-anchor="middle">${duration}</text>
+                ` : null}
+              </g>
+            `;
+          })}
+
+          ${laneEntries.map(({ workerId, parts: laneParts, slot, preparations, untimed }, idx) => {
+            const y = headerHeight + idx * rowHeight;
+            const workerLabel = workerId || 'Unassigned';
+            const first = idx === 0 || laneEntries[idx - 1].workerId !== workerId;
+            const slotLabel = preparations ? 'Inputs' : slot ? `Slot ${slot}` : untimed ? 'Untimed' : '';
+            const laneLabel = [workerLabel, slotLabel].filter(Boolean).join(' · ');
+            return html`
+              <g>
+                <rect x="4" y=${y + 3} width=${svgWidth - 8} height=${rowHeight - 6} rx="6" fill="#94a3b8" fill-opacity="0.07" pointer-events="none" />
+                <g class="waterfall-worker-label" role="img" aria-label=${laneLabel}>
+                  <title>${workerLabel}</title>
+                  ${first || !slotLabel ? html`<text x="14" y=${y + 26} font-size="12" font-weight="600" fill="currentColor"
+                    clip-path="url(#waterfall-worker-label-clip)">${fitWorkerLaneLabel(workerLabel)}</text>` : null}
+                  ${slotLabel ? html`
+                    <rect class="waterfall-slot-chip" x=${labelWidth - 65} y=${y + 12} width="55" height="22" rx="7" />
+                    <text class="waterfall-slot-label" x=${labelWidth - 37} y=${y + 27} text-anchor="middle">${slotLabel}</text>
+                  ` : null}
+                </g>
+                ${(preparations || []).map(prep => {
+                  const duration = formatDuration(prep.readyAt - prep.startedAt);
+                  const label = `Shared input preparation · ${workerLabel} · ${duration} · ${prep.partitionCount} partition(s)`;
+                  return html`<g role="img" aria-label=${label}><title>${label}</title>
+                    <rect x=${timeToX(prep.startedAt)} y=${y + 14} width=${Math.max(2, timeToX(prep.readyAt) - timeToX(prep.startedAt))} height="16" rx="3" fill="#f59e0b" />
+                    <text x=${timeToX(prep.readyAt) + 6} y=${y + 26} font-size="11" fill="currentColor">${duration}</text>
+                  </g>`;
+                })}
+                ${laneParts.map(p => {
+                  const pStart = startOf(p);
+                  const pEnd = endOf(p);
+                  const x = timeToX(pStart);
+                  const width = Math.max(0, timeToX(pEnd) - x);
+                  const barLabel = `${p.partitionId} ${p.attempt > 1 ? `(#${p.attempt})` : p.state === 'LOST' ? `(LOST #${p.attempt || 1})` : ''}`.trim();
+                  const shownLabel = fitBarLabel(barLabel, width);
+                  const outline = outlineFor(p.state);
+                  const timing = partitionTiming(p, testsByPartition.get(p.partitionId));
+                  const tooltip = [
+                    `${p.moduleName || 'default'} · ${p.partitionId}${p.attempt > 1 ? ` (attempt ${p.attempt})` : ''}`,
+                    `${laneLabel} · ${p.state}`,
+                    `${(p.workUnits || []).length} work unit(s) · ${formatDuration(Math.max(0, pEnd - pStart))}`,
+                    p.inputPreparation ? `Shared input wait ${formatDuration(p.inputPreparation.waitMs)}` : null,
+                    timing ? `Before first test (estimated) ${formatDuration(timing.setup)} · tests ${formatDuration(timing.tests)} · wrap-up ${formatDuration(timing.wrapUp)}` : null,
+                    p.forkWorkspace ? 'Forked JVM workspace' : 'In worker JVM',
+                    p.errorMessage ? `Error: ${p.errorMessage}` : null
+                  ].filter(Boolean).join('\n');
+                  return html`
+                    <g class="waterfall-bar" onClick=${() => { openPartition(p); }}>
+                      <title>${tooltip}</title>
+                      <rect x=${x} y=${y + 8} width=${width} height=${rowHeight - 16} rx="6"
+                        fill=${moduleColor(modules, p.moduleName)}
+                        fill-opacity=${p.state === 'RUNNING' || p.state === 'ASSIGNED' ? 0.55 : 1}
+                        stroke=${outline.stroke} stroke-width=${outline.width} stroke-dasharray=${outline.dash} />
+                      ${p.inputPreparation?.waitMs > 0 ? html`
+                        <line stroke="#f59e0b" stroke-width="3" pointer-events="none"
+                          x1=${timeToX(Math.max(pStart, Math.min(pEnd, p.inputPreparation.readyAt - p.inputPreparation.waitMs)))}
+                          x2=${timeToX(Math.max(pStart, Math.min(pEnd, p.inputPreparation.readyAt)))}
+                          y1=${y + rowHeight - 9} y2=${y + rowHeight - 9} />
+                      ` : null}
+                      ${width === 0 ? html`
+                        <line x1=${x} x2=${x} y1=${y + 8} y2=${y + rowHeight - 8}
+                          stroke=${outline.width > 0 ? outline.stroke : moduleColor(modules, p.moduleName)} />
+                      ` : null}
+                      ${shownLabel ? html`<text
+                        x=${x + 8}
+                        y=${y + 26}
+                        font-size="11"
+                        font-weight="700"
+                        fill="#ffffff"
+                        pointer-events="none"
+                      >${shownLabel}</text>` : null}
+                    </g>
+                  `;
+                })}
+              </g>
+            `;
+          })}
+        </svg>
+      </div>
+    </div>
+  `;
+}
+
+function collectPartitionFailures(partitions) {
+  const latestById = new Map();
+  for (const p of partitions) {
+    const prev = latestById.get(p.partitionId);
+    if (!prev || (p.attempt || 1) >= (prev.attempt || 1)) {
+      latestById.set(p.partitionId, p);
+    }
+  }
+  const out = [];
+  for (const p of latestById.values()) {
+    if (p.state === 'FAILED' || p.state === 'LOST') {
+      out.push(p);
+    }
+  }
+  return out;
+}
+
+function testIdentity(t) {
+  return `${t.workUnitKey || t.className || ''}#${t.className || ''}#${t.testName || ''}`;
+}
+
+// Retried attempts record one execution each: count distinct tests per location and report the retries apart.
+function countTestExecutions(tests) {
+  const local = new Set();
+  const workers = new Set();
+  for (const t of tests) (t.partitionId === 'local' ? local : workers).add(testIdentity(t));
+  return { local: local.size, workers: workers.size, retries: tests.length - local.size - workers.size };
+}
+
+function collectLatestTestFailures(tests) {
+  const latestByIdentity = new Map();
+  for (const t of tests) {
+    const key = testIdentity(t);
+    const prev = latestByIdentity.get(key);
+    if (!prev || (t.attempt || 1) >= (prev.attempt || 1)) {
+      latestByIdentity.set(key, t);
+    }
+  }
+  const out = [];
+  for (const t of latestByIdentity.values()) {
+    if (t.status === 'FAILED') {
+      out.push(t);
+    }
+  }
+  return out;
+}
+
+const workspaceChangeLabels = {
+  ADDED: 'Added', MODIFIED: 'Modified', DELETED: 'Deleted', RENAMED: 'Renamed',
+  COPIED: 'Copied', TYPE_CHANGED: 'Type changed', CONFLICTED: 'Conflicted', UNKNOWN: 'File recorded'
+};
+
+function renderWorkspaceChanges(sessionId, changes) {
+  const anyDetails = changes.some(change => (change.kind && change.kind !== 'UNKNOWN') || change.patch);
+  return html`
+    <section class="card workspace-changes">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Git Changed Workspace Files (${changes.length})</h2>
+          <p class="workspace-changes-caption">
+            ${anyDetails ? 'Snapshot taken when this session started.' : changes.length ? 'This session recorded file paths only.' : ''}
+          </p>
+        </div>
+      </div>
+      <div class="card-body">
+        ${changes.length ? html`
+          <ul class="workspace-change-list">
+            ${changes.map((change, index) => {
+              const path = change.path;
+              const separator = path.lastIndexOf('/');
+              const filename = path.slice(separator + 1);
+              const directory = path.slice(0, separator + 1);
+              const kind = Object.hasOwn(workspaceChangeLabels, change.kind) ? change.kind : 'UNKNOWN';
+              const expanded = state.expandedWorkspaceChange?.sessionId === sessionId
+                && state.expandedWorkspaceChange.path === path;
+              const hasCounts = Number.isInteger(change.additions) && Number.isInteger(change.deletions);
+              const diffId = `workspace-diff-${index}`;
+              const heading = html`
+                <span class="workspace-file">
+                  <span class="mono workspace-file-name">${filename}</span>
+                  ${directory ? html`<span class="mono workspace-file-directory">${directory}</span>` : null}
+                  ${change.previousPath ? html`<span class="mono workspace-file-directory">From ${change.previousPath}</span>` : null}
+                </span>
+                <span class=${`workspace-change-kind ${kind.toLowerCase()}`}>${workspaceChangeLabels[kind]}</span>
+                ${hasCounts ? html`
+                  <span class="mono workspace-change-counts" aria-label=${`${change.additions} additions, ${change.deletions} deletions`}>
+                    <span class="workspace-added">+${change.additions}</span>
+                    <span class="workspace-deleted">−${change.deletions}</span>
+                  </span>
+                ` : null}
+              `;
+              return html`
+                <li class="workspace-change-item">
+                  ${change.patch ? html`
+                    <button type="button" class="workspace-change-row workspace-change-trigger"
+                        data-focus-id=${`workspace-file-${index}`} aria-expanded=${String(expanded)} aria-controls=${diffId}
+                        onClick=${() => {
+                          state.expandedWorkspaceChange = expanded ? null : { sessionId, path };
+                          renderApp();
+                        }}>
+                      ${heading}<span class="workspace-change-toggle" aria-hidden="true">${expanded ? '▾' : '›'}</span>
+                    </button>
+                    <div id=${diffId} hidden=${!expanded}>
+                      ${expanded ? html`
+                        <pre class="workspace-diff mono" data-scroll-key=${`diff-${path}`} tabindex="0" aria-label=${`Git diff for ${path}`}>${change.patch
+                          .split('\n').filter((line, i, lines) => line || i !== lines.length - 1)
+                          .map(line => {
+                            let style = '';
+                            if (line.startsWith('@@')) style = 'workspace-diff-hunk';
+                            else if (/^\+(?!\+\+)/.test(line)) style = 'workspace-diff-add';
+                            else if (/^-(?!--)/.test(line)) style = 'workspace-diff-delete';
+                            return html`<span class=${style}>${line || ' '}</span>`;
+                          })}</pre>
+                        ${change.patchTruncated ? html`<p class="workspace-diff-note">Preview truncated.</p>` : null}
+                      ` : null}
+                    </div>
+                  ` : html`<div class="workspace-change-row">${heading}
+                    ${kind !== 'UNKNOWN' ? html`<span class="workspace-change-unavailable">No preview captured</span>` : null}
+                  </div>`}
+                </li>
+              `;
+            })}
+          </ul>
+        ` : html`<div class="empty-state">Clean workspace — no modified files recorded.</div>`}
+      </div>
+    </section>
+  `;
+}
+
+let partitionFilters;
+function renderPartitionBreakdown(sessionId, partitions) {
+  const filters = partitionFilters;
+  const query = filters.query.trim().toLowerCase();
+  const contains = value => value?.toLowerCase().includes(query);
+  const filtered = partitions.filter(p => (!filters.state || filters.state === p.state)
+    && (!query || [p.partitionId, p.workerId, p.moduleName, p.errorMessage].some(contains)
+      || p.workUnits?.some(u => [u.key, u.className, u.methodName, u.dynamicSourceName].some(contains))));
+  const now = Date.now();
+  const elapsed = p => p.startedAt > 0 && (p.finishedAt > 0 || p.state === 'RUNNING')
+    ? Math.max(0, (p.finishedAt > 0 ? p.finishedAt : now) - p.startedAt) : -1;
+  if (filters.sort === 'duration') filtered.sort((a, b) => elapsed(b) - elapsed(a));
+  if (filters.sort === 'units') filtered.sort((a, b) => (b.workUnits?.length || 0) - (a.workUnits?.length || 0));
+  if (filters.sort === 'attempt') filtered.sort((a, b) => b.attempt - a.attempt);
+  const page = paginate('partitions', filtered, 25, JSON.stringify([sessionId, query, filters.state, filters.sort, filters.module]));
+  // Keep the input and waterfall mounted while the user types.
+  function update(key, value) {
+    filters[key] = value;
+    const current = document.querySelector('.partition-breakdown');
+    const next = renderPartitionBreakdown(sessionId, partitions);
+    for (const selector of ['[role=status]', 'tbody']) {
+      current.querySelector(selector).replaceWith(next.querySelector(selector));
+    }
+    current.querySelector('.pager')?.remove();
+    const pager = next.querySelector('.pager');
+    if (pager) current.append(pager);
+  }
+  return html`
+    <section class="card partition-breakdown">
+      <div class="card-header">
+        <h2 class="card-title">Partition Breakdown</h2>
+        <span role="status">${filtered.length} of ${partitions.length}${filters.module ? ` · ${filters.module}` : ''}</span>
+      </div>
+      <div class="toolbar partition-controls">
+        <input class="search-input" type="search" data-focus-id="partition-search"
+            aria-label="Search partitions by ID, worker, module, work unit, or error"
+            placeholder="Search partitions…" value=${filters.query}
+            onInput=${e => update('query', e.target.value)} />
+        <label>State <select data-focus-id="partition-state" value=${filters.state}
+            onChange=${e => update('state', e.target.value)}>
+          <option value="">All states</option>
+          ${['PENDING', 'ASSIGNED', 'RUNNING', 'COMPLETED', 'FAILED', 'LOST'].map(st => html`<option value=${st}>${st}</option>`)}
+        </select></label>
+        <label>Sort <select data-focus-id="partition-sort" value=${filters.sort}
+            onChange=${e => update('sort', e.target.value)}>
+          <option value="">Session order</option>
+          <option value="duration">Longest elapsed</option>
+          <option value="units">Most work units</option>
+          <option value="attempt">Highest attempt</option>
+        </select></label>
+      </div>
+      <div class="table-wrap" data-scroll-key="partitions">
+        <table>
+          <thead>
+            <tr>
+              <th>Partition</th>
+              <th>Worker</th>
+              <th>State</th>
+              <th>Attempt</th>
+              <th>Work Units</th>
+              <th>Capabilities & Resources</th>
+              <th>Duration</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${page.items.map(p => {
+              const duration = elapsed(p);
+              const dur = duration >= 0 ? formatDuration(duration) + (p.state === 'RUNNING' ? ' elapsed' : '')
+                : p.estimatedDurationMs > 0 ? 'Est. ' + formatDuration(p.estimatedDurationMs) : '—';
+              const caps = visibleCapabilities(p.requiredCapabilities);
+              const inCount = (p.inputPaths || []).length;
+              const outCount = (p.producedOutputs || []).length || (p.outputPaths || []).length;
+              return html`
+                <tr class="clickable-row" onClick=${() => { openPartition(p); }}>
+                  <td>
+                    <button type="button" class="partition-link mono" onClick=${e => {
+                      e.stopPropagation(); openPartition(p);
+                    }}>${p.partitionId}</button>
+                    ${p.moduleName ? html`<div class="mono" style="font-size:11px;color:var(--text-muted)">${p.moduleName}</div>` : null}
+                  </td>
+                  <td class="mono">${p.workerId || 'pending'}</td>
+                  <td>
+                    ${statusBadge(p.state)}
+                    ${p.errorMessage ? html`<div style="font-size:11px;color:var(--rose-text);margin-top:3px;max-width:260px">${p.errorMessage}</div>` : null}
+                  </td>
+                  <td class="mono">#${p.attempt}</td>
+                  <td>${(p.workUnits || []).length} units</td>
+                  <td>
+                    ${caps.length === 0 && inCount === 0 && outCount === 0
+                      ? html`<span style="color:var(--text-muted)">default</span>`
+                      : html`
+                          ${caps.map(([k, v]) => html`<span class="tag mono">${k}=${v}</span>`)}
+                          ${inCount > 0 ? html`<span class="tag tag-resource mono">${inCount} input(s)</span>` : null}
+                          ${outCount > 0 ? html`<span class="tag tag-resource mono">${outCount} output(s)</span>` : null}
+                        `}
+                  </td>
+                  <td class="mono">${dur}</td>
+                </tr>
+              `;
+            })}
+            ${!filtered.length ? html`<tr><td colspan="7" class="empty-state">${partitions.length ? 'No matching partitions.' : 'No partitions yet.'}</td></tr>` : null}
+          </tbody>
+        </table>
+      </div>
+      ${page.controls}
+    </section>
+  `;
+}
+
+function renderSessionDetail() {
+  if (!state.sessionDetail?.session || state.sessionDetail.session.sessionId !== state.selectedSessionId) {
+    const sessionId = state.selectedSessionId;
+    const message = sessionId
+      ? (state.sessionDetailError?.sessionId === sessionId ? state.sessionDetailError.message : 'Loading build session…')
+      : 'Select a build session from Overview or Build Sessions to inspect its waterfall timeline.';
+    return html`<div class="card"><div class="empty-state" role="status">${message}</div></div>`;
+  }
+
+  const { session, changedFiles = [], workspaceChanges, partitions = [], tests = [] } = state.sessionDetail;
+  if (partitionFilters?.sessionId !== session.sessionId) {
+    partitionFilters = { sessionId: session.sessionId, module: '', moduleQuery: '', query: '', state: '', sort: '' };
+  }
+  const selectedModule = partitionFilters.module;
+  const modules = state.detailTab === 'waterfall' ? moduleOrder(session, partitions) : [];
+  const waterfallPartitions = selectedModule
+    ? partitions.filter(p => (p.moduleName || 'default') === selectedModule)
+    : partitions;
+  const fileChanges = workspaceChanges?.length ? workspaceChanges : changedFiles.map(path => ({ path }));
+  const failures = collectLatestTestFailures(tests);
+  const partitionFailures = collectPartitionFailures(partitions);
+  const totalFailureItems = failures.length + partitionFailures.length;
+  const flakyRecoveredCount = new Set(
+    tests.filter(t => t.flaky).map(t => `${t.className || ''}#${t.testName || ''}`)
+  ).size;
+  const cachePct = session.totalBlobs > 0 ? Math.round((session.cachedBlobs / session.totalBlobs) * 100) : 0;
+  const speedup = (session.serialDurationMs > 0 && session.wallDurationMs > 0)
+    ? `${(session.serialDurationMs / session.wallDurationMs).toFixed(1)}x`
+    : '—';
+  const wallValue = session.wallDurationMs > 0
+    ? formatDuration(session.wallDurationMs)
+    : (session.status === 'RUNNING' ? `Live · ${formatDuration(Math.max(0, Date.now() - session.startedAt))}` : '—');
+
+  const executionCounts = countTestExecutions(tests);
+  const localCount = executionCounts.local;
+  const localOnly = localCount > 0 && state.localTestsSession === session.sessionId;
+  const testFilterPills = ['ALL', 'FAILED', 'FLAKY', 'PASSED', 'SKIPPED'];
+  const tq = state.testQuery.trim().toLowerCase();
+  const filteredTests = tests.filter(t => {
+    if (localOnly && t.partitionId !== 'local') return false;
+    if (state.testStatusFilter === 'FLAKY' && !t.flaky) return false;
+    if (state.testStatusFilter !== 'ALL' && state.testStatusFilter !== 'FLAKY' && t.status !== state.testStatusFilter) return false;
+    if (!tq) return true;
+    return (t.className || '').toLowerCase().includes(tq)
+      || (t.testName || '').toLowerCase().includes(tq)
+      || (t.workerId || '').toLowerCase().includes(tq)
+      || (t.partitionId || '').toLowerCase().includes(tq)
+      || (t.endpoints || []).some(ep => ep.toLowerCase().includes(tq));
+  });
+
+  return html`
+    <div>
+      <div class="page-header">
+        <div>
+          <div style="margin-bottom:6px">
+            <button class="btn btn-sm" onClick=${() => setView('sessions')}>← All Sessions</button>
+          </div>
+          <h1 class="page-title">
+            <span class="mono">${session.sessionId}</span>
+            ${statusBadge(session.status)}
+            ${speedup !== '—' ? html`<span class="speedup-badge">${speedup} speedup</span>` : null}
+          </h1>
+          <p class="page-subtitle">
+            Project <strong>${session.projectName || 'citrus'}</strong>
+            ${Array.isArray(session.modules) && session.modules.length > 0 ? html` · <span class="session-modules" title=${session.modules.join('\n')}>${modulesLabel(session)}</span>` : null}${' '}· Branch <strong class="mono">${session.gitBranch || 'local'}</strong> · Commit <code class="mono">${session.gitCommit || 'HEAD'}</code> · Started ${formatAgo(session.startedAt)}
+          </p>
+        </div>
+
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          ${session.status === 'RUNNING' ? html`
+            <button
+              class="btn btn-danger"
+              onClick=${() => handleAbortSession(session.sessionId)}
+              title="Cancel active worker partitions and abort this build session"
+            >✕ Abort Session</button>
+          ` : null}
+          <button class="btn picker-trigger" type="button" aria-haspopup="dialog" data-focus-id="session-switcher"
+              onClick=${() => openPicker({
+                trigger: 'session-switcher', title: 'Switch session', prompt: 'Search recent sessions',
+                selected: session.sessionId, recentLimit: 8,
+                options: [...state.sessions].sort((a, b) => b.startedAt - a.startedAt).map(s => ({
+                  key: s.sessionId, label: s.projectName || s.sessionId, status: s.status,
+                  detail: [s.gitBranch, s.startedAt && new Date(s.startedAt).toLocaleString(), s.sessionId].filter(Boolean).join(' · '),
+                  commit: s.gitCommit
+                })),
+                onSelect: id => loadSessionDetail(id)
+              })}>Switch session</button>
+        </div>
+      </div>
+
+      ${session.failureReason && (session.status === 'FAILED' || session.status === 'ABORTED') ? html`
+        <div
+          class=${`alert-banner session-failure-banner ${session.status === 'FAILED' ? 'alert-banner-rose' : 'alert-banner-amber'}`}
+          role="alert"
+        >
+          <div class="session-failure-title">${session.status === 'FAILED' ? 'Why this session failed' : 'Why this session was aborted'}</div>
+          <pre class="session-failure-reason" data-scroll-key="failure-reason">${session.failureReason}</pre>
+        </div>
+      ` : null}
+
+      <div class="kpi-grid">
+        <div class="kpi-card accent-emerald">
+          <div class="kpi-label">Passed Tests</div>
+          <div class="kpi-value">${session.passedTests}</div>
+          <div class="kpi-meta">of ${session.totalTests} total tests</div>
+        </div>
+        <div class="kpi-card accent-blue">
+          <div class="kpi-label">Distinct tests by location</div>
+          <div class="execution-counts">
+            <span><strong>${localCount.toLocaleString()}</strong> local (Maven host)</span>
+            <span><strong>${executionCounts.workers.toLocaleString()}</strong> on workers</span>
+            ${executionCounts.retries > 0 ? html`<span><strong>+${executionCounts.retries.toLocaleString()}</strong> retried attempt${executionCounts.retries === 1 ? '' : 's'}</span>` : null}
+          </div>
+        </div>
+        <div class="kpi-card accent-rose">
+          <div class="kpi-label">Failed Tests</div>
+          <div class="kpi-value">${session.failedTests}</div>
+          <div class="kpi-meta">${session.skippedTests} skipped${partitionFailures.length > 0 ? ` · ${partitionFailures.length} failed partition(s)` : ''}</div>
+        </div>
+        <div class="kpi-card accent-amber">
+          <div class="kpi-label">Flaky Recovered</div>
+          <div class="kpi-value">${flakyRecoveredCount}</div>
+          <div class="kpi-meta">Passed after partition retry</div>
+        </div>
+        <div class="kpi-card accent-blue">
+          <div class="kpi-label">Wall vs Serial Time</div>
+          <div class="kpi-value">${wallValue}</div>
+          <div class="kpi-meta">Serial sum: ${formatDuration(session.serialDurationMs)}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Blob Cache Hit</div>
+          <div class="kpi-value">${cachePct}%</div>
+          <div class="kpi-meta">${session.cachedBlobs}/${session.totalBlobs} blobs cached</div>
+        </div>
+      </div>
+
+      <div class="subtabs" data-scroll-key="detail-tabs">
+        <button class=${`subtab-btn ${state.detailTab === 'waterfall' ? 'active' : ''}`} onClick=${() => setView('session-detail', 'waterfall')}>
+          Waterfall & Partitions (${partitions.length})
+        </button>
+        <button class=${`subtab-btn ${state.detailTab === 'tests' ? 'active' : ''}`} onClick=${() => setView('session-detail', 'tests')}>
+          Test Executions (${tests.length})
+        </button>
+        <button class=${`subtab-btn ${state.detailTab === 'failures' ? 'active' : ''}`} onClick=${() => setView('session-detail', 'failures')}>
+          Failing Tests (${totalFailureItems})
+        </button>
+        <button class=${`subtab-btn ${state.detailTab === 'files' ? 'active' : ''}`} onClick=${() => setView('session-detail', 'files')}>
+          Changed Files (${fileChanges.length})
+        </button>
+      </div>
+
+      ${state.detailTab === 'waterfall' ? html`
+        <div>
+          <div class=${`card ${state.waterfallExpanded ? 'waterfall-expanded' : ''}`}
+              role=${state.waterfallExpanded ? 'dialog' : undefined}
+              aria-modal=${state.waterfallExpanded ? 'true' : undefined}
+              aria-labelledby="waterfall-heading">
+            <div class="card-header">
+              <h2 class="card-title" id="waterfall-heading">Worker Swimlane Gantt Waterfall</h2>
+              <button class="btn btn-sm" data-focus-id="waterfall-toggle"
+                  aria-expanded=${String(state.waterfallExpanded)} aria-controls="worker-waterfall"
+                  onClick=${toggleWaterfall}>${state.waterfallExpanded ? 'Collapse waterfall' : 'Expand waterfall'}</button>
+            </div>
+            <div class="card-body" id="worker-waterfall" data-scroll-key="expanded-waterfall">
+              ${localCount > 0 ? html`<div class="local-results-row">
+                <div class="local-results-summary">
+                  <h3>Local execution</h3>
+                  <p><strong>${localCount.toLocaleString()}</strong> test${localCount === 1 ? '' : 's'} run on the Maven host</p>
+                </div>
+                <button class="btn local-results-link" type="button" data-focus-id="view-local-results" onClick=${() => {
+                  state.localTestsSession = session.sessionId;
+                  state.testQuery = '';
+                  state.testStatusFilter = 'ALL';
+                  setView('session-detail', 'tests');
+                }}>View local results <span aria-hidden="true">→</span></button>
+              </div>` : null}
+              ${renderModuleLegend(modules, partitionFilters)}
+              <label class="waterfall-build-toggle">
+                <input type="checkbox" data-focus-id="waterfall-build-time" checked=${state.showMavenBuildTime}
+                    onChange=${event => {
+                      state.showMavenBuildTime = event.target.checked;
+                      renderApp();
+                    }} />
+                Show Maven build time (estimated)
+              </label>
+              ${renderWaterfallSvg(session, waterfallPartitions, modules, selectedModule)}
+            </div>
+          </div>
+
+          ${renderPartitionBreakdown(session.sessionId, waterfallPartitions)}
+        </div>
+      ` : null}
+
+      ${state.detailTab === 'tests' ? html`
+        <div>
+          <div class="toolbar">
+            <input
+              class="search-input explorer-search"
+              data-focus-id="detail-tests-search"
+              type="search"
+              aria-label="Search tests by class, method, worker, or partition"
+              placeholder="Search tests, workers, or partitions"
+              value=${state.testQuery}
+              onInput=${e => { state.testQuery = e.target.value; renderApp(); }}
+            />
+            <div class="pill-group">
+              ${localCount > 0 ? html`<button class=${'filter-pill' + (localOnly ? ' active' : '')}
+                aria-pressed=${String(localOnly)} onClick=${() => {
+                  state.localTestsSession = localOnly ? null : session.sessionId;
+                  renderApp();
+                }}>Maven host (${localCount})</button>` : null}
+              ${testFilterPills.map(st => html`
+                <button
+                  class=${`filter-pill ${state.testStatusFilter === st ? 'active' : ''}`}
+                  onClick=${() => { state.testStatusFilter = st; renderApp(); }}
+                >${st}</button>
+              `)}
+            </div>
+          </div>
+
+          <div class="card">
+            ${filteredTests.length === 0
+              ? html`<div class="empty-state">No test executions match the active filter.</div>`
+              : html`
+                <div class="table-wrap" data-scroll-key="tests">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Status</th>
+                        <th>Test Case</th>
+                        <th>Worker / Partition</th>
+                        <th>Attempt</th>
+                        <th>Duration</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      ${paginate('tests', filteredTests, 50, `${state.selectedSessionId}|${state.testStatusFilter}|${localOnly}|${tq}`).items.map(t => html`
+                        <tr class="clickable-row" onClick=${() => openTestExecution(t)}>
+                          <td>
+                            ${statusBadge(t.status)}
+                            ${t.flaky ? html` <span class="badge badge-flaky">FLAKY #${t.attempt}</span>` : null}
+                            ${t.status === 'FAILED' && hasCapturedLog(session.sessionId, t.id) ? html` <button
+                                class="log-indicator" type="button" title="Output saved. View logs"
+                                aria-label=${`View logs of ${shortClass(t.className)}#${t.testName}`}
+                                onClick=${e => { e.stopPropagation(); openTestExecution(t, 'logs'); }}>${logIcon()}</button>` : null}
+                          </td>
+                          <td>
+                            <div style="font-weight:700">${t.testName}</div>
+                            <div class="mono" style="font-size:11.5px;color:var(--text-muted)">${t.className}</div>
+                          </td>
+                          <td>
+                            <div class="mono" style="font-size:12px">${t.partitionId === 'local' ? 'Maven host' : t.workerId || '—'}</div>
+                            <div class="mono" style="font-size:11px;color:var(--text-muted)">${t.partitionId || '—'}</div>
+                          </td>
+                          <td class="mono">#${t.attempt}</td>
+                          <td class="mono">${formatDuration(t.durationMs)}</td>
+                        </tr>
+                      `)}
+                    </tbody>
+                  </table>
+                </div>
+                ${paginate('tests', filteredTests, 50, `${state.selectedSessionId}|${state.testStatusFilter}|${localOnly}|${tq}`).controls}
+              `}
+          </div>
+        </div>
+      ` : null}
+
+      ${state.detailTab === 'failures' ? html`
+        <div>
+          ${totalFailureItems === 0
+            ? html`<div class="card"><div class="empty-state">Zero failing tests or partitions in this build session.</div></div>`
+            : html`
+                ${partitionFailures.map(p => html`
+                  <div class="failure-card">
+                    <div class="failure-card-header">
+                      <div>
+                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                          ${statusBadge(p.state)}
+                          <strong class="mono" style="font-size:15px">Partition ${p.partitionId} (attempt #${p.attempt})</strong>
+                          <span class="mono" style="font-size:12px;color:var(--text-muted)">on ${p.workerId || 'unassigned'} · ${(p.workUnits || []).length} work unit(s)</span>
+                        </div>
+                        <div style="margin-top:6px;font-weight:600;color:var(--rose-text)">
+                          ${p.errorMessage || `Partition ended in ${p.state} state without completing all work units.`}
+                        </div>
+                      </div>
+                      <button class="btn btn-sm" onClick=${() => { openPartition(p); }}>Inspect Partition</button>
+                    </div>
+                  </div>
+                `)}
+                ${failures.map(f => html`
+                  <div class="failure-card">
+                    <div class="failure-card-header">
+                      <div>
+                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                          ${statusBadge('FAILED')}
+                          <strong style="font-size:15px">${shortClass(f.className)}#${f.testName}</strong>
+                          <span class="mono" style="font-size:12px;color:var(--text-muted)">on ${f.workerId} (${f.partitionId} #${f.attempt}) · ${formatDuration(f.durationMs)}</span>
+                        </div>
+                        <div style="margin-top:6px;font-weight:600;color:var(--rose-text)">${f.errorMessage || 'Assertion / validation failure'}</div>
+                      </div>
+                      <div class="failure-card-actions">
+                        <button
+                          class="btn btn-sm"
+                          onClick=${() => {
+                            if (navigator.clipboard && (f.stackTrace || f.errorMessage)) {
+                              navigator.clipboard.writeText(f.stackTrace || f.errorMessage);
+                              showToast('Copied stack trace to clipboard');
+                            }
+                          }}
+                        >Copy Trace</button>
+                        <button class="btn btn-sm" type="button" onClick=${() => openTestExecution(f, 'logs')}>View logs</button>
+                      </div>
+                    </div>
+                    <pre class="stacktrace-box" data-scroll-key=${`trace-${f.id}`}>${f.stackTrace || f.errorMessage || 'No stack trace captured.'}</pre>
+                  </div>
+                `)}
+              `}
+        </div>
+      ` : null}
+
+      ${state.detailTab === 'files' ? renderWorkspaceChanges(session.sessionId, fileChanges) : null}
+    </div>
+  `;
+}
+
+function formatBytes(bytes) {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return 'N/A';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit++;
+  }
+  return unit === 0 ? `${Math.round(value)} B` : `${value.toFixed(1)} ${units[unit]}`;
+}
+
+/** An OFFLINE worker keeps its last reported cache stats, but no longer counts as low on disk. */
+function isLowDisk(w) {
+  return !!(w && w.state !== 'OFFLINE' && w.cacheStats && w.cacheStats.lowDiskSpace);
+}
+
+/** Usable disk as a percentage of the buffer, clamped to 0–100. No buffer shows full; unknown usable space shows empty. */
+function cacheDiskPercent(cacheStats) {
+  const buffer = Number(cacheStats.freeSpaceBufferBytes);
+  const usable = Number(cacheStats.usableDiskBytes);
+  if (!Number.isFinite(buffer) || buffer <= 0) return 100;
+  if (!Number.isFinite(usable) || usable < 0) return 0;
+  return Math.max(0, Math.min(100, Math.round((usable / buffer) * 100)));
+}
+
+function renderWorkerCacheTelemetry(w) {
+  const c = w.cacheStats;
+  if (!c) {
+    return html`<div class="worker-cache-panel worker-cache-empty">Local file cache: no telemetry reported</div>`;
+  }
+  const lowDisk = isLowDisk(w);
+  const pct = cacheDiskPercent(c);
+  const usableLabel = Number(c.usableDiskBytes) < 0 || !Number.isFinite(Number(c.usableDiskBytes))
+    ? 'N/A'
+    : formatBytes(Number(c.usableDiskBytes));
+  const bufferLabel = Number(c.freeSpaceBufferBytes) > 0 ? formatBytes(Number(c.freeSpaceBufferBytes)) : 'none';
+  return html`
+    <div class=${`worker-cache-panel ${lowDisk ? 'low-disk' : ''}`}>
+      <div class="worker-cache-head">
+        <span class="worker-cache-title">Local File Cache</span>
+        <span>
+          <span class=${`badge ${c.cleanupEnabled ? 'badge-idle' : 'badge-offline'}`}>${c.cleanupEnabled ? 'AUTO LRU' : 'NO CLEANUP'}</span>
+          ${lowDisk ? html` <span class="badge badge-failed">LOW DISK</span>` : null}
+        </span>
+      </div>
+      <div class="worker-cache-row">
+        <strong>${formatBytes(c.cachedBytes)}</strong> in ${Number(c.blobCount) || 0} blobs
+        · evicted <strong>${Number(c.evictedBlobsTotal) || 0}</strong>
+      </div>
+      <div class="worker-cache-bar" title=${`Usable disk ${usableLabel} vs buffer ${bufferLabel}`}>
+        <div class=${`worker-cache-bar-fill ${lowDisk ? 'low-disk' : ''}`} style=${`width:${pct}%`}></div>
+      </div>
+      <div class="worker-cache-row worker-cache-muted">Usable disk ${usableLabel} · buffer ${bufferLabel}</div>
+    </div>
+  `;
+}
+
+function warningList(worker) {
+  return worker.state === 'OFFLINE' ? [] : (worker.warnings || []);
+}
+
+function compactElapsed(ms) {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  if (seconds >= 86400) return `${Math.floor(seconds / 86400)}d ${Math.floor(seconds % 86400 / 3600)}h`;
+  if (seconds >= 3600) return `${Math.floor(seconds / 3600)}h ${Math.floor(seconds % 3600 / 60)}m`;
+  if (seconds >= 60) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+  return `${seconds}s`;
+}
+
+function renderWorkerStatus(worker, now) {
+  const statusSince = worker.stateUpdatedAt || worker.lastHeartbeatAt || now;
+  if (worker.state === 'IDLE') {
+    return `Idle for ${compactElapsed(now - statusSince)} · Waiting for test execution requests`;
+  }
+  if (worker.state === 'BUSY' || worker.activePartitionId || worker.activeTestDisplay) {
+    return `Executing ${worker.activeTestDisplay || worker.activePartitionId || 'tests'}`;
+  }
+  return formatAgo(statusSince);
+}
+
+const WORKER_WARNINGS = {
+  POOL_CAPABILITY_MISMATCH: 'Worker no longer meets pool capabilities',
+  POOL_DELETED: 'Worker pool was deleted',
+  KEY_REVOKED: 'Registration key was revoked'
+};
+
+function renderWorkerWarning(warning, now) {
+  const remaining = warning.disconnectAt - now;
+  const deadline = warning.disconnectAt > 0
+    ? (remaining > 0 ? `Disconnects in ${compactElapsed(remaining)}` : 'Disconnect pending')
+    : null;
+  return html`
+    <div class="alert-banner alert-banner-amber worker-warning">
+      <strong>${warning.message || WORKER_WARNINGS[warning.code] || warning.code}</strong>
+      <span class="mono">${warning.code}</span>
+      ${deadline ? html`<span>${deadline}</span>` : null}
+    </div>
+  `;
+}
+
+const workerSlotHelp = '1/2 means one of two connected slots is running a partition. At 2/2, both are running partitions. The coordinator gives queued work to eligible idle workers first. If none are idle and this worker’s primary slot is busy, its standby slot can take a matching partition.';
+
+async function drainWorker(workerId) {
+  if (!window.confirm(`Drain ${workerId}? It finishes its current batch, then stops. This cannot be undone.`)) return;
+  try {
+    await apiPost(`/api/v1/workers/${encodeURIComponent(workerId)}/drain`);
+  } catch (err) {
+    if (err.status !== 404) {
+      window.alert(`Could not drain ${workerId} (${err.message}).`);
+      return;
+    }
+  }
+  try {
+    await refreshAll();
+  } catch {
+    // The drain was accepted; the next poll refreshes the list.
+  }
+}
+
+function renderWorkerRow(w, now) {
+  const expanded = state.expandedWorkers.has(w.workerId);
+  const active = w.activePartitionIds || (w.activePartitionId ? [w.activePartitionId] : []);
+  const slots = w.connectedSlots ?? (w.state === 'OFFLINE' ? 0 : 1);
+  const detailId = `worker-detail-${encodeURIComponent(w.workerId)}`;
+  return html`
+    <tbody>
+      <tr class="worker-summary">
+        <td>
+          <button class="worker-disclosure" type="button" title=${w.workerId}
+            data-focus-id=${detailId + '-toggle'} aria-label=${'Details for ' + w.workerId}
+            aria-expanded=${String(expanded)} aria-controls=${expanded ? detailId : null}
+            onClick=${() => {
+              if (expanded) state.expandedWorkers.delete(w.workerId);
+              else state.expandedWorkers.add(w.workerId);
+              renderApp();
+            }}>
+            <span class="worker-chevron" aria-hidden="true">›</span><span class="worker-name mono">${w.workerId}</span>
+          </button>
+        </td>
+        <td>${statusBadge(w.state)}
+          ${isLowDisk(w) ? html`<span class="badge badge-failed">LOW DISK</span>` : null}
+          ${warningList(w).length ? html`<span class="badge badge-warning">Warning</span>` : null}
+        </td>
+        <td class="worker-slots" title=${[workerSlotHelp, ...active].join('\n')}>
+          ${slots ? html`<span aria-label=${`${active.length} of ${slots} slots in use`}>${active.length} / ${slots}</span>
+            <div class="worker-slot-meter" aria-hidden="true">${Array.from({length: slots}, (_, i) =>
+              html`<i class=${i < active.length ? 'occupied' : ''}></i>`)}</div>` : '—'}
+        </td>
+        <td class="worker-activity">${w.state === 'IDLE' ? `Idle for ${compactElapsed(now - (w.stateUpdatedAt || now))}` : renderWorkerStatus(w, now)}
+          <small class="muted">Last heartbeat ${formatAgo(w.lastHeartbeatAt)}</small>
+          ${w.state === 'IDLE' || w.state === 'BUSY' ? html`<button class="btn btn-sm" type="button" data-action="drain-worker"
+            data-focus-id=${`drain-${w.workerId}`} aria-label=${'Drain ' + w.workerId}
+            onClick=${() => drainWorker(w.workerId)}>Drain</button>` : null}
+        </td>
+      </tr>
+      ${expanded ? html`<tr id=${detailId} class="worker-detail"><td colspan="4">
+        <div class="worker-detail-grid">
+          <div>
+            <div><strong>Worker ID</strong> <span class="mono">${w.workerId}</span></div>
+            <div><strong>Hostname</strong> <span class="mono">${w.host || '—'}</span></div>
+            <div><strong>Version</strong> <span class="mono">${w.version || '—'}</span></div>
+            <div class="worker-mobile-activity">${renderWorkerStatus(w, now)} · Last heartbeat ${formatAgo(w.lastHeartbeatAt)}
+              ${w.state === 'IDLE' || w.state === 'BUSY' ? html`<button class="btn btn-sm" type="button" data-action="drain-worker"
+                data-focus-id=${`drain-mobile-${w.workerId}`} aria-label=${'Drain ' + w.workerId}
+                onClick=${() => drainWorker(w.workerId)}>Drain</button>` : null}
+            </div>
+            ${active.length ? html`<div><strong>Partitions</strong> <span class="mono">${active.join(', ')}</span></div>` : null}
+            <div class="worker-tags">${visibleCapabilities(w.capabilities).map(([k, v]) => html`<span class="tag mono">${k}=${v}</span>`)}</div>
+            ${warningList(w).map(warning => renderWorkerWarning(warning, now))}
+            ${w.state === 'OFFLINE' ? deleteRecordButton('worker', w.workerId) : null}
+          </div>
+          ${renderWorkerCacheTelemetry(w)}
+        </div>
+      </td></tr>` : null}
+    </tbody>`;
+}
+
+function renderWorkerGroup(label, workers, now, deleted = false) {
+  const slotHelpId = `slots-help-${encodeURIComponent(workers[0].poolId || 'unpooled')}`;
+  const page = paginate(`workers-${workers[0].poolId || 'unpooled'}`, workers, 25,
+    `${state.workerStateFilter}|${state.workerQuery.trim().toLowerCase()}`);
+  return html`
+    <section class="card worker-group">
+      <div class="card-header">
+        <h2 class="card-title">${label} ${deleted ? html`<span class="badge badge-offline">Deleted</span>` : null}</h2>
+        <span class="muted">${workers.length} ${workers.length === 1 ? 'worker' : 'workers'}</span>
+      </div>
+      <div class="table-wrap" data-scroll-key="workers">
+        <table class="workers-table">
+          <thead><tr>
+            <th scope="col">Worker</th><th scope="col">State</th><th scope="col">
+              <span class="worker-slot-help" tabindex="0" data-focus-id=${slotHelpId} aria-describedby=${slotHelpId}>Slots in use</span>
+              <span class="worker-slot-tooltip" id=${slotHelpId} role="tooltip">${workerSlotHelp}</span>
+            </th>
+            <th scope="col" class="worker-activity">Activity</th>
+          </tr></thead>
+          ${page.items.map(w => renderWorkerRow(w, now))}
+        </table>
+      </div>
+      ${page.controls}
+    </section>
+  `;
+}
+
+function renderWorkerResults() {
+  const q = state.workerQuery.trim().toLowerCase();
+  const filtered = state.workers.filter(w => {
+    if (state.workerStateFilter === 'LOW_DISK') {
+      if (!isLowDisk(w)) return false;
+    } else if (state.workerStateFilter === 'WARNING') {
+      if (!warningList(w).length) return false;
+    } else if (state.workerStateFilter !== 'ALL' && w.state !== state.workerStateFilter) return false;
+    if (!q) return true;
+    const capStr = Object.entries(w.capabilities || {}).map(([k, v]) => `${k}=${v}`).join(' ').toLowerCase();
+    return (w.workerId || '').toLowerCase().includes(q)
+      || (w.host || '').toLowerCase().includes(q)
+      || capStr.includes(q);
+  });
+  filtered.sort((a, b) => Number(a.state === 'OFFLINE') - Number(b.state === 'OFFLINE')
+    || a.workerId.localeCompare(b.workerId, undefined, { numeric: true }));
+  const now = Date.now();
+  return html`<div id="worker-results">
+      ${filtered.length === 0 ? html`<div class="card"><div class="empty-state">No workers match the current filter.</div></div>` : null}
+      ${groupWorkersByPool(filtered).filter(group => group.workers.length).map(group =>
+        renderWorkerGroup(group.name, group.workers, now, group.deleted))}
+    </div>`;
+}
+
+function renderWorkersPool() {
+  const states = ['ALL', 'IDLE', 'BUSY', 'WARNING', 'DRAINING', 'OFFLINE', 'LOW_DISK'];
+  const busy = state.workers.filter(w => w.state === 'BUSY').length;
+  const idle = state.workers.filter(w => w.state === 'IDLE').length;
+
+  return html`
+    <div>
+      <div class="page-header">
+        <div>
+          <h1 class="page-title">Workers</h1>
+          <p class="page-subtitle">${state.workers.length} workers, ${busy} busy, ${idle} idle</p>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <input
+          class="search-input workers-search"
+          data-focus-id="workers-search"
+          aria-label="Filter workers by worker ID, host, or capability"
+          type="search"
+          placeholder="Filter by worker ID, host, or capability"
+          title="Filter by worker ID, host, or capability (e.g. gpu, docker, macos)"
+          value=${state.workerQuery}
+          onInput=${e => {
+            state.workerQuery = e.target.value;
+            document.getElementById('worker-results').replaceWith(renderWorkerResults());
+          }}
+        />
+        <div class="pill-group" aria-label="Worker state filters">
+          ${states.map(st => html`
+            <button
+              class=${`filter-pill ${state.workerStateFilter === st ? 'active' : ''}`}
+              aria-pressed=${String(state.workerStateFilter === st)}
+              onClick=${() => { state.workerStateFilter = st; renderApp(); }}
+            >${st === 'LOW_DISK' ? 'LOW DISK' : st}</button>
+          `)}
+        </div>
+      </div>
+
+      ${renderWorkerResults()}
+    </div>
+  `;
+}
+
+function poolPath(poolId) {
+  return `${AGENT_POOLS_API}/${encodeURIComponent(poolId)}`;
+}
+
+function newPoolDraft(pool) {
+  return {
+    displayName: pool?.displayName || '',
+    edited: false,
+    splitAheadWorkers: String(pool?.splitAheadWorkers ?? 0),
+    capabilities: { chips: { ...pool?.capabilities }, input: '', error: '' }
+  };
+}
+
+function isCurrentPoolVisit(visit) {
+  return visit === poolViewSeq && state.view === 'pools' && location.hash === buildHash();
+}
+
+function showsPoolData() {
+  return state.view === 'pools' || state.view === 'workers' || state.view === 'overview';
+}
+
+async function loadPools() {
+  if (!showsPoolData()) return;
+  if (poolRefreshInFlight) {
+    poolRefreshPending = true;
+    return;
+  }
+  poolRefreshInFlight = true;
+  poolRefreshPending = false;
+  const revision = poolDataRevision;
+  const visit = poolViewSeq;
+  const poolId = state.selectedPoolId;
+  const isCurrent = () => revision === poolDataRevision && !state.poolMutationInFlight;
+  const isCurrentDetail = () => isCurrent() && isCurrentPoolVisit(visit);
+  try {
+    const list = apiGet(AGENT_POOLS_API).then(pools => {
+      if (!isCurrent()) return;
+      state.pools = pools;
+      state.poolListError = '';
+    }).catch(err => {
+      if (isCurrent() && err.message !== 'Unauthorized') {
+        state.poolListError = `Could not load worker pools (${err.message}).`;
+      }
+    });
+    const detail = poolId ? apiGet(poolPath(poolId)).then(result => {
+      if (!isCurrentDetail()) return;
+      state.poolDetail = result;
+      state.poolDetailError = '';
+      // Live updates must leave the user's unsaved changes alone.
+      if (!state.poolDraft?.edited) state.poolDraft = newPoolDraft(result.pool);
+    }).catch(err => {
+      if (!isCurrentDetail() || err.message === 'Unauthorized') return;
+      if (err.status === 404) {
+        state.poolDetail = null;
+        state.poolSecret = null;
+        state.poolDetailError = 'This worker pool is no longer available.';
+      } else {
+        state.poolDetailError = `Could not refresh worker pool (${err.message}).`;
+      }
+    }) : null;
+    await Promise.all([list, detail]);
+    if (showsPoolData()) renderApp();
+  } finally {
+    poolRefreshInFlight = false;
+    if (poolRefreshPending && showsPoolData()) loadPools();
+  }
+}
+
+function schedulePoolRefresh() {
+  if (poolRefreshTimer) return;
+  poolRefreshTimer = setTimeout(() => {
+    poolRefreshTimer = null;
+    loadPools();
+  }, 140);
+}
+
+function commitCapabilityChips(editor) {
+  if (!editor.input.trim()) {
+    editor.input = '';
+    editor.error = '';
+    return true;
+  }
+  const entries = [];
+  for (const entry of editor.input.split(',')) {
+    const [key, value = 'true', extra] = entry.split('=').map(part => part.trim());
+    const token = /^[A-Za-z0-9._-]+$/;
+    if (extra !== undefined || !token.test(key) || !token.test(value)) {
+      editor.error = 'Enter a key or key=value using letters, numbers, periods, underscores, or hyphens.';
+      return false;
+    }
+    entries.push([key, value]);
+  }
+  editor.chips = { ...editor.chips, ...Object.fromEntries(entries) };
+  editor.input = '';
+  editor.error = '';
+  return true;
+}
+
+function renderCapabilityEditor({ label, id, editor, disabled, onChange, onInput }) {
+  const add = () => {
+    if (commitCapabilityChips(editor)) onChange?.();
+    renderApp();
+  };
+  return html`
+    <div class="capability-editor">
+      <label class="dashboard-label" for=${id}>${label}</label>
+      <div class="dashboard-actions">
+        <input class="search-input" id=${id} data-focus-id=${id} type="text" autocomplete="off"
+          placeholder="e.g. docker, jdk=21" value=${editor.input} disabled=${disabled}
+          aria-invalid=${editor.error ? 'true' : undefined}
+          aria-describedby=${editor.error ? `${id}-error` : undefined}
+          onInput=${e => { editor.input = e.target.value; onInput?.(); }}
+          onKeyDown=${e => { if (e.key === 'Enter') { e.preventDefault(); add(); } }} />
+        <button class="btn btn-sm" type="button" disabled=${disabled} onClick=${add}>Add</button>
+      </div>
+      <div class="dashboard-actions">
+        ${Object.entries(editor.chips).map(([key, value]) => html`
+          <span class="tag mono">
+            ${key}=${value}
+            <button type="button" class="chip-remove" disabled=${disabled}
+              aria-label=${`Remove ${key}=${value}`}
+              onClick=${() => { delete editor.chips[key]; onChange?.(); renderApp(); }}>×</button>
+          </span>
+        `)}
+      </div>
+      ${editor.error ? html`<p class="form-error" id=${`${id}-error`} role="alert">${editor.error}</p>` : null}
+    </div>
+  `;
+}
+
+async function runPoolMutation(action, operation) {
+  if (state.poolMutationInFlight) return;
+  const visit = poolViewSeq;
+  const isCurrent = () => isCurrentPoolVisit(visit) && !state.authError;
+  state.poolMutationInFlight = true;
+  state.poolMutationError = '';
+  renderApp();
+  try {
+    await operation(isCurrent);
+  } catch (err) {
+    if (isCurrent()) state.poolMutationError = `Could not ${action} (${err.message}).`;
+  } finally {
+    state.poolMutationInFlight = false;
+    // Reload after the write, including partial saves. Any GET started before it finished is stale.
+    poolDataRevision++;
+    if (showsPoolData()) {
+      renderApp();
+      loadPools();
+    }
+  }
+}
+
+function revealPoolSecret(poolId, generated) {
+  if (state.selectedPoolId === poolId && generated?.secretKey) {
+    state.poolSecret = { poolId, keyId: generated.metadata.keyId, value: generated.secretKey };
+  }
+}
+
+function saveAgentPool(e) {
+  e.preventDefault();
+  const draft = state.poolDraft;
+  const poolId = state.selectedPoolId;
+  const generate = e.submitter?.value === 'generate';
+  const displayName = draft.displayName.trim();
+  if (!displayName || !commitCapabilityChips(draft.capabilities)) {
+    state.poolMutationError = displayName ? '' : 'Enter a display name.';
+    renderApp();
+    return;
+  }
+  const headroom = Number(draft.splitAheadWorkers);
+  if (draft.splitAheadWorkers.trim() === '' || !Number.isInteger(headroom) || headroom < 0 || headroom > 100) {
+    state.poolMutationError = 'Split-ahead headroom must be a whole number from 0 to 100.';
+    renderApp();
+    return;
+  }
+  const request = { displayName, capabilities: draft.capabilities.chips, splitAheadWorkers: headroom };
+  runPoolMutation('save worker pool', async isCurrent => {
+    if (!poolId) {
+      const created = await apiPost(AGENT_POOLS_API, { ...request, generateRegistrationKey: generate });
+      if (isCurrent()) {
+        setView('pools', null, created.pool.poolId);
+        revealPoolSecret(created.pool.poolId, created.generatedKey);
+      }
+      return;
+    }
+    const updated = await apiPut(poolPath(poolId), request);
+    if (isCurrent()) state.poolDraft = newPoolDraft(updated);
+    if (generate) {
+      try {
+        const key = await apiPost(`${poolPath(poolId)}/keys`);
+        if (isCurrent()) revealPoolSecret(poolId, key);
+      } catch (err) {
+        if (isCurrent()) state.poolMutationError = `Pool saved. Could not generate registration key (${err.message}).`;
+      }
+    }
+  });
+}
+
+function deleteAgentPool(pool) {
+  if (!window.confirm(`Delete "${pool.displayName}"? Connected workers will receive a warning and be disconnected after the grace period.`)) return;
+  runPoolMutation('delete worker pool', async isCurrent => {
+    await apiDelete(poolPath(pool.poolId));
+    if (isCurrent() && state.selectedPoolId) setView('pools');
+  });
+}
+
+function moveAgentPool(poolId, destination) {
+  const ids = state.pools.map(pool => pool.poolId);
+  const from = ids.indexOf(poolId);
+  if (from < 0 || from === destination || destination < 0 || destination >= ids.length) return;
+  ids.splice(from, 1);
+  ids.splice(destination, 0, poolId);
+  runPoolMutation('save pool priority', async isCurrent => {
+    const pools = await apiPut('/api/v1/agent-pools/priority', { poolIds: ids });
+    if (!isCurrent()) return;
+    state.pools = pools;
+  });
+}
+
+function startPoolDrag(e, poolId) {
+  if (state.poolMutationInFlight) {
+    e.preventDefault();
+    return;
+  }
+  state.draggedPoolId = poolId;
+  e.dataTransfer.setData('text/plain', poolId);
+  e.dataTransfer.effectAllowed = 'move';
+}
+
+function dropOnPool(e, targetId) {
+  if (!state.draggedPoolId) return;
+  e.preventDefault();
+  const sourceId = state.draggedPoolId;
+  state.draggedPoolId = null;
+  const index = state.pools.findIndex(pool => pool.poolId === targetId);
+  moveAgentPool(sourceId, index);
+  renderApp();
+}
+
+async function copyDashboardText(value, element) {
+  try {
+    await navigator.clipboard.writeText(value);
+    showToast('Copied to clipboard');
+  } catch {
+    // The Clipboard API may be unavailable when the coordinator is served over plain HTTP.
+    if (element instanceof HTMLInputElement) {
+      element.focus();
+      element.select();
+    } else {
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      window.getSelection()?.removeAllRanges();
+      window.getSelection()?.addRange(range);
+    }
+  }
+}
+
+function renderAgentPoolTable() {
+  const pools = state.pools;
+  const busy = state.poolMutationInFlight;
+  if (!pools) {
+    return state.poolListError ? null : html`<div class="card"><div class="empty-state" role="status">Loading worker pools…</div></div>`;
+  }
+  if (pools.length === 0) {
+    return html`<div class="card"><div class="empty-state">No worker pools configured.</div></div>`;
+  }
+  return html`
+    <div class="card table-wrap" data-scroll-key="pools">
+      <table class="agent-pool-table" aria-label="Worker pools in priority order">
+        <thead><tr>
+          <th scope="col">Priority</th><th scope="col">Display name</th><th scope="col">ID</th>
+          <th scope="col">Workers</th><th scope="col">Headroom</th><th scope="col">Capabilities</th><th scope="col">Registration keys</th>
+          <th scope="col">Actions</th>
+        </tr></thead>
+        <tbody>${pools.map((pool, i) => {
+          const caps = Object.entries(pool.capabilities || {});
+          return html`
+            <tr onDragOver=${e => {
+              if (state.draggedPoolId) { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; }
+            }} onDragEnter=${e => {
+              if (state.draggedPoolId !== null) e.currentTarget.classList.add('pool-drop-target');
+            }} onDragLeave=${e => {
+              if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.classList.remove('pool-drop-target');
+            }} onDrop=${e => dropOnPool(e, pool.poolId)}>
+              <td>
+                <div class="dashboard-actions">
+                  <span class="pool-drag-handle" draggable="true" aria-hidden="true" title="Drag to reorder"
+                    onDragStart=${e => startPoolDrag(e, pool.poolId)}
+                    onDragEnd=${() => { state.draggedPoolId = null; renderApp(); }}>⠿</span>
+                  <span class="mono">${i + 1}</span>
+                  <button class="btn btn-sm" aria-label=${`Move ${pool.displayName} up`}
+                    aria-disabled=${String(busy || i === 0)} data-focus-id=${`pool-up-${pool.poolId}`}
+                    onClick=${() => moveAgentPool(pool.poolId, i - 1)}>Up</button>
+                  <button class="btn btn-sm" aria-label=${`Move ${pool.displayName} down`}
+                    aria-disabled=${String(busy || i === pools.length - 1)} data-focus-id=${`pool-down-${pool.poolId}`}
+                    onClick=${() => moveAgentPool(pool.poolId, i + 1)}>Down</button>
+                </div>
+              </td>
+              <td><strong>${pool.displayName}</strong></td>
+              <td>
+                <div class="dashboard-actions pool-id">
+                  <code class="mono">${pool.poolId}</code>
+                  <button class="btn btn-sm" aria-label=${`Copy ID for ${pool.displayName}`}
+                    onClick=${e => copyDashboardText(pool.poolId, e.currentTarget.previousElementSibling)}>Copy ID</button>
+                </div>
+              </td>
+              <td>${pool.connectedWorkers} connected<br/><small class="muted">${pool.busyWorkers} busy · ${pool.idleWorkers} idle</small></td>
+              <td>${pool.splitAheadWorkers ?? 0}</td>
+              <td>${caps.slice(0, 3).map(([key, value]) => html`<span class="tag mono">${key}=${value}</span>`)}
+                ${caps.length > 3 ? html`<span class="muted">+ ${caps.length - 3} more</span>` : null}
+                ${caps.length === 0 ? '—' : null}
+              </td>
+              <td>${pool.activeKeyCount} active</td>
+              <td><div class="dashboard-actions">
+                <button class="btn btn-sm" onClick=${() => setView('pools', null, pool.poolId)}>Manage</button>
+                <button class="btn btn-sm btn-danger" disabled=${busy} onClick=${() => deleteAgentPool(pool)}>Delete</button>
+              </div></td>
+            </tr>
+          `;
+        })}</tbody>
+      </table>
+    </div>
+  `;
+}
+
+function renderAgentPoolForm() {
+  const busy = state.poolMutationInFlight;
+  const draft = state.poolDraft;
+  const pool = state.poolDetail?.pool;
+  return html`
+    <section class="card">
+      <div class="card-header">
+        <h2 class="card-title">${pool ? 'Edit Pool' : 'Create Pool'}</h2>
+        ${pool ? html`<code class="mono pool-id">${pool.poolId}</code>` : null}
+      </div>
+      <form class="card-body dashboard-form" onSubmit=${saveAgentPool}>
+        <label class="dashboard-label">Display name
+          <input class="search-input" data-focus-id="pool-name" type="text" required
+            value=${draft.displayName} disabled=${busy}
+            onInput=${e => { draft.displayName = e.target.value; draft.edited = true; }} />
+        </label>
+        <label class="dashboard-label">Split-ahead headroom
+          <input class="search-input" data-focus-id="pool-split-ahead" type="number" name="splitAheadWorkers"
+            min="0" max="100" step="1" value=${draft.splitAheadWorkers} disabled=${busy}
+            aria-describedby="pool-split-ahead-help"
+            onInput=${e => { draft.splitAheadWorkers = e.target.value; draft.edited = true; }} />
+          <small class="muted" id="pool-split-ahead-help">Extra batches per submission for workers you plan to add. Set before the build starts. 0 = split as today.</small>
+        </label>
+        ${renderCapabilityEditor({
+          label: 'Mandatory capabilities', id: 'pool-capabilities', editor: draft.capabilities, disabled: busy,
+          onInput: () => { draft.edited = true; }, onChange: () => { draft.edited = true; }
+        })}
+        <div class="dashboard-actions">
+          <button class="btn btn-primary" type="submit" disabled=${busy}>Save</button>
+          <button class="btn" type="submit" value="generate" disabled=${busy}>Save and generate registration key</button>
+          ${pool
+            ? html`<button class="btn btn-danger" type="button" disabled=${busy} onClick=${() => deleteAgentPool(pool)}>Delete</button>`
+            : html`<button class="btn" type="button" disabled=${busy}
+                onClick=${() => { state.poolDraft = null; state.poolMutationError = ''; renderApp(); }}>Cancel</button>`}
+        </div>
+      </form>
+    </section>
+  `;
+}
+
+function generatePoolKey(e, poolId) {
+  e.preventDefault();
+  const description = state.poolKeyDescription.trim();
+  runPoolMutation('generate registration key', async isCurrent => {
+    const generated = await apiPost(`${poolPath(poolId)}/keys`, { description });
+    if (isCurrent()) {
+      state.poolKeyDescription = '';
+      revealPoolSecret(poolId, generated);
+    }
+  });
+}
+
+function revokePoolKey(poolId, keyId) {
+  runPoolMutation('revoke registration key', async isCurrent => {
+    await apiPost(`${poolPath(poolId)}/keys/${encodeURIComponent(keyId)}/revoke`);
+    if (isCurrent() && state.poolSecret?.keyId === keyId) state.poolSecret = null;
+  });
+}
+
+function renderPoolSecret(poolId) {
+  const secret = state.poolSecret;
+  if (secret?.poolId !== poolId) return null;
+  return html`
+    <div class="alert-banner alert-banner-amber" role="status">
+      <strong>Registration key generated</strong>
+      <p>Copy this registration key now. It is shown once.</p>
+      <div class="dashboard-actions">
+        <input class="search-input secret-key mono" type="text" readonly autocomplete="off" spellcheck="false"
+          aria-label="One-time registration key" data-focus-id="pool-secret" value=${secret.value} />
+        <button class="btn" onClick=${e => copyDashboardText(secret.value, e.currentTarget.previousElementSibling)}>Copy key</button>
+        <button class="btn" onClick=${() => { state.poolSecret = null; renderApp(); }}>Dismiss</button>
+      </div>
+    </div>
+  `;
+}
+
+function formatDateTime(epochMs) {
+  return epochMs ? new Date(epochMs).toLocaleString() : '—';
+}
+
+function renderRegistrationKeys() {
+  const { pool, registrationKeys } = state.poolDetail;
+  const { poolId } = pool;
+  const busy = state.poolMutationInFlight;
+  const keyPage = paginate('pool-keys', registrationKeys, 25, poolId);
+  return html`
+    <section class="card">
+      <div class="card-header"><h2 class="card-title">Registration Keys</h2></div>
+      <form class="card-body dashboard-actions" onSubmit=${e => generatePoolKey(e, poolId)}>
+        <label class="dashboard-label">Key description (optional)
+          <input class="search-input" type="text" value=${state.poolKeyDescription} data-focus-id="pool-key-description"
+            disabled=${busy} onInput=${e => { state.poolKeyDescription = e.target.value; }} />
+        </label>
+        <button class="btn" type="submit" disabled=${busy}>Generate key</button>
+      </form>
+      ${registrationKeys.length ? html`
+        <div class="table-wrap" data-scroll-key="pool-keys">
+          <table>
+            <thead><tr>
+              <th scope="col">Prefix</th><th scope="col">Description</th><th scope="col">Created</th>
+              <th scope="col">Last used</th><th scope="col">Last used by</th><th scope="col">Status</th><th scope="col">Actions</th>
+            </tr></thead>
+            <tbody>${keyPage.items.map(key => html`
+              <tr>
+                <td class="mono">${key.keyPrefix}</td>
+                <td>${key.description || '—'}</td>
+                <td>${formatDateTime(key.createdAt)}</td>
+                <td>${formatDateTime(key.lastUsedAt)}</td>
+                <td class="mono">${key.lastUsedBy || '—'}</td>
+                <td>${key.revokedAt ? html`<span class="badge badge-offline">Revoked</span> ${formatDateTime(key.revokedAt)}`
+                  : html`<span class="badge badge-idle">Active</span>`}</td>
+                <td>${key.revokedAt ? '—' : html`
+                  <button class="btn btn-sm btn-danger" disabled=${busy}
+                    onClick=${() => revokePoolKey(poolId, key.keyId)}>Revoke</button>`}</td>
+              </tr>
+            `)}</tbody>
+          </table>
+        </div>
+        ${keyPage.controls}
+      ` : html`<div class="empty-state">No registration keys.</div>`}
+    </section>
+  `;
+}
+
+function renderAgentPools() {
+  const poolId = state.selectedPoolId;
+  const pool = state.poolDetail?.pool;
+  const error = state.poolMutationError || (poolId ? state.poolDetailError : state.poolListError);
+  return html`
+    <div>
+      <div class="page-header">
+        <div>
+          <h1 class="page-title">${pool ? pool.displayName : 'Worker Pools'}</h1>
+          ${pool
+            ? html`<p class="page-subtitle">${pool.connectedWorkers} connected · ${pool.busyWorkers} busy · ${pool.idleWorkers} idle</p>`
+            : html`<p class="page-subtitle">Manage worker groups, scheduling priority, and registration keys.</p>`}
+        </div>
+        ${poolId ? html`<button class="btn" onClick=${() => setView('pools')}>All Worker Pools</button>` : html`
+          <button class="btn btn-primary" disabled=${state.poolDraft !== null || state.poolMutationInFlight}
+            onClick=${() => { state.poolDraft = newPoolDraft(); state.poolMutationError = ''; renderApp(); }}>Create Pool</button>`}
+      </div>
+      ${error ? html`<div class="alert-banner alert-banner-rose" role="alert">${error}</div>` : null}
+      ${poolId ? renderPoolSecret(poolId) : null}
+      ${state.poolDraft && (!poolId || pool) ? renderAgentPoolForm() : null}
+      ${pool ? renderRegistrationKeys() : (!poolId ? renderAgentPoolTable() : (!state.poolDetailError
+        ? html`<div class="card"><div class="empty-state" role="status">Loading worker pool…</div></div>` : null))}
+    </div>
+  `;
+}
+
+function stopUsageRefresh() {
+  clearTimeout(usageRefreshTimer);
+  usageRefreshTimer = null;
+  usageRequest?.abort();
+  usageRequest = null;
+}
+
+async function loadUsage(reset = false) {
+  if (reset) {
+    stopUsageRefresh();
+    state.usage = null;
+    state.usageError = '';
+    state.usageSelections.clear();
+  }
+  if (state.view !== 'usage' || usageRequest) return;
+  const request = new AbortController();
+  usageRequest = request;
+  const params = new URLSearchParams({ window: state.usageWindow });
+  const filters = Object.entries(state.usageFilter.chips).map(([key, value]) => `${key}=${value}`);
+  if (filters.length) params.set('filter', filters.join(','));
+  try {
+    const response = await apiGetResponse(`/api/v1/usage?${params}`, request.signal);
+    const usage = await response.json();
+    if (usageRequest !== request) return;
+    const intervalHeader = response.headers.get(USAGE_INTERVAL_HEADER);
+    const configuredInterval = intervalHeader && /^\d+$/.test(intervalHeader) ? Number(intervalHeader) : 0;
+    usageRefreshIntervalMs = Number.isFinite(configuredInterval) && configuredInterval > 0
+      ? Math.min(configuredInterval, MAX_TIMEOUT_MS) : DEFAULT_USAGE_REFRESH_INTERVAL_MS;
+    state.usage = usage;
+    state.usageError = '';
+  } catch (err) {
+    if (usageRequest !== request) return;
+    if (err.message !== 'Unauthorized') state.usageError = `Could not load historical usage (${err.message}).`;
+  } finally {
+    if (usageRequest === request) {
+      usageRequest = null;
+      usageRefreshTimer = setTimeout(() => loadUsage(), usageRefreshIntervalMs);
+      renderApp();
+    }
+  }
+}
+
+const USAGE_WINDOWS = [['1h', '1 hour'], ['24h', '24 hours'], ['7d', '7 days']];
+const ACTIVE_JOBS_METRICS = [{ key: 'activeJobs', label: 'Active jobs', color: 'var(--blue-text)' }];
+const UTILIZATION_METRICS = [
+  { key: 'utilized', label: 'Utilized', color: 'var(--emerald-text)' },
+  { key: 'desired', label: 'Desired', color: 'var(--amber-text)', dash: '8 5' },
+  { key: 'connected', label: 'Connected', color: 'var(--blue-text)', dash: '2 4' }
+];
+
+function renderHistoricalUsage() {
+  const usage = state.usage;
+  // A blur or pointer event from a replaced chart can only update its old selection map.
+  const selections = state.usageSelections = new Map(state.usageSelections);
+  return html`
+    <div>
+      <div class="page-header"><h1 class="page-title">Historical Usage</h1></div>
+      <section class="card card-body usage-controls">
+        ${renderCapabilityEditor({
+          label: 'Filter by capability or requirement', id: 'usage-filter', editor: state.usageFilter,
+          onChange: () => loadUsage(true)
+        })}
+        <div class="pill-group" aria-label="Usage time window">
+          ${USAGE_WINDOWS.map(([value, label]) => html`
+            <button class=${`filter-pill ${state.usageWindow === value ? 'active' : ''}`}
+              aria-pressed=${String(state.usageWindow === value)} data-focus-id=${`usage-${value}`}
+              onClick=${() => {
+                if (value === state.usageWindow) return;
+                state.usageWindow = value;
+                loadUsage(true);
+                renderApp();
+              }}>${label}</button>
+          `)}
+        </div>
+      </section>
+      ${state.usageError ? html`<div class="alert-banner alert-banner-rose" role="alert">${state.usageError}</div>` : null}
+      ${usage ? html`
+        <p id="usage-instructions" class="usage-instructions muted">Hover over a chart or use the arrow keys to inspect a time bucket.</p>
+        ${renderUsageChart('usage-jobs', 'Active jobs', usage.series, ACTIVE_JOBS_METRICS, state.usageWindow, selections)}
+        ${renderUsageChart('usage-workers', 'Worker utilization', usage.series, UTILIZATION_METRICS, state.usageWindow, selections)}
+        <h2 class="usage-section-heading">Worker pool utilization</h2>
+        ${usage.pools.length ? usage.pools.map(pool => renderUsageChart(
+          `usage-pool-${pool.poolId}`, pool.displayName, pool.points, UTILIZATION_METRICS, state.usageWindow, selections))
+          : html`<div class="card"><div class="empty-state">No worker pools match this filter.</div></div>`}
+      ` : (!state.usageError ? html`<div class="card"><div class="empty-state" role="status">Loading historical usage…</div></div>` : null)}
+    </div>
+  `;
+}
+
+function historyProjectLabel(test) {
+  const scope = test.projectScope || '';
+  return scope.startsWith('key:') && !scope.startsWith('key:workspace:')
+    ? scope.slice(4)
+    : (test.projectName || 'Unknown project');
+}
+
+async function openHistoryRuns(test) {
+  const selection = { test, runs: null, error: false };
+  state.historyRunDetails = selection;
+  renderApp();
+  document.querySelector('[data-focus-id="close-test-runs"]')?.focus();
+  const query = new URLSearchParams({
+    projectScope: test.projectScope || 'name:',
+    workUnitKey: test.workUnitKey || '',
+    className: test.className || '',
+    testName: test.testName || '',
+    limit: '30'
+  });
+  try {
+    selection.runs = await apiGet(`/api/v1/tests/history/runs?${query}`);
+  } catch {
+    selection.error = true;
+  }
+  if (state.historyRunDetails === selection) renderApp();
+}
+
+function renderTestHistory() {
+  const q = state.historyQuery.trim().toLowerCase();
+  const projects = new Map(state.history.map(h => [h.projectScope || 'name:', historyProjectLabel(h)]));
+  const matching = state.history.filter(h =>
+    (!state.historyProject || (h.projectScope || 'name:') === state.historyProject)
+    && (!q || [h.className, h.testName, h.workUnitKey, historyProjectLabel(h)]
+      .some(value => (value || '').toLowerCase().includes(q))));
+  const failed = matching.filter(h => h.lastStatus === 'FAILED');
+  const flaky = matching.filter(h => h.flakyRuns > 0);
+  const filtered = state.historyOutcome === 'flaky' ? flaky
+    : state.historyOutcome === 'failed' ? failed : [...matching];
+  filtered.sort((a, b) => {
+    if (state.historySort === 'duration') return b.avgDurationMs - a.avgDurationMs;
+    if (state.historySort === 'attempts') return b.totalRuns - a.totalRuns;
+    return Number(b.lastStatus === 'FAILED') - Number(a.lastStatus === 'FAILED')
+      || (b.flakyRuns || 0) - (a.flakyRuns || 0) || b.avgDurationMs - a.avgDurationMs;
+  });
+  const historyPage = paginate('history', filtered, 25,
+    `${state.historyProject}|${state.historyOutcome}|${state.historySort}|${q}`);
+  const filters = [
+    ['all', 'All tests', matching.length],
+    ['failed', 'Last attempt failed', failed.length],
+    ['flaky', 'Flaky', flaky.length]
+  ];
+
+  return html`
+    <div>
+      <div class="page-header">
+        <div>
+          <h1 class="page-title">Test History</h1>
+          <p class="page-subtitle">Find failing, flaky, or slow tests and open the sessions that recorded them.</p>
+        </div>
+      </div>
+
+      <div class="history-controls">
+        <div class="toolbar">
+          <input class="search-input" data-focus-id="history-search" type="search" aria-label="Search tests"
+            placeholder="Search by test class or method…" value=${state.historyQuery}
+            onInput=${e => { state.historyQuery = e.target.value; renderApp(); }} />
+          <button class="btn picker-trigger" type="button" aria-haspopup="dialog" data-focus-id="history-project"
+              aria-label=${'Filter by project: ' + (projects.get(state.historyProject) || 'All projects')}
+              onClick=${() => openPicker({
+                trigger: 'history-project', title: 'Filter by project', prompt: 'Search projects',
+                selected: state.historyProject,
+                options: [{ key: '', label: 'All projects', pinned: true },
+                  ...[...projects].sort((a, b) => a[1].localeCompare(b[1])).map(([key, label]) => ({ key, label }))],
+                onSelect: key => { state.historyProject = key; renderApp(); }
+              })}><span>${projects.get(state.historyProject) || 'All projects'}</span></button>
+          <span class="dashboard-select">
+            <select aria-label="Sort tests" data-focus-id="history-sort" value=${state.historySort}
+                onChange=${e => { state.historySort = e.target.value; renderApp(); }}>
+              <option value="attention">Failures and flaky first</option>
+              <option value="duration">Slowest first</option>
+              <option value="attempts">Most attempts first</option>
+            </select>
+          </span>
+        </div>
+        <div class="pill-group" aria-label="Filter by outcome">
+          ${filters.map(([id, label, count]) => html`
+            <button class=${`filter-pill${state.historyOutcome === id ? ' active' : ''}`}
+                aria-pressed=${String(state.historyOutcome === id)}
+                data-focus-id=${`history-filter-${id}`}
+                onClick=${() => { state.historyOutcome = id; syncHash(); renderApp(); }}>
+              ${label} <span class="history-filter-count">${count}</span>
+            </button>
+          `)}
+        </div>
+        ${state.historyOutcome === 'flaky' ? html`
+          <p class="history-filter-note">Tests that passed after a worker retry. Select View runs to see the attempts by session.</p>
+        ` : null}
+      </div>
+
+      <div class="card">
+        ${filtered.length === 0
+          ? html`<div class="empty-state">No test records match these filters.</div>`
+          : html`
+            <div class="table-wrap" data-scroll-key="history">
+              <table>
+                <thead><tr>
+                  <th>Test case</th><th>Attempts</th><th>Attempt pass rate</th><th>Avg duration</th>
+                  <th>Last outcome</th><th>Sessions</th>
+                </tr></thead>
+                <tbody>
+                  ${historyPage.items.map((h, index) => {
+                    const passed = h.passedRuns ?? Math.max(0, (h.totalRuns || 0) - (h.failedRuns || 0));
+                    const rate = h.totalRuns > 0 ? Math.round(passed / h.totalRuns * 100) : 0;
+                    return html`
+                      <tr>
+                        <td>
+                          <div class="history-test-name">${h.testName || h.workUnitKey}</div>
+                          <div class="mono history-test-context">${h.className}</div>
+                          <div class="history-test-context">${historyProjectLabel(h)}</div>
+                        </td>
+                        <td class="mono">${h.totalRuns}</td>
+                        <td>
+                          <div class="history-rate">
+                            <div class="progress-mini"><span class="progress-seg-pass" style=${`width:${rate}%`}></span></div>
+                            <span class="mono">${rate}%</span>
+                          </div>
+                        </td>
+                        <td class="mono">${formatDuration(h.avgDurationMs)}</td>
+                        <td>
+                          ${statusBadge(h.lastStatus)}
+                          ${h.flakyRuns > 0 ? html`<div class="history-recovery">${h.flakyRuns} ${h.flakyRuns === 1 ? "recovery" : "recoveries"}</div>` : null}
+                        </td>
+                        <td><button type="button" class="btn btn-sm history-open"
+                            data-focus-id=${`history-runs-${index}`} onClick=${() => openHistoryRuns(h)}>View runs →</button></td>
+                      </tr>
+                    `;
+                  })}
+                </tbody>
+              </table>
+            </div>
+            ${historyPage.controls}
+          `}
+      </div>
+    </div>
+  `;
+}
+
+function renderHistoryRuns(details) {
+  const { test, runs, error } = details;
+  const grouped = new Map();
+  for (const [index, attempt] of (runs || []).entries()) {
+    const key = attempt.sessionId || `ungrouped-${index}`;
+    if (!grouped.has(key)) grouped.set(key, []);
+    grouped.get(key).push(attempt);
+  }
+  const close = () => { state.historyRunDetails = null; renderApp(); };
+  return html`
+    <div class="modal-backdrop" onClick=${close}>
+      <div class="modal-panel history-runs-panel" role="dialog" aria-modal="true"
+          aria-labelledby="history-runs-title" onClick=${e => e.stopPropagation()}>
+        <div class="modal-header">
+          <div>
+            <strong id="history-runs-title">${test.testName || test.workUnitKey}</strong>
+            <div class="history-test-context">${historyProjectLabel(test)} · ${test.className}</div>
+          </div>
+          <button class="btn btn-sm" data-focus-id="close-test-runs" onClick=${close}>Close</button>
+        </div>
+        <div class="modal-body" data-scroll-key="history-runs">
+          ${error ? html`<div class="empty-state">Could not load test runs. <button class="btn btn-sm" onClick=${() => openHistoryRuns(test)}>Retry</button></div>`
+            : runs === null ? html`<div class="empty-state" role="status">Loading test runs…</div>`
+            : grouped.size === 0 ? html`<div class="empty-state">No recorded attempts for this test.</div>` : html`
+              <div class="history-runs-heading">Latest ${runs.length} ${runs.length === 1 ? 'attempt' : 'attempts'} · ${grouped.size} ${grouped.size === 1 ? 'session' : 'sessions'}</div>
+              <ul class="history-run-groups">
+                ${[...grouped.values()].map(attempts => {
+                  const recent = attempts[0];
+                  return html`
+                    <li class="history-run-group">
+                      <div class="history-run-session">
+                        <div>
+                          <div class="history-run-session-title">${recent.gitBranch || 'Session'}
+                            ${recent.gitCommit ? html`<code>${recent.gitCommit.slice(0, 8)}</code>` : null}
+                          </div>
+                          <div class="history-test-context">${recent.recordedAt > 0 ? new Date(recent.recordedAt).toLocaleString() : ''}
+                            ${recent.sessionId ? html`<span class="mono"> · ${recent.sessionId}</span>` : null}
+                          </div>
+                        </div>
+                        ${recent.sessionId ? html`
+                          <a class="btn btn-sm" href=${`#session/${encodeURIComponent(recent.sessionId)}/tests`}
+                              onClick=${() => {
+                                state.historyRunDetails = null;
+                                state.testQuery = test.testName || test.className || '';
+                                state.testStatusFilter = 'ALL';
+                              }}>Open session →</a>` : null}
+                      </div>
+                      <ul class="history-attempts">
+                        ${attempts.map(run => html`
+                          <li>
+                            <span>${statusBadge(run.status)}
+                              ${run.flaky ? html`<span class="badge badge-flaky">Recovered</span>` : null}
+                            </span>
+                            <span class="history-test-context">Attempt ${run.attempt || 1}
+                              ${run.workerId ? ` · ${run.workerId}` : ''}${run.moduleName ? ` · ${run.moduleName}` : ''}</span>
+                            <span class="mono">${formatDuration(run.durationMs)}</span>
+                          </li>
+                        `)}
+                      </ul>
+                    </li>
+                  `;
+                })}
+              </ul>`}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+let peakRequest = 0;
+let partitionPeakLabel = '';
+async function openPartition(p) {
+  const request = ++peakRequest;
+  const session = state.selectedSessionId;
+  state.selectedPartition = p;
+  partitionPeakLabel = 'Loading…';
+  renderApp();
+  let label;
+  try {
+    const { peak } = await apiGet(`/api/v1/sessions/${encodeURIComponent(session)}/partitions/${encodeURIComponent(p.partitionId)}/peak?attempt=${p.attempt}`);
+    label = peak > 0 ? `${peak} of ${p.workUnits?.length || 0} work units` : 'No starts recorded';
+  } catch {
+    label = 'Unavailable';
+  }
+  if (request === peakRequest && state.selectedSessionId === session && state.selectedPartition?.partitionId === p.partitionId
+      && state.selectedPartition.attempt === p.attempt) {
+    partitionPeakLabel = label;
+    renderApp();
+  }
+}
+
+/* Per-test logs: saved output of failed tests, shown on the Logs tab of the test window. */
+
+function logIcon() {
+  return html`<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+        stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M6 3h9l4 4v14H6zM14 3v5h5M9 12h7M9 16h7"/>
+      </svg>`;
+}
+
+function hasCapturedLog(sessionId, executionId) {
+  const summaries = state.testLogSummaries;
+  return summaries?.sessionId === sessionId && summaries.captured.has(String(executionId));
+}
+
+// Which failed tests have saved output. An older coordinator without the endpoint shows no log icons.
+async function loadTestLogSummaries(sessionId, tests) {
+  const seq = ++testLogSummarySeq;
+  if (!tests.some(t => t.status === 'FAILED')) {
+    state.testLogSummaries = { sessionId, captured: new Set() };
+    return;
+  }
+  try {
+    const rows = await apiGet(`/api/v1/sessions/${encodeURIComponent(sessionId)}/test-logs`);
+    if (seq !== testLogSummarySeq || state.selectedSessionId !== sessionId) return;
+    const captured = new Set((Array.isArray(rows) ? rows : [])
+      .filter(row => row?.state === 'CAPTURED' && row.executionId)
+      .map(row => String(row.executionId)));
+    const previous = state.testLogSummaries;
+    state.testLogSummaries = { sessionId, captured };
+    const changed = previous?.sessionId !== sessionId || previous.captured.size !== captured.size
+      || [...captured].some(id => !previous.captured.has(id));
+    if (changed && state.view === 'session-detail') renderApp();
+  } catch (err) {
+    if (seq !== testLogSummarySeq || err.message === 'Unauthorized') return;
+    if (state.testLogSummaries?.sessionId !== sessionId) state.testLogSummaries = { sessionId, captured: new Set() };
+  }
+}
+
+function resetTestExecution() {
+  state.selectedTestExecution = null;
+  state.testExecutionTab = 'failure';
+  state.logFilter = 'ALL';
+  state.logQuery = '';
+  state.logMatchIndex = 0;
+  testLogCache.clear();
+  pendingLogScroll = null;
+}
+
+function openTestExecution(t, tab = 'failure', render = true) {
+  if (state.selectedTestExecution?.id !== t.id) resetTestExecution();
+  state.selectedTestExecution = t;
+  state.linkedTestExecution = null;
+  selectTestExecutionTab(t.status === 'FAILED' ? tab : 'failure', false);
+  if (render) {
+    syncHash();
+    renderApp();
+  }
+}
+
+function closeTestExecution() {
+  resetTestExecution();
+  state.linkedTestExecution = null;
+  syncHash();
+  renderApp();
+}
+
+function selectTestExecutionTab(tab, render = true) {
+  state.testExecutionTab = tab;
+  const t = state.selectedTestExecution;
+  if (tab === 'logs' && t) {
+    pendingLogScroll = 'bottom';
+    ensureTestLog(t);
+  }
+  if (render) {
+    syncHash();
+    renderApp();
+  }
+}
+
+// A shared link names a test of a session that may still be loading.
+function resolveLinkedTestExecution() {
+  const link = state.linkedTestExecution;
+  const detail = state.sessionDetail;
+  if (!link || detail?.session?.sessionId !== link.sessionId || !Array.isArray(detail.tests)) return;
+  state.linkedTestExecution = null;
+  const t = detail.tests.find(test => test.id === link.executionId);
+  if (t) {
+    openTestExecution(t, link.tab, false);
+    syncHash(); // a /logs link to a test that did not fail opens on its details
+  } else {
+    syncHash();
+    showToast('This build session has no test execution with that id.');
+  }
+}
+
+// A live session may store a failed test's log after the window first asked for it.
+function refreshMissingTestLog() {
+  const t = state.selectedTestExecution;
+  if (t && state.testExecutionTab === 'logs' && testLogCache.get(t.id)?.status === 'missing') ensureTestLog(t);
+}
+
+// Fetched when the Logs tab opens and kept until the window closes, so switching tabs is instant.
+// A failed or not-found result is fetched again when the tab reopens or the session detail refreshes.
+async function ensureTestLog(t) {
+  const cached = testLogCache.get(t.id);
+  if (cached && cached.status !== 'error' && cached.status !== 'missing') return;
+  if (cached?.refreshing) return;
+  const entry = { status: 'loading' };
+  // "No output was saved" stays on screen while it is checked again.
+  const recheck = cached?.status === 'missing';
+  if (recheck) cached.refreshing = true;
+  else testLogCache.set(t.id, entry);
+  const path = `/api/v1/sessions/${encodeURIComponent(state.selectedSessionId)}/test-logs/${encodeURIComponent(t.id)}`;
+  try {
+    const data = await apiGet(path);
+    Object.assign(entry, { status: 'loaded', data }, parseTestLog(data));
+  } catch (err) {
+    entry.status = err.status === 404 ? 'missing' : 'error';
+  }
+  if (testLogCache.get(t.id) !== (recheck ? cached : entry)) return;
+  testLogCache.set(t.id, entry);
+  if (recheck && entry.status === 'missing') return;
+  if (state.selectedTestExecution?.id === t.id && state.testExecutionTab === 'logs') pendingLogScroll = 'bottom';
+  renderApp();
+}
+
+const ANSI_SEQUENCE = /\u001b\[[0-?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)?|\u001b[ -/]*[0-~]?|\u009b[0-?]*[ -/]*[@-~]/g;
+const CONTROL_CHARACTERS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
+
+function stripAnsi(text) {
+  return text.replace(ANSI_SEQUENCE, '').replace(/\r\n?/g, '\n').replace(CONTROL_CHARACTERS, '');
+}
+
+function logLineLevel(text) {
+  if (/ERROR|Exception|Caused by/.test(text)) return 'error';
+  if (/WARN/.test(text)) return 'warn';
+  return '';
+}
+
+// Chunks are in print order. A line continues across chunks of the same stream; GAP marks the part not kept.
+function parseTestLog(data) {
+  const encoder = new TextEncoder();
+  const lines = [];
+  let open = null;
+  let gapSeen = false;
+  let keptBefore = 0;
+  let keptAfter = 0;
+  for (const chunk of Array.isArray(data?.chunks) ? data.chunks : []) {
+    if (chunk?.stream === 'GAP') {
+      open = null;
+      gapSeen = true;
+      lines.push({ gap: true, droppedBytes: Number(chunk.droppedBytes) || 0 });
+      continue;
+    }
+    const raw = typeof chunk?.text === 'string' ? chunk.text : '';
+    if (gapSeen) keptAfter += encoder.encode(raw).length;
+    else keptBefore += encoder.encode(raw).length;
+    const stream = chunk?.stream === 'ERR' ? 'ERR' : 'OUT';
+    const parts = stripAnsi(raw).split('\n');
+    for (let i = 0; i < parts.length; i++) {
+      const last = i === parts.length - 1;
+      if (i === 0 && open?.stream === stream) open.text += parts[0];
+      else if (parts[i] || !last) lines.push(open = { stream, text: parts[i] });
+      if (!last) open = null;
+    }
+  }
+  let number = 0;
+  for (const line of lines) {
+    if (line.gap) continue;
+    line.number = ++number;
+    line.level = logLineLevel(line.text);
+  }
+  return { lines, gapSeen, keptBefore, keptAfter };
+}
+
+function formatLogBytes(bytes) {
+  const value = Number(bytes) || 0;
+  const trim = n => n.toFixed(n < 10 ? 1 : 0).replace(/\.0$/, '');
+  if (value < 1024) return `${value} B`;
+  if (value < 1024 * 1024) return `${trim(value / 1024)} KiB`;
+  return `${trim(value / (1024 * 1024))} MiB`;
+}
+
+function logGapLabel(line) {
+  return `··· ${formatLogBytes(line.droppedBytes)} not kept ···`;
+}
+
+function logPlainText(entry) {
+  return entry.lines.map(line => (line.gap ? logGapLabel(line) : line.text)).join('\n') + '\n';
+}
+
+function logFileName(t) {
+  const base = `${shortClass(t.className) || 'test'}-${t.testName || 'output'}`
+    .replace(/[^A-Za-z0-9._-]+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^[._-]+|[._-]+$/g, '')
+    .slice(0, 150);
+  return `${base || 'test-output'}.log`;
+}
+
+function downloadTestLog(t, entry) {
+  const url = URL.createObjectURL(new Blob([logPlainText(entry)], { type: 'text/plain;charset=utf-8' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = logFileName(t);
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 0);
+}
+
+function stepLogMatch(direction) {
+  if (logMatchCount === 0) return;
+  state.logMatchIndex = (state.logMatchIndex + direction + logMatchCount) % logMatchCount;
+  pendingLogScroll = 'match';
+  renderApp();
+}
+
+function setLogFilter(filter) {
+  state.logFilter = filter;
+  state.logMatchIndex = 0;
+  pendingLogScroll = 'bottom';
+  pendingFocusId = `test-log-filter-${filter}`;
+  renderApp();
+}
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function logStateLine(message) {
+  return html`<div class="log-state" role="status">${message}</div>`;
+}
+
+function renderLogLine(line, matches, current) {
+  if (line.gap) return html`<div class="log-gap">${logGapLabel(line)}</div>`;
+  let text = line.text;
+  if (matches) {
+    text = [];
+    let from = 0;
+    for (const [start, end, index] of matches) {
+      if (start > from) text.push(line.text.slice(from, start));
+      text.push(html`<mark class=${`log-match${index === current ? ' current' : ''}`}>${line.text.slice(start, end)}</mark>`);
+      from = end;
+    }
+    if (from < line.text.length) text.push(line.text.slice(from));
+  }
+  const classes = `log-line log-${line.stream.toLowerCase()}${line.level ? ` log-${line.level}` : ''}`;
+  const cue = logLineCue(line);
+  return html`<div class=${classes} title=${line.stream === 'ERR' ? 'Standard error' : undefined}><span class="log-ln" aria-hidden="true">${line.number}</span><span class="log-mark" aria-hidden="true">${cue.glyph}</span>${cue.label ? html`<span class="sr-only">${cue.label}: </span>` : null}<span class="log-text">${text}</span></div>`;
+}
+
+// Colour is never the only signal: a gutter glyph for sighted users, a hidden label for screen readers.
+function logLineCue(line) {
+  const labels = [];
+  if (line.stream === 'ERR') labels.push('standard error');
+  if (line.level === 'error') labels.push('error');
+  if (line.level === 'warn') labels.push('warning');
+  const glyph = line.level === 'error' ? '\u2715' : line.level === 'warn' ? '\u25B2' : line.stream === 'ERR' ? '\u00BB' : '';
+  return { glyph, label: labels.join(', ') };
+}
+
+function renderTestLogPanel(t) {
+  const entry = testLogCache.get(t.id);
+  if (!entry || entry.status === 'loading') {
+    return html`<div class="log-skeleton" role="status" aria-label="Loading the log">
+      ${[68, 82, 45, 90, 57, 74, 38].map(width => html`<span style=${`width:${width}%`}></span>`)}
+    </div>`;
+  }
+  if (entry.status === 'error') {
+    return html`<div class="log-state" role="alert">
+      Could not load the log.
+      <button class="btn btn-sm" type="button" data-focus-id="test-log-retry"
+          onClick=${() => { pendingLogScroll = 'bottom'; ensureTestLog(t); renderApp(); }}>Try again</button>
+    </div>`;
+  }
+  if (entry.status === 'missing') return logStateLine('No output was saved for this test.');
+
+  const log = entry.data || {};
+  switch (log.state) {
+    case 'EMPTY':
+      return logStateLine('This test printed no output.');
+    case 'BUDGET_EXCEEDED':
+      return logStateLine('Output was not saved for this test because many tests in its batch failed. '
+        + (log.reportFile ? `Its output is in the Surefire report ${log.reportFile}.` : 'Its output is in the Surefire report.'));
+    case 'NOT_CAPTURED_IN_WORKER':
+      return logStateLine('Output capture is not available for tests run inside the worker (forkMode=AUTO). Batches that run in their own process are captured.');
+    case 'DISABLED':
+      return logStateLine('Output capture is turned off for this build.');
+    default:
+      if (entry.lines.length === 0) {
+        return logStateLine(log.state === 'CAPTURED' ? 'This test printed no output.' : 'No output was saved for this test.');
+      }
+  }
+
+  const visible = entry.lines.filter(line => line.gap || state.logFilter === 'ALL' || line.stream === state.logFilter);
+  const matchesByLine = new Map();
+  let total = 0;
+  if (state.logQuery) {
+    const pattern = new RegExp(escapeRegExp(state.logQuery), 'gi');
+    for (const line of visible) {
+      if (line.gap) continue;
+      const found = [];
+      for (const match of line.text.matchAll(pattern)) {
+        found.push([match.index, match.index + match[0].length, total++]);
+      }
+      if (found.length) matchesByLine.set(line, found);
+    }
+  }
+  logMatchCount = total;
+  const current = total ? Math.min(state.logMatchIndex, total - 1) : 0;
+  state.logMatchIndex = current;
+  const label = `Output of ${shortClass(t.className)}#${t.testName}`;
+  const lineCount = entry.lines.filter(line => !line.gap).length;
+  const digits = String(lineCount).length;
+
+  return html`
+    <div class="test-log">
+      ${log.truncated ? html`
+        <div class="alert-banner alert-banner-amber log-trimmed" role="note">
+          <span>
+            Trimmed: showing ${entry.gapSeen
+              ? `the first ${formatLogBytes(entry.keptBefore)} and the last ${formatLogBytes(entry.keptAfter)}`
+              : `the first ${formatLogBytes(entry.keptBefore)}`} of ${formatLogBytes(log.totalBytes)}.
+            ${log.reportFile ? html` More of it (up to 1 MiB) is in <code class="mono">${log.reportFile}</code>.` : null}
+          </span>
+          ${log.reportFile ? html`<button class="btn btn-sm" type="button" data-focus-id="test-log-copy-name"
+              onClick=${e => copyDashboardText(log.reportFile, e.currentTarget.parentElement.querySelector('code'))}>Copy name</button>` : null}
+        </div>
+      ` : null}
+
+      <div class="log-toolbar">
+        <div class="pill-group" role="group" aria-label="Show output streams">
+          ${[['ALL', 'All'], ['OUT', 'Output'], ['ERR', 'Errors']].map(([key, text]) => html`
+            <button type="button" class=${`filter-pill ${state.logFilter === key ? 'active' : ''}`}
+                data-focus-id=${`test-log-filter-${key}`} aria-pressed=${String(state.logFilter === key)}
+                onClick=${() => setLogFilter(key)}>${text}</button>
+          `)}
+        </div>
+        <div class="log-search">
+          <input class="search-input" type="search" data-focus-id="test-log-search"
+              aria-label="Search the log" placeholder="Search the log" value=${state.logQuery}
+              onInput=${e => {
+                state.logQuery = e.target.value;
+                state.logMatchIndex = 0;
+                pendingLogScroll = 'match';
+                renderApp();
+              }}
+              onKeyDown=${e => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  stepLogMatch(e.shiftKey ? -1 : 1);
+                }
+              }} />
+          <span class="log-match-count" role="status">${state.logQuery ? (total ? `${current + 1} of ${total}` : 'No matches') : ''}</span>
+          <button class="btn btn-sm" type="button" data-focus-id="test-log-prev" disabled=${total === 0}
+              aria-label="Previous match" title="Previous match (Shift+Enter)" onClick=${() => stepLogMatch(-1)}>↑</button>
+          <button class="btn btn-sm" type="button" data-focus-id="test-log-next" disabled=${total === 0}
+              aria-label="Next match" title="Next match (Enter)" onClick=${() => stepLogMatch(1)}>↓</button>
+        </div>
+        <div class="log-actions">
+          <label class="log-wrap-toggle">
+            <input type="checkbox" data-focus-id="test-log-wrap" checked=${state.logWrap}
+                onChange=${e => {
+                  state.logWrap = e.target.checked;
+                  localStorage.setItem(STORAGE_LOG_WRAP_KEY, String(state.logWrap));
+                  renderApp();
+                }} />
+            Wrap
+          </label>
+          <button class="btn btn-sm" type="button" data-focus-id="test-log-copy"
+              onClick=${() => copyDashboardText(logPlainText(entry), document.getElementById('test-log-body'))}>Copy</button>
+          <button class="btn btn-sm" type="button" data-focus-id="test-log-download"
+              onClick=${() => downloadTestLog(t, entry)}>Download</button>
+        </div>
+      </div>
+
+      <div id="test-log-body" class=${`log-body${state.logWrap ? ' wrap' : ''}`} tabindex="0" role="region"
+          aria-label=${label} data-scroll-key=${`test-log-${t.id}`} style=${`--log-ln-width:${digits + 2}ch`}>
+        ${visible.length === 0
+          ? html`<div class="log-gap">No ${state.logFilter === 'ERR' ? 'error' : 'standard'} output in the saved log.</div>`
+          : visible.map(line => renderLogLine(line, matchesByLine.get(line), current))}
+      </div>
+      <div class="log-footer">
+        <span>${lineCount.toLocaleString()} line${lineCount === 1 ? '' : 's'} · ${formatLogBytes(log.keptBytes ?? (entry.keptBefore + entry.keptAfter))} kept</span>
+        <button class="btn btn-sm" type="button" data-focus-id="test-log-top" onClick=${() => {
+          const body = document.getElementById('test-log-body');
+          body?.scrollTo({ top: 0 });
+          body?.focus({ preventScroll: true });
+        }}>Jump to top</button>
+      </div>
+    </div>
+  `;
+}
+
+const TEST_EXECUTION_TABS = [['failure', 'Failure'], ['logs', 'Logs']];
+
+function onTestTabKeyDown(e) {
+  const keys = TEST_EXECUTION_TABS.map(([key]) => key);
+  const index = keys.indexOf(state.testExecutionTab);
+  const next = {
+    ArrowRight: keys[(index + 1) % keys.length],
+    ArrowLeft: keys[(index - 1 + keys.length) % keys.length],
+    Home: keys[0],
+    End: keys[keys.length - 1]
+  }[e.key];
+  if (!next) return;
+  e.preventDefault();
+  pendingFocusId = `test-tab-${next}`;
+  if (next !== state.testExecutionTab) selectTestExecutionTab(next);
+  else renderApp();
+}
+
+function renderTestExecutionTabs() {
+  return html`
+    <div class="subtabs modal-tabs" role="tablist" aria-label="Test execution details">
+      ${TEST_EXECUTION_TABS.map(([key, text]) => {
+        const selected = state.testExecutionTab === key;
+        return html`<button type="button" role="tab" id=${`test-tab-${key}`} data-focus-id=${`test-tab-${key}`}
+            class=${`subtab-btn ${selected ? 'active' : ''}`} aria-selected=${String(selected)}
+            aria-controls=${selected ? `test-panel-${key}` : undefined} tabindex=${selected ? '0' : '-1'}
+            onKeyDown=${onTestTabKeyDown}
+            onClick=${() => { pendingFocusId = `test-tab-${key}`; if (!selected) selectTestExecutionTab(key); }}>${text}</button>`;
+      })}
+    </div>
+  `;
+}
+
+function renderModals() {
+  if (state.historyRunDetails && state.view === 'history') return renderHistoryRuns(state.historyRunDetails);
+  if (state.selectedPartition) {
+    const p = state.selectedPartition;
+    const workUnits = p.workUnits || [];
+    const partTests = (state.sessionDetail?.tests || []).filter(
+      t => t.partitionId === p.partitionId && (!t.attempt || t.attempt === p.attempt)
+    );
+    const inputPaths = p.inputPaths || [];
+    const outputPaths = p.outputPaths || [];
+    const producedOutputs = p.producedOutputs || [];
+    const visibleRequirements = visibleCapabilities(p.requiredCapabilities);
+    const hasWorkspaceDetails = Boolean(
+      p.moduleName
+      || p.forkWorkspace
+      || (p.workingDirectory && p.workingDirectory !== '.')
+      || inputPaths.length > 0
+      || outputPaths.length > 0
+      || producedOutputs.length > 0
+    );
+
+    return html`
+      <div class="modal-backdrop" onClick=${() => { state.selectedPartition = null; renderApp(); }}>
+        <div class="modal-panel" onClick=${e => e.stopPropagation()}>
+          <div class="modal-header">
+            <div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <strong class="mono" style="font-size:16px">${p.partitionId}</strong>
+                ${statusBadge(p.state)}
+                <span class="tag mono">attempt #${p.attempt}</span>
+                <span class="tag">${workUnits.length} scheduled work ${workUnits.length === 1 ? 'unit' : 'units'}</span>
+              </div>
+              <div style="font-size:12px;color:var(--text-muted);margin-top:3px">
+                Assigned worker: <strong class="mono">${p.workerId || 'unassigned'}</strong> · Est. ${formatDuration(p.estimatedDurationMs)}
+              </div>
+              <div title="Peak number of distinct work units with tests in progress, from the start and finish events received for this attempt when the dialog opened.">
+                Observed peak: <strong>${partitionPeakLabel}</strong>
+              </div>
+            </div>
+            <button class="btn btn-sm" onClick=${() => { state.selectedPartition = null; renderApp(); }}>✕ Close</button>
+          </div>
+          <div class="modal-body" data-scroll-key=${`partition-${p.partitionId}-${p.attempt}`}>
+            ${(() => {
+              const timing = partitionTiming(p, partTests);
+              const wait = p.inputPreparation?.waitMs;
+              if (!timing) return wait == null ? null : html`<p>Shared input wait <strong>${formatDuration(wait)}</strong></p>`;
+              const startup = Math.max(0, timing.setup - (wait || 0));
+              const pct = v => `${Math.max(0, Math.min(100, (v / Math.max(1, timing.total)) * 100)).toFixed(1)}%`;
+              return html`
+                <h3 style="margin:0 0 8px;font-size:13px;text-transform:uppercase;color:var(--text-muted)">Where the time went</h3>
+                <div class="partition-timing">
+                  <div class="partition-timing-bar">
+                    ${wait > 0 ? html`<span style=${`background:#f59e0b;width:${pct(Math.min(wait, timing.setup))}`}></span>` : null}
+                    <span style=${`background:#818cf8;width:${pct(startup)}`}></span>
+                    <span class="timing-tests" style=${`width:${pct(timing.tests)}`}></span>
+                    <span class="timing-wrapup" style=${`width:${pct(timing.wrapUp)}`}></span>
+                  </div>
+                  <div class="partition-timing-legend">
+                    ${wait != null ? html`<span><span class="timing-swatch timing-setup"></span> Shared input wait ${formatDuration(wait)}</span>` : null}
+                    <span><span class="timing-swatch" style="background:#818cf8"></span> ${wait == null ? 'Before first test' : 'Other startup'} (estimated) ${formatDuration(startup)}</span>
+                    <span><span class="timing-swatch timing-tests"></span> Tests ${formatDuration(timing.tests)} (sum of test times ${formatDuration(timing.testTime)})</span>
+                    <span><span class="timing-swatch timing-wrapup"></span> Wrap-up ${formatDuration(timing.wrapUp)}</span>
+                  </div>
+                  <div style="font-size:12px;color:var(--text-muted);margin-top:6px">
+                    ${wait == null ? 'The first test timestamp gives an estimate of partition startup.' :
+                      'Shared input wait measures how long this partition waited for compiled classes and resources. Other startup includes the private workspace, JVM and test framework.'}
+                  </div>
+                </div>
+              `;
+            })()}
+            ${p.errorMessage ? html`
+              <div class=${`alert-banner ${p.state === 'FAILED' ? 'alert-banner-rose' : 'alert-banner-amber'}`}>
+                ${p.errorMessage}
+              </div>
+            ` : null}
+
+            <h3 style="margin:0 0 8px;font-size:13px;text-transform:uppercase;color:var(--text-muted)">Required Capabilities</h3>
+            <div style="margin-bottom:16px">
+              ${visibleRequirements.length === 0
+                ? html`<span style="color:var(--text-muted)">No additional placement constraints</span>`
+                : visibleRequirements.map(([k, v]) => html`<span class="tag mono">${k}=${v}</span>`)}
+            </div>
+
+            ${hasWorkspaceDetails ? html`
+              <div style="margin-bottom:16px">
+                <h3 style="margin:0 0 8px;font-size:13px;text-transform:uppercase;color:var(--text-muted)">Workspace & External Test Resources</h3>
+                <div class="kv-grid">
+                  <div class="kv-box">
+                    <div class="kv-label">Module</div>
+                    <div class="kv-val mono">${p.moduleName || '—'}</div>
+                  </div>
+                  <div class="kv-box">
+                    <div class="kv-label">Isolation Mode</div>
+                    <div class="kv-val">${p.forkWorkspace ? 'Isolated JVM' : 'Worker JVM'}</div>
+                  </div>
+                  <div class="kv-box">
+                    <div class="kv-label">Working Directory</div>
+                    <div class="kv-val mono">${p.workingDirectory || '.'}</div>
+                  </div>
+                </div>
+                ${inputPaths.length > 0 ? html`
+                  <div style="margin-bottom:8px">
+                    <div style="font-size:11.5px;font-weight:700;color:var(--text-muted);margin-bottom:4px">Materialized Inputs (${inputPaths.length})</div>
+                    <div>${inputPaths.map(ip => html`<span class="tag mono">${ip}</span>`)}</div>
+                  </div>
+                ` : null}
+                ${outputPaths.length > 0 ? html`
+                  <div style="margin-bottom:8px">
+                    <div style="font-size:11.5px;font-weight:700;color:var(--text-muted);margin-bottom:4px">Declared Outputs (${outputPaths.length})</div>
+                    <div>${outputPaths.map(op => html`<span class="tag mono">${op}</span>`)}</div>
+                  </div>
+                ` : null}
+                ${producedOutputs.length > 0 ? html`
+                  <div>
+                    <div style="font-size:11.5px;font-weight:700;color:var(--emerald-text);margin-bottom:4px">Collected Outputs (${producedOutputs.length})</div>
+                    <div>${producedOutputs.map(op => html`<span class="tag tag-resource mono">${op}</span>`)}</div>
+                  </div>
+                ` : null}
+              </div>
+            ` : null}
+
+            <h3 style="margin:0 0 8px;font-size:13px;text-transform:uppercase;color:var(--text-muted)">Scheduled Work Units (${workUnits.length})</h3>
+            <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:16px">
+              ${workUnits.map(u => html`
+                <div style="padding:8px 12px;border-radius:8px;background:var(--bg-subtle);display:flex;justify-content:space-between;gap:8px">
+                  <span class="mono" style="font-size:12.5px">${u.key}</span>
+                  <span class="mono" style="font-size:12px;color:var(--text-muted)">est. ${formatDuration(u.estimatedDurationMs)}</span>
+                </div>
+              `)}
+            </div>
+
+            ${partTests.length > 0 ? html`
+              <div>
+                <h3 style="margin:0 0 8px;font-size:13px;text-transform:uppercase;color:var(--text-muted)">Recorded Test Outcomes (${partTests.length})</h3>
+                <div style="display:flex;flex-direction:column;gap:6px">
+                  ${partTests.map(t => html`
+                    <div style="padding:8px 12px;border-radius:8px;border:1px solid var(--border-color);display:flex;justify-content:space-between;align-items:center">
+                      <div>
+                        <div style="font-weight:600">${t.testName}</div>
+                        <div class="mono" style="font-size:11px;color:var(--text-muted)">${shortClass(t.className)}</div>
+                      </div>
+                      <div style="display:flex;align-items:center;gap:8px">
+                        ${t.flaky ? html`<span class="badge badge-flaky">FLAKY</span>` : null}
+                        ${statusBadge(t.status)}
+                        <span class="mono" style="font-size:12px">${formatDuration(t.durationMs)}</span>
+                      </div>
+                    </div>
+                  `)}
+                </div>
+              </div>
+            ` : null}
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (state.selectedTestExecution) {
+    const t = state.selectedTestExecution;
+    // A failed test gets Failure and Logs tabs; any other test shows its details without tabs.
+    const failed = t.status === 'FAILED';
+    const tab = failed ? state.testExecutionTab : 'failure';
+    return html`
+      <div class="modal-backdrop" onClick=${closeTestExecution}>
+        <div class=${`modal-panel${failed ? ' test-detail-panel' : ''}`} onClick=${e => e.stopPropagation()}>
+          <div class="modal-header">
+            <div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                ${statusBadge(t.status)}
+                ${t.flaky ? html`<span class="badge badge-flaky">FLAKY #${t.attempt}</span>` : null}
+                <strong style="font-size:15px">${t.testName}</strong>
+              </div>
+              <div class="mono" style="font-size:12px;color:var(--text-muted);margin-top:3px">${t.className}</div>
+            </div>
+            <button class="btn btn-sm" onClick=${closeTestExecution}>✕ Close</button>
+          </div>
+          ${failed ? renderTestExecutionTabs() : null}
+          <div class=${`modal-body${tab === 'logs' ? ' test-log-panel' : ''}`} data-scroll-key=${`execution-${t.id}${tab === 'logs' ? '-logs' : ''}`}
+              role=${failed ? 'tabpanel' : undefined} id=${failed ? `test-panel-${tab}` : undefined}
+              aria-labelledby=${failed ? `test-tab-${tab}` : undefined}>
+            ${tab === 'logs' ? renderTestLogPanel(t) : html`
+            <div style="margin-bottom:12px;font-size:13px">
+              ${t.partitionId === 'local' ? 'Executed on Maven host' : html`Worker: <strong class="mono">${t.workerId}</strong> · Partition: <strong class="mono">${t.partitionId}</strong>`} (#${t.attempt}) · Duration: <strong class="mono">${formatDuration(t.durationMs)}</strong>
+            </div>
+            ${t.endpoints?.length ? html`<div style="margin-bottom:14px">
+              Citrus endpoints: ${t.endpoints.map(ep => html`<span class="tag tag-endpoint mono">${ep}</span>`)}
+            </div>` : null}
+            ${t.errorMessage ? html`<div style="margin-bottom:10px;font-weight:600;color:var(--rose-text)">${t.errorMessage}</div>` : null}
+            ${t.stackTrace ? html`<pre class="stacktrace-box" data-scroll-key=${`trace-detail-${t.id}`}>${t.stackTrace}</pre>` : html`<div style="color:var(--text-muted)">No failure stack trace recorded for this test execution.</div>`}
+            `}
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  return null;
+}
+
+function renderMainView() {
+  switch (state.view) {
+    case 'sessions': return renderSessionsExplorer();
+    case 'session-detail': return renderSessionDetail();
+    case 'workers': return renderWorkersPool();
+    case 'pools': return renderAgentPools();
+    case 'usage': return renderHistoricalUsage();
+    case 'history': return renderTestHistory();
+    default: return renderOverview();
+  }
+}
+
+let renderedRoute;
+
+function applyPendingLogView(root) {
+  const logBody = pendingLogScroll && root.querySelector('#test-log-body');
+  if (logBody) {
+    if (pendingLogScroll === 'bottom') {
+      logBody.scrollTop = logBody.scrollHeight;
+    } else {
+      const mark = logBody.querySelector('.log-match.current');
+      if (mark) {
+        // Scroll only the log box, never the window behind the test window.
+        const box = logBody.getBoundingClientRect();
+        const rect = mark.getBoundingClientRect();
+        const gutter = logBody.querySelector('.log-ln')?.offsetWidth || 0;
+        logBody.scrollTop += rect.top - box.top - (logBody.clientHeight - rect.height) / 2;
+        if (rect.left < box.left + gutter || rect.right > box.left + logBody.clientWidth) {
+          logBody.scrollLeft += rect.left - box.left - gutter - 24;
+        }
+      }
+    }
+    pendingLogScroll = null;
+  }
+  if (pendingFocusId) {
+    root.querySelector(`[data-focus-id="${CSS.escape(pendingFocusId)}"]`)?.focus({ preventScroll: true });
+    pendingFocusId = null;
+  }
+}
+
+export function renderApp() {
+  const root = document.getElementById('app');
+  if (!root || state.draggedPoolId) return;
+
+  // Opening, closing or switching tabs in a test window keeps the page behind it: compare without the test part.
+  const route = detailRouteOf(buildHash());
+  const samePage = route === renderedRoute;
+  const pageX = window.scrollX;
+  const pageY = window.scrollY;
+  const offsets = new Map();
+  if (samePage) {
+    for (const panel of root.querySelectorAll('[data-scroll-key]')) {
+      if (panel.scrollLeft || panel.scrollTop) {
+        offsets.set(panel.dataset.scrollKey, [panel.scrollLeft, panel.scrollTop]);
+      }
+    }
+  }
+
+  // Preserve focused input and cursor position across DOM replacement
+  const active = document.activeElement;
+  const focusId = active && active.getAttribute ? active.getAttribute('data-focus-id') : null;
+  const selStart = active && typeof active.selectionStart === 'number' ? active.selectionStart : null;
+  const selEnd = active && typeof active.selectionEnd === 'number' ? active.selectionEnd : null;
+
+  const tree = html`
+    <div class="app-layout">
+      ${renderTopbar()}
+      <div class="shell">
+        ${renderSidebar()}
+        <main class="main-content">
+          ${state.authError ? html`<div class="alert-banner alert-banner-amber" role="status">${state.authError}</div>` : null}
+          ${renderMainView()}
+        </main>
+      </div>
+      ${renderModals()}
+      ${state.toastMessage ? html`<div class="toast">${state.toastMessage}</div>` : null}
+    </div>
+  `;
+
+  root.replaceChildren(tree);
+
+  if (samePage && focusId) {
+    const nextInput = root.querySelector(`[data-focus-id="${CSS.escape(focusId)}"]`);
+    if (nextInput) {
+      nextInput.focus({ preventScroll: true });
+      if (selStart !== null && typeof nextInput.setSelectionRange === 'function') {
+        try {
+          nextInput.setSelectionRange(selStart, selEnd);
+        } catch (_) {
+          // Ignore for input types without selection range
+        }
+      }
+    }
+  }
+  for (const [key, [left, top]] of offsets) {
+    root.querySelector(`[data-scroll-key="${CSS.escape(key)}"]`)?.scrollTo(left, top);
+  }
+  applyPendingLogView(root);
+  if (samePage && (window.scrollX !== pageX || window.scrollY !== pageY)) {
+    window.scrollTo(pageX, pageY);
+  }
+  renderedRoute = route;
+}
+
+window.addEventListener('hashchange', () => {
+  if (suppressHashChange) return;
+  const prevSid = state.selectedSessionId;
+  if (!applyHashFromLocation()) changeView('overview');
+  state.waterfallExpanded = false;
+  refreshCurrentView();
+  renderApp();
+  if (state.view === 'session-detail'
+      && state.selectedSessionId
+      && (state.selectedSessionId !== prevSid || state.sessionDetail?.session?.sessionId !== state.selectedSessionId)) {
+    loadSessionDetail(state.selectedSessionId, false);
+  }
+  if (state.view === 'history') loadHistory();
+});
+
+window.addEventListener('pagehide', () => {
+  poolViewSeq++;
+  if (state.poolSecret) {
+    state.poolSecret = null;
+    renderApp();
+  }
+});
+
+window.addEventListener('keydown', e => {
+  const inspecting = state.selectedPartition || state.selectedTestExecution || state.historyRunDetails;
+  if (e.key === 'Escape' && inspecting) {
+    state.selectedPartition = null;
+    resetTestExecution();
+    state.linkedTestExecution = null;
+    state.historyRunDetails = null;
+    syncHash();
+    renderApp();
+    if (state.waterfallExpanded) document.querySelector('[data-focus-id="waterfall-toggle"]')?.focus();
+  } else if (e.key === 'Escape' && state.waterfallExpanded) {
+    toggleWaterfall();
+  } else if (e.key === 'Tab' && state.waterfallExpanded && !inspecting) {
+    const button = document.querySelector('.waterfall-expanded [data-focus-id="waterfall-toggle"]');
+    const chart = document.querySelector('.waterfall-expanded .waterfall-scroll');
+    if (button) {
+      e.preventDefault();
+      (document.activeElement === button && chart ? chart : button).focus();
+    }
+  }
+});
+
+applyHashFromLocation();
+refreshCurrentView();
+renderApp();
+ensurePollingLoop();
+connectSse();
+refreshAll();

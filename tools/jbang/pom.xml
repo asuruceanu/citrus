@@ -14,6 +14,12 @@
   <name>Citrus :: Tools :: JBang</name>
   <description>Citrus JBang</description>
 
+  <properties>
+    <maven.enforcer.plugin.version>3.6.2</maven.enforcer.plugin.version>
+    <!-- Citrus Test Distribution: see the External Test Resources section of the user manual. -->
+    <citrus.test.distribution.fork>true</citrus.test.distribution.fork>
+  </properties>
+
   <dependencies>
     <dependency>
       <groupId>org.citrusframework</groupId>
@@ -54,6 +60,29 @@
       <groupId>org.citrusframework</groupId>
       <artifactId>citrus-validation-xml</artifactId>
       <version>${project.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>org.citrusframework</groupId>
+      <artifactId>citrus-test-distribution-protocol</artifactId>
+      <version>${project.version}</version>
+      <!-- Placement annotations for jbang's own tests -->
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.junit.platform</groupId>
+      <artifactId>junit-platform-launcher</artifactId>
+      <scope>runtime</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.hsqldb</groupId>
+      <artifactId>hsqldb</artifactId>
+      <scope>compile</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.postgresql</groupId>
+      <artifactId>postgresql</artifactId>
+      <scope>compile</scope>
+      <optional>true</optional>
     </dependency>
 
     <!-- Http client -->
@@ -124,8 +153,21 @@
     </dependency>
 
     <dependency>
-      <groupId>org.junit.platform</groupId>
-      <artifactId>junit-platform-launcher</artifactId>
+      <groupId>org.citrusframework</groupId>
+      <artifactId>citrus-groovy</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.citrusframework</groupId>
+      <artifactId>citrus-cucumber</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.citrusframework</groupId>
+      <artifactId>citrus-cucumber-core</artifactId>
+      <version>${project.version}</version>
       <scope>test</scope>
     </dependency>
     <dependency>
@@ -147,6 +189,33 @@
 
     <plugins>
       <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-enforcer-plugin</artifactId>
+        <version>${maven.enforcer.plugin.version}</version>
+        <executions>
+          <execution>
+            <id>no-test-distribution-jars</id>
+            <phase>validate</phase>
+            <goals>
+              <goal>enforce</goal>
+            </goals>
+            <configuration>
+              <rules>
+                <bannedDependencies>
+                  <excludes>
+                    <exclude>org.citrusframework:citrus-test-distribution*:*:*:compile</exclude>
+                    <exclude>org.citrusframework:citrus-test-distribution*:*:*:runtime</exclude>
+                    <exclude>org.citrusframework:citrus-test-distribution*:*:*:provided</exclude>
+                  </excludes>
+                  <message>Citrus JBang must not depend on Test Distribution modules. Start the coordinator and workers with their runnable jars.</message>
+                </bannedDependencies>
+              </rules>
+              <fail>true</fail>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+      <plugin>
         <groupId>org.codehaus.mojo</groupId>
         <artifactId>exec-maven-plugin</artifactId>
         <executions>
@@ -156,21 +225,21 @@
             <goals>
               <goal>java</goal>
             </goals>
+            <configuration>
+              <includeProjectDependencies>false</includeProjectDependencies>
+              <includePluginDependencies>true</includePluginDependencies>
+              <executableDependency>
+                <groupId>org.citrusframework</groupId>
+                <artifactId>citrus-schema-generator</artifactId>
+              </executableDependency>
+              <mainClass>org.citrusframework.dsl.schema.generator.CitrusSchemaGenerator</mainClass>
+              <arguments>
+                <argument>${project.build.directory}/generated-resources/citrus-catalog</argument>
+                <argument>${project.version}</argument>
+              </arguments>
+            </configuration>
           </execution>
         </executions>
-        <configuration>
-          <includeProjectDependencies>false</includeProjectDependencies>
-          <includePluginDependencies>true</includePluginDependencies>
-          <executableDependency>
-            <groupId>org.citrusframework</groupId>
-            <artifactId>citrus-schema-generator</artifactId>
-          </executableDependency>
-          <mainClass>org.citrusframework.dsl.schema.generator.CitrusSchemaGenerator</mainClass>
-          <arguments>
-            <argument>${project.build.directory}/generated-resources/citrus-catalog</argument>
-            <argument>${project.version}</argument>
-          </arguments>
-        </configuration>
         <dependencies>
           <dependency>
             <groupId>org.citrusframework</groupId>
