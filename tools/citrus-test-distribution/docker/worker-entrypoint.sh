@@ -53,11 +53,12 @@ stop_slots() {
     wait || true
 }
 trap 'stop_slots; exit 0' TERM INT
-java "${worker_command[@]}" "$@" &
+# Bash ignores SIGINT in background jobs. Reset it so their test JVMs can handle it.
+env --default-signal=INT java "${worker_command[@]}" "$@" &
 children+=("$!")
 (
     cd "$overflow_dir"
-    exec java -Dcitrus.test.distribution.worker.overflowSlot=true "${worker_command[@]}" "$@" --cache-dir="$overflow_dir/cache"
+    exec env --default-signal=INT java -Dcitrus.test.distribution.worker.overflowSlot=true "${worker_command[@]}" "$@" --cache-dir="$overflow_dir/cache"
 ) &
 children+=("$!")
 status=0

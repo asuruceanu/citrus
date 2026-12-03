@@ -23,6 +23,7 @@ import java.net.http.HttpResponse;
 import java.nio.file.Path;
 import java.time.Duration;
 
+import org.citrusframework.testsupport.PostgresTestDatabase;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -40,7 +41,9 @@ class DistributionCoordinatorUiTest {
                 .authToken("ui-token")
                 .usageSampleIntervalMs(150L)
                 .cacheDir(tempDir.resolve("ui-cache"))
-                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_ui_" + System.nanoTime()) + ";shutdown=true")
+                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+                .jdbcUsername(PostgresTestDatabase.username())
+                .jdbcPassword(PostgresTestDatabase.password())
                 .build();
 
         HttpClient client = HttpClient.newBuilder()
@@ -131,7 +134,9 @@ class DistributionCoordinatorUiTest {
                 .port(0)
                 .authToken("ui-token")
                 .cacheDir(tempDir.resolve("headroom-cache"))
-                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_headroom_" + System.nanoTime()) + ";shutdown=true")
+                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+                .jdbcUsername(PostgresTestDatabase.username())
+                .jdbcPassword(PostgresTestDatabase.password())
                 .build();
         HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
 

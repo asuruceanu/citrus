@@ -24,6 +24,7 @@ import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.function.Consumer;
 
+import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.model.AgentPoolRecord;
 import org.citrusframework.distribution.model.BuildSessionRecord;
 import org.citrusframework.distribution.model.CoordinatorEvent;
@@ -226,7 +227,20 @@ public interface DistributionStore extends AutoCloseable {
      * One event of a worker's test-event batch, its result row, and the failed test's trimmed output to save under the
      * result's id ({@code null} when there is none).
      */
-    record TestEventWrite(CoordinatorEvent event, TestExecutionRecord result, FailureOutput output) {
+    record TestEventWrite(CoordinatorEvent event, TestExecutionRecord result, FailureOutput output, String encodedEvent) {
+        public TestEventWrite(CoordinatorEvent event, TestExecutionRecord result, FailureOutput output) {
+            this(event, result, output, null);
+        }
+
+        /** Encodes the journal payload before acquiring the lock that orders database commits and live delivery. */
+        public TestEventWrite encodeEvent() {
+            return new TestEventWrite(event, result, output, eventJson());
+        }
+
+        public String eventJson() {
+            return encodedEvent == null ? DistributionJson.toJson(event) : encodedEvent;
+        }
+
         public TestEventWrite(CoordinatorEvent event, TestExecutionRecord result) {
             this(event, result, null);
         }

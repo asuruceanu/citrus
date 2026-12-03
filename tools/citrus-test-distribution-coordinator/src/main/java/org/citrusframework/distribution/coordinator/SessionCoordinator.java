@@ -2191,10 +2191,24 @@ public final class SessionCoordinator {
             return initial;
         }
         long timestamp = now();
-        int eligibleLenders = (int) workers.values().stream()
-                .filter(conn -> busyWorkers.contains(conn.workerId) && eligible(conn, requirements, timestamp))
-                .map(conn -> conn.workerId).distinct().count();
-        int limit = Math.min(countEligibleOnlineWorkers(requirements) + headroom, initial + eligibleLenders + headroom);
+        int idleWorkers = 0;
+        int lenders = 0;
+        boolean isolationRequired = group.stream().anyMatch(WorkUnitSpec::isolated);
+        for (var slots : connectionsByWorker.values()) {
+            boolean ready = slots.stream().anyMatch(slot -> available(slot, requirements, timestamp))
+                    && (!isolationRequired || allowsIsolatedWork(slots));
+            if (!busyWorkers.contains(slots.getFirst().workerId)) {
+                if (ready) {
+                    idleWorkers++;
+                }
+            } else if (ready || (slots.size() == 1 && !slots.getFirst().overflowSlot
+                    && eligible(slots.getFirst(), requirements, timestamp))) {
+                // A single-slot worker can lend its next turn. Paired workers lend a usable slot now.
+                lenders++;
+            }
+        }
+        int width = Math.max(initial, Math.min(initial, idleWorkers) + lenders);
+        int limit = Math.min(countEligibleOnlineWorkers(requirements), width) + headroom;
         int planned = LptPartitionScheduler.borrowedWidth(group, initial, limit, wallMs, config.minPartitionDurationMs());
         if (planned > initial) {
             initialWidths.put(requirements, initial);
@@ -2255,23 +2269,21 @@ public final class SessionCoordinator {
 
     private boolean canPlace(PartitionRuntime partition, WorkerConnection candidate) {
         var siblings = connectionsByWorker.get(candidate.workerId);
-        if (partition.isolated && siblings.stream().filter(SessionCoordinator::slotOccupied).anyMatch(conn -> {
-            String id = conn.activePartitionId != null ? conn.activePartitionId : conn.cancelledPartitionId;
-            var active = partitions.get(id);
-            return active == null || active.isolated;
-        })) {
+        if (partition.isolated && !allowsIsolatedWork(siblings)) {
             return false;
         }
-        // Extra batches can use a worker released after submission. Never take an overflow
-        // slot speculatively or race an initial batch from another shard for its reserved worker.
+        // Initial batches have dispatch priority. Lend a compatible second slot on a worker that
+        // was already busy, while preserving idle workers reserved for other shards.
         if (partition.loan != null && partition.loan.initial.stream().anyMatch(initial ->
                 initial.record.state() == PartitionState.PENDING || initial.record.state() == PartitionState.ASSIGNED
                         || initial.record.state() == PartitionState.RUNNING)) {
-            return siblings.stream().noneMatch(SessionCoordinator::slotOccupied)
-                    && (partition.loan.busyAtSubmission.contains(candidate.workerId)
+            if (siblings.stream().anyMatch(SessionCoordinator::slotOccupied)) {
+                return partition.loan.busyAtSubmission.contains(candidate.workerId);
+            }
+            return partition.loan.busyAtSubmission.contains(candidate.workerId)
                         || candidate.lastAssignedAt > partition.loan.sequence
                         || (partition.loan.connectedAtSubmission != null
-                            && !partition.loan.connectedAtSubmission.contains(candidate.workerId)));
+                            && !partition.loan.connectedAtSubmission.contains(candidate.workerId));
         }
         return true;
     }
@@ -2288,6 +2300,14 @@ public final class SessionCoordinator {
                     initial.stream().map(runtime -> runtime.record.partitionId()).toList(),
                     busyAtSubmission.stream().sorted().toList());
         }
+    }
+
+    private boolean allowsIsolatedWork(List<WorkerConnection> slots) {
+        return slots.stream().filter(SessionCoordinator::slotOccupied).noneMatch(slot -> {
+            String id = slot.activePartitionId != null ? slot.activePartitionId : slot.cancelledPartitionId;
+            var active = partitions.get(id);
+            return active == null || active.isolated;
+        });
     }
 
     private static boolean slotOccupied(WorkerConnection conn) {

@@ -21,6 +21,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
+import org.citrusframework.testsupport.PostgresTestDatabase;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.DistributionSettings.WorkerForkMode;
 import org.citrusframework.distribution.coordinator.DistributionCoordinatorConfig;
@@ -62,7 +63,9 @@ class TestNgDistributionTest {
         try (var coordinator = new DistributionCoordinatorServer(DistributionCoordinatorConfig.builder()
                 .port(0)
                 .cacheDir(tempDir.resolve("coordinator"))
-                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("testng_" + System.nanoTime()) + ";shutdown=true")
+                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+                .jdbcUsername(PostgresTestDatabase.username())
+                .jdbcPassword(PostgresTestDatabase.password())
                 .build())) {
             coordinator.start();
             try (var worker = new DistributionWorkerClient(DistributionWorkerConfig.builder()

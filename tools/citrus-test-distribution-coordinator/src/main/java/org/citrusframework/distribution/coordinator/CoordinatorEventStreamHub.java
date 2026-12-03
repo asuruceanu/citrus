@@ -138,7 +138,12 @@ public final class CoordinatorEventStreamHub {
      * {@link org.citrusframework.distribution.store.DuplicateDeliveryException} when another delivery of the same
      * batch committed first; then nothing is stored or broadcast.
      */
-    synchronized void publishTestEvents(String deliveryId, List<DistributionStore.TestEventWrite> writes) {
+    void publishTestEvents(String deliveryId, List<DistributionStore.TestEventWrite> writes) {
+        var encoded = writes.stream().map(DistributionStore.TestEventWrite::encodeEvent).toList();
+        commitAndBroadcastTestEvents(deliveryId, encoded);
+    }
+
+    private synchronized void commitAndBroadcastTestEvents(String deliveryId, List<DistributionStore.TestEventWrite> writes) {
         List<Long> sequences = store.appendTestEvents(deliveryId, writes);
         for (int i = 0; i < writes.size(); i++) {
             var event = writes.get(i).event();

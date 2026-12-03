@@ -78,6 +78,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import static org.citrusframework.testsupport.PostgresTestDatabase.newDatabaseUrl;
+import static org.citrusframework.testsupport.PostgresTestDatabase.username;
+import static org.citrusframework.testsupport.PostgresTestDatabase.password;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.tuple;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -97,11 +100,14 @@ class SessionCoordinatorTest {
     /** Every coordinator a test creates, closed afterwards so their writer threads do not outlive the test. */
     private final List<SessionCoordinator> createdCoordinators = new ArrayList<>();
 
+    private final Set<DistributionStore> createdStores = new HashSet<>();
+
     private SessionCoordinator newCoordinator(DistributionCoordinatorConfig config, DistributionStore store,
                                               CoordinatorEventStreamHub eventHub) {
         SessionCoordinator created = new SessionCoordinator(config, store, eventHub);
         synchronized (createdCoordinators) {
             createdCoordinators.add(created);
+            createdStores.add(store);
         }
         return created;
     }
@@ -111,6 +117,8 @@ class SessionCoordinatorTest {
         synchronized (createdCoordinators) {
             createdCoordinators.forEach(SessionCoordinator::close);
             createdCoordinators.clear();
+            createdStores.forEach(DistributionStore::close);
+            createdStores.clear();
         }
     }
 
@@ -121,7 +129,7 @@ class SessionCoordinatorTest {
                 .clock(fixtureClock::get)
                 .leaseTimeoutMs(LEASE_MS)
                 .build();
-        store = new JdbcDistributionStore("jdbc:hsqldb:mem:coordinator_" + System.nanoTime(), "SA", "");
+        store = new JdbcDistributionStore(newDatabaseUrl(), username(), password());
         store.initialize();
         hub = new CoordinatorEventStreamHub(store);
         coordinator = newCoordinator(config, store, hub);
@@ -251,11 +259,11 @@ class SessionCoordinatorTest {
      * one initial batch on "idle" and one extra batch reserved for "busy". The coordinator then stops.
      */
     private PendingLoan submitLoanBatchesAndStopTheCoordinator(String name) {
-        String jdbcUrl = "jdbc:hsqldb:file:" + tempDir.resolve(name + "/store") + ";shutdown=true";
+        String jdbcUrl = newDatabaseUrl();
         var config = DistributionCoordinatorConfig.builder().cacheDir(tempDir.resolve(name + "-cache"))
                 .minPartitionDurationMs(5_000).build();
         var units = IntStream.range(0, 4).mapToObj(i -> new WorkUnitSpec("L" + i, "L" + i, null, null, Map.of(), 10_000L)).toList();
-        try (var running = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+        try (var running = new JdbcDistributionStore(jdbcUrl, username(), password())) {
             running.initialize();
             coordinator = newCoordinator(config, running, new CoordinatorEventStreamHub(running));
             running.saveSession(new BuildSessionRecord("history", "lending", "main", "abc", SessionStatus.PASSED,
@@ -288,7 +296,7 @@ class SessionCoordinatorTest {
     void keepsLendingPreferencesOfQueuedBatchesAcrossACoordinatorRestart() {
         PendingLoan loan = submitLoanBatchesAndStopTheCoordinator("lending");
 
-        try (var restarted = new JdbcDistributionStore(loan.jdbcUrl(), "SA", "")) {
+        try (var restarted = new JdbcDistributionStore(loan.jdbcUrl(), username(), password())) {
             restarted.initialize();
             coordinator = newCoordinator(loan.config(), restarted, new CoordinatorEventStreamHub(restarted));
             coordinator.restorePendingWork();
@@ -307,7 +315,7 @@ class SessionCoordinatorTest {
     void restoredLendingPreferencesRestrictPlacementOnlyUntilTheInitialBatchesFinish() {
         PendingLoan loan = submitLoanBatchesAndStopTheCoordinator("lending-release");
 
-        try (var restarted = new JdbcDistributionStore(loan.jdbcUrl(), "SA", "")) {
+        try (var restarted = new JdbcDistributionStore(loan.jdbcUrl(), username(), password())) {
             restarted.initialize();
             coordinator = newCoordinator(loan.config(), restarted, new CoordinatorEventStreamHub(restarted));
             coordinator.restorePendingWork();
@@ -368,8 +376,15 @@ class SessionCoordinatorTest {
         assertThat(store.listPartitions(loaning)).filteredOn(p -> p.partitionId().equals(extra))
                 .extracting(PartitionRecord::state).containsExactly(PartitionState.PENDING);
 
+        // The busy lender offers a second compatible slot while the reserved worker stays idle.
+        var overflow = new Worker("busy-overflow");
+        coordinator.registerWorker(overflow.connectionId,
+                new WorkerRegisterPayload("busy", "host", null, null, null, Map.of(), null, true),
+                overflow.received::add);
+        assertThat(overflow.assignments()).singleElement()
+                .extracting(PartitionAssignPayload::partitionId).isEqualTo(extra);
         busy.complete(otherBatch, otherBatch.attempt(), List.of());
-        assertThat(busy.lastAssignment().partitionId()).isEqualTo(extra);
+        assertThat(busy.assignments()).hasSize(1);
         assertThat(spare.assignments()).isEmpty();
     }
 
@@ -507,7 +522,7 @@ class SessionCoordinatorTest {
         var owner = new java.util.concurrent.atomic.AtomicReference<SessionCoordinator>();
         var lockedReads = new CopyOnWriteArrayList<String>();
         var reads = new CopyOnWriteArrayList<String>();
-        JdbcDistributionStore observing = new JdbcDistributionStore("jdbc:hsqldb:mem:unlocked_" + System.nanoTime(), "SA", "") {
+        JdbcDistributionStore observing = new JdbcDistributionStore(newDatabaseUrl(), username(), password()) {
             @Override
             public Map<String, Long> findHistoricalDurationsMs(java.util.Collection<String> keys, int recentLimit,
                                                                String historyScope) {
@@ -575,9 +590,9 @@ class SessionCoordinatorTest {
     }
 
     private void assertPartitionSizingAfterRestart(int requestedSize, int partitionCount, int largestPartition) {
-        String jdbcUrl = "jdbc:hsqldb:file:" + tempDir.resolve("restart/session-store") + ";shutdown=true";
+        String jdbcUrl = newDatabaseUrl();
         String sessionId;
-        try (JdbcDistributionStore before = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+        try (JdbcDistributionStore before = new JdbcDistributionStore(jdbcUrl, username(), password())) {
             before.initialize();
             SessionCoordinator running = newCoordinator(
                     DistributionCoordinatorConfig.builder().defaultMaxPartitionSize(10).build(),
@@ -586,7 +601,7 @@ class SessionCoordinatorTest {
                     new CreateSessionRequest("citrus", "main", "abc", List.of(), requestedSize, 1)).sessionId();
         }
 
-        try (JdbcDistributionStore after = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+        try (JdbcDistributionStore after = new JdbcDistributionStore(jdbcUrl, username(), password())) {
             after.initialize();
             SessionCoordinator restarted = newCoordinator(
                     DistributionCoordinatorConfig.builder().defaultMaxPartitionSize(4).minPartitionDurationMs(5_000L).build(),
@@ -602,7 +617,7 @@ class SessionCoordinatorTest {
 
     @Test
     void shouldRestoreAssignmentsAndDeduplicateReplayedWorkerResultsAfterRestart() {
-        String jdbcUrl = "jdbc:hsqldb:file:" + tempDir.resolve("recovery/store") + ";shutdown=true";
+        String jdbcUrl = newDatabaseUrl();
         var config = DistributionCoordinatorConfig.builder().defaultMaxPartitionSize(1).build();
         String sessionId;
         PartitionAssignPayload interrupted;
@@ -611,7 +626,7 @@ class SessionCoordinatorTest {
                 org.citrusframework.distribution.model.SubmitWorkResponse.class).afterSequence()).isZero();
         SubmitWorkRequest request = new SubmitWorkRequest("stable-submission", "module", List.of(),
                 Map.of("test.setting", "durable"), List.of(unit("pkg.First"), unit("pkg.Second")), 0, 0);
-        try (var running = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+        try (var running = new JdbcDistributionStore(jdbcUrl, username(), password())) {
             running.initialize();
             coordinator = newCoordinator(config, running, new CoordinatorEventStreamHub(running));
             sessionId = coordinator.createSession(new CreateSessionRequest("citrus", "main", "abc", List.of(), 1, 2))
@@ -625,7 +640,7 @@ class SessionCoordinatorTest {
             assertThat(running.listPartitions(sessionId)).extracting(PartitionRecord::state)
                     .containsExactlyInAnyOrder(PartitionState.ASSIGNED, PartitionState.PENDING);
         }
-        try (var persisted = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+        try (var persisted = new JdbcDistributionStore(jdbcUrl, username(), password())) {
             persisted.initialize();
             coordinator = newCoordinator(config, persisted, new CoordinatorEventStreamHub(persisted));
             coordinator.restorePendingWork();
@@ -743,7 +758,7 @@ class SessionCoordinatorTest {
     void failureOutputNeverReachesEventHistory() {
         // The hub broadcasts to SSE subscribers exactly the events of the writes it committed.
         var live = new CopyOnWriteArrayList<CoordinatorEvent>();
-        store = new JdbcDistributionStore("jdbc:hsqldb:mem:coordinator_output_" + System.nanoTime(), "SA", "") {
+        store = new JdbcDistributionStore(newDatabaseUrl(), username(), password()) {
             @Override
             public List<Long> appendTestEvents(String deliveryId, List<TestEventWrite> writes) {
                 writes.forEach(write -> live.add(write.event()));
@@ -1368,6 +1383,33 @@ class SessionCoordinatorTest {
                 });
         b.complete(b.lastAssignment(), 1, List.of());
         assertThat(b.assignments()).hasSize(2);
+
+        // Six addressable slots: both slots on A are occupied, while B and C each offer one.
+        // B's overflow slot stays busy after its primary finishes. Either free slot can run measured work.
+        var c = register("c", "worker-c", Map.of());
+        var bOverflow = new Worker("b-overflow");
+        var cOverflow = new Worker("c-overflow");
+        coordinator.registerWorker("b-overflow", new WorkerRegisterPayload("worker-b", "host", null, null, null,
+                Map.of(), null, true), bOverflow.received::add);
+        coordinator.registerWorker("c-overflow", new WorkerRegisterPayload("worker-c", "host", null, null, null,
+                Map.of(), null, true), cOverflow.received::add);
+        submit(session, "fill", List.of(), List.of(), false, unit("X"), unit("Y"));
+        b.complete(b.lastAssignment(), 1, List.of());
+        if (!cOverflow.assignments().isEmpty()) {
+            cOverflow.complete(cOverflow.lastAssignment(), 1, List.of());
+        }
+        var units = headroomUnits(12);
+        store.saveSession(new BuildSessionRecord("paired-history", "paired", "main", "abc", SessionStatus.PASSED,
+                1, 120_001, 12, 12, 0, 0, 0, 0, 120_000, 120_000), 0, "name:paired");
+        store.savePartition(new PartitionRecord("paired-phase", "paired-history", "old", PartitionState.COMPLETED,
+                1, 120_000, 1, 120_001, Map.of(), units, "paired-phase", false, "", List.of(), List.of(), List.of(), null));
+        var shared = new CreateSessionRequest("paired", "main", "abc", List.of(), 0, 0, List.of(), null, "pair-group");
+        var measured = coordinator.createSession(shared).sessionId();
+        coordinator.createSession(shared);
+        coordinator.submitWork(measured, new SubmitWorkRequest("paired", "paired-phase", List.of(), Map.of(), units, 0, 0));
+        assertThat(store.listPartitions(measured)).hasSize(2).allMatch(p -> p.state() == PartitionState.ASSIGNED);
+        assertThat(store.listPartitions(measured)).flatExtracting(PartitionRecord::workUnits)
+                .extracting(WorkUnitSpec::key).containsExactlyInAnyOrderElementsOf(units.stream().map(WorkUnitSpec::key).toList());
     }
 
     @Test
@@ -1812,7 +1854,7 @@ class SessionCoordinatorTest {
     void deletingAShardGroupDoesNotBlockOtherCoordinatorCalls() throws Exception {
         var entered = new java.util.concurrent.CountDownLatch(1);
         var release = new java.util.concurrent.CountDownLatch(1);
-        var slowStore = new JdbcDistributionStore("jdbc:hsqldb:mem:slow_delete_" + System.nanoTime(), "SA", "") {
+        var slowStore = new JdbcDistributionStore(newDatabaseUrl(), username(), password()) {
             @Override
             public void deleteFinishedSessions(List<String> sessionIds) {
                 entered.countDown();
@@ -2153,8 +2195,8 @@ class SessionCoordinatorTest {
 
     @Test
     void sendsWorkerRejectionAndClosesWhenEventPersistenceFails() {
-        var database = "jdbc:hsqldb:mem:rejection_failure_" + System.nanoTime();
-        try (var failing = new JdbcDistributionStore(database, "SA", "") {
+        var database = newDatabaseUrl();
+        try (var failing = new JdbcDistributionStore(database, username(), password()) {
             @Override
             public long appendEvent(CoordinatorEvent event, String deliveryId, TestExecutionRecord result,
                                     List<PartitionRecord> partitions) {
@@ -2508,7 +2550,7 @@ class SessionCoordinatorTest {
         private volatile boolean failWorkerEvent;
 
         FailingWorkerProjectionStore() {
-            super("jdbc:hsqldb:mem:worker_projection_" + System.nanoTime(), "SA", "");
+            super(newDatabaseUrl(), username(), password());
         }
 
         @Override
@@ -2663,7 +2705,7 @@ class SessionCoordinatorTest {
             volatile FailedWrite failNext;
 
             FailingStore() {
-                super("jdbc:hsqldb:mem:status_failure_" + System.nanoTime(), "SA", "");
+                super(newDatabaseUrl(), username(), password());
             }
 
             @Override
@@ -2732,7 +2774,7 @@ class SessionCoordinatorTest {
         private volatile java.util.concurrent.CountDownLatch gate = new java.util.concurrent.CountDownLatch(0);
 
         GatedWorkerStore() {
-            super("jdbc:hsqldb:mem:gated_workers_" + System.nanoTime(), "SA", "");
+            super(newDatabaseUrl(), username(), password());
         }
 
         void block() {
@@ -2845,7 +2887,7 @@ class SessionCoordinatorTest {
         private final AtomicInteger racedDeliveryChecks = new AtomicInteger();
 
         GatedEventStore() {
-            super("jdbc:hsqldb:mem:gated_events_" + System.nanoTime(), "SA", "");
+            super(newDatabaseUrl(), username(), password());
         }
 
         void blockAppends() {

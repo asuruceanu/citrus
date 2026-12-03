@@ -363,9 +363,14 @@ final class ForkedPartitionRunner implements PartitionRunner {
                 }
             }
             Map<String, String> baseline = WorkspacePackager.snapshotBaselineHashes(workspace, assignment.outputPaths());
-            verifyJUnitPlatform(classpath);
             List<Path> runtimeClasspath = jvmLayout == null ? classpath : selectArtifacts(classpath, jvmLayout.classpath());
-            String classpathLine = argfileClasspathLine(childClasspath(runtimeClasspath)) + System.lineSeparator();
+            Set<String> provided = presentResources(runtimeClasspath, WATCHED_RESOURCES);
+            if (jvmLayout == null) {
+                verifyJUnitPlatform(provided);
+            } else {
+                verifyJUnitPlatform(classpath);
+            }
+            String classpathLine = argfileClasspathLine(childClasspath(runtimeClasspath, provided)) + System.lineSeparator();
 
             byte[] secret = new byte[32];
             new SecureRandom().nextBytes(secret);
@@ -391,19 +396,19 @@ final class ForkedPartitionRunner implements PartitionRunner {
             }
             IsolatedPartitionRunner.addWorkspaceLeaseTicket(properties, fork.workspace);
             properties.put(DistributionSettings.ROLE_PROPERTY, DistributionSettings.ROLE_WORKER);
-            String requestJson = DistributionJson.toJson(new ForkedPartitionMain.ForkRequest(assignment.partitionId(),
+            byte[] requestBytes = ForkAssignmentFile.encode(new ForkedPartitionMain.ForkRequest(assignment.partitionId(),
                     assignment.sessionId(), assignment.attempt(), token, properties, assignment.workUnits(),
                     testLog != null ? testLog.toString() : null, captureMode.name()));
             Path argfile = ipc.resolve("classpath.argfile");
-            Path request = ipc.resolve("request.json");
+            Path request = ipc.resolve("assignment.bin");
             Path workingDirectory;
             synchronized (fork.cleanupMonitor) {
                 if (jvmStopping) {
                     return cancelledResult();
                 }
                 workingDirectory = childWorkingDirectory(workspace, assignment.workingDirectory());
-                writeOwnerOnly(argfile, classpathLine, argfileCharset());
-                writeOwnerOnly(request, requestJson, StandardCharsets.UTF_8);
+                ownerOnly(Files.writeString(argfile, classpathLine, argfileCharset()));
+                ownerOnly(Files.write(request, requestBytes));
             }
 
             ForkedPartitionMain.ForkedExecutionSummary summary;
@@ -601,8 +606,10 @@ final class ForkedPartitionRunner implements PartitionRunner {
      * (JUnit 6), instead of letting the child JVM die with a linkage error.
      */
     static void verifyJUnitPlatform(List<Path> partitionClasspath) {
-        Set<String> found = presentResources(partitionClasspath,
-                Set.of(TEST_ENGINE_RESOURCE, CANCELLATION_TOKEN_RESOURCE));
+        verifyJUnitPlatform(presentResources(partitionClasspath, Set.of(TEST_ENGINE_RESOURCE, CANCELLATION_TOKEN_RESOURCE)));
+    }
+
+    private static void verifyJUnitPlatform(Set<String> found) {
         if (found.contains(TEST_ENGINE_RESOURCE) && !found.contains(CANCELLATION_TOKEN_RESOURCE)) {
             throw new IllegalStateException("The partition's test classpath provides a JUnit Platform without "
                     + "org.junit.platform.engine.CancellationToken; forked partitions need JUnit Platform 6 or newer");
@@ -636,10 +643,13 @@ final class ForkedPartitionRunner implements PartitionRunner {
      * the partition does not provide itself (keeping the module's own versions where it does).
      */
     static List<Path> childClasspath(List<Path> partitionClasspath) {
+        return childClasspath(partitionClasspath, presentResources(partitionClasspath, RUNTIME_ANCHOR_RESOURCES));
+    }
+
+    private static List<Path> childClasspath(List<Path> partitionClasspath, Set<String> provided) {
         List<Path> result = new ArrayList<>();
         WORKER_RUNTIME.forEach(anchor -> codeSource(anchor).filter(location -> !result.contains(location)).ifPresent(result::add));
         partitionClasspath.stream().filter(entry -> !result.contains(entry)).forEach(result::add);
-        Set<String> provided = presentResources(partitionClasspath, RUNTIME_ANCHOR_RESOURCES);
         for (String anchor : RUNTIME_ANCHORS) {
             if (!provided.contains(classResourceName(anchor))) {
                 codeSource(anchor).filter(location -> !result.contains(location)).ifPresent(result::add);
@@ -1106,8 +1116,7 @@ final class ForkedPartitionRunner implements PartitionRunner {
         return dir;
     }
 
-    private static void writeOwnerOnly(Path file, String content, Charset charset) throws IOException {
-        Files.writeString(file, content, charset);
+    private static void ownerOnly(Path file) throws IOException {
         if (FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
             Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rw-------"));
         }

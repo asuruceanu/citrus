@@ -40,6 +40,7 @@ import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
+import org.citrusframework.testsupport.PostgresTestDatabase;
 import org.citrusframework.distribution.cache.BlobCacheDirectory;
 import org.citrusframework.distribution.cache.ClasspathPackager;
 import org.citrusframework.distribution.config.DistributionJson;
@@ -465,7 +466,9 @@ class DistributionCoordinatorServerTest {
         DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder()
                 .port(0)
                 .cacheDir(tempDir.resolve("failed-start-cache"))
-                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_failed_" + System.nanoTime()) + ";shutdown=true")
+                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+                .jdbcUsername(PostgresTestDatabase.username())
+                .jdbcPassword(PostgresTestDatabase.password())
                 .build();
         var server = new DistributionCoordinatorServer(config, failRestore);
         Set<Thread> before = writerThreads();
@@ -511,7 +514,9 @@ class DistributionCoordinatorServerTest {
         DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder()
                 .port(0)
                 .cacheDir(tempDir.resolve("blocked-cache"))
-                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_blocked_" + System.nanoTime()) + ";shutdown=true")
+                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+                .jdbcUsername(PostgresTestDatabase.username())
+                .jdbcPassword(PostgresTestDatabase.password())
                 .build();
 
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(config, blockAppends)) {
@@ -559,7 +564,9 @@ class DistributionCoordinatorServerTest {
 
     private DistributionCoordinatorConfig.Builder poolConfig() {
         return DistributionCoordinatorConfig.builder().port(0).cacheDir(tempDir.resolve("pool-cache"))
-                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_pools") + ";shutdown=true");
+                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+                .jdbcUsername(PostgresTestDatabase.username())
+                .jdbcPassword(PostgresTestDatabase.password());
     }
 
     private SessionCoordinator.CreatedAgentPool createPool(String url, String name, Map<String, String> capabilities)
@@ -576,7 +583,9 @@ class DistributionCoordinatorServerTest {
                 .port(0)
                 .authToken("top-secret-token")
                 .cacheDir(tempDir.resolve("cache"))
-                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_duration_" + System.nanoTime()) + ";shutdown=true")
+                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+                .jdbcUsername(PostgresTestDatabase.username())
+                .jdbcPassword(PostgresTestDatabase.password())
                 .build();
 
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(config)) {
@@ -620,7 +629,9 @@ class DistributionCoordinatorServerTest {
                 .port(0)
                 .authToken("top-secret-token")
                 .cacheDir(tempDir.resolve("cache"))
-                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_auth_" + System.nanoTime()) + ";shutdown=true")
+                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+                .jdbcUsername(PostgresTestDatabase.username())
+                .jdbcPassword(PostgresTestDatabase.password())
                 .build();
 
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(config)) {
@@ -660,7 +671,9 @@ class DistributionCoordinatorServerTest {
                 .port(0)
                 .authToken("top-secret-token")
                 .cacheDir(tempDir.resolve("cache"))
-                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_drain_" + System.nanoTime()) + ";shutdown=true")
+                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+                .jdbcUsername(PostgresTestDatabase.username())
+                .jdbcPassword(PostgresTestDatabase.password())
                 .build();
 
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(config)) {
@@ -689,7 +702,9 @@ class DistributionCoordinatorServerTest {
                 .port(0)
                 .authToken("top-secret-token")
                 .cacheDir(cacheDir)
-                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_auth_blobs_" + System.nanoTime()) + ";shutdown=true")
+                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+                .jdbcUsername(PostgresTestDatabase.username())
+                .jdbcPassword(PostgresTestDatabase.password())
                 .build();
         byte[] payload = randomBytes(64 * 1024);
         String sha256 = ClasspathPackager.sha256Hex(payload);
@@ -744,7 +759,9 @@ class DistributionCoordinatorServerTest {
         DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder()
                 .port(0)
                 .cacheDir(tempDir.resolve("blob-cache"))
-                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_blobs_" + System.nanoTime()) + ";shutdown=true")
+                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+                .jdbcUsername(PostgresTestDatabase.username())
+                .jdbcPassword(PostgresTestDatabase.password())
                 .build();
 
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(config)) {
@@ -1128,7 +1145,9 @@ class DistributionCoordinatorServerTest {
         return DistributionCoordinatorConfig.builder()
                 .port(0)
                 .cacheDir(cacheDir)
-                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_" + name + "_" + System.nanoTime()) + ";shutdown=true")
+                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+                .jdbcUsername(PostgresTestDatabase.username())
+                .jdbcPassword(PostgresTestDatabase.password())
                 .build();
     }
 
@@ -1164,7 +1183,9 @@ class DistributionCoordinatorServerTest {
         DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder()
                 .port(0)
                 .cacheDir(tempDir.resolve("dispatch-cache"))
-                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_dispatch_" + System.nanoTime()) + ";shutdown=true")
+                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+                .jdbcUsername(PostgresTestDatabase.username())
+                .jdbcPassword(PostgresTestDatabase.password())
                 .build();
 
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(config)) {
@@ -1316,7 +1337,9 @@ class DistributionCoordinatorServerTest {
         DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder()
                 .port(0)
                 .cacheDir(tempDir.resolve("single-cache"))
-                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_single_" + System.nanoTime()) + ";shutdown=true")
+                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+                .jdbcUsername(PostgresTestDatabase.username())
+                .jdbcPassword(PostgresTestDatabase.password())
                 .build();
 
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(config)) {
@@ -1338,7 +1361,7 @@ class DistributionCoordinatorServerTest {
 
     @Test
     void shouldDeduplicateWorkSubmissionAcrossCoordinatorRestart() throws Exception {
-        String jdbcUrl = "jdbc:hsqldb:file:" + tempDir.resolve("restart-db/coordinator");
+        String jdbcUrl = PostgresTestDatabase.newDatabaseUrl();
         Path sharedCache = tempDir.resolve("restart-cache");
 
         WorkUnitSpec unit = new WorkUnitSpec(
@@ -1365,6 +1388,8 @@ class DistributionCoordinatorServerTest {
                 .port(0)
                 .cacheDir(sharedCache)
                 .jdbcUrl(jdbcUrl)
+                .jdbcUsername(PostgresTestDatabase.username())
+                .jdbcPassword(PostgresTestDatabase.password())
                 .build();
         try (DistributionCoordinatorServer server1 = new DistributionCoordinatorServer(config1)) {
             server1.start();
@@ -1388,6 +1413,8 @@ class DistributionCoordinatorServerTest {
                 .port(0)
                 .cacheDir(sharedCache)
                 .jdbcUrl(jdbcUrl)
+                .jdbcUsername(PostgresTestDatabase.username())
+                .jdbcPassword(PostgresTestDatabase.password())
                 .build();
         try (DistributionCoordinatorServer server2 = new DistributionCoordinatorServer(config2)) {
             server2.start();
@@ -1414,7 +1441,9 @@ class DistributionCoordinatorServerTest {
         DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder()
                 .port(0)
                 .cacheDir(tempDir.resolve("abort-cache"))
-                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_abort_" + System.nanoTime()) + ";shutdown=true")
+                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+                .jdbcUsername(PostgresTestDatabase.username())
+                .jdbcPassword(PostgresTestDatabase.password())
                 .build();
 
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(config)) {
@@ -1470,7 +1499,9 @@ class DistributionCoordinatorServerTest {
             DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder()
                     .port(0)
                     .cacheDir(cacheDir)
-                    .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_owner_" + System.nanoTime()) + ";shutdown=true")
+                    .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+                    .jdbcUsername(PostgresTestDatabase.username())
+                    .jdbcPassword(PostgresTestDatabase.password())
                     .build();
             try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(config)) {
                 server.start();
@@ -1486,13 +1517,17 @@ class DistributionCoordinatorServerTest {
         DistributionCoordinatorConfig ephemeralWildcard = DistributionCoordinatorConfig.builder()
             .host("0.0.0.0")
             .port(0)
-            .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("ephemeral_host_test") + ";shutdown=true")
+            .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+            .jdbcUsername(PostgresTestDatabase.username())
+            .jdbcPassword(PostgresTestDatabase.password())
             .cacheDir(tempDir.resolve("ephemeral-cache"))
             .build();
         DistributionCoordinatorConfig explicitPortWildcard = DistributionCoordinatorConfig.builder()
             .host("0.0.0.0")
             .port(8765)
-            .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("explicit_host_test") + ";shutdown=true")
+            .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+            .jdbcUsername(PostgresTestDatabase.username())
+            .jdbcPassword(PostgresTestDatabase.password())
             .cacheDir(tempDir.resolve("explicit-cache"))
             .build();
 

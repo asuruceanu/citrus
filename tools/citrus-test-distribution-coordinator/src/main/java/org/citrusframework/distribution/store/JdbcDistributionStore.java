@@ -1577,7 +1577,7 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     private void saveTestExecution(Connection conn, TestExecutionRecord t) throws SQLException {
-        String endpointsJson = truncate(DistributionJson.toJson(t.endpoints() != null ? t.endpoints() : List.of()), 4096);
+        String endpointsJson = t.endpoints() == null || t.endpoints().isEmpty() ? "[]" : truncate(DistributionJson.toJson(t.endpoints()), 4096);
         try (PreparedStatement ps = conn.prepareStatement(upsertTestExecutionSql)) {
             ps.setString(1, t.id());
             ps.setString(2, t.sessionId());
@@ -1604,7 +1604,7 @@ public class JdbcDistributionStore implements DistributionStore {
                 "stack_trace, endpoints_json, recorded_at, unique_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
     private static void bindTestInsert(PreparedStatement ps, TestExecutionRecord t) throws SQLException {
-        String endpointsJson = truncate(DistributionJson.toJson(t.endpoints() != null ? t.endpoints() : List.of()), 4096);
+        String endpointsJson = t.endpoints() == null || t.endpoints().isEmpty() ? "[]" : truncate(DistributionJson.toJson(t.endpoints()), 4096);
         ps.setString(1, t.id());
         ps.setString(2, t.sessionId());
         ps.setString(3, t.partitionId());
@@ -1870,7 +1870,7 @@ public class JdbcDistributionStore implements DistributionStore {
                 for (int i = 0; i < events.size(); i++) {
                     var write = events.get(i);
                     history.setString(1, write.event().sessionId());
-                    history.setString(2, DistributionJson.toJson(write.event()));
+                    history.setString(2, write.eventJson());
                     // This receipt and every row in the envelope commit atomically.
                     history.setString(3, i == 0 ? deliveryId : null);
                     history.setString(4, write.event().partitionId());
