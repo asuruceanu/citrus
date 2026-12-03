@@ -27,7 +27,9 @@ docker compose up -d local-admin
 docker compose wait local-admin
 ```
 
-The launcher prints the published dashboard URL. The default is [https://127.0.0.1:8765/ui/](https://127.0.0.1:8765/ui/). To sign in from a different browser, retrieve the generated login from the stopped `local-admin` container with `docker compose cp local-admin:/state/login.json ./tls/login.json`. The initial, one-time API credential from automatic setup is available at `/state/initial-api-credential.json` in the same container. Keep exported files in the private, Git-ignored `tls` directory. The `local-admin-data` volume retains these files across deployments.
+The launcher prints the published dashboard URL. The default is [https://127.0.0.1:8765/ui/](https://127.0.0.1:8765/ui/). To sign in from a different browser, retrieve the generated login from the stopped `local-admin` container with `docker compose cp local-admin:/state/login.json ./tls/login.json`. When automatic setup receives the coordinator’s response, it saves the initial, one-time API credential at `/state/initial-api-credential.json` in the same container. Keep exported files in the private, Git-ignored `tls` directory. The `local-admin-data` volume retains these files across deployments.
+
+If setup was interrupted after the coordinator created the administrator, the next launch can verify your login even if the initial API credential file is missing. The coordinator stores only a hash of the secret. Sign in, open **Account → API credentials**, revoke the **Default API Credential** whose secret was lost, and create a replacement if you need API access. Copy its secret when it is shown.
 
 ## Coordinator
 
