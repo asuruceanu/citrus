@@ -68,6 +68,14 @@ with tempfile.TemporaryDirectory() as temporary:
         assert refused.returncode != 0
         run("cp", "local-admin:/state/login.json", str(directory / "saved.json"))
         assert json.loads((directory / "saved.json").read_text()) == login
+        # A retry must also verify a saved login when a different first admin completed setup.
+        candidate = directory / "candidate.json"
+        candidate.write_text(json.dumps({"email": "other@example.org", "password": env["CITRUS_DIST_LOCAL_ADMIN_PASSWORD"]}))
+        run("cp", str(candidate), "local-admin:/state/login.json")
+        env["CITRUS_DIST_LOCAL_ADMIN_PASSWORD"] = ""
+        refused = subprocess.run([*compose, "run", "--rm", "--no-deps", "local-admin"],
+                                 env=env, capture_output=True)
+        assert refused.returncode != 0
         # Simulate a database that was initialized by hand, with no Compose login on record.
         run("run", "--rm", "--no-deps", "--entrypoint", "rm", "local-admin", "/state/login.json")
         env["CITRUS_DIST_LOCAL_ADMIN_PASSWORD"] = ""

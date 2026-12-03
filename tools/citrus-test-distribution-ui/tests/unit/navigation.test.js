@@ -19,6 +19,13 @@ test('the workers dashboard opens directly from its hash', async () => {
   expect(help?.target).toBe('_blank');
   expect(document.querySelector('.topbar .account-menu')).toBeNull();
   expect(document.querySelector('main')?.textContent).toMatch(/workers/i);
+  const dialog = document.createElement('dialog');
+  dialog.className = 'record-delete-dialog';
+  dialog.close = jest.fn();
+  document.body.append(dialog);
+  window.dispatchEvent(new Event('pagehide'));
+  expect(dialog.close).toHaveBeenCalled();
+  expect(dialog.isConnected).toBe(false);
 });
 
 test('dashboard controls follow the signed-in role', async () => {

@@ -59,7 +59,7 @@ def onboard():
     else:
         login = {"email": email, "password": "Ct9!" + secrets.token_urlsafe(32)}
     if initialized:
-        if password and login != saved:
+        if login is not None:
             verify_existing(client, base, login)
         if not LOGIN.exists() or login != saved:
             save(LOGIN, login)

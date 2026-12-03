@@ -37,7 +37,11 @@ it('first setup survives restart and remembered sessions require explicit resume
   await page.reload();
   await actor.attemptsTo(Wait.until(screenTitle(),equals('Your session is paused')));
   const otherTab = await page.context().newPage();
+  const pausedTab = await page.context().newPage();
   try {
+    await pausedTab.goto(c.url+'/ui/index.html#profile');
+    const delayedResume = pausedTab.getByRole('button',{name:'Resume session'});
+    await it.expect(delayedResume).toBeVisible();
     await otherTab.goto(c.url+'/ui/index.html#profile');
     const otherResume = otherTab.getByRole('button',{name:'Resume session'});
     await it.expect(otherResume).toBeVisible();
@@ -49,7 +53,12 @@ it('first setup survives restart and remembered sessions require explicit resume
     await actor.attemptsTo(Wait.until(screenTitle(),equals('Profile')));
     await it.expect(otherTab.getByRole('heading',{name:'Profile', exact:true})).toBeVisible();
     it.expect(resumed).toBe(1);
+    await c.advance(30 * 60_000);
+    await delayedResume.click();
+    await it.expect(pausedTab.getByRole('heading',{name:'Profile', exact:true})).toBeVisible();
+    it.expect(resumed).toBe(2);
   } finally {
+    await pausedTab.close();
     await otherTab.close();
   }
   await actor.attemptsTo(signOut(c.url));

@@ -124,7 +124,9 @@ export function startNavigation(startDashboard, stopDashboard, settingsShell, pu
           try { await api('/api/account'); }
           catch (error) {
             if (error.status !== 401) throw error;
-            await api('/api/session/resume','POST',undefined,{'X-Resume-Token':resume.resumeToken});
+            const fresh = await api('/api/session/resume');
+            if (!fresh?.available || !fresh.resumeToken) throw error;
+            await api('/api/session/resume','POST',undefined,{'X-Resume-Token':fresh.resumeToken});
           }
         };
         try {

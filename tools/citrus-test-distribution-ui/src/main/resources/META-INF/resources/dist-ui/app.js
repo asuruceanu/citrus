@@ -1031,6 +1031,7 @@ function openDeleteDialog(type, id, focusId, action) {
         return;
       }
     }
+    if (!dialog.isConnected) return;
     if (type === 'group') state.expandedRunGroups.delete(id);
     try {
       await refreshAll();
@@ -1042,6 +1043,7 @@ function openDeleteDialog(type, id, focusId, action) {
   }
   dialog.addEventListener('cancel', event => { if (pending) event.preventDefault(); });
   dialog.addEventListener('close', () => {
+    if (!dialog.isConnected) return;
     dialog.remove();
     const trigger = document.querySelector(`[data-focus-id="${CSS.escape(focusId)}"]`);
     const searchId = type === 'worker' ? 'workers-search' : 'sessions-search';
@@ -4129,6 +4131,10 @@ function startDashboard() {
 
 function stopDashboard() {
   dashboardActive = false;
+  for (const dialog of document.querySelectorAll('body > dialog.record-delete-dialog')) {
+    dialog.close();
+    dialog.remove();
+  }
   eventSource?.close();
   eventSource = null;
   clearInterval(pollTimer);

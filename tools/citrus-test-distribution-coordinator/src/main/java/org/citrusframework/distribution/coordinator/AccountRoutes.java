@@ -23,6 +23,7 @@ import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.Callable;
 
+import io.vertx.core.Future;
 import io.vertx.ext.web.Route;
 import io.vertx.ext.web.Router;
 import io.vertx.ext.web.RoutingContext;
@@ -50,6 +51,7 @@ final class AccountRoutes {
     private final ProviderSettingsService providers;
     private final GitHubLoginService github;
     private final org.citrusframework.distribution.store.JdbcProvisionerStore provisioners;
+    private final Semaphore registrationSlots = new Semaphore(2);
     private final Semaphore exchangeSlots = new Semaphore(4);
 
     AccountRoutes(AccountService accounts, BrowserSessionRoutes browserSessions, ApiCredentialService credentials,
@@ -74,7 +76,15 @@ final class AccountRoutes {
         router.post("/api/setup/admin").handler(AccountRoutes::requireJson);
         jsonBody(router.post("/api/setup/admin")).handler(ctx -> respond(ctx, () -> register(ctx.body().asString(), true)));
         router.post("/api/register").handler(AccountRoutes::requireJson);
-        jsonBody(router.post("/api/register")).handler(ctx -> respond(ctx, () -> register(ctx.body().asString(), false)));
+        jsonBody(router.post("/api/register")).handler(ctx -> {
+            if (!registrationSlots.tryAcquire()) {
+                ctx.response().putHeader("Retry-After", "1");
+                writeJson(ctx, 503, Map.of("error", "Registration service busy"));
+                return;
+            }
+            respond(ctx, () -> register(ctx.body().asString(), false), 200)
+                    .onComplete(ignored -> registrationSlots.release());
+        });
         router.put("/api/admin/registration").handler(ctx -> browserSessions.authorize(ctx, true, true)).handler(AccountRoutes::requireJson);
         jsonBody(router.put("/api/admin/registration")).handler(ctx -> {
             try {
@@ -283,9 +293,9 @@ final class AccountRoutes {
         respond(ctx, action, 200);
     }
 
-    private static void respond(RoutingContext ctx, Callable<?> action, int success) {
+    private static Future<?> respond(RoutingContext ctx, Callable<?> action, int success) {
         ctx.response().putHeader("Cache-Control", "no-store");
-        ctx.vertx().executeBlocking(action, false).onSuccess(result -> {
+        return ctx.vertx().executeBlocking(action, false).onSuccess(result -> {
             if (result == null) {
                 ctx.response().setStatusCode(success).end();
             } else {

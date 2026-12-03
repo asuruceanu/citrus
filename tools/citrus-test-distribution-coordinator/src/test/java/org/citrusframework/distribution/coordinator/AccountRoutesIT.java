@@ -24,17 +24,60 @@ import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.time.Duration;
 import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.UnaryOperator;
 import java.util.concurrent.TimeUnit;
 
+import io.vertx.core.Vertx;
+import io.vertx.ext.web.Router;
+import org.citrusframework.distribution.auth.AccountService;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class AccountRoutesIT extends AccountHttpFixture {
+    @Test
+    void registrationCapacityIsReleasedEvenWhenAnAccountCannotBeCreated() throws Exception {
+        var accounts = mock(AccountService.class);
+        var entered = new CountDownLatch(2);
+        var release = new CountDownLatch(1);
+        when(accounts.registerMember("a@example.org", "test", null, null)).thenAnswer(invocation -> {
+            entered.countDown();
+            if (!release.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("Registration timed out");
+            return Optional.empty();
+        });
+        var vertx = Vertx.vertx();
+        try {
+            var router = Router.router(vertx);
+            new AccountRoutes(accounts, mock(BrowserSessionRoutes.class), null, null, null, null).mount(router);
+            var server = vertx.createHttpServer().requestHandler(router).listen(0, "127.0.0.1")
+                    .toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
+            var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + server.actualPort() + "/api/register"))
+                    .timeout(Duration.ofSeconds(10)).header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString("""
+                            {"email":"a@example.org","password":"test"}
+                            """)).build();
+            var pending = List.of(client.sendAsync(request, HttpResponse.BodyHandlers.ofString()),
+                    client.sendAsync(request, HttpResponse.BodyHandlers.ofString()));
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+            var busy = client.send(request, HttpResponse.BodyHandlers.ofString());
+            assertThat(busy.statusCode()).isEqualTo(503);
+            assertThat(busy.headers().firstValue("Retry-After")).contains("1");
+            release.countDown();
+            for (var response : pending) assertThat(response.get(10, TimeUnit.SECONDS).statusCode()).isEqualTo(403);
+            assertThat(client.send(request, HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(403);
+        } finally {
+            release.countDown();
+            vertx.close().toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
+        }
+    }
+
     @Test
     void rejectsWeakNewPasswordsAtSetupAndAllowsRetry() throws Exception {
         try (var server = new DistributionCoordinatorServer(config())) {
