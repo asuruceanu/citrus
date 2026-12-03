@@ -24,7 +24,16 @@ public class XmlTestLoaderTest {
     @Test
     public void shouldApplyNamespace() {
         Assertions.assertEquals("", XmlTestLoader.applyNamespace(""));
-        Assertions.assertEquals("<test></test>", XmlTestLoader.applyNamespace("<test></test>"));
+        Assertions.assertEquals(String.format("<test xmlns=\"%s\"></test>", XmlTestLoader.TEST_NS),
+                XmlTestLoader.applyNamespace("<test></test>"));
+        Assertions.assertEquals(String.format("<test xmlns=\"%s\"><tests><test name=\"a\"></test></tests></test>", XmlTestLoader.TEST_NS),
+                XmlTestLoader.applyNamespace("<test><tests><test name=\"a\"></test></tests></test>"));
+        Assertions.assertEquals(String.format("<test xmlns=\"%s\"" + System.lineSeparator() + " name=\"FooTest\"></test>", XmlTestLoader.TEST_NS),
+                XmlTestLoader.applyNamespace("<test" + System.lineSeparator() + " name=\"FooTest\"></test>"));
+        Assertions.assertEquals(String.format("<test-suite xmlns=\"%s\" name=\"FooSuite\"></test-suite>", XmlTestLoader.TEST_NS),
+                XmlTestLoader.applyNamespace("<test-suite name=\"FooSuite\"></test-suite>"));
+        Assertions.assertEquals(String.format("<test-suite xmlns=\"%s\"><tests><test name=\"a\"></test></tests></test-suite>", XmlTestLoader.TEST_NS),
+                XmlTestLoader.applyNamespace("<test-suite><tests><test name=\"a\"></test></tests></test-suite>"));
         Assertions.assertEquals("<test xmlns=\"foo\"></test>", XmlTestLoader.applyNamespace("<test xmlns=\"foo\"></test>"));
         Assertions.assertEquals("<test name=\"FooTest\" xmlns=\"foo\"></test>", XmlTestLoader.applyNamespace("<test name=\"FooTest\" xmlns=\"foo\"></test>"));
         Assertions.assertEquals("<test " + System.lineSeparator() + "    name=\"FooTest\" " + System.lineSeparator() + "    xmlns=\"foo\"></test>", XmlTestLoader.applyNamespace("<test " + System.lineSeparator() + "    name=\"FooTest\" " + System.lineSeparator() + "    xmlns=\"foo\"></test>"));
@@ -35,5 +44,13 @@ public class XmlTestLoaderTest {
         Assertions.assertEquals("<ns:test " + System.lineSeparator() + "xmlns:ns=\"foo\"></ns:test>", XmlTestLoader.applyNamespace("<ns:test " + System.lineSeparator() + "xmlns:ns=\"foo\"></ns:test>"));
         Assertions.assertEquals(String.format("<test xmlns=\"%s\" name=\"FooTest\"></test>", XmlTestLoader.TEST_NS), XmlTestLoader.applyNamespace("<test name=\"FooTest\"></test>"));
         Assertions.assertEquals(String.format("<test xmlns=\"%s\" " + System.lineSeparator() + "name=\"FooTest\"></test>", XmlTestLoader.TEST_NS), XmlTestLoader.applyNamespace("<test " + System.lineSeparator() + "name=\"FooTest\"></test>"));
+        Assertions.assertEquals("<test name='FooTest' xmlns='foo'></test>",
+                XmlTestLoader.applyNamespace("<test name='FooTest' xmlns='foo'></test>"));
+        Assertions.assertEquals(String.format("<test xmlns=\"%s\" name=\"FooTest\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"></test>", XmlTestLoader.TEST_NS),
+                XmlTestLoader.applyNamespace("<test name=\"FooTest\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"></test>"));
+        Assertions.assertEquals("<!-- <test name=\"commented\"></test> -->" + System.lineSeparator()
+                        + String.format("<test xmlns=\"%s\" name=\"FooTest\"></test>", XmlTestLoader.TEST_NS),
+                XmlTestLoader.applyNamespace("<!-- <test name=\"commented\"></test> -->" + System.lineSeparator()
+                        + "<test name=\"FooTest\"></test>"));
     }
 }
