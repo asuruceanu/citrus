@@ -35,8 +35,24 @@ it('first setup survives restart and remembered sessions require explicit resume
   it.expect(await page.evaluate(()=>(window as any).streamFinished)).toBe(true);
   it.expect((await account()).status()).toBe(401);
   await page.reload();
-  await actor.attemptsTo(Wait.until(screenTitle(),equals('Your session is paused')),
-    Click.on(button('Resume session')),Wait.until(screenTitle(),equals('Profile')),signOut(c.url));
+  await actor.attemptsTo(Wait.until(screenTitle(),equals('Your session is paused')));
+  const otherTab = await page.context().newPage();
+  try {
+    await otherTab.goto(c.url+'/ui/index.html#profile');
+    const otherResume = otherTab.getByRole('button',{name:'Resume session'});
+    await it.expect(otherResume).toBeVisible();
+    let resumed = 0;
+    page.context().on('request', req => {
+      if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/session/resume') resumed++;
+    });
+    await Promise.all([otherResume.click(), actor.attemptsTo(Click.on(button('Resume session')))]);
+    await actor.attemptsTo(Wait.until(screenTitle(),equals('Profile')));
+    await it.expect(otherTab.getByRole('heading',{name:'Profile', exact:true})).toBeVisible();
+    it.expect(resumed).toBe(1);
+  } finally {
+    await otherTab.close();
+  }
+  await actor.attemptsTo(signOut(c.url));
   it.expect((await request.get(c.url+'/api/account',{headers:{Cookie:old.name+'='+old.value}})).status()).toBe(401);
 });
 it('remember cookie stops offering resume at its 30-day deadline',async ({coordinator:c,actorCalled,page})=>{

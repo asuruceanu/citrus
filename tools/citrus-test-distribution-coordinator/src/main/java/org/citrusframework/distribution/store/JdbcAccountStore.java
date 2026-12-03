@@ -264,12 +264,13 @@ public final class JdbcAccountStore {
 
     private static int deleteBatch(Connection conn, String table, String key, String predicate, long cutoff,
                                     int limit, long... otherCutoffs) throws SQLException {
-        String sql = "DELETE FROM " + table + " WHERE " + key + " IN (SELECT " + key + " FROM " + table
+        String sql = "DELETE FROM " + table + " WHERE (" + predicate + ") AND " + key + " IN (SELECT " + key + " FROM " + table
                 + " WHERE " + predicate + " ORDER BY " + key + " FETCH FIRST " + limit + " ROWS ONLY)";
         try (var stmt = conn.prepareStatement(sql)) {
-            stmt.setLong(1, cutoff);
-            for (int i = 0; i < otherCutoffs.length; i++) {
-                stmt.setLong(i + 2, otherCutoffs[i]);
+            int parameter = 1;
+            for (int copy = 0; copy < 2; copy++) {
+                stmt.setLong(parameter++, cutoff);
+                for (long value : otherCutoffs) stmt.setLong(parameter++, value);
             }
             return stmt.executeUpdate();
         }
@@ -377,6 +378,7 @@ public final class JdbcAccountStore {
     public User editUser(String actor, String id, String first, String last, Role role, Boolean active, String password) {
         return database.changeAccess("edit account", conn -> {
             lockAndCheckAdmin(conn, actor);
+            JdbcBrowserSessionStore.value(conn, "SELECT account_id FROM dist_accounts WHERE account_id = ? AND NOT deleted FOR UPDATE", id);
             User existing;
             try (var stmt = conn.prepareStatement(USER_QUERY + " AND a.account_id = ?")) {
                 stmt.setString(1, id);

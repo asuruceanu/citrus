@@ -226,6 +226,16 @@ abstract class AccountStoreContract {
             var owner = accounts.createFirstAdmin("owner@example.org", "test-password", "", "").orElseThrow();
             var permissions = Set.of("runs.read", "runs.submit");
             var issued = accounts.createRestrictedCredential(owner.accountId(), "Build", permissions, null);
+            assertThat(issued.accountId()).isEqualTo(owner.accountId());
+            try (var conn = DriverManager.getConnection(url(), username(), password());
+                 var stmt = conn.prepareStatement("SELECT account_id, scope_mode FROM dist_api_credentials WHERE client_id=?")) {
+                stmt.setString(1, issued.clientId());
+                try (var rows = stmt.executeQuery()) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getString(1)).isEqualTo(owner.accountId());
+                    assertThat(rows.getString(2)).isEqualTo("RESTRICTED");
+                }
+            }
             assertThat(accounts.credentialGrants(issued.clientId())).isEqualTo(permissions);
             assertThat(accounts.revokeCredential(owner.accountId(), issued.clientId())).isTrue();
             assertThat(accounts.credentialGrants(issued.clientId())).isEmpty();

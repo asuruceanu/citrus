@@ -630,7 +630,7 @@ class DistributionCoordinatorServerTest {
             AuthenticatedTestCluster.start(server);
 
             HttpResponse<String> health = httpClient.send(
-                    AuthenticatedTestCluster.request(URI.create(server.baseUrl() + "/health")).GET().build(),
+                    HttpRequest.newBuilder(URI.create(server.baseUrl() + "/health")).GET().build(),
                     HttpResponse.BodyHandlers.ofString());
             assertThat(health.statusCode()).isEqualTo(200);
             assertThat(health.body()).contains("UP");
@@ -1543,6 +1543,8 @@ class DistributionCoordinatorServerTest {
             .cacheDir(tempDir.resolve("explicit-cache"))
             .build();
 
+        org.assertj.core.api.Assertions.assertThatIllegalArgumentException().isThrownBy(() ->
+                DistributionCoordinatorVerticle.resolveListenHost(DistributionCoordinatorConfig.builder().host("0.0.0.0").port(8765).build()));
         assertThat(DistributionCoordinatorVerticle.resolveListenHost(ephemeralWildcard)).isEqualTo("127.0.0.1");
         assertThat(DistributionCoordinatorVerticle.resolveListenHost(explicitPortWildcard)).isEqualTo("0.0.0.0");
     }

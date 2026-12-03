@@ -56,7 +56,8 @@
               <outputDirectory>${project.build.outputDirectory}/META-INF/resources/dist-ui/help</outputDirectory>
               <outputFile>index.html</outputFile>
               <attributes>
-                <docinfo>shared</docinfo>
+                <docinfo>shared-head</docinfo>
+                <nofooter>true</nofooter>
                 <toc>left</toc>
                 <toc-title>Dashboard guide</toc-title>
                 <toclevels>2</toclevels>
@@ -66,9 +67,6 @@
                   <directory>${project.basedir}/../../src/manual</directory>
                   <includes>
                     <include>images/ctd/*.png</include>
-                    <include>images/citrus-logo-tiny.png</include>
-                    <include>images/bmi_logo_eng.png</include>
-                    <include>images/sponsor-logo.png</include>
                   </includes>
                 </resource>
               </resources>

@@ -267,6 +267,8 @@ public interface DistributionStore extends AutoCloseable {
 
     void replayEvents(String sessionId, long afterSequence, int globalLimit, Consumer<CoordinatorEvent> consumer);
 
+    boolean hasAssignment(String sessionId, String partitionId, int attempt, String workerId, String poolId, String keyId);
+
     default void replayPartitionEvents(String sessionId, String partitionId, Consumer<CoordinatorEvent> consumer) {
         replayEvents(sessionId, 0, 0, event -> {
             if (partitionId.equals(event.partitionId())) {

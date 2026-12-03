@@ -76,6 +76,10 @@ public final class SessionService {
         store.activityOrLogout(digest(session), digest(csrf), IDLE, true);
     }
 
+    public void signOutRemembered(String remember, String challenge) {
+        store.signOutRemembered(digest(remember), digest(challenge));
+    }
+
     public String prepareResume(String remember) {
         if (remember == null) {
             return null;

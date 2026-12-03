@@ -102,7 +102,7 @@ public final class AccountService {
     }
 
     private static void validateRegistration(String email, String password) {
-        if (email == null || email.length() < 5 || email.length() > 254 || !EMAIL.matcher(email).matches()) {
+        if (email == null || email.length() < 5 || email.strip().toLowerCase(java.util.Locale.ROOT).length() > 254 || !EMAIL.matcher(email).matches()) {
             throw new InvalidAccountField("email", "Enter a valid email address.");
         }
         LocalPasswordPolicy.validate(password);

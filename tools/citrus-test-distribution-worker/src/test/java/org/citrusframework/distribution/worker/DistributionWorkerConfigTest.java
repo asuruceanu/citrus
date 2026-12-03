@@ -61,6 +61,16 @@ class DistributionWorkerConfigTest {
         });
     }
 
+    @Test
+    void resolvesRegistrationKeyIdFromTheSameCredentialSourceAsTheSecret() {
+        var properties = new Properties();
+        String property = "citrus.test.distribution.worker.registrationKeyId";
+        String env = "CITRUS_DIST_WORKER_REGISTRATION_KEY_ID";
+        properties.setProperty(property, "old-key");
+        assertThat(new DistributionWorkerConfig.Builder(properties, Map.of(env, "rotated-key")).build().registrationKeyId()).isEqualTo("rotated-key");
+        assertThat(new DistributionWorkerConfig.Builder(properties, Map.of(env, " ")).build().registrationKeyId()).isEqualTo("old-key");
+    }
+
     @ParameterizedTest
     @CsvSource({"10m,600000", "90s,90000", "1h30m,5400000", "10m30s,630000", "500ms,500", "0,0"})
     void parsesComposeDurations(String value, long millis) {

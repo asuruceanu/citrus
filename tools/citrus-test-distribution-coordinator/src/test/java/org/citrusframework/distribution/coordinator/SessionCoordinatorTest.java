@@ -2252,8 +2252,18 @@ class SessionCoordinatorTest {
         now.addAndGet(3_600_000);
         assertThatThrownBy(() -> coordinator.workerTransfer(token, "PUT", log))
                 .isInstanceOf(org.citrusframework.distribution.store.JdbcBrowserSessionStore.Unauthorized.class);
-        coordinator.handleWorkerDisconnect("first");
-        assertThatThrownBy(() -> coordinator.workerTransfer(token, "PUT", log))
+        var nextPool = coordinator.createAgentPool("live", JDK, true, null);
+        var fresh = nextPool.generatedKey();
+        var live = coordinator.verifyWorkerUpgrade(nextPool.pool().poolId(), fresh.metadata().keyId(), fresh.secretKey()).orElseThrow();
+        var peer = new Worker("second");
+        coordinator.registerBoundWorker("second", live, new WorkerRegisterPayload("two", "host", JDK), peer.received::add, () -> {});
+        String peerToken = (String) peer.received.getFirst().payload().get("connectionCredential");
+        var peerSession = newSession(1);
+        demand(peerSession, "peer", JDK);
+        String peerLog = log.replace(session, peerSession);
+        coordinator.workerTransfer(peerToken, "PUT", peerLog);
+        coordinator.handleWorkerDisconnect("second");
+        assertThatThrownBy(() -> coordinator.workerTransfer(peerToken, "PUT", peerLog))
                 .isInstanceOf(org.citrusframework.distribution.store.JdbcBrowserSessionStore.Unauthorized.class);
     }
 

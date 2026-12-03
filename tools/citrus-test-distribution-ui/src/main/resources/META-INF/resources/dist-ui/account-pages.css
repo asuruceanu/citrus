@@ -444,7 +444,7 @@ html[data-theme=light] .ctd-screen { color-scheme: light; --bg: #f5f7fa; --card:
 .ctd-screen[data-view="password"] .visibility:focus-visible { outline-offset: -4px; }
 .ctd-screen[data-view="password"] .password-field small { color: var(--muted); font-size: 12px; }
 .ctd-screen[data-view="password"] .field-error { color: #ffa5a5; font-size: 12px; }
-.ctd-screen[data-view="password"] [data-theme=light] .field-error { color: #9e2934; }
+html[data-theme=light] .ctd-screen[data-view="password"] .field-error { color: #9e2934; }
 .ctd-screen[data-view="password"] .password-card .actions { min-height: 65px; }
 @media (max-width:660px) {
 .ctd-screen[data-view="password"] .password-fields { padding: 18px 16px; }
@@ -625,7 +625,7 @@ html[data-theme=light] .ctd-screen { color-scheme: light; --bg: #f5f7fa; --card:
 .ctd-screen:is([data-view="register"], [data-view="setup"]) .entry label span,
 .ctd-screen:is([data-view="register"], [data-view="setup"]) .entry small { font-size: 12px; font-weight: 400; color: var(--muted); }
 .ctd-screen:is([data-view="register"], [data-view="setup"]) .entry .error { color: #ffa6a6; }
-.ctd-screen:is([data-view="register"], [data-view="setup"]) [data-theme=light] .entry .error { color: #952c37; }
+html[data-theme=light] .ctd-screen:is([data-view="register"], [data-view="setup"]) .entry .error { color: #952c37; }
 .ctd-screen:is([data-view="register"], [data-view="setup"]) .control:has([aria-invalid=true]) { border-color: #cb7373; }
 .ctd-screen:is([data-view="register"], [data-view="setup"]) #github-method .remember { margin-bottom: 0; }
 .ctd-screen:is([data-view="register"], [data-view="setup"]) .values { margin: 16px 0; border: 1px solid var(--line); border-radius: 8px; background: var(--field); padding: 14px; }

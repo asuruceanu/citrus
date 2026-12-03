@@ -1417,6 +1417,14 @@ public class JdbcDistributionStore implements DistributionStore {
         try (Connection conn = connection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             conn.setAutoCommit(false);
+            try (var session = conn.prepareStatement("SELECT status FROM dist_sessions WHERE session_id=? FOR UPDATE")) {
+                session.setString(1, work.sessionId());
+                try (var rows = session.executeQuery()) {
+                    if (!rows.next() || !"RUNNING".equals(rows.getString(1))) {
+                        throw new JdbcAccountStore.Conflict("Run is closed");
+                    }
+                }
+            }
             long sequence = insertEvent(conn, event, null);
             ps.setString(1, work.sessionId());
             ps.setString(2, work.response().submissionId());
@@ -1553,12 +1561,13 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     private static long insertEvent(Connection conn, CoordinatorEvent event, String deliveryId) throws SQLException {
-        String sql = "INSERT INTO dist_events (session_id, event_json, delivery_id, partition_id) VALUES (?, ?, ?, ?)";
+        String sql = "INSERT INTO dist_events (session_id, event_json, delivery_id, partition_id, is_assignment) VALUES (?, ?, ?, ?, ?)";
         try (PreparedStatement ps = conn.prepareStatement(sql, new String[] {"sequence_id"})) {
             ps.setString(1, event.sessionId());
             ps.setString(2, DistributionJson.toJson(event));
             ps.setString(3, deliveryId);
             ps.setString(4, event.partitionId());
+            ps.setBoolean(5, "partition.assigned".equals(event.type()));
             ps.executeUpdate();
             try (ResultSet rs = ps.getGeneratedKeys()) {
                 if (!rs.next()) {
@@ -1585,6 +1594,26 @@ public class JdbcDistributionStore implements DistributionStore {
     @Override
     public void replayEvents(String sessionId, long afterSequence, int globalLimit, Consumer<CoordinatorEvent> consumer) {
         replayEvents(sessionId, afterSequence, globalLimit, null, consumer);
+    }
+
+    @Override
+    public boolean hasAssignment(String sessionId, String partitionId, int attempt, String workerId, String poolId, String keyId) {
+        try (var conn = connection(); var query = conn.prepareStatement(
+                "SELECT event_json FROM dist_events WHERE session_id=? AND partition_id=? AND is_assignment=TRUE")) {
+            query.setString(1, sessionId);
+            query.setString(2, partitionId);
+            try (var rows = query.executeQuery()) {
+                while (rows.next()) {
+                    var event = DistributionJson.fromJson(rows.getString(1), CoordinatorEvent.class);
+                    if ("partition.assigned".equals(event.type()) && workerId.equals(event.workerId())
+                            && event.data().get("attempt") instanceof Number number && number.intValue() == attempt
+                            && poolId.equals(event.data().get("poolId")) && keyId.equals(event.data().get("registrationKeyId"))) return true;
+                }
+                return false;
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to read partition assignment", e);
+        }
     }
 
     @Override

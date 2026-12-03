@@ -1,6 +1,6 @@
 import { Masked, Task, Wait } from '@serenity-js/core';
 import { equals } from '@serenity-js/assertions';
-import { Navigate, Enter, Click } from '@serenity-js/web';
+import { By, PageElement, isVisible, Navigate, Enter, Click } from '@serenity-js/web';
 import { field,button } from '../ui/account';
 import { screenTitle, feedback } from '../questions/screen';
 
@@ -13,7 +13,8 @@ export const setup = (url:string,admin:Login) => Task.where('#actor creates the 
   Wait.until(screenTitle(),equals('Administrator created')));
 export const signIn = (url:string,user:Login) => Task.where('#actor signs in locally',open(url,'login'),
   Wait.until(screenTitle(),equals('Sign in to your dashboard')),Enter.theValue(user.email).into(field('username')),
-  Enter.theValue(Masked.valueOf(user.password)).into(field('password')),Click.on(button('Sign in')));
+  Enter.theValue(Masked.valueOf(user.password)).into(field('password')),Click.on(button('Sign in')),
+  Wait.until(PageElement.located(By.css('.sidebar')), isVisible()));
 export const signOut = (url:string) => Task.where('#actor signs out',open(url,'logout'),
   Wait.until(screenTitle(),equals('Sign out')),Click.on(button('Sign out')),Wait.until(screenTitle(),equals('Sign in to your dashboard')));
 export const configureGitHub = (url:string) => Task.where('#actor enables the GitHub provider',

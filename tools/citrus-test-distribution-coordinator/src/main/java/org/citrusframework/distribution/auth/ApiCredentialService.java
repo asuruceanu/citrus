@@ -54,8 +54,8 @@ public final class ApiCredentialService {
             throw new JdbcBrowserSessionStore.Unauthorized();
         }
         String bearer = SessionService.randomToken();
-        store.exchange(pair.substring(0, separator), pair.substring(separator + 1), SessionService.digest(bearer), Duration.ofHours(4).toMillis());
-        return Map.of("access_token", bearer, "token_type", "bearer", "expires_in", 14400, "scopes", "read write trust");
+        long lifetime = store.exchange(pair.substring(0, separator), pair.substring(separator + 1), SessionService.digest(bearer), Duration.ofHours(4).toMillis());
+        return Map.of("access_token", bearer, "token_type", "bearer", "expires_in", Duration.ofMillis(lifetime).toSeconds(), "scopes", "read write trust");
     }
 
     public JdbcCredentialStore.Identity resolve(String token) {

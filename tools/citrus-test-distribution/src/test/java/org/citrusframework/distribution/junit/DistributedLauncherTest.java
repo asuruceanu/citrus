@@ -928,6 +928,45 @@ class DistributedLauncherTest {
     }
 
     @Test
+    void boundsCredentialExchangeAndRetriesOnlyTransientStreamFailures() throws Exception {
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        var mode = new java.util.concurrent.atomic.AtomicReference<>("stalled");
+        var vertx = io.vertx.core.Vertx.vertx();
+        try {
+            var server = vertx.createHttpServer(AuthenticatedTestCluster.serverTls()).requestHandler(req -> {
+                var reply = req.response();
+                if (req.path().equals("/token")) {
+                    int attempt = attempts.incrementAndGet();
+                    if (mode.get().equals("stalled")) reply.setChunked(true).write("{");
+                    else if (mode.get().equals("invalid")) reply.setStatusCode(401).end();
+                    else if (attempt == 1) reply.setStatusCode(503).end();
+                    else reply.end("{\"access_token\":\"fixture\",\"expires_in\":3600}");
+                } else {
+                    reply.end("data: {\"sequence\":1,\"type\":\"done\",\"data\":{}}\n\n");
+                }
+            }).listen(0, "127.0.0.1").toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            String url = "https://127.0.0.1:" + server.actualPort();
+            var client = new CoordinatorHttpClient(url, "fixture", "fixture", 1000);
+            long start = System.nanoTime();
+            assertThat(client.findHistoricalDurations(List.of("test"), 10)).isEmpty();
+            assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(4));
+            assertThat(attempts.get()).isOne();
+            attempts.set(0);
+            mode.set("retry");
+            assertThat(client.streamSessionEvents("session", 0, 4000, event -> true)).isOne();
+            assertThat(attempts.get()).isEqualTo(2);
+            attempts.set(0);
+            mode.set("invalid");
+            var invalid = new CoordinatorHttpClient(url, "fixture", "invalid", 1000);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> invalid.streamSessionEvents("session", 0, 4000, event -> true))
+                    .isInstanceOf(java.io.IOException.class).hasMessageContaining("401");
+            assertThat(attempts.get()).isOne();
+        } finally {
+            vertx.close().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
     void shouldIgnoreMalformedHistoryAndTimeOutEvenAfterResponseHeadersArrive() throws Exception {
         AtomicBoolean stall = new AtomicBoolean();
         CountDownLatch releaseBody = new CountDownLatch(1);

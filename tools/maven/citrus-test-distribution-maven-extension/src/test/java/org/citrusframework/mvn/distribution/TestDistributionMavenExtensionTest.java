@@ -64,6 +64,11 @@ class TestDistributionMavenExtensionTest {
         AuthenticatedTestCluster.restoreTrust();
     }
 
+    private static void restoreProperty(String key, String previous) {
+        if (previous == null) System.clearProperty(key);
+        else System.setProperty(key, previous);
+    }
+
     @TempDir
     Path tempDir;
 
@@ -101,12 +106,17 @@ class TestDistributionMavenExtensionTest {
             Properties userProps = new Properties();
             userProps.setProperty(DistributionSettings.ENABLED_PROPERTY, "true");
             userProps.setProperty(DistributionSettings.COORDINATOR_URL_PROPERTY, coordinator.baseUrl());
-            userProps.setProperty(DistributionSettings.CI_CLIENT_ID_PROPERTY, fixture.clientId);
-            userProps.setProperty(DistributionSettings.CI_CLIENT_SECRET_PROPERTY, fixture.clientSecret);
             MavenSession session = mockSession(List.of(modA, modB), userProps);
 
             TestDistributionLifecycleParticipant participant = new TestDistributionLifecycleParticipant();
-            participant.afterProjectsRead(session);
+            String id = System.setProperty(DistributionSettings.CI_CLIENT_ID_PROPERTY, fixture.clientId);
+            String secret = System.setProperty(DistributionSettings.CI_CLIENT_SECRET_PROPERTY, fixture.clientSecret);
+            try {
+                participant.afterProjectsRead(session);
+            } finally {
+                restoreProperty(DistributionSettings.CI_CLIENT_ID_PROPERTY, id);
+                restoreProperty(DistributionSettings.CI_CLIENT_SECRET_PROPERTY, secret);
+            }
 
             String sessionId = participant.getActiveSessionId();
             assertThat(sessionId).isNotBlank();
@@ -117,6 +127,8 @@ class TestDistributionMavenExtensionTest {
                 Xpp3Dom dom = (Xpp3Dom) surefire.getConfiguration();
                 assertThat(dom).isNotNull();
                 Xpp3Dom sysProps = dom.getChild("systemPropertyVariables");
+                assertThat(value(sysProps, DistributionSettings.CI_CLIENT_ID_PROPERTY)).isEqualTo(fixture.clientId);
+                assertThat(value(sysProps, DistributionSettings.CI_CLIENT_SECRET_PROPERTY)).isEqualTo(fixture.clientSecret);
                 assertThat(sysProps.getChild("junit.platform.launcher.interceptors.enabled").getValue())
                         .isEqualTo("true");
                 assertThat(sysProps.getChild(DistributionSettings.SESSION_ID_PROPERTY).getValue())

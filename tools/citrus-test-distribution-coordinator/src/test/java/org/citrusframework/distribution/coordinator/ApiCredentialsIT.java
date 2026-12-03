@@ -103,7 +103,7 @@ class ApiCredentialsIT extends AccountHttpFixture {
             assertThat(token.get("access_token").isString()).isTrue();
             assertThat(token.get("token_type").asString()).isEqualTo("bearer");
             assertThat(token.get("expires_in").isIntegralNumber()).isTrue();
-            assertThat(token.get("expires_in").asInt()).isEqualTo(14400);
+            assertThat(token.get("expires_in").asInt()).isEqualTo(300);
             assertThat(token.get("scopes").asString()).isEqualTo("read write trust");
             var rotated = browser("POST", path + "/" + id + "/rotate", admin[0], "", headers);
             assertThat(field(rotated, "clientId")).isEqualTo(id);
@@ -145,10 +145,23 @@ class ApiCredentialsIT extends AccountHttpFixture {
             assertThat(browser("GET",root+run+"/output-blobs/"+digest,"","","Authorization",a).statusCode()).isEqualTo(403);
             String later = createRun(a);
             assertThat(browser("POST",root+later+"/cache/missing","",declared,"Authorization",a,"Content-Type","application/json").body()).isEqualTo("{\"missing\":[]}");
+            String manifest = """
+                    {"submissionId":"staged","moduleName":"fixture","classpathArtifacts":[
+                    {"name":"input.txt","sha256":"%s","sizeBytes":4,"kind":"REGULAR_FILE"}],
+                    "workUnits":[{"key":"probe","className":"Probe","estimatedDurationMs":1}]}
+                    """.formatted(digest);
+            var receipt = browser("POST", root+later+"/work", "", manifest, "Authorization", a, "Content-Type", "application/json");
+            assertThat(receipt.statusCode()).isEqualTo(200);
             assertThat(browser("PUT",root+other+"/cache/blobs/"+digest,"","data","Authorization",b).statusCode()).isBetween(200,201);
             assertThat(browser("POST","/api/v1/cache/missing","",declared,"Authorization",a,"Content-Type","application/json").statusCode()).isEqualTo(403);
             java.nio.file.Files.delete(directory.resolve("cache/blobs").resolve(digest.substring(0,2)).resolve(digest));
             assertThat(browser("POST",root+later+"/cache/missing","",declared,"Authorization",a,"Content-Type","application/json").body()).contains(digest);
+            assertThat(browser("POST", root+later+"/abort", "", "{}", "Authorization", a, "Content-Type", "application/json").statusCode()).isEqualTo(200);
+            var replay = browser("POST", root+later+"/work", "", manifest, "Authorization", a, "Content-Type", "application/json");
+            assertThat(replay.statusCode()).isEqualTo(200);
+            assertThat(replay.body()).isEqualTo(receipt.body());
+            assertThat(browser("POST", root+later+"/work", "", manifest.replace("staged", "new"), "Authorization", a,
+                    "Content-Type", "application/json").statusCode()).isEqualTo(409);
             assertThat(browser("GET","/api/v1/workers","","","Authorization","Bearer distribution-token").statusCode()).isEqualTo(401);
             assertThat(browser("GET","/api/v1/workers","","").statusCode()).isEqualTo(401);
             assertThat(browser("GET","/api/v1/workers",admin[0],"").statusCode()).isEqualTo(200);
@@ -241,7 +254,9 @@ class ApiCredentialsIT extends AccountHttpFixture {
                     {"name":"Timed","permissions":["runs.submit","runs.read"],"expiresAt":"%s"}
                     """.formatted(java.time.Instant.ofEpochMilli(deadline)), headers);
             String id = field(pair, "clientId");
-            String before = "Bearer " + field(exchange(id, field(pair, "clientSecret")), "access_token");
+            var issued = exchange(id, field(pair, "clientSecret"));
+            assertThat(field(issued, "expires_in")).isEqualTo("300");
+            String before = "Bearer " + field(issued, "access_token");
             String events = "/api/v1/sessions/" + createRun(before) + "/events";
             var first = openStream(events, "Authorization", before);
             var rotate = browser("POST", path + "/" + id + "/rotate", admin[0], "", headers);
@@ -250,7 +265,9 @@ class ApiCredentialsIT extends AccountHttpFixture {
             var second = openStream(events, "Authorization", after);
             var peer = browser("POST", path, admin[0], "{\"name\":\"Independent\",\"scopeMode\":\"INHERIT_USER\"}", headers);
             String peerId = field(peer,"clientId");
-            String independent = "Bearer " + field(exchange(peerId,field(peer,"clientSecret")),"access_token");
+            var unbounded = exchange(peerId,field(peer,"clientSecret"));
+            assertThat(field(unbounded, "expires_in")).isEqualTo("14400");
+            String independent = "Bearer " + field(unbounded,"access_token");
             String peerEvents = "/api/v1/sessions/" + createRun(independent) + "/events";
             var other = openStream(peerEvents, "Authorization", independent);
             registerMember("{\"email\":\"member@example.org\",\"password\":\"Team-Fixture1234\"}");

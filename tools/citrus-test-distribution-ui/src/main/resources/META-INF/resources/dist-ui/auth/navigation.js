@@ -84,6 +84,9 @@ export function startNavigation(startDashboard, stopDashboard, settingsShell, pu
   async function route() {
     if (!ready) return;
     const version = ++serial;
+    try { await renderRoute(version); } catch (error) { if (version === serial) fail(error); }
+  }
+  async function renderRoute(version) {
     let path = location.hash.replace(/^#\/?/,'').split('?')[0] || 'overview';
     if (!setupDone && path !== 'setup') setupDone = await api('/api/setup/status');
     if (version !== serial) return;
@@ -117,7 +120,18 @@ export function startNavigation(startDashboard, stopDashboard, settingsShell, pu
       const find = page(panel,'resume');
       find('#resume').onclick = async event => {
         event.currentTarget.disabled = true;
-        try { await api('/api/session/resume','POST',undefined,{'X-Resume-Token':resume.resumeToken}); signedIn(); }
+        const resumeOnce = async () => {
+          try { await api('/api/account'); }
+          catch (error) {
+            if (error.status !== 401) throw error;
+            await api('/api/session/resume','POST',undefined,{'X-Resume-Token':resume.resumeToken});
+          }
+        };
+        try {
+          if (navigator.locks) await navigator.locks.request('ctd-session-resume', resumeOnce);
+          else await resumeOnce();
+          signedIn();
+        }
         catch { resume = null; navigate('login'); }
       };
       return;
@@ -130,7 +144,7 @@ export function startNavigation(startDashboard, stopDashboard, settingsShell, pu
           if (serial === version) root.querySelector('.account-menu')?.replaceWith(accountMenu(current,path));
           return current;
         }});
-    } catch (error) { layout(panel,'Could not load this page',html`<button class="btn" onClick=${route}>Retry</button>`);message(panel,error.message); }
+    } catch (error) { if (version !== serial) return; layout(panel,'Could not load this page',html`<button class="btn" onClick=${route}>Retry</button>`);message(panel,error.message); }
   }
   async function expired() {
     stopDashboard();
@@ -153,7 +167,7 @@ export function startNavigation(startDashboard, stopDashboard, settingsShell, pu
     layout(root,'Coordinator unavailable',html`<div><p>${error.message}</p><button class="btn" onClick=${()=>location.reload()}>Retry</button></div>`);
   }
   for (const type of ['click','input','keydown']) {
-    root.addEventListener(type,()=>client.activity().catch(()=>{}),true);
+    root.addEventListener(type,()=>{ if (location.hash !== '#logout') client.activity().catch(()=>{}); },true);
   }
   return (async () => {
     setupDone = await api('/api/setup/status');

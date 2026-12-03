@@ -24,6 +24,11 @@ export async function controlledGitHub() {
     if (!tokens.has((req.headers.authorization || '').replace(/^Bearer /,''))) {res.statusCode=401;res.end('{}');return;}
     const responses:Record<string,unknown>={'/user':{id:identity.id,login:identity.login,name:identity.name,email:null},
       '/user/emails':[{email:identity.email,primary:true,verified:identity.verified},{email:"secondary@example.org",primary:false,verified:true}],'/user/orgs':[{login:identity.org}]};
+    if (['/user/emails','/user/orgs'].includes(url.pathname) && !url.searchParams.has('page')) {
+      res.setHeader('Link', '<'+url.pathname+'?per_page=100&page=2>; rel="next"');
+      res.end('[]');
+      return;
+    }
     res.end(JSON.stringify(responses[url.pathname] ?? {}));
   });
   server.listen(0,'127.0.0.1');await once(server,'listening');

@@ -7,7 +7,9 @@ export function mount(root, ctx) {
   find('.session-account small').textContent = ctx.account.email;
   find('#cancel').href = '#' + (ctx.lastAccountPage || 'profile');
   submit(find('form'), root, {}, async () => {
-    await ctx.api('/api/logout', 'POST');
+    const remembered = await ctx.api('/api/session/resume');
+    const headers = remembered?.available ? {'X-Resume-Token': remembered.resumeToken} : {};
+    await ctx.api('/api/logout', 'POST', undefined, headers);
     ctx.signedOut();
   });
 }

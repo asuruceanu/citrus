@@ -46,6 +46,8 @@ public final class GitHubLoginService implements AutoCloseable {
         @Override public String toString() { return "GitHub login attempt"; }
     }
 
+    private final io.vertx.core.WorkerExecutor providerWorkers;
+    private final java.util.concurrent.Semaphore callbackSlots = new java.util.concurrent.Semaphore(4);
     private final Vertx vertx;
     private final JdbcProviderStore store;
     private final ProviderSettingsService settings;
@@ -54,6 +56,7 @@ public final class GitHubLoginService implements AutoCloseable {
 
     public GitHubLoginService(Vertx vertx, JdbcProviderStore store, ProviderSettingsService settings, Endpoints endpoints) {
         this.vertx = vertx;
+        providerWorkers = vertx.createSharedWorkerExecutor("ctd-github-io", 4);
         this.store = store;
         this.settings = settings;
         this.endpoints = endpoints;
@@ -84,8 +87,19 @@ public final class GitHubLoginService implements AutoCloseable {
         }
     }
 
-    public SessionService.Credentials complete(String state, String browser, String code, String previousSession, String previousRemember)
-            throws Exception {
+    private record Callback(JdbcProviderStore.Settings config, boolean remember) {}
+    private record Profile(String id, String email, String name) {}
+
+    public io.vertx.core.Future<SessionService.Credentials> complete(String state, String browser, String code,
+            String previousSession, String previousRemember) {
+        if (!callbackSlots.tryAcquire()) return io.vertx.core.Future.failedFuture(new JdbcBrowserSessionStore.Forbidden());
+        return vertx.executeBlocking(() -> validateCallback(state, browser, code), false)
+                .compose(callback -> providerWorkers.executeBlocking(() -> lookup(callback.config(), code), false)
+                        .compose(profile -> vertx.executeBlocking(() -> finish(callback, profile, previousSession, previousRemember), false)))
+                .onComplete(done -> callbackSlots.release());
+    }
+
+    private Callback validateCallback(String state, String browser, String code) {
         if (state == null || browser == null) {
             throw new JdbcBrowserSessionStore.Forbidden();
         }
@@ -97,6 +111,10 @@ public final class GitHubLoginService implements AutoCloseable {
         if (attempt.generation() != config.generation()) {
             throw new JdbcBrowserSessionStore.Forbidden();
         }
+        return new Callback(config, attempt.remember());
+    }
+
+    private Profile lookup(JdbcProviderStore.Settings config, String code) throws Exception {
         var client = client(config);
         try {
             var user = client.authenticate(new Oauth2Credentials().setFlow(OAuth2FlowType.AUTH_CODE).setCode(code).setRedirectUri(settings.callback()))
@@ -107,7 +125,7 @@ public final class GitHubLoginService implements AutoCloseable {
             }
             JsonNode profile = api("/user", access);
             String email = null;
-            for (var entry : api("/user/emails?per_page=100", access)) {
+            for (var entry : pages("/user/emails?per_page=100", access)) {
                 if (entry.path("primary").isBoolean() && entry.path("primary").asBoolean()
                         && entry.path("verified").isBoolean() && entry.path("verified").asBoolean()) {
                     if (email != null) {
@@ -121,7 +139,7 @@ public final class GitHubLoginService implements AutoCloseable {
             }
             if (!config.organizations().isEmpty()) {
                 boolean member = false;
-                for (var org : api("/user/orgs?per_page=100", access)) {
+                for (var org : pages("/user/orgs?per_page=100", access)) {
                     member |= config.organizations().stream().anyMatch(allowed -> allowed.equalsIgnoreCase(org.path("login").asString("")));
                 }
                 if (!member) {
@@ -132,30 +150,48 @@ public final class GitHubLoginService implements AutoCloseable {
             if (name.isBlank()) {
                 name = profile.path("login").asString("");
             }
-            String session = SessionService.randomToken();
-            String remember = attempt.remember() ? SessionService.randomToken() : null;
-            store.complete(config.generation(), profile.get("id").asString(), email, name, SessionService.digest(session),
-                    SessionService.digest(SessionService.csrf(session)), SessionService.digest(remember),
-                    Duration.ofMinutes(30).toMillis(), SessionService.REMEMBER_LIFETIME.toMillis(),
-                    SessionService.digest(previousSession), SessionService.digest(previousRemember));
-            return new SessionService.Credentials(session, remember);
+            return new Profile(profile.get("id").asString(), email, name);
         } finally {
             client.close();
         }
     }
 
+    private SessionService.Credentials finish(Callback callback, Profile profile, String previousSession, String previousRemember) {
+        String session = SessionService.randomToken();
+        String remember = callback.remember() ? SessionService.randomToken() : null;
+        store.complete(callback.config().generation(), profile.id(), profile.email(), profile.name(), SessionService.digest(session),
+                SessionService.digest(SessionService.csrf(session)), SessionService.digest(remember),
+                Duration.ofMinutes(30).toMillis(), SessionService.REMEMBER_LIFETIME.toMillis(),
+                SessionService.digest(previousSession), SessionService.digest(previousRemember));
+        return new SessionService.Credentials(session, remember);
+    }
+
+    private List<JsonNode> pages(String path, String access) throws Exception {
+        var entries = new java.util.ArrayList<JsonNode>();
+        for (int page = 1; ; page++) {
+            var response = request(page == 1 ? path : path + "&page=" + page, access);
+            DistributionJson.mapper().readTree(response.body()).forEach(entries::add);
+            if (response.headers().allValues("Link").stream().noneMatch(link -> link.contains("rel=\"next\""))) return entries;
+        }
+    }
+
     private JsonNode api(String path, String access) throws Exception {
+        return DistributionJson.mapper().readTree(request(path, access).body());
+    }
+
+    private HttpResponse<String> request(String path, String access) throws Exception {
         var request = HttpRequest.newBuilder(URI.create(endpoints.api() + path)).timeout(Duration.ofSeconds(10))
                 .header("Authorization", "Bearer " + access).header("Accept", "application/vnd.github+json").build();
         var response = http.send(request, HttpResponse.BodyHandlers.ofString());
         if (response.statusCode() != 200) {
             throw new JdbcBrowserSessionStore.Forbidden();
         }
-        return DistributionJson.mapper().readTree(response.body());
+        return response;
     }
 
     @Override
     public void close() {
+        providerWorkers.close();
         http.close();
     }
 }

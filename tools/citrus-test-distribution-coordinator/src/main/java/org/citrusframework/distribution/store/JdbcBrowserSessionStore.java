@@ -145,6 +145,7 @@ public final class JdbcBrowserSessionStore {
 
     public void changeRegistration(String session, String csrf, boolean enabled) {
         database.transact("change registration policy", conn -> {
+            JdbcAccountStore.flag(conn, "SELECT registration_enabled FROM dist_auth_settings WHERE singleton_id=1 FOR UPDATE");
             String actor = authorizedMutation(conn, session, csrf);
             if (value(conn, "SELECT account_id FROM dist_account_roles WHERE account_id = ? AND role_name = 'ADMIN'", actor) == null) {
                 throw new Forbidden();
@@ -176,7 +177,15 @@ public final class JdbcBrowserSessionStore {
     }
 
     public void resume(String remember, String challenge, String session, String csrf, long idleMillis) {
-        database.changeAccess("resume browser session", conn -> {
+        consumeRememberChallenge(remember, challenge, session, csrf, idleMillis);
+    }
+
+    public void signOutRemembered(String remember, String challenge) {
+        consumeRememberChallenge(remember, challenge, null, null, 0);
+    }
+
+    private void consumeRememberChallenge(String remember, String challenge, String session, String csrf, long idleMillis) {
+        database.changeAccess("consume remembered browser challenge", conn -> {
             String account = lockOwner(conn, remember, true);
             long now = clock.getAsLong();
             if (account == null || !rememberValid(conn, remember, now)) {
@@ -187,8 +196,14 @@ public final class JdbcBrowserSessionStore {
                     """, challenge, remember, now) != 1) {
                 throw new Forbidden();
             }
-            update(conn, "DELETE FROM dist_browser_sessions WHERE remember_hash = ?", remember);
-            open(conn, account, session, csrf, remember, now, idleMillis);
+            update(conn, "DELETE FROM dist_resume_challenges WHERE remember_hash = ?", remember);
+            if (session == null) {
+                revokeRemember(conn, remember);
+                audit(conn, now, account, "SIGN_OUT", account);
+            } else {
+                update(conn, "DELETE FROM dist_browser_sessions WHERE remember_hash = ?", remember);
+                open(conn, account, session, csrf, remember, now, idleMillis);
+            }
             return null;
         });
     }

@@ -336,6 +336,10 @@ public final class SessionCoordinator {
      * that worker messages, dispatch and lease sweeps are not blocked while the store scans previous partitions.
      */
     public SubmitWorkResponse submitWork(String sessionId, SubmitWorkRequest request) {
+        return submitWork(sessionId, request, () -> {});
+    }
+
+    SubmitWorkResponse submitWork(String sessionId, SubmitWorkRequest request, Runnable verifyInputs) {
         List<WorkUnitSpec> units;
         String historyScope;
         boolean measureWidth;
@@ -372,6 +376,10 @@ public final class SessionCoordinator {
             if (persisted.isPresent()) {
                 return persisted.get();
             }
+            if (session.record.status() != SessionStatus.RUNNING) {
+                throw new org.citrusframework.distribution.store.JdbcAccountStore.Conflict("Run is closed");
+            }
+            verifyInputs.run();
             return scheduleSubmission(sessionId, session, request, units, historicalDurations, measuredWalls);
         }
     }
@@ -1932,15 +1940,8 @@ public final class SessionCoordinator {
         if (!conn.workerId.equals(partition.workerId())) return false;
         if (conn.transferHash == null) return true;
         if (!conn.warnings.isEmpty()) return false;
-        var authorized = new java.util.concurrent.atomic.AtomicBoolean();
-        store.replayPartitionEvents(partition.sessionId(), partition.partitionId(), event -> {
-            if (event.type().equals("partition.assigned") && event.workerId().equals(conn.workerId)
-                    && intField(event.data(), "attempt") == attempt && conn.poolId().equals(event.data().get("poolId"))
-                    && conn.key.metadata().keyId().equals(event.data().get("registrationKeyId"))) {
-                authorized.set(true);
-            }
-        });
-        return authorized.get();
+        return store.hasAssignment(partition.sessionId(), partition.partitionId(), attempt, conn.workerId,
+                conn.poolId(), conn.key.metadata().keyId());
     }
 
     private static boolean validDeliveryId(String id) {
@@ -2265,6 +2266,7 @@ public final class SessionCoordinator {
         return (conn.state == WorkerState.IDLE || conn.state == WorkerState.BUSY)
                 && conn.cancelledPartitionId == null
                 && !conn.warnings.containsKey(WorkerWarningCode.POOL_DELETED)
+                && (conn.transferHash == null || now < conn.transferExpiry)
                 && conn.lastHeartbeatAt >= now - config.leaseTimeoutMs()
                 && conn.expiredWarning(now) == null
                 && (conn.pool == null || (current != null && CapabilityMatcher.matches(requirements, current.capabilities())))

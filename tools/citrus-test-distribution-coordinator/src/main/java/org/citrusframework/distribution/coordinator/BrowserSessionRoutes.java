@@ -156,8 +156,16 @@ final class BrowserSessionRoutes {
     private void mutate(RoutingContext ctx, boolean logout) {
         String session = cookie(ctx, SESSION);
         String csrf = ctx.request().getHeader("X-CSRF-Token");
+        String challenge = ctx.request().getHeader("X-Resume-Token");
+        String remember = cookie(ctx, REMEMBER);
+        if (logout && challenge != null && !sameOrigin(ctx, true)) {
+            forbidden(ctx);
+            return;
+        }
         execute(ctx, () -> {
-            if (logout) {
+            if (logout && challenge != null) {
+                sessions.signOutRemembered(remember, challenge);
+            } else if (logout) {
                 sessions.logout(session, csrf);
             } else {
                 sessions.activity(session, csrf);

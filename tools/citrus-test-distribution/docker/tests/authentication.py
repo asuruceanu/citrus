@@ -109,6 +109,7 @@ def main(directory):
                 attempt.result()
         incomplete = directory / "missing-key-id"
         incomplete.write_text("test-pool\n\ninvalid-test-key\n")
+        incomplete.chmod(0o644)
         bad_worker = compose("run", "--rm", "--no-deps", "-v", str(incomplete)+":/registration/credentials:ro",
                              "worker", check=False)
         assert bad_worker.returncode != 0 and "CITRUS_DIST_WORKER_REGISTRATION_KEY_ID" in bad_worker.stderr

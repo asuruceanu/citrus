@@ -586,6 +586,11 @@ public final class DistributionSettings {
                 DEVELOCITY_AGENT_POOL_ENV);
     }
 
+    public static String resolveWorkerRegistrationKeyId(Properties properties, Map<String, String> environment) {
+        return resolveWorkerSetting(properties, environment, "citrus.test.distribution.worker.registrationKeyId",
+                "CITRUS_DIST_WORKER_REGISTRATION_KEY_ID", null);
+    }
+
     public static String resolveWorkerRegistrationKey(Properties properties, Map<String, String> environment) {
         return resolveWorkerSetting(properties, environment, WORKER_REGISTRATION_KEY_PROPERTY, WORKER_REGISTRATION_KEY_ENV,
                 DEVELOCITY_AGENT_REGISTRATION_KEY_ENV);
@@ -603,7 +608,7 @@ public final class DistributionSettings {
     private static String resolveWorkerSetting(Properties properties, Map<String, String> environment,
                                                String propertyKey, String environmentKey, String aliasKey) {
         String value = environment.get(environmentKey);
-        if (value == null || value.isBlank()) {
+        if ((value == null || value.isBlank()) && aliasKey != null) {
             value = environment.get(aliasKey);
         }
         if (value == null || value.isBlank()) {

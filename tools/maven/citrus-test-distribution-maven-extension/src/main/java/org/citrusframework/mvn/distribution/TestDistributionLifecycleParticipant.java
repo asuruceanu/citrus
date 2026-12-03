@@ -152,8 +152,10 @@ public class TestDistributionLifecycleParticipant extends AbstractMavenLifecycle
         List<Path> runtimeJars = resolveInterceptorClasspathJars();
         Map<String, String> sharedProps = new LinkedHashMap<>();
         sharedProps.put(DistributionSettings.COORDINATOR_URL_PROPERTY, coordinatorUrl);
-        if (clientId != null && clientSecret != null && DistributionSettings.ciClientSecret() == null) {
+        if (clientId != null && !clientId.equals(System.getenv("CITRUS_DIST_CI_CLIENT_ID"))) {
             sharedProps.put(DistributionSettings.CI_CLIENT_ID_PROPERTY, clientId);
+        }
+        if (clientSecret != null && !clientSecret.equals(System.getenv("CITRUS_DIST_CI_CLIENT_SECRET"))) {
             sharedProps.put(DistributionSettings.CI_CLIENT_SECRET_PROPERTY, clientSecret);
         }
         sharedProps.put(DistributionSettings.FALLBACK_LOCAL_PROPERTY, Boolean.toString(fallbackLocal));

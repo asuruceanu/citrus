@@ -96,7 +96,7 @@ public final class JdbcProvisionerStore {
                     Instant revoked = rows.wasNull() ? null : Instant.ofEpochMilli(time);
                     list.add(new Metadata(id,rows.getString(2),rows.getString(3),Instant.ofEpochMilli(rows.getLong(4)),revoked,
                             revoked==null ? "Active" : "Revoked",pools(conn,id),
-                            strings(conn,"SELECT pool_name FROM dist_provisioner_issued_names WHERE client_id=?",id)));
+                            strings(conn,"SELECT pool_name FROM dist_provisioner_reservations WHERE client_id=? AND bound_pool_id IS NULL",id)));
                 }
                 return list;
             }

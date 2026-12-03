@@ -128,8 +128,8 @@ public final class JdbcCredentialStore {
         }
     }
 
-    public void exchange(String id, String secret, String tokenHash, long lifetime) {
-        database.transact("exchange client credentials", conn -> {
+    public long exchange(String id, String secret, String tokenHash, long lifetime) {
+        return database.transact("exchange client credentials", conn -> {
             try (var stmt = conn.prepareStatement("""
                     SELECT c.secret_hash,c.expires_at FROM dist_api_credentials c
                     JOIN dist_accounts a ON a.account_id=c.account_id
@@ -145,10 +145,11 @@ public final class JdbcCredentialStore {
                     if (!rows.wasNull() && parent <= now) {
                         throw new JdbcBrowserSessionStore.Unauthorized();
                     }
-                    update(conn, "INSERT INTO dist_access_tokens VALUES (?,?,?)", tokenHash, id, now + lifetime);
+                    long effective = rows.wasNull() ? lifetime : Math.min(parent - now, lifetime);
+                    update(conn, "INSERT INTO dist_access_tokens VALUES (?,?,?)", tokenHash, id, now + effective);
+                    return effective;
                 }
             }
-            return null;
         });
     }
 

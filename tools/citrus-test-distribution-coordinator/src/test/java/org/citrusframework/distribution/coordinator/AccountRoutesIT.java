@@ -39,6 +39,11 @@ class AccountRoutesIT extends AccountHttpFixture {
     void rejectsWeakNewPasswordsAtSetupAndAllowsRetry() throws Exception {
         try (var server = new DistributionCoordinatorServer(config())) {
             server.start();
+            var expanded = DistributionJson.mapper().writeValueAsString(java.util.Map.of(
+                    "email", "İ".repeat(159) + "@a.b", "password", "Valid-Password123"));
+            var invalidEmail = client.send(registration(server, expanded), HttpResponse.BodyHandlers.ofString());
+            assertThat(invalidEmail.statusCode()).isEqualTo(400);
+            assertThat(invalidEmail.body()).contains("email");
             for (String invalid : List.of("Abcdefghijk12!", "all-lowercase-123", "ALL-UPPERCASE-123",
                     "No-digits-in-this", "MissingSymbol123", "Whitespace Only123", "Ab1!" + "🍋".repeat(10),
                     "Ab1!" + "🍋".repeat(18))) {
@@ -196,11 +201,14 @@ class AccountRoutesIT extends AccountHttpFixture {
             assertThat(browser("POST", "/api/session/resume", remember, "", "Origin", baseUrl, "X-Resume-Token", token)
                     .statusCode()).isEqualTo(403);
             String fresh = cookie(resumed, "CTD_SESSION");
-            String freshCsrf = field(browser("GET", "/api/account", fresh, ""), "csrfToken");
+            assertThat(browser("GET", "/api/account", fresh, "").statusCode()).isEqualTo(200);
             assertThat(fresh).isNotEqualTo(session);
             assertThat(browser("POST", "/api/logout", fresh, "", "X-CSRF-Token", csrf).statusCode()).isEqualTo(403);
+            now.addAndGet(Duration.ofMinutes(31).toMillis());
             String pending = field(browser("GET", "/api/session/resume", remember, ""), "resumeToken");
-            var logout = browser("POST", "/api/logout", fresh, "", "X-CSRF-Token", freshCsrf);
+            assertThat(browser("POST", "/api/logout", remember, "", "Origin", "https://other.example", "X-Resume-Token", pending)
+                    .statusCode()).isEqualTo(403);
+            var logout = browser("POST", "/api/logout", remember, "", "Origin", baseUrl, "X-Resume-Token", pending);
             assertThat(logout.statusCode()).isEqualTo(200);
             assertThat(logout.headers().allValues("Set-Cookie")).hasSize(2).allSatisfy(v -> assertThat(v).contains("Max-Age=0"));
             assertThat(browser("POST", "/api/session/resume", remember, "", "Origin", baseUrl, "X-Resume-Token", pending)

@@ -229,6 +229,8 @@ image::ctd/users.png[User Management showing an administrator and a Member with 
 [.ctd-guide-shot]
 image::ctd/providers.png[Authentication Providers with local sign-up enabled and GitHub disabled,link={imagesdir}/ctd/providers.png]
 
+Before enabling GitHub, configure the coordinator with a stable `CITRUS_DIST_ENCRYPTION_KEY` (`base64:` followed by a Base64-encoded 32-byte key) and set `CITRUS_DIST_PUBLIC_ORIGIN` to the dashboard’s public HTTPS origin. Keep the encryption key across restarts so the coordinator can read the saved client secret.
+
 Choose *Configure* for the GitHub OAuth application settings. Use the displayed callback URL in GitHub, enter the client ID and secret, and optionally restrict sign-in by organization. GitHub sign-in requires a verified primary email. Disabling GitHub blocks new and in-progress sign-ins while retaining saved settings and existing sessions.
 
 .The expanded GitHub card contains the callback and sign-in configuration.

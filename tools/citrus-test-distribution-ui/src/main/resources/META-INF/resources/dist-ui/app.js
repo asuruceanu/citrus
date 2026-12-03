@@ -2933,11 +2933,12 @@ function renderRegistrationKeys() {
         <div class="table-wrap" data-scroll-key="pool-keys">
           <table>
             <thead><tr>
-              <th scope="col">Prefix</th><th scope="col">Description</th><th scope="col">Created</th>
+              <th scope="col">Key ID</th><th scope="col">Prefix</th><th scope="col">Description</th><th scope="col">Created</th>
               <th scope="col">Last used</th><th scope="col">Last used by</th><th scope="col">Status</th><th scope="col">Actions</th>
             </tr></thead>
             <tbody>${keyPage.items.map(key => html`
               <tr>
+                <td class="mono">${key.keyId}</td>
                 <td class="mono">${key.keyPrefix}</td>
                 <td>${key.description || '—'}</td>
                 <td>${formatDateTime(key.createdAt)}</td>
@@ -4132,8 +4133,10 @@ function stopDashboard() {
   eventSource = null;
   clearInterval(pollTimer);
   clearTimeout(refreshTimer);
+  refreshTimer = null;
   clearTimeout(detailTimer);
   clearTimeout(poolRefreshTimer);
+  poolRefreshTimer = null;
   stopUsageRefresh();
   detailRequestSeq++;
   poolViewSeq++;

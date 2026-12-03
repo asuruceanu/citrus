@@ -24,6 +24,7 @@ it('rotation preserves issued bearers and revocation closes both generations',as
   const fresh=(await page.locator('#reveal[open] code').allTextContents())[1];
   it.expect((await exchange(secret)).status()).toBe(401);
   const newToken=(await (await exchange(fresh)).json()).access_token;
+  it.expect((await create(newToken)).status()).toBe(201);
   it.expect((await create(token)).status()).toBe(201);
   await actor.attemptsTo(Click.on(button('Done')));
   await row.getByText('Revoke').click(); await actor.attemptsTo(Click.on(dialogButton('Revoke credential')));

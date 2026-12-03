@@ -153,6 +153,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
 
     @Override
     public void start(Promise<Void> startPromise) {
+        String listenHost = resolveListenHost(config);
         Router router = Router.router(vertx);
 
         router.route().handler(CorsHandler.create()
@@ -255,7 +256,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                     .setCertPath(config.tlsCertificate().toString()).setKeyPath(config.tlsPrivateKey().toString()));
         }
         httpServer = vertx.createHttpServer(options).requestHandler(router);
-        sampleUsage().onComplete(initial -> httpServer.listen(config.port(), resolveListenHost(config))
+        sampleUsage().onComplete(initial -> httpServer.listen(config.port(), listenHost)
                 .onSuccess(server -> {
                     streamTimerId = vertx.setPeriodic(100L, id -> {
                         if (!streams.isEmpty()) {
@@ -296,6 +297,13 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
     static String resolveListenHost(DistributionCoordinatorConfig config) {
         if (config.port() == 0 && "0.0.0.0".equals(config.host())) {
             return "127.0.0.1";
+        }
+        if (config.tlsCertificate() == null) {
+            if ("localhost".equalsIgnoreCase(config.host())) return "127.0.0.1";
+            var address = io.netty.util.NetUtil.createInetAddressFromIpAddressString(config.host());
+            if (address == null || !address.isLoopbackAddress()) {
+                throw new IllegalArgumentException("Non-loopback listeners require a TLS certificate and private key");
+            }
         }
         return config.host();
     }
@@ -341,15 +349,25 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
             unordered(() -> coordinator.workerTransfer(header.substring(7), ctx.request().method().name(), ctx.normalizedPath()))
                     .onSuccess(transfer -> {
                         ctx.put("workerTransfer", transfer);
+                        AtomicBoolean checking = new AtomicBoolean();
+                        AtomicBoolean ended = new AtomicBoolean();
                         long timer = vertx.setPeriodic(100L, tick -> {
-                            try {
+                            if (!checking.compareAndSet(false, true)) return;
+                            unordered(() -> {
                                 coordinator.checkTransfer(transfer);
-                            } catch (JdbcBrowserSessionStore.Unauthorized | JdbcBrowserSessionStore.Forbidden denied) {
-                                vertx.cancelTimer(tick);
-                                ctx.request().connection().close();
-                            }
+                                return null;
+                            }).onComplete(check -> {
+                                checking.set(false);
+                                if (check.failed() && !ended.get()) {
+                                    vertx.cancelTimer(tick);
+                                    ctx.request().connection().close();
+                                }
+                            });
                         });
-                        ctx.addEndHandler(done -> vertx.cancelTimer(timer));
+                        ctx.addEndHandler(done -> {
+                            ended.set(true);
+                            vertx.cancelTimer(timer);
+                        });
                         ctx.next();
                     }).onFailure(error -> writeError(ctx, error));
             return;
@@ -402,7 +420,9 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         router.put(pools + "/priority").handler(ctx -> respond(ctx, 200, () ->
                 coordinator.reorderAgentPools(readPoolRequest(ctx, PoolPriorityRequest.class).poolIds())));
         router.get(pool).handler(ctx -> respond(ctx, 200, () ->
-                coordinator.getAgentPoolDetail(ctx.pathParam("poolId")).orElse(null)));
+                coordinator.getAgentPoolDetail(ctx.pathParam("poolId"))
+                        .map(detail -> identity(ctx).grants().contains("pools.keys") ? detail
+                                : new SessionCoordinator.AgentPoolDetail(detail.pool(), List.of())).orElse(null)));
         router.put(pool).handler(ctx -> respond(ctx, 200, () -> {
             var request = readPoolRequest(ctx, PoolRequest.class);
             return coordinator.updateAgentPool(ctx.pathParam("poolId"), request.displayName(), request.capabilities(),
@@ -503,12 +523,13 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
             var inputs = new ArrayList<String>();
             if (req.classpathArtifacts() != null) req.classpathArtifacts().forEach(ref -> inputs.add(ref.sha256()));
             req.inputArtifacts().forEach(file -> inputs.add(file.artifact().sha256()));
-            if (caller.machine()) {
-                access.staging.requireReady(caller.bearerHash(), sessionId, inputs, blobCache::contains);
-            } else if (!inputs.isEmpty()) {
-                throw new JdbcBrowserSessionStore.Forbidden();
-            }
-            return coordinator.submitWork(sessionId, req);
+            return coordinator.submitWork(sessionId, req, () -> {
+                if (caller.machine()) {
+                    access.staging.requireReady(caller.bearerHash(), sessionId, inputs, blobCache::contains);
+                } else if (!inputs.isEmpty()) {
+                    throw new JdbcBrowserSessionStore.Forbidden();
+                }
+            });
         }).onSuccess((SubmitWorkResponse res) -> writeJson(ctx, 200, res))
           .onFailure(err -> writeError(ctx, err));
     }
@@ -731,8 +752,10 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                             throw new SessionNotRunningException(sessionId);
                         }
                         long size = Files.size(tmp);
-                        coordinator.checkTransfer(ctx.get("workerTransfer"));
-                        testLogs.store(sessionId, sha256, tmp);
+                        synchronized (coordinator) {
+                            coordinator.checkTransfer(ctx.get("workerTransfer"));
+                            testLogs.store(sessionId, sha256, tmp);
+                        }
                         if (!coordinator.isSessionRunning(sessionId)) {
                             throw new SessionNotRunningException(sessionId);
                         }

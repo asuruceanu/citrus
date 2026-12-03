@@ -413,14 +413,16 @@ class CoordinatorPoolExhaustionTest {
             AuthenticatedTestCluster.start(server);
             BuildSessionResponse session = createSession(server);
             try {
-                gate.hold();
-                // The identity lookup must succeed before opening a replay stream.
+                // Exhaust the pool only after the authenticated stream begins replay.
                 for (String path : List.of("/api/v1/events/stream", "/api/v1/sessions/" + session.sessionId() + "/events")) {
+                    gate.exhaustOn("replayEvents");
                     HttpResponse<String> stream = httpClient.sendAsync(
                             AuthenticatedTestCluster.request(URI.create(server.baseUrl() + path)).GET().build(),
                             HttpResponse.BodyHandlers.ofString()).get(BOUND_SECONDS, TimeUnit.SECONDS);
-                    assertThat(stream.statusCode()).as(path).isEqualTo(503);
-                    assertThat(stream.headers().firstValue("Retry-After")).isPresent();
+                    assertThat(stream.statusCode()).as(path).isEqualTo(200);
+                    assertThat(stream.body()).as(path).startsWith(": connected");
+                    assertThat(gate.awaitFailure("replayEvents")).isTrue();
+                    gate.release();
                 }
             } finally {
                 gate.release();

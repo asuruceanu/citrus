@@ -116,7 +116,7 @@ final class AccountRoutes {
             String oldSession = BrowserSessionRoutes.cookie(ctx, BrowserSessionRoutes.SESSION);
             String oldRemember = BrowserSessionRoutes.cookie(ctx, BrowserSessionRoutes.REMEMBER);
             BrowserSessionRoutes.setCookie(ctx, cookie, "", 0);
-            ctx.vertx().executeBlocking(() -> github.complete(state, browser, code, oldSession, oldRemember), false).onSuccess(result -> {
+            github.complete(state, browser, code, oldSession, oldRemember).onSuccess(result -> {
                 BrowserSessionRoutes.setCookie(ctx, BrowserSessionRoutes.SESSION, result.session(), -1);
                 BrowserSessionRoutes.setCookie(ctx, BrowserSessionRoutes.REMEMBER, result.remember() == null ? "" : result.remember(),
                         result.remember() == null ? 0 : SessionService.REMEMBER_LIFETIME.toSeconds());

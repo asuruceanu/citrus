@@ -258,8 +258,7 @@ public final class DistributionWorkerConfig {
         Builder(Properties properties, Map<String, String> environment) {
             workerId = DistributionSettings.resolveWorkerId(properties, environment);
             poolId = DistributionSettings.resolveWorkerPool(properties, environment);
-            registrationKeyId = properties.getProperty("citrus.test.distribution.worker.registrationKeyId",
-                    environment.get("CITRUS_DIST_WORKER_REGISTRATION_KEY_ID"));
+            registrationKeyId = DistributionSettings.resolveWorkerRegistrationKeyId(properties, environment);
             registrationKey = DistributionSettings.resolveWorkerRegistrationKey(properties, environment);
             capabilities = DistributionSettings.detectHostCapabilities(
                     DistributionSettings.resolveWorkerCapabilitiesCsv(properties, environment));

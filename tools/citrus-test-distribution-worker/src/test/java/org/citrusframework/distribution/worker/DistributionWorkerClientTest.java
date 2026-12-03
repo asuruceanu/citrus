@@ -98,10 +98,9 @@ class DistributionWorkerClientTest {
             .connectTimeout(Duration.ofSeconds(5))
             .build();
 
-    public static class SampleRemoteTest {
-        @Test
+    @Test
     void startupReportsOnlyTheMissingRegistrationSetting() {
-        var config = DistributionWorkerConfig.builder().coordinatorUrl("https://localhost:8765")
+        var config = new DistributionWorkerConfig.Builder(new Properties(), Map.of()).coordinatorUrl("https://localhost:8765")
                 .poolId("test-pool").registrationKey("hidden-worker-secret").build();
         try (var worker = new DistributionWorkerClient(config)) {
             org.assertj.core.api.Assertions.assertThatThrownBy(worker::start).isInstanceOf(IllegalStateException.class)
@@ -109,7 +108,8 @@ class DistributionWorkerClientTest {
         }
     }
 
-    @Test
+    public static class SampleRemoteTest {
+        @Test
         void shouldPassOnWorker() {
             assertEquals("worker", System.getProperty("citrus.test.distribution.role"));
             assertEquals("hello-remote", System.getProperty("sample.custom.prop", "hello-remote"));

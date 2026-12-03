@@ -42,8 +42,7 @@ Register the extension in `.mvn/extensions.xml`:
 
 Build the coordinator and worker jars once from a Citrus checkout, start both, then run Maven with distribution
 enabled. Configure the coordinator certificate and key with `CITRUS_DIST_TLS_CERTIFICATE` and
-`CITRUS_DIST_TLS_PRIVATE_KEY`. Trust its CA in the JVMs running Maven and the worker. Before starting the worker,
-register the first administrator on the welcome page, create a worker pool and generate its registration key.
+`CITRUS_DIST_TLS_PRIVATE_KEY`. Trust its CA in the JVMs running Maven and the worker. Restrict access to the coordinator to the operator during first-admin setup, including when starting this version with an existing distribution database. The first visitor who completes the welcome page becomes administrator. Confirm administrator sign-in before opening the listener to the team. Then create a worker pool and generate its registration key.
 Export the pool ID, key ID and secret on the worker. On the build host, export the client ID and secret of a
 dedicated CI credential. Run the coordinator and the worker in separate terminals:
 
@@ -78,7 +77,7 @@ TIP: Projects that do not use the Maven extension can add `org.citrusframework:c
 |`false`
 
 |`citrus.test.distribution.coordinatorUrl` / `CITRUS_DIST_COORDINATOR_URL`
-|Base HTTP(S) URL of the coordinator (for example `http://127.0.0.1:18080`).
+|HTTPS URL of the coordinator for authenticated builds (for example `https://build.example.org:8765`).
 |`https://localhost:8567`
 
 |`citrus.test.distribution.ciClientId` / `CITRUS_DIST_CI_CLIENT_ID`
@@ -826,7 +825,7 @@ partition at a time and streams results back. The worker is a runnable jar; run 
 or in a container. Citrus Agent does not run as a Test Distribution worker.
 
 For a pooled worker, create a <<tools-test-distribution-agent-pools,worker pool>> first and copy its ID and a
-registration key and its key ID from the pool page. Export all three settings before starting the worker.
+one-time registration secret from the pool page. Open *Registration Keys* and copy the matching *Key ID*. Export all three settings before starting the worker.
 
 [[tools-test-distribution-worker-installation]]
 === Installation
