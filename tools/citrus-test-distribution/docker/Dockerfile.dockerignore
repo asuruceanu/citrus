@@ -23,3 +23,8 @@
 .claude
 .codex
 .superpowers
+
+**/node_modules
+**/tls
+**/*.key
+**/*.p12

@@ -21,13 +21,24 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 import java.util.function.UnaryOperator;
 
 import io.vertx.core.Vertx;
+import org.citrusframework.distribution.auth.AccountService;
+import org.citrusframework.distribution.auth.ApiCredentialService;
+import org.citrusframework.distribution.auth.ProviderSettingsService;
+import org.citrusframework.distribution.auth.GitHubLoginService;
+import org.citrusframework.distribution.store.JdbcProviderStore;
+import org.citrusframework.distribution.auth.SessionService;
 import org.citrusframework.distribution.cache.BlobCacheDirectory;
 import org.citrusframework.distribution.model.SessionStatus;
 import org.citrusframework.distribution.store.DistributionStore;
+import org.citrusframework.distribution.store.JdbcBrowserSessionStore;
+import org.citrusframework.distribution.store.JdbcCredentialStore;
+import org.citrusframework.distribution.store.JdbcStagingStore;
 import org.citrusframework.distribution.store.JdbcDistributionStore;
+import org.citrusframework.distribution.store.JdbcAccountStore;
 import org.citrusframework.distribution.store.StoreUnavailableException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -48,6 +59,9 @@ public final class DistributionCoordinatorServer implements AutoCloseable {
     private ExecutorService testLogCleanup;
 
     private final UnaryOperator<DistributionStore> storeDecorator;
+    private final GitHubLoginService.Endpoints gitHubEndpoints;
+    private GitHubLoginService gitHubLogin;
+    private final LongSupplier sessionClock;
     private final long maxBlobUploadBytes;
 
     public DistributionCoordinatorServer(DistributionCoordinatorConfig config) {
@@ -62,6 +76,18 @@ public final class DistributionCoordinatorServer implements AutoCloseable {
     /** Lets tests lower the blob upload limit. */
     DistributionCoordinatorServer(DistributionCoordinatorConfig config, UnaryOperator<DistributionStore> storeDecorator,
                                   long maxBlobUploadBytes) {
+        this(config, storeDecorator, maxBlobUploadBytes, config.clock());
+    }
+
+    DistributionCoordinatorServer(DistributionCoordinatorConfig config, UnaryOperator<DistributionStore> storeDecorator,
+                                  long maxBlobUploadBytes, LongSupplier sessionClock) {
+        this(config, storeDecorator, maxBlobUploadBytes, sessionClock, GitHubLoginService.Endpoints.GITHUB);
+    }
+
+    DistributionCoordinatorServer(DistributionCoordinatorConfig config, UnaryOperator<DistributionStore> storeDecorator,
+                                 long maxBlobUploadBytes, LongSupplier sessionClock, GitHubLoginService.Endpoints gitHubEndpoints) {
+        this.gitHubEndpoints = gitHubEndpoints;
+        this.sessionClock = sessionClock;
         this.config = config;
         this.storeDecorator = storeDecorator;
         this.maxBlobUploadBytes = maxBlobUploadBytes;
@@ -86,8 +112,9 @@ public final class DistributionCoordinatorServer implements AutoCloseable {
             throw new IllegalStateException("Could not mark blob cache " + blobCache.getRootDir() + " as owned by the coordinator", e);
         }
 
-        DistributionStore jdbcStore = new JdbcDistributionStore(config.jdbcUrl(), config.jdbcUsername(),
-                config.jdbcPassword(), config.jdbcPool());
+        long retentionMs = auditRetentionMillis();
+        var jdbcStore = new JdbcDistributionStore(config.jdbcUrl(), config.jdbcUsername(),
+                config.jdbcPassword(), config.jdbcPool(), sessionClock);
         try {
             jdbcStore.initialize();
         } catch (RuntimeException e) {
@@ -131,14 +158,45 @@ public final class DistributionCoordinatorServer implements AutoCloseable {
                 .map(session -> session.status() == SessionStatus.RUNNING).orElse(false));
 
         vertx = Vertx.vertx();
+        var providerStore = new JdbcProviderStore(jdbcStore, sessionClock);
+        var providers = new ProviderSettingsService(providerStore, config.encryptionKey(), () -> config.publicOrigin(baseUrl()));
+        gitHubLogin = new GitHubLoginService(vertx, providerStore, providers, gitHubEndpoints);
+        var sessionsForBrowser = new SessionService(new JdbcBrowserSessionStore(jdbcStore, sessionClock));
+        var credentialStore = new JdbcCredentialStore(jdbcStore, sessionClock);
+        var credentials = new ApiCredentialService(credentialStore);
+        var provisioners = new org.citrusframework.distribution.store.JdbcProvisionerStore(jdbcStore, credentialStore, sessionClock);
+        var access = new DistributionAccess(sessionsForBrowser, credentials, new JdbcStagingStore(jdbcStore, credentialStore), provisioners);
         verticle = new DistributionCoordinatorVerticle(config, blobCache, testLogs, eventHub, coordinator,
-                maxBlobUploadBytes);
+                maxBlobUploadBytes, new AccountRoutes(new AccountService(jdbcStore.accounts()), new BrowserSessionRoutes(sessionsForBrowser),
+                credentials, providers, gitHubLogin, provisioners), access);
+        verticle.authenticationClock(sessionClock);
+        jdbcStore.onAccessChanged(() -> verticle.checkStreams(true));
+        Runnable clean = authenticationCleanup(jdbcStore.accounts(), sessionClock, retentionMs);
+        vertx.setPeriodic(java.time.Duration.ofDays(1).toMillis(), id ->
+                vertx.executeBlocking(() -> { clean.run(); return null; }, false)
+                        .onFailure(err -> LOG.warn("Authentication cleanup failed", err)));
         try {
             vertx.deployVerticle(verticle).toCompletionStage().toCompletableFuture().get(30, TimeUnit.SECONDS);
         } catch (Exception e) {
             close();
             throw new IllegalStateException("Failed to start DistributionCoordinatorServer", e);
         }
+    }
+
+    static long auditRetentionMillis() {
+        long retentionDays = Long.parseLong(org.citrusframework.distribution.config.DistributionSettings.getString(
+                "citrus.test.distribution.auditRetentionDays", "CITRUS_DIST_AUDIT_RETENTION_DAYS", "90"));
+        if (retentionDays < 1) throw new IllegalArgumentException("Audit retention must be positive");
+        return java.time.Duration.ofDays(retentionDays).toMillis();
+    }
+
+    static Runnable authenticationCleanup(JdbcAccountStore accounts, LongSupplier clock, long retentionMs) {
+        return () -> {
+            long time = clock.getAsLong();
+            while (accounts.cleanupExpired(time, time - retentionMs, 1000) >= 1000) {
+                // Each bounded transaction releases its connection between batches.
+            }
+        };
     }
 
     private static void deleteTestLogsLater(ExecutorService cleanup, TestLogBlobStore testLogs, String sessionId) {
@@ -160,14 +218,19 @@ public final class DistributionCoordinatorServer implements AutoCloseable {
         return verticle != null ? verticle.actualPort() : config.port();
     }
 
+    void processAuthenticationExpiry() {
+        verticle.checkStreams(false).toCompletionStage().toCompletableFuture().join();
+        coordinator.sweepExpiredLeases();
+    }
+
     public String baseUrl() {
         String connectHost = "0.0.0.0".equals(config.host()) ? "127.0.0.1" : config.host();
-        return "http://" + connectHost + ":" + port();
+        return (config.tlsCertificate() == null ? "http://" : "https://") + connectHost + ":" + port();
     }
 
     public String wsUrl() {
         String connectHost = "0.0.0.0".equals(config.host()) ? "127.0.0.1" : config.host();
-        return "ws://" + connectHost + ":" + port() + "/ws/v1/worker";
+        return (config.tlsCertificate() == null ? "ws://" : "wss://") + connectHost + ":" + port() + "/ws/v1/worker";
     }
 
     /** The running coordinator, for tests. */
@@ -181,6 +244,10 @@ public final class DistributionCoordinatorServer implements AutoCloseable {
 
     @Override
     public synchronized void close() {
+        if (gitHubLogin != null) {
+            gitHubLogin.close();
+            gitHubLogin = null;
+        }
         if (vertx != null) {
             try {
                 vertx.close().toCompletionStage().toCompletableFuture().get(15, TimeUnit.SECONDS);

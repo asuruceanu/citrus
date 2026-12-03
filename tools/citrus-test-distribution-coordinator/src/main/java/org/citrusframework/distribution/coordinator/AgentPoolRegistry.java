@@ -97,7 +97,7 @@ final class AgentPoolRegistry {
         reload();
     }
 
-    private void reload() {
+    void reload() {
         List<AgentPoolRecord> ordered = store.listAgentPools();
         pools.clear();
         ordered.forEach(p -> pools.put(p.poolId(), p));

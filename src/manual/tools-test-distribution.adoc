@@ -3,6 +3,8 @@
 
 Citrus Test Distribution partitions and executes JUnit Platform and Citrus integration tests in parallel across remote worker processes, containers, or Kubernetes pods while preserving standard Maven Surefire/Failsafe reports, real-time Web UI observability, and local developer workflows.
 
+For a page-by-page tour with screenshots, open the <<ctd-dashboard-guide,Citrus Test Distribution dashboard guide>>.
+
 [[tools-test-distribution-modules]]
 == Modules
 
@@ -39,7 +41,10 @@ Register the extension in `.mvn/extensions.xml`:
 ----
 
 Build the coordinator and worker jars once from a Citrus checkout, start both, then run Maven with distribution
-enabled. Run the coordinator and the worker in separate terminals:
+enabled. Configure the coordinator certificate and key with `CITRUS_DIST_TLS_CERTIFICATE` and
+`CITRUS_DIST_TLS_PRIVATE_KEY`. Trust its CA in the JVMs running Maven and the worker. Restrict access to the coordinator to the operator during first-admin setup, including when starting this version with an existing distribution database. The first visitor who completes the welcome page becomes administrator. Confirm administrator sign-in before opening the listener to the team. Then create a worker pool and generate its registration key.
+Export the pool ID, key ID and secret on the worker. On the build host, export the client ID and secret of a
+dedicated CI credential. Run the coordinator and the worker in separate terminals:
 
 [source,bash]
 ----
@@ -47,11 +52,11 @@ enabled. Run the coordinator and the worker in separate terminals:
 
 java -jar tools/citrus-test-distribution-coordinator/target/citrus-test-distribution-coordinator.jar --port=18080
 java -jar tools/citrus-test-distribution-worker/target/citrus-test-distribution-worker.jar \
-  --coordinator-url=http://127.0.0.1:18080 --capabilities=docker=true
+  --coordinator-url=https://127.0.0.1:18080 --capabilities=docker=true
 
 ./mvnw verify \
   -Dcitrus.test.distribution.enabled=true \
-  -Dcitrus.test.distribution.coordinatorUrl=http://127.0.0.1:18080
+  -Dcitrus.test.distribution.coordinatorUrl=https://127.0.0.1:18080
 ----
 
 Normal Maven builds without `-Dcitrus.test.distribution.enabled=true` execute locally with zero coordinator traffic. In multi-module Maven reactors, the extension automatically shares one coordinator `sessionId` across all modules, reports both remote partitions and `@LocalOnly` module executions into that session, and aborts the session on the coordinator if the Maven build is interrupted (`Ctrl+C`).
@@ -72,11 +77,15 @@ TIP: Projects that do not use the Maven extension can add `org.citrusframework:c
 |`false`
 
 |`citrus.test.distribution.coordinatorUrl` / `CITRUS_DIST_COORDINATOR_URL`
-|Base HTTP(S) URL of the coordinator (for example `http://127.0.0.1:18080`).
-|`http://localhost:8567`
+|HTTPS URL of the coordinator for authenticated builds (for example `https://build.example.org:8765`).
+|`https://localhost:8567`
 
-|`citrus.test.distribution.authToken` / `CITRUS_DIST_AUTH_TOKEN`
-|Optional shared Bearer token sent on coordinator REST, SSE, and WebSocket requests.
+|`citrus.test.distribution.ciClientId` / `CITRUS_DIST_CI_CLIENT_ID`
+|Client ID of a personal API credential with run submission permission.
+|none
+
+|`citrus.test.distribution.ciClientSecret` / `CITRUS_DIST_CI_CLIENT_SECRET`
+|Secret for the CI client. Set it in the CI job's secret environment.
 |none
 
 |`citrus.test.distribution.projectName`
@@ -150,12 +159,12 @@ available over HTTPS.
 docker build -f tools/citrus-test-distribution/docker/Dockerfile --target worker -t citrus-dist-worker .
 docker run -d --init --stop-timeout 600 \
   -e CITRUS_DIST_COORDINATOR_URL=https://coordinator.example.org \
-  -e CITRUS_DIST_AUTH_TOKEN \
+  -e CITRUS_DIST_WORKER_POOL -e CITRUS_DIST_WORKER_REGISTRATION_KEY_ID -e CITRUS_DIST_WORKER_REGISTRATION_KEY \
   citrus-dist-worker
 ----
 
-For a pooled worker, also pass `-e CITRUS_DIST_WORKER_POOL -e CITRUS_DIST_WORKER_REGISTRATION_KEY` after exporting
-the corresponding values. The stop timeout of 600 seconds matches the default drain timeout of `10m`
+Export the pool ID, registration key ID and secret on the Docker host before starting the worker.
+For a private CA, mount its public certificate read-only and set `CITRUS_DIST_CA_FILE` to its container path. The stop timeout of 600 seconds matches the default drain timeout of `10m`
 (see <<tools-test-distribution-worker-stopping>>). Use the same settings and CLI options as
 <<tools-test-distribution-workers>>; <<tools-test-distribution-worker-docker>> shows both forms.
 For workloads that require another JDK or tools, extend the worker image with the required software.
@@ -177,9 +186,6 @@ The coordinator (`citrus-test-distribution-coordinator`) runs an embedded Vert.x
 |Target maximum number of adaptive LPT partitions per eligible worker. Set to `0` to disable the wave target.
 |`2`
 
-|`citrus.test.distribution.coordinator.requireAgentPool` / `CITRUS_DIST_COORDINATOR_REQUIRE_AGENT_POOL`
-|Require every new worker registration to include a pool ID and valid key. Enable this after migrating unpooled workers.
-|`false`
 |===
 
 [[tools-test-distribution-partition-policies]]
@@ -323,12 +329,15 @@ you move the coordinator to another host.
 [source,bash]
 ----
 # Coordinator and Web UI on port 8765, embedded HSQLDB under ~/.citrus
-java -jar citrus-test-distribution-coordinator.jar
+export CITRUS_DIST_TLS_CERTIFICATE=/etc/citrus/server.pem
+export CITRUS_DIST_TLS_PRIVATE_KEY=/etc/citrus/server.key
+java -jar citrus-test-distribution-coordinator.jar --host=127.0.0.1
 
-# Coordinator backed by PostgreSQL, with Bearer token authentication
+# Coordinator backed by PostgreSQL, with coordinator TLS
 export CITRUS_DIST_JDBC_USER=citrus
 export CITRUS_DIST_JDBC_PASSWORD=...
-export CITRUS_DIST_AUTH_TOKEN=secret-ci-token
+export CITRUS_DIST_TLS_CERTIFICATE=/etc/citrus/server.pem
+export CITRUS_DIST_TLS_PRIVATE_KEY=/etc/citrus/server.key
 java -jar citrus-test-distribution-coordinator.jar \
   --port=8765 \
   --jdbc-url=jdbc:postgresql://db.internal:5432/citrus_dist \
@@ -339,7 +348,7 @@ Once the server is up, the coordinator prints its address and the Web UI address
 
 [source,text]
 ----
-Citrus Test Distribution Coordinator listening on http://127.0.0.1:8765 (UI: http://127.0.0.1:8765/ui/)
+Citrus Test Distribution Coordinator listening on https://127.0.0.1:8765 (UI: https://127.0.0.1:8765/ui/)
 ----
 
 Pass JVM options before `-jar`, for example `java -Xmx2g -jar citrus-test-distribution-coordinator.jar`.
@@ -351,23 +360,16 @@ It exits with `1` for invalid options or when the server fails to start, for exa
 the database is unreachable. Run it under a service manager such as systemd or launchd, and let it restart the
 coordinator on a nonzero exit.
 
-To check a running coordinator, open the Web UI at `http://<host>:<port>/ui/` (<<tools-test-distribution-ui>>):
+To check a running coordinator, open the Web UI at `https://<host>:<port>/ui/` (<<tools-test-distribution-ui>>):
 the *Workers* view lists connected workers and the *Sessions* view lists build sessions. The same data is
 available from the REST API:
 
 [source,bash]
 ----
 # Health probe, no token needed
-curl http://localhost:8765/health
+curl --cacert "$CITRUS_DIST_CA_FILE" https://localhost:8765/health
 
-# Connected workers
-curl -H "Authorization: Bearer $CITRUS_DIST_AUTH_TOKEN" http://localhost:8765/api/v1/workers
-
-# The 20 most recent build sessions
-curl -H "Authorization: Bearer $CITRUS_DIST_AUTH_TOKEN" "http://localhost:8765/api/v1/sessions?limit=20"
 ----
-
-Leave out the `Authorization` header when the coordinator has no token.
 
 [[tools-test-distribution-coordinator-docker]]
 ==== Docker
@@ -381,7 +383,9 @@ directory, so mount a volume there and point the cache and database at it:
 docker build -f tools/citrus-test-distribution/docker/Dockerfile --target coordinator -t citrus-dist-coordinator .
 docker run -d --init -p 8765:8765 \
   -v citrus-dist-coordinator:/var/lib/citrus \
-  -e CITRUS_DIST_JDBC_USER -e CITRUS_DIST_JDBC_PASSWORD -e CITRUS_DIST_AUTH_TOKEN \
+  -e CITRUS_DIST_JDBC_USER -e CITRUS_DIST_JDBC_PASSWORD \
+  -v "$CITRUS_DIST_TLS_CERTIFICATE:/tls/server.pem:ro" -e CITRUS_DIST_TLS_CERTIFICATE=/tls/server.pem \
+  -v "$CITRUS_DIST_TLS_PRIVATE_KEY:/tls/server.key:ro" -e CITRUS_DIST_TLS_PRIVATE_KEY=/tls/server.key \
   citrus-dist-coordinator \
   --jdbc-url=jdbc:postgresql://db.internal:5432/citrus_dist \
   --cache-dir=/var/lib/citrus/blobs
@@ -397,9 +401,7 @@ For a complete stack with PostgreSQL, a coordinator and workers, use the Compose
 
 Each setting is a command-line option, an environment variable or JVM system property, or both. An option given on
 the command line wins. Without it, the coordinator reads the JVM system property (`-D...` before `-jar`), then the
-environment variable, then uses the default. Give a value that starts with `-` with an equals sign, for example
-`--auth-token=-abc`. In the form `--auth-token -abc`, the coordinator reads `-abc` as the next option and reports a
-missing value.
+environment variable, then uses the default.
 
 .Coordinator settings
 [cols="2,3,2,4",options="header"]
@@ -437,10 +439,10 @@ missing value.
 |`~/.citrus/dist-coordinator-cache`
 |Directory storing SHA-256 content-addressed classpath and workspace blobs.
 
-|`--auth-token`
-|`CITRUS_DIST_AUTH_TOKEN` / `citrus.test.distribution.authToken`
-|None
-|Shared Bearer token protecting `/api/*` and `/ws/v1/worker`.
+|-
+|`CITRUS_DIST_TLS_CERTIFICATE` and `CITRUS_DIST_TLS_PRIVATE_KEY`
+|Unset
+|Server PEM certificate and private key for HTTPS and WSS.
 
 |`--max-partition-size`
 |-
@@ -525,7 +527,47 @@ borrow.
 
 === Coordinator HTTP, SSE, and WebSocket Endpoints
 
-When `--auth-token` is configured, all `/api/*` and `/ws/v1/worker` endpoints require either an `Authorization: Bearer <token>` header or a `?token=<token>` query parameter (used by WebSocket clients). `/health` and static `/ui/*` assets remain unauthenticated for load-balancer health probes and dashboard loading.
+==== Authentication and administration
+
+Restrict first access to the operator. Open the welcome page, create the first local administrator and save the
+one-time default API credential. Grant team access after completing setup. Local sign-up activates a Member
+immediately. To close sign-up (including direct requests) use *Administration → Authentication Providers*.
+CTD always keeps at least one active local-password administrator. Visitors can use *Forgot password* to
+prepare a request for an administrator. Administrators reset local passwords in *User Management*.
+
+New local passwords must have at least 15 characters and include an uppercase letter, a lowercase letter,
+a number and a symbol. This applies to setup, registration, password changes and administrator resets.
+Existing passwords continue to work for sign-in.
+
+Sign in with email and password by default. A browser session expires after 30 minutes of inactivity.
+Intentional activity extends it. Polling and live events leave the deadline intact. *Keep me signed in*
+offers explicit resume for up to 30 days. Use *Account → Sign out* to end both credentials.
+
+All active users share the dashboard, logs, history and events. Members can submit runs. Maintainers
+and administrators can stop runs and manage workers. Administrators also manage accounts, roles,
+authentication settings, worker and pool deletion, registration keys and provisioner credentials.
+
+GitHub starts disabled. Configure a stable public origin and a coordinator-only 32-byte AES key in
+`CITRUS_DIST_ENCRYPTION_KEY` with the `base64:` prefix (JVM override `citrus.test.distribution.encryptionKey`).
+In *Administration → Authentication Providers*, save the OAuth client details and optional allowed
+organizations, register the displayed callback with GitHub and enable sign-in. GitHub requires a verified
+primary email. Disabling the provider retains saved settings and existing sessions, and cancels pending sign-ins.
+
+Issue a CI client ID and secret from *Account → API credentials*. The launcher exchanges the pair over HTTPS
+at `POST /token` using HTTP Basic and `grant_type=client_credentials`. Rotating a secret permits existing
+bearers to finish their lifetime. Revocation or parent expiry invalidates all of them immediately.
+A CI credential stages inputs and reads events or outputs only for its own runs. Set
+`CITRUS_DIST_AUDIT_RETENTION_DAYS` to change the default 90-day audit retention.
+
+The coordinator accepts up to four concurrent local password sign-ins and four concurrent token exchanges.
+When either limit is reached, retry after the interval in the HTTP 503 `Retry-After` header.
+The audit records successful sign-ins, sign-outs, and changes to accounts, providers and credentials.
+
+Each provisioner has a separate pool-bound credential issued and revoked by an administrator from *Worker pools*.
+Each worker supplies its pool ID, registration key ID and key secret in the WSS upgrade headers.
+After registration it receives an assignment-bound transfer credential for that connection. Revoking the pool key
+stops new registrations and assignments. Existing assignments may finish within the configured grace period.
+The health probe and static dashboard assets are public.
 
 .Coordinator service endpoints
 [cols="2,1,4",options="header"]
@@ -592,13 +634,17 @@ When `--auth-token` is configured, all `/api/*` and `/ws/v1/worker` endpoints re
 |`GET` (SSE)
 |Global live telemetry stream consumed by the Web UI across all sessions and worker state transitions (`worker.registered`, `worker.offline`, `session.*`, `partition.*`, `test.event`).
 
-|`/api/v1/cache/missing`
+|`/api/v1/sessions/:sessionId/cache/missing`
 |`POST`
-|Accepts a list of SHA-256 digests and returns only digests missing from the coordinator blob store.
+|Declare input digests as the submitting CI credential. The reply lists inputs this credential must upload for the run.
 
-|`/api/v1/cache/blobs/:sha256`
-|`PUT` / `GET`
-|Uploads or downloads a content-addressed classpath or workspace archive blob (up to 256 MiB per blob).
+|`/api/v1/sessions/:sessionId/cache/blobs/:sha256`
+|`PUT`
+|Upload a declared input. After digest verification the submitting credential can reuse the bytes across its runs while cached.
+
+|`/api/v1/sessions/:sessionId/output-blobs/:sha256`
+|`GET`
+|Download a verified output belonging to this run.
 
 |`/api/v1/workers`
 |`GET`
@@ -642,10 +688,12 @@ The optional `filter` accepts comma-separated capabilities.
 |Lists recorded attempts for a test identified by `projectScope`, `workUnitKey`, `className`, and `testName`, with the originating session and revision.
 |===
 
+include::tools-test-distribution-dashboard.adoc[leveloffset=+1]
+
 [[tools-test-distribution-ui]]
 == Distribution Web UI
 
-Whenever `citrus-test-distribution-ui` is on the coordinator classpath (included automatically by `citrus-test-distribution-coordinator`), the coordinator serves the Distribution Web UI at `http://<host>:<port>/ui/`.
+Whenever `citrus-test-distribution-ui` is on the coordinator classpath (included automatically by `citrus-test-distribution-coordinator`), the coordinator serves the Distribution Web UI at `https://<host>:<port>/ui/`.
 
 The UI is a zero-Node ES module single-page application built with lightweight `htm` virtual DOM templates and SVG charts, requiring no external build toolchain or CDN access.
 
@@ -653,7 +701,7 @@ The UI is a zero-Node ES module single-page application built with lightweight `
 
 * *Live SSE with Automatic Polling Fallback:* On load, the UI opens an `EventSource` stream against `/api/v1/events/stream` (`Live SSE` badge in the top bar) and coalesces burst events so rapid `test.event` updates refresh views smoothly without flooding the browser. If SSE disconnects or is blocked by a reverse proxy, the UI switches to a 4-second background HTTP polling loop (`Polling` badge), ticks elapsed clocks for `RUNNING` sessions locally, and automatically reconnects `EventSource` once the coordinator becomes reachable again.
 * *URL Hash Routing:* Views and session sub-tabs synchronize with the URL hash (`#overview`, `#sessions`, `#session/<sessionId>/<tab>`, `#workers`, `#pools`, `#usage`, `#history`), preserving navigation state across browser reloads and shareable links.
-* *Authenticated Dashboard Access:* To serve the dashboard on a coordinator with bearer authentication enabled, use a trusted reverse proxy that supplies the bearer header for the dashboard’s API and SSE requests.
+* *Authenticated dashboard access:* Sign in to CTD to access the team dashboard.
 * *Theme Toggle:* The sun/moon toggle switches between dark and light themes.
 
 === UI Views and Telemetry Binding
@@ -718,25 +766,26 @@ the restart until the initial batches of the submission have finished.
 
 Drag a pool or use *Up* and *Down* to change the order. The coordinator checks the highest-priority pool first
 (`priorityOrder=0`). If its matching workers are busy or unavailable, an idle matching worker from the next pool can take
-the partition immediately. Configured pools take priority over eligible unpooled workers.
+the partition immediately.
 
 ===== Registration keys and grace windows
 
 Generate a registration key on creation or under *Manage* → *Registration Keys*. Copy the full `ctrk_...` value into
 the worker's secret configuration while it is displayed. The coordinator stores its hash. Subsequent reads and dashboard
 visits show the key prefix, description, last use, and revocation status. The pool key authenticates
-registration and renewal. A coordinator configured with bearer authentication also requires its auth token.
+the WebSocket upgrade together with the pool ID and key ID. After a final key check, the coordinator
+issues a connection credential for transfers on assigned work.
 
 A pool can have multiple active keys. To rotate, generate a replacement, update the affected workers' configuration,
 and restart them with the new key. Confirm successful registration and the new key's *Last used* details before
-revoking the old key. Workers use their startup credential for every renewal.
+revoking the old key. The coordinator rechecks the registered key on renewal.
 
 [cols="2,4",options="header"]
 |===
 |Worker warning |What happens
 |`KEY_REVOKED`
-|New registrations with that key fail immediately. Connected workers using it disconnect on their next renewal
-(normally hourly) or at the one-hour deadline, whichever comes first.
+|New registrations and assignments stop immediately. An existing connection can finish its assigned work until
+disconnect or the revocation deadline (one hour by default).
 |`POOL_CAPABILITY_MISMATCH`
 |After a pool edit, connected workers that no longer satisfy all mandatory capabilities have four hours to comply.
 They can still receive work matching both sets of capabilities during the grace window. Restart with the required
@@ -776,9 +825,7 @@ partition at a time and streams results back. The worker is a runnable jar; run 
 or in a container. Citrus Agent does not run as a Test Distribution worker.
 
 For a pooled worker, create a <<tools-test-distribution-agent-pools,worker pool>> first and copy its ID and a
-registration key from the pool page in the Web UI. The examples read those values from the environment. If your
-coordinator accepts unpooled workers, you can omit both settings. A coordinator with bearer authentication also
-requires `CITRUS_DIST_AUTH_TOKEN` or `--auth-token`.
+one-time registration secret from the pool page. Open *Registration Keys* and copy the matching *Key ID*. Export all three settings before starting the worker.
 
 [[tools-test-distribution-worker-installation]]
 === Installation
@@ -802,8 +849,9 @@ install the worker on another machine. Start the worker with the coordinator add
 [source,bash]
 ----
 java -jar citrus-test-distribution-worker.jar \
-  --coordinator-url=http://coordinator.example.org:8765 \
+  --coordinator-url=https://coordinator.example.org:8765 \
   --pool="$CITRUS_DIST_WORKER_POOL" \
+  --registration-key-id="$CITRUS_DIST_WORKER_REGISTRATION_KEY_ID" \
   --registration-key="$CITRUS_DIST_WORKER_REGISTRATION_KEY"
 ----
 
@@ -811,10 +859,10 @@ Once the worker has connected, it prints its ID and the coordinator address:
 
 [source,text]
 ----
-Citrus Test Distribution Worker worker-c70b8209-4ef3-3f99-8607-aedbb3064c9d connected to http://coordinator.example.org:8765
+Citrus Test Distribution Worker worker-c70b8209-4ef3-3f99-8607-aedbb3064c9d connected to https://coordinator.example.org:8765
 ----
 
-The worker defaults to `http://localhost:8765`. In a container, use the coordinator's reachable hostname. Pass JVM
+The worker defaults to `https://localhost:8765`. In a container, use the coordinator's reachable hostname. Pass JVM
 options for the worker before `-jar`, for example `java -Xmx2g -jar citrus-test-distribution-worker.jar ...`.
 `java -jar citrus-test-distribution-worker.jar --help` lists the options.
 
@@ -849,7 +897,7 @@ KillMode=mixed
 TimeoutStopSec=10min
 ----
 
-`/etc/citrus/worker.env` holds `CITRUS_DIST_COORDINATOR_URL`, `CITRUS_DIST_WORKER_POOL` and
+`/etc/citrus/worker.env` holds `CITRUS_DIST_COORDINATOR_URL`, `CITRUS_DIST_WORKER_POOL`, `CITRUS_DIST_WORKER_REGISTRATION_KEY_ID` and
 `CITRUS_DIST_WORKER_REGISTRATION_KEY`. `KillMode=mixed` sends `SIGTERM` to the worker process only, not to the test
 JVMs it forked, and `TimeoutStopSec` gives the worker its full drain timeout. With launchd, use `KeepAlive` with
 `SuccessfulExit` set to `false`, and an `ExitTimeOut` of at least the drain timeout.
@@ -866,6 +914,7 @@ docker build -f tools/citrus-test-distribution/docker/Dockerfile --target worker
 docker run -d --init --stop-timeout 600 citrus-dist-worker \
   --coordinator-url=https://coordinator.example.org \
   --pool="$CITRUS_DIST_WORKER_POOL" \
+  --registration-key-id="$CITRUS_DIST_WORKER_REGISTRATION_KEY_ID" \
   --registration-key="$CITRUS_DIST_WORKER_REGISTRATION_KEY"
 ----
 
@@ -875,7 +924,7 @@ Instead of options, you can pass the environment variables from <<tools-test-dis
 ----
 docker run -d --init --stop-timeout 600 \
   -e CITRUS_DIST_COORDINATOR_URL=https://coordinator.example.org \
-  -e CITRUS_DIST_WORKER_POOL -e CITRUS_DIST_WORKER_REGISTRATION_KEY -e CITRUS_DIST_AUTH_TOKEN \
+  -e CITRUS_DIST_WORKER_POOL -e CITRUS_DIST_WORKER_REGISTRATION_KEY -e CITRUS_DIST_WORKER_REGISTRATION_KEY_ID \
   citrus-dist-worker
 ----
 
@@ -889,7 +938,7 @@ WARNING: Do not use `JAVA_TOOL_OPTIONS` for worker JVM options. The worker passe
 it forks, so the options would also apply to the tests.
 
 The image sets `CITRUS_DIST_WORKER_CACHE_DIR=/var/lib/citrus/cache`. For the Compose stack with a coordinator,
-PostgreSQL and two workers, and for the settings only the image reads (`CITRUS_DIST_WORKER_MAX_SLOTS` and others), see
+PostgreSQL and eight workers, and for the settings only the image reads (`CITRUS_DIST_WORKER_MAX_SLOTS` and others), see
 `tools/citrus-test-distribution/docker/README.md`.
 
 [[tools-test-distribution-worker-configuration]]
@@ -899,7 +948,7 @@ Each setting is a command-line option, an environment variable or JVM system pro
 the command line wins over the environment variable and the system property. Without it, the worker uses this
 lookup order:
 
-* For coordinator URL, bearer token, cache settings and drain timeout, the worker checks the JVM system property,
+* For coordinator URL, registration key ID, cache settings and drain timeout, the worker checks the JVM system property,
   then the `CITRUS_DIST_*` environment variable, then uses the default. Cache settings also accept the existing
   `TEST_DISTRIBUTION_AGENT_*` aliases listed under <<tools-test-distribution-external-resources-worker>>
   after the Citrus environment variable.
@@ -919,8 +968,8 @@ reports a missing value.
 
 |`-u`, `--coordinator-url`
 |`CITRUS_DIST_COORDINATOR_URL` / `citrus.test.distribution.coordinatorUrl`
-|`http://localhost:8765`
-|Coordinator address. Accepts HTTP, HTTPS, WS and WSS URLs.
+|`https://localhost:8765`
+|Coordinator address. Use HTTPS or WSS and trust the issuing CA.
 
 |`-w`, `--worker-id`
 |`CITRUS_DIST_WORKER_ID` / `citrus.test.distribution.worker.id`
@@ -929,18 +978,18 @@ reports a missing value.
 
 |`-p`, `--pool`
 |`CITRUS_DIST_WORKER_POOL` / `citrus.test.distribution.worker.pool`
-|Unpooled
-|Pool to join.
+|Required
+|ID of the pool to join.
 
 |`-k`, `--registration-key`
 |`CITRUS_DIST_WORKER_REGISTRATION_KEY` / `citrus.test.distribution.worker.registrationKey`
-|Empty
-|Registration key issued by that pool.
+|Required
+|Secret of the registration key issued by that pool.
 
-|`--auth-token`
-|`CITRUS_DIST_AUTH_TOKEN` / `citrus.test.distribution.authToken`
-|Empty
-|Bearer token for a coordinator that requires authentication.
+|`--registration-key-id`
+|`CITRUS_DIST_WORKER_REGISTRATION_KEY_ID` / `citrus.test.distribution.worker.registrationKeyId`
+|Required
+|ID of the registration key presented on the TLS upgrade.
 |===
 
 .Capabilities
@@ -1038,8 +1087,9 @@ the unused old directory. Workers running under the same account now share the d
 
 === Registration and shutdown
 
-Upgrade the coordinator before enabling pooled workers. A pooled worker requires the coordinator to confirm its
-pool ID before it accepts work. Once confirmed, it renews its registration hourly using its startup key.
+Every worker authenticates the WSS upgrade with its pool ID, registration key ID and secret.
+The coordinator confirms the pool and issues the connection credential before assigning work. The worker
+renews its registration hourly over the authenticated connection.
 See <<tools-test-distribution-agent-pools>> for key rotation and grace periods.
 
 [cols="2,3",options="header"]
@@ -1347,7 +1397,7 @@ caches of the build host and the coordinator. Workers keep their own local file 
 |Property / environment variable |Meaning |Default
 |`citrus.test.distribution.coordinatorUrl` / `CITRUS_DIST_COORDINATOR_URL`
 |Coordinator address used by the worker.
-|`http://localhost:8765`
+|`https://localhost:8765`
 |`citrus.test.distribution.worker.forkMode` / `CITRUS_DIST_WORKER_FORK_MODE`
 |`ALWAYS` runs every partition in a fresh JVM, so containers, system properties, static state and threads left behind
 by one partition cannot affect the next. `AUTO` runs partitions in the shared worker JVM (faster, less isolated) and forks

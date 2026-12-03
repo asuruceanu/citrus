@@ -81,6 +81,7 @@ import org.citrusframework.distribution.model.WorkspaceChange;
 import org.citrusframework.distribution.model.WorkspaceFileSet;
 import org.citrusframework.distribution.scheduler.CapabilityMatcher;
 import org.citrusframework.distribution.scheduler.LptPartitionScheduler;
+import org.citrusframework.distribution.store.JdbcBrowserSessionStore;
 import org.citrusframework.distribution.store.DistributionStore.RecoverableWork;
 import org.citrusframework.distribution.store.DistributionStore;
 import org.citrusframework.distribution.store.DuplicateDeliveryException;
@@ -296,6 +297,10 @@ public final class SessionCoordinator {
     }
 
     public synchronized BuildSessionResponse createSession(CreateSessionRequest request) {
+        return createSession(request, null);
+    }
+
+    synchronized BuildSessionResponse createSession(CreateSessionRequest request, String owner) {
         String sessionId = "sess-" + UUID.randomUUID().toString().substring(0, 12);
         long now = now();
         int maxPartSize = request.maxPartitionSize() > 0 ? request.maxPartitionSize() : config.defaultMaxPartitionSize();
@@ -312,7 +317,11 @@ public final class SessionCoordinator {
                 0, 0, 0, 0, 0, 0, 0L, 0L, null, List.of(), request.runGroup()
         );
         String historyScope = DistributionSettings.historyScope(request.projectKey(), record.projectName());
-        store.saveSession(record, request.maxPartitionSize(), historyScope, maxRetries);
+        if (owner == null) {
+            store.saveSession(record, request.maxPartitionSize(), historyScope, maxRetries);
+        } else {
+            store.createOwnedSession(record, request.maxPartitionSize(), historyScope, maxRetries, owner);
+        }
         store.saveChangedFiles(sessionId, request.changedFiles(), request.workspaceChanges());
 
         sessions.put(sessionId, new SessionRuntime(record, maxPartSize, maxRetries, request.maxPartitionSize(), historyScope));
@@ -327,6 +336,10 @@ public final class SessionCoordinator {
      * that worker messages, dispatch and lease sweeps are not blocked while the store scans previous partitions.
      */
     public SubmitWorkResponse submitWork(String sessionId, SubmitWorkRequest request) {
+        return submitWork(sessionId, request, () -> {});
+    }
+
+    SubmitWorkResponse submitWork(String sessionId, SubmitWorkRequest request, Runnable verifyInputs) {
         List<WorkUnitSpec> units;
         String historyScope;
         boolean measureWidth;
@@ -363,6 +376,10 @@ public final class SessionCoordinator {
             if (persisted.isPresent()) {
                 return persisted.get();
             }
+            if (session.record.status() != SessionStatus.RUNNING) {
+                throw new org.citrusframework.distribution.store.JdbcAccountStore.Conflict("Run is closed");
+            }
+            verifyInputs.run();
             return scheduleSubmission(sessionId, session, request, units, historicalDurations, measuredWalls);
         }
     }
@@ -1121,6 +1138,15 @@ public final class SessionCoordinator {
         return new CreatedAgentPool(summarize(pool), key == null ? null : key.generated());
     }
 
+    synchronized CreatedAgentPool createDelegatedPool(String name, Map<String,String> capabilities, int headroom,
+                                                      String bearer, org.citrusframework.distribution.store.JdbcProvisionerStore grants) {
+        var proposed = pools.newPool(name,capabilities,headroom,now());
+        String id = grants.bind(bearer,proposed);
+        pools.reload();
+        poolUpdated(id);
+        return new CreatedAgentPool(summarize(pools.get(id)),null);
+    }
+
     public Optional<AgentPoolSummary> updateAgentPool(String poolId, String displayName,
                                                       Map<String, String> capabilities) {
         return updateAgentPool(poolId, displayName, capabilities, null);
@@ -1235,6 +1261,32 @@ public final class SessionCoordinator {
 
     public synchronized void registerWorker(String connectionId, WorkerRegisterPayload payload,
                                             Consumer<WorkerWsMessage> sender, Runnable closer) {
+        register(connectionId, null, payload, sender, closer);
+    }
+
+    record WorkerBinding(String poolId, String keyId) {}
+
+    synchronized Optional<WorkerBinding> verifyWorkerUpgrade(String poolId, String keyId, String secret) {
+        if (poolId == null || keyId == null || secret == null || pools.get(poolId) == null) {
+            return Optional.empty();
+        }
+        return store.findRegistrationKey(keyId)
+                .filter(k -> poolId.equals(k.metadata().poolId()) && k.metadata().revokedAt() == null)
+                .filter(k -> RegistrationKeyCrypto.verifySecret(secret, k.keyHash()))
+                .map(k -> new WorkerBinding(poolId, keyId));
+    }
+
+    synchronized void registerBoundWorker(String connectionId, WorkerBinding binding, WorkerRegisterPayload payload,
+                                         Consumer<WorkerWsMessage> sender, Runnable closer) {
+        if (payload.registrationKey() != null || (payload.poolId() != null && !binding.poolId().equals(payload.poolId()))) {
+            reject(payload.workerId(), sender, closer, RegistrationFailure.INVALID_REGISTRATION_KEY);
+            return;
+        }
+        register(connectionId, binding, payload, sender, closer);
+    }
+
+    private void register(String connectionId, WorkerBinding binding, WorkerRegisterPayload payload,
+                          Consumer<WorkerWsMessage> sender, Runnable closer) {
         String workerId = payload.workerId() != null && !payload.workerId().isBlank()
                 ? payload.workerId()
                 : "worker-" + connectionId.substring(0, Math.min(8, connectionId.length()));
@@ -1246,7 +1298,7 @@ public final class SessionCoordinator {
             reject(workerId, sender, closer, RegistrationFailure.INVALID_WORKER_METADATA);
             return;
         }
-        String poolId = payload.poolId();
+        String poolId = binding == null ? payload.poolId() : binding.poolId();
         AgentPoolRecord pool = null;
         StoredRegistrationKey key = null;
         RegistrationFailure failure = null;
@@ -1257,7 +1309,8 @@ public final class SessionCoordinator {
         } else if ((pool = pools.get(poolId)) == null) {
             failure = RegistrationFailure.POOL_NOT_FOUND;
         } else {
-            key = store.listRegistrationKeys(poolId).stream()
+            key = binding != null ? store.findRegistrationKey(binding.keyId())
+                    .filter(k -> poolId.equals(k.metadata().poolId())).orElse(null) : store.listRegistrationKeys(poolId).stream()
                     .filter(k -> RegistrationKeyCrypto.verifySecret(payload.registrationKey(), k.keyHash()))
                     .findFirst().orElse(null);
             if (key == null) {
@@ -1290,17 +1343,88 @@ public final class SessionCoordinator {
                 ? Map.of("workerId", workerId, WorkerWsMessage.TEST_EVENTS, true, WorkerWsMessage.TEST_OUTPUT, true)
                 : Map.of("workerId", workerId, "poolId", pool.poolId(), WorkerWsMessage.TEST_EVENTS, true,
                         WorkerWsMessage.TEST_OUTPUT, true);
+        if (binding != null) {
+            acknowledgement = new LinkedHashMap<>(acknowledgement);
+            var secret = RegistrationKeyCrypto.generateSecret();
+            conn.transferHash = secret.sha256Hex();
+            conn.transferExpiry = now() + TRANSFER_LIFETIME_MS;
+            acknowledgement.put("connectionCredential", "ctdw_" + connectionId + "." + secret.secretKey());
+        }
         sender.accept(new WorkerWsMessage(WorkerWsMessage.WORKER_REGISTERED, acknowledgement));
         eventHub.publish("worker.registered", null, null, workerId, Map.of("host", conn.host,
                 "capabilities", conn.capabilities));
         dispatchPendingPartitions();
     }
 
+    record Transfer(String connectionId, String sessionId, String partitionId, int attempt) {}
+
+    synchronized Transfer workerTransfer(String token, String method, String path) {
+        int split = token.indexOf('.');
+        WorkerConnection conn = split > 5 && token.startsWith("ctdw_") ? workers.get(token.substring(5, split)) : null;
+        if (conn == null || conn.transferHash == null || !RegistrationKeyCrypto.verifySecret(token.substring(split + 1), conn.transferHash)
+                || now() >= conn.transferExpiry || conn.expiredWarning(now()) != null) {
+            throw new JdbcBrowserSessionStore.Unauthorized();
+        }
+        PartitionRuntime partition = conn.activePartitionId == null ? null : partitions.get(conn.activePartitionId);
+        if (partition == null || !conn.connectionId.equals(partition.activeConnectionId)) {
+            throw new JdbcBrowserSessionStore.Forbidden();
+        }
+        var transfer = new Transfer(conn.connectionId, partition.record.sessionId(), partition.record.partitionId(), partition.record.attempt());
+        if (method.equals("POST") && path.equals("/api/v1/cache/missing")) return transfer;
+        String digest = path.substring(path.lastIndexOf('/') + 1);
+        if (digest.matches("[0-9a-f]{64}")) {
+            if (method.equals("PUT") && path.equals("/api/v1/sessions/" + transfer.sessionId() + "/test-log-blobs/" + digest)) {
+                return transfer;
+            }
+            if (path.equals("/api/v1/cache/blobs/" + digest)) {
+                if (method.equals("PUT") && transfer.equals(conn.outputAssignment) && conn.declaredOutputs.contains(digest)) {
+                    return transfer;
+                }
+                if (method.equals("GET") && (partition.classpathArtifacts.stream().anyMatch(a -> digest.equals(a.sha256()))
+                        || partition.inputArtifacts.stream().anyMatch(a -> digest.equals(a.artifact().sha256())))) {
+                    return transfer;
+                }
+            }
+        }
+        throw new JdbcBrowserSessionStore.Forbidden();
+    }
+
+    synchronized void checkTransfer(Transfer transfer) {
+        WorkerConnection conn = workers.get(transfer.connectionId());
+        if (conn == null || now() >= conn.transferExpiry || conn.expiredWarning(now()) != null) {
+            throw new JdbcBrowserSessionStore.Unauthorized();
+        }
+        var partition = partitions.get(transfer.partitionId());
+        if (!transfer.partitionId().equals(conn.activePartitionId) || partition == null ||
+                !transfer.connectionId().equals(partition.activeConnectionId) || partition.record.attempt() != transfer.attempt()) {
+            throw new JdbcBrowserSessionStore.Forbidden();
+        }
+    }
+
+    synchronized List<String> declareWorkerOutputs(Transfer transfer, List<String> digests) {
+        checkTransfer(transfer);
+        WorkerConnection conn = workers.get(transfer.connectionId());
+        digests.forEach(org.citrusframework.distribution.cache.BlobCacheDirectory::validateDigest);
+        if (!transfer.equals(conn.outputAssignment)) {
+            conn.outputAssignment = transfer;
+            conn.declaredOutputs.clear();
+        }
+        conn.declaredOutputs.addAll(digests);
+        // A worker must supply the bytes even when an unrelated run has cached the same digest.
+        return digests;
+    }
+
     private void renew(WorkerConnection conn, WorkerRenewPayload renewal) {
         boolean identityMatches = renewal != null && conn.workerId.equals(renewal.workerId())
                 && Objects.equals(conn.poolId(), renewal.poolId());
-        if (!identityMatches || !conn.matchesRenewalKey(renewal.registrationKey())) {
+        if (!identityMatches || (conn.transferHash != null ? renewal.registrationKey() != null : !conn.matchesRenewalKey(renewal.registrationKey()))) {
             terminate(conn, RegistrationFailure.INVALID_REGISTRATION_KEY);
+            return;
+        }
+        if (conn.transferHash != null && conn.warnings.containsKey(WorkerWarningCode.KEY_REVOKED)
+                && conn.activePartitionId != null && conn.expiredWarning(now()) == null) {
+            conn.transferExpiry = Math.min(now() + TRANSFER_LIFETIME_MS,
+                    conn.warnings.get(WorkerWarningCode.KEY_REVOKED).disconnectAt());
             return;
         }
         if (conn.warnings.containsKey(WorkerWarningCode.KEY_REVOKED)) {
@@ -1320,6 +1444,7 @@ public final class SessionCoordinator {
             store.touchRegistrationKeyUsage(conn.key.metadata().keyId(), now(), conn.workerId);
             poolUpdated(conn.poolId());
         }
+        conn.transferExpiry = now() + TRANSFER_LIFETIME_MS;
         conn.sender.accept(new WorkerWsMessage(WorkerWsMessage.WORKER_RENEWED, Map.of("workerId", conn.workerId)));
     }
 
@@ -1403,6 +1528,14 @@ public final class SessionCoordinator {
             return null;
         }
         long receivedAt = now();
+        if (conn.transferHash != null && receivedAt >= conn.transferExpiry) {
+            try {
+                conn.closer.run();
+            } finally {
+                handleWorkerDisconnect(connectionId);
+            }
+            return null;
+        }
         if (expireWarning(conn, receivedAt)) {
             return null;
         }
@@ -1607,7 +1740,7 @@ public final class SessionCoordinator {
             // A durable worker result can arrive after the coordinator requeued that attempt.
             record = store.listPartitions(evt.sessionId()).stream()
                     .filter(p -> p.partitionId().equals(evt.partitionId()) && p.attempt() == evt.attempt()
-                            && conn.workerId.equals(p.workerId()))
+                            && mayReplay(conn, p, evt.attempt()))
                     .findFirst().orElse(null);
         }
         if (record == null) {
@@ -1790,7 +1923,7 @@ public final class SessionCoordinator {
             completePartition(conn, done, deliveryId);
         } else if (deliveryId != null && done.sessionId() != null && store.listPartitions(done.sessionId()).stream()
                 .anyMatch(p -> p.partitionId().equals(done.partitionId()) && p.attempt() == done.attempt()
-                        && conn.workerId.equals(p.workerId()))) {
+                        && mayReplay(conn, p, done.attempt()))) {
             // Retain the completion for diagnostics without replacing a newer attempt.
             eventHub.publish("partition.stale-completion", done.sessionId(), done.partitionId(), conn.workerId,
                     payload, deliveryId, null, List.of());
@@ -1800,6 +1933,15 @@ public final class SessionCoordinator {
         if (deliveryId != null) {
             acknowledgeResult(conn, deliveryId);
         }
+    }
+
+    /** A restarted worker may flush its result journal for attempts originally assigned through its pool key. */
+    private boolean mayReplay(WorkerConnection conn, PartitionRecord partition, int attempt) {
+        if (!conn.workerId.equals(partition.workerId())) return false;
+        if (conn.transferHash == null) return true;
+        if (!conn.warnings.isEmpty()) return false;
+        return store.hasAssignment(partition.sessionId(), partition.partitionId(), attempt, conn.workerId,
+                conn.poolId(), conn.key.metadata().keyId());
     }
 
     private static boolean validDeliveryId(String id) {
@@ -2005,10 +2147,15 @@ public final class SessionCoordinator {
                     List.of(),
                     null
             );
-            eventHub.publish("partition.assigned", pr.record.sessionId(), pr.record.partitionId(), matchingWorker.workerId, Map.of(
-                    "attempt", nextAttempt,
-                    "workUnits", pr.record.workUnits().size()
-            ), null, null, List.of(pr.record));
+            Map<String, Object> assigned = new LinkedHashMap<>();
+            assigned.put("attempt", nextAttempt);
+            assigned.put("workUnits", pr.record.workUnits().size());
+            if (matchingWorker.transferHash != null) {
+                assigned.put("poolId", matchingWorker.poolId());
+                assigned.put("registrationKeyId", matchingWorker.key.metadata().keyId());
+            }
+            eventHub.publish("partition.assigned", pr.record.sessionId(), pr.record.partitionId(), matchingWorker.workerId,
+                    assigned, null, null, List.of(pr.record));
 
             matchingWorker.state = WorkerState.BUSY;
             matchingWorker.lastAssignedAt = ++assignmentSequence;
@@ -2119,6 +2266,7 @@ public final class SessionCoordinator {
         return (conn.state == WorkerState.IDLE || conn.state == WorkerState.BUSY)
                 && conn.cancelledPartitionId == null
                 && !conn.warnings.containsKey(WorkerWarningCode.POOL_DELETED)
+                && (conn.transferHash == null || now < conn.transferExpiry)
                 && conn.lastHeartbeatAt >= now - config.leaseTimeoutMs()
                 && conn.expiredWarning(now) == null
                 && (conn.pool == null || (current != null && CapabilityMatcher.matches(requirements, current.capabilities())))
@@ -2673,7 +2821,13 @@ public final class SessionCoordinator {
         }
     }
 
+    private static final long TRANSFER_LIFETIME_MS = java.time.Duration.ofMinutes(10).toMillis();
+
     private static final class WorkerConnection {
+        private Transfer outputAssignment;
+        private final Set<String> declaredOutputs = new HashSet<>();
+        private String transferHash;
+        private long transferExpiry;
         private final boolean overflowSlot;
         private final String connectionId;
         private final String workerId;

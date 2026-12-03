@@ -64,13 +64,30 @@ public class CoordinatorHttpClient {
     static final long MAX_TEST_LOG_BYTES = 64L * 1024L * 1024L;
 
     private final String baseUrl;
-    private final String authToken;
+    private final String clientId;
+    private final String clientSecret;
+    private final java.util.concurrent.locks.ReentrantLock exchangeLock = new java.util.concurrent.locks.ReentrantLock();
+    private String bearer;
+    private long refreshAt;
     private final HttpClient httpClient;
     private final Duration optionalRequestTimeout;
 
     public CoordinatorHttpClient(String baseUrl, String authToken, long connectTimeoutMs) {
+        this(baseUrl, null, null, connectTimeoutMs);
+        this.bearer = authToken;
+    }
+
+    public CoordinatorHttpClient(String baseUrl, String clientId, String clientSecret, long connectTimeoutMs) {
+        URI origin = URI.create(baseUrl);
+        if (clientId != null || clientSecret != null) {
+            if (!"https".equals(origin.getScheme()) || origin.getHost() == null || origin.getUserInfo() != null
+                    || origin.getQuery() != null || origin.getFragment() != null) {
+                throw new IllegalArgumentException("CI credentials require an HTTPS coordinator URL");
+            }
+        }
         this.baseUrl = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
-        this.authToken = authToken;
+        this.clientId = clientId;
+        this.clientSecret = clientSecret;
         this.optionalRequestTimeout = Duration.ofMillis(Math.max(500L, connectTimeoutMs));
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(optionalRequestTimeout)
@@ -127,21 +144,21 @@ public class CoordinatorHttpClient {
         return Optional.empty();
     }
 
-    public List<String> findMissingDigests(List<String> digests) throws IOException, InterruptedException {
+    public List<String> findMissingDigests(String sessionId, List<String> digests) throws IOException, InterruptedException {
         if (digests.isEmpty()) {
             return List.of();
         }
-        HttpResponse<String> resp = sendJsonPost("/api/v1/cache/missing", new MissingDigestsRequest(digests));
+        HttpResponse<String> resp = sendJsonPost("/api/v1/sessions/" + sessionId + "/cache/missing", new MissingDigestsRequest(digests));
         ensureSuccess(resp, "findMissingDigests");
         MissingDigestsResponse body = DistributionJson.fromJson(resp.body(), MissingDigestsResponse.class);
         return body.missing() != null ? body.missing() : List.of();
     }
 
-    public void uploadArtifact(ClasspathPackager.PackagedArtifact artifact) throws IOException, InterruptedException {
+    public void uploadArtifact(String sessionId, ClasspathPackager.PackagedArtifact artifact) throws IOException, InterruptedException {
         HttpRequest.BodyPublisher publisher = artifact.sourceFile() != null
                 ? HttpRequest.BodyPublishers.ofFile(artifact.sourceFile())
                 : HttpRequest.BodyPublishers.ofByteArray(artifact.bytes());
-        HttpRequest.Builder req = requestBuilder("/api/v1/cache/blobs/" + artifact.ref().sha256())
+        HttpRequest.Builder req = requestBuilder("/api/v1/sessions/" + sessionId + "/cache/blobs/" + artifact.ref().sha256())
                 .header("Content-Type", "application/octet-stream")
                 .PUT(publisher);
         HttpResponse<String> resp = httpClient.send(req.build(), HttpResponse.BodyHandlers.ofString());
@@ -151,8 +168,8 @@ public class CoordinatorHttpClient {
     /**
      * Streams a blob from the coordinator into {@code target} (created or truncated), without holding it in memory.
      */
-    public void downloadBlobToFile(String sha256, Path target) throws IOException, InterruptedException {
-        HttpResponse<InputStream> resp = httpClient.send(requestBuilder("/api/v1/cache/blobs/" + sha256)
+    public void downloadBlobToFile(String sessionId, String sha256, Path target) throws IOException, InterruptedException {
+        HttpResponse<InputStream> resp = httpClient.send(requestBuilder("/api/v1/sessions/" + sessionId + "/output-blobs/" + sha256)
                         .timeout(Duration.ofMinutes(5))
                         .GET()
                         .build(),
@@ -295,15 +312,21 @@ public class CoordinatorHttpClient {
             if (remainingMs <= 0) {
                 break;
             }
-            HttpRequest.Builder req = requestBuilder(
-                    "/api/v1/sessions/" + sessionId + "/events?afterSeq=" + lastSeq)
-                    .header("Accept", "text/event-stream")
-                    .header("Last-Event-ID", Long.toString(lastSeq))
-                    .timeout(Duration.ofMillis(remainingMs))
-                    .GET();
             try {
+                long exchangeDeadline = deadlineAfter(Math.min(remainingMs, optionalRequestTimeout.toMillis()));
+                HttpRequest.Builder req = requestBuilder("/api/v1/sessions/" + sessionId + "/events?afterSeq=" + lastSeq, exchangeDeadline)
+                        .header("Accept", "text/event-stream")
+                        .header("Last-Event-ID", Long.toString(lastSeq))
+                        .timeout(Duration.ofMillis(Math.max(1, deadline - System.currentTimeMillis())))
+                        .GET();
                 HttpResponse<InputStream> resp = httpClient.send(
                         req.build(), HttpResponse.BodyHandlers.ofInputStream());
+                if (resp.statusCode() >= 400) {
+                    resp.body().close();
+                    if (resp.statusCode() == 401 || resp.statusCode() == 403) {
+                        throw new CredentialRejected("Coordinator denied stream access");
+                    }
+                }
                 ensureSuccess(resp, "streamSessionEvents");
                 try (BufferedReader reader = new BufferedReader(
                         new InputStreamReader(resp.body(), StandardCharsets.UTF_8))) {
@@ -329,6 +352,8 @@ public class CoordinatorHttpClient {
                         }
                     }
                 }
+            } catch (CredentialRejected e) {
+                throw e;
             } catch (IOException e) {
                 if (System.currentTimeMillis() >= deadline) {
                     throw e;
@@ -341,38 +366,81 @@ public class CoordinatorHttpClient {
 
     private HttpResponse<String> sendJsonPostWithDeadline(String path, Object body)
             throws IOException, InterruptedException {
-        var pending = httpClient.sendAsync(jsonPost(path, body), HttpResponse.BodyHandlers.ofString());
+        long deadline = deadlineAfter(optionalRequestTimeout.toMillis());
+        return sendBefore(jsonPost(path, body, deadline), deadline);
+    }
+
+    private static long deadlineAfter(long milliseconds) {
+        return System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(milliseconds);
+    }
+
+    private HttpResponse<String> sendBefore(HttpRequest request, long deadline) throws IOException, InterruptedException {
+        if (deadline - System.nanoTime() <= 0) throw new HttpTimeoutException("Coordinator request deadline expired");
+        var pending = httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofString());
         try {
-            // An HTTP request timeout alone does not bound the time spent reading the response body.
-            return pending.get(optionalRequestTimeout.toMillis(), TimeUnit.MILLISECONDS);
+            return pending.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
         } catch (ExecutionException e) {
             throw new IOException(e.getCause());
         } catch (TimeoutException e) {
-            throw new HttpTimeoutException("Timed out waiting for coordinator response to " + path);
+            throw new HttpTimeoutException("Timed out waiting for coordinator response");
         } finally {
-            if (!pending.isDone()) {
-                pending.cancel(true);
-            }
+            if (!pending.isDone()) pending.cancel(true);
         }
     }
 
     private HttpResponse<String> sendJsonPost(String path, Object body) throws IOException, InterruptedException {
-        return httpClient.send(jsonPost(path, body), HttpResponse.BodyHandlers.ofString());
+        return httpClient.send(jsonPost(path, body, deadlineAfter(optionalRequestTimeout.toMillis())), HttpResponse.BodyHandlers.ofString());
     }
 
-    private HttpRequest jsonPost(String path, Object body) {
-        return requestBuilder(path)
+    private HttpRequest jsonPost(String path, Object body, long deadline) throws IOException, InterruptedException {
+        return requestBuilder(path, deadline)
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(DistributionJson.toJson(body)))
                 .build();
     }
 
-    private HttpRequest.Builder requestBuilder(String path) {
+    private HttpRequest.Builder requestBuilder(String path) throws IOException, InterruptedException {
+        return requestBuilder(path, deadlineAfter(optionalRequestTimeout.toMillis()));
+    }
+
+    private HttpRequest.Builder requestBuilder(String path, long deadline) throws IOException, InterruptedException {
         HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(baseUrl + path));
-        if (authToken != null && !authToken.isBlank()) {
-            builder.header("Authorization", "Bearer " + authToken);
+        if (!exchangeLock.tryLock(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)) {
+            throw new HttpTimeoutException("Timed out waiting for credential exchange");
+        }
+        try {
+            String token = bearer(deadline);
+            if (token != null && !token.isBlank()) builder.header("Authorization", "Bearer " + token);
+        } finally {
+            exchangeLock.unlock();
         }
         return builder;
+    }
+
+    private static final class CredentialRejected extends IOException {
+        CredentialRejected(String message) { super(message); }
+    }
+
+    private String bearer(long deadline) throws IOException, InterruptedException {
+        if (clientId == null && clientSecret == null) return bearer;
+        if (clientId == null || clientSecret == null || clientId.isBlank() || clientSecret.isBlank()) {
+            throw new CredentialRejected("Supply the CI client ID and secret");
+        }
+        if (bearer != null && System.nanoTime() < refreshAt) return bearer;
+        String basic = java.util.Base64.getEncoder().encodeToString((clientId + ":" + clientSecret).getBytes(StandardCharsets.UTF_8));
+        var request = HttpRequest.newBuilder(URI.create(baseUrl + "/token")).timeout(optionalRequestTimeout)
+                .header("Authorization", "Basic " + basic).header("Content-Type", "application/x-www-form-urlencoded")
+                .POST(HttpRequest.BodyPublishers.ofString("grant_type=client_credentials")).build();
+        var response = sendBefore(request, deadline);
+        if (response.statusCode() >= 400 && response.statusCode() < 500 && response.statusCode() != 429 && response.statusCode() != 408) {
+            throw new CredentialRejected("Credential exchange returned HTTP " + response.statusCode());
+        }
+        if (response.statusCode() != 200) throw new IOException("Credential exchange returned HTTP " + response.statusCode());
+        var body = DistributionJson.mapper().readTree(response.body());
+        bearer = body.path("access_token").asString("");
+        if (bearer.isBlank()) throw new IOException("Credential exchange did not return a bearer token");
+        refreshAt = System.nanoTime() + Duration.ofSeconds(Math.max(0, body.path("expires_in").asInt() - 60)).toNanos();
+        return bearer;
     }
 
     private static void ensureSuccess(HttpResponse<?> resp, String op) throws IOException {

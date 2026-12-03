@@ -68,6 +68,13 @@
     </dependency>
     <dependency>
       <groupId>org.citrusframework</groupId>
+      <artifactId>citrus-test-distribution-coordinator</artifactId>
+      <version>${project.version}</version>
+      <type>test-jar</type>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.citrusframework</groupId>
       <artifactId>citrus-test-distribution-worker</artifactId>
       <version>${project.version}</version>
       <scope>test</scope>

@@ -38,14 +38,24 @@ if [ -z "${CITRUS_DIST_DOCKER_GID:-}" ]; then
     export CITRUS_DIST_DOCKER_GID
 fi
 
-compose up --detach --build --wait
-coordinator_address=$(compose port coordinator 8765)
-if [ -z "$coordinator_address" ]; then
-    printf '%s\n' 'The Citrus coordinator has no published address.' >&2
-    exit 1
+compose up --detach --build --wait postgres coordinator
+compose up --detach --no-deps local-admin
+compose wait local-admin
+
+if [ -n "${CITRUS_DIST_PROVISIONER_CLIENT_ID:-}" ] && [ -n "${CITRUS_DIST_PROVISIONER_CLIENT_SECRET:-}" ]; then
+    compose up --detach --build --wait pool-init worker
+else
+    printf '%s\n' 'To start new workers, issue a Local Docker provisioner credential from Worker pools, export its client ID and secret, and run start.sh again.'
 fi
 
-dashboard_url="http://$coordinator_address/ui/"
+coordinator_address=$(compose port coordinator 8765)
+origin="https://$coordinator_address"
+# A remembered browser session belongs to the hostname originally used to sign in.
+configured_origin=$(compose exec -T coordinator printenv CITRUS_DIST_PUBLIC_ORIGIN)
+if [ "$configured_origin" = "https://localhost:${coordinator_address##*:}" ]; then
+    origin=$configured_origin
+fi
+dashboard_url="$origin/ui/index.html#overview"
 printf 'Citrus dashboard: %s\n' "$dashboard_url"
 
 case "$(uname -s)" in
@@ -57,6 +67,25 @@ case "$(uname -s)" in
     *) exit 0 ;;
 esac
 
-if command -v "$launcher" >/dev/null 2>&1; then
-    "$launcher" "$dashboard_url" >/dev/null 2>&1 &
+umask 077
+launch_dir=$(mktemp -d)
+trap 'rm -rf "$launch_dir"' EXIT
+compose cp local-admin:/state/login.json "$launch_dir/login.json"
+if grep -qx null "$launch_dir/login.json"; then
+    # An existing, manually onboarded account uses its normal browser session.
+    "$launcher" "$dashboard_url"
+    exit 0
+fi
+
+compose cp coordinator:/tls/ca.pem "$launch_dir/ca.pem"
+compose cp coordinator:/tls/server.pem "$launch_dir/server.pem"
+mkfifo "$launch_dir/ready"
+NODE_EXTRA_CA_CERTS="$launch_dir/ca.pem" node "$script_dir/open-dashboard.mjs" "$origin" "$launch_dir/server.pem" \
+    <"$launch_dir/login.json" >"$launch_dir/ready" &
+dashboard_pid=$!
+if IFS= read -r result <"$launch_dir/ready"; then
+    printf '%s\n' "$result"
+else
+    wait "$dashboard_pid"
+    exit 1
 fi

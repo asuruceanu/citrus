@@ -64,6 +64,11 @@ public interface DistributionStore extends AutoCloseable {
 
     void saveSession(BuildSessionRecord session, int requestedMaxPartitionSize, String historyScope, int maxRetries);
 
+    default void createOwnedSession(BuildSessionRecord session, int partitionSize, String historyScope, int maxRetries, String owner) {
+        throw new UnsupportedOperationException("Run ownership requires a transactional store");
+    }
+
+
     OptionalInt findSessionMaxRetries(String sessionId);
 
     default Optional<String> findSessionHistoryScope(String sessionId) {
@@ -261,6 +266,8 @@ public interface DistributionStore extends AutoCloseable {
     boolean hasDelivery(String deliveryId);
 
     void replayEvents(String sessionId, long afterSequence, int globalLimit, Consumer<CoordinatorEvent> consumer);
+
+    boolean hasAssignment(String sessionId, String partitionId, int attempt, String workerId, String poolId, String keyId);
 
     default void replayPartitionEvents(String sessionId, String partitionId, Consumer<CoordinatorEvent> consumer) {
         replayEvents(sessionId, 0, 0, event -> {

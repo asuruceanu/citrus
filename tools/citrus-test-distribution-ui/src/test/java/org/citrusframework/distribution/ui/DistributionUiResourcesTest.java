@@ -27,10 +27,38 @@ import static org.assertj.core.api.Assertions.assertThat;
 class DistributionUiResourcesTest {
 
     @Test
+    void packagesTheDashboardGuideAndItsScreenshots() throws IOException {
+        String root = "META-INF/resources/dist-ui/help/";
+        var resources = getClass().getClassLoader();
+        try (InputStream guide = resources.getResourceAsStream(root + "index.html")) {
+            assertThat(guide).isNotNull();
+            String html = new String(guide.readAllBytes(), StandardCharsets.UTF_8);
+            assertThat(html).contains("Citrus Test Distribution dashboard guide", "images/ctd/overview.png");
+            var images = java.util.regex.Pattern.compile("<img[^>]+src=\"(images/[^\"]+)\"").matcher(html);
+            while (images.find()) {
+                assertThat(resources.getResource(root + images.group(1))).as(images.group(1)).isNotNull();
+            }
+        }
+    }
+
+    @Test
+    void packagesAuthenticationAndAdministrationModules() {
+        var resources = getClass().getClassLoader();
+        for (String module : java.util.List.of("account/api-credentials.js", "account/change-password.js", "account/profile.js",
+                "admin/providers.js", "admin/provisioner-credentials.js", "admin/users.js",
+                "auth/client.js", "auth/forms.js", "auth/login.js",
+                "auth/logout.js", "auth/navigation.js", "auth/recovery.js",
+                "auth/register.js", "auth/setup.js")) {
+            assertThat(resources.getResource("META-INF/resources/dist-ui/" + module)).as(module).isNotNull();
+        }
+    }
+
+    @Test
     void shouldPackageDistUiStaticAssetsWithFixedTemplateEvaluator() throws IOException {
         ClassLoader cl = Thread.currentThread().getContextClassLoader();
 
         try (InputStream index = cl.getResourceAsStream("META-INF/resources/dist-ui/index.html");
+             InputStream theme = cl.getResourceAsStream("META-INF/resources/dist-ui/theme.css");
              InputStream styles = cl.getResourceAsStream("META-INF/resources/dist-ui/styles.css");
              InputStream app = cl.getResourceAsStream("META-INF/resources/dist-ui/app.js");
              InputStream chart = cl.getResourceAsStream("META-INF/resources/dist-ui/usage-chart.js");
@@ -43,8 +71,9 @@ class DistributionUiResourcesTest {
             assertThat(htm).isNotNull();
 
             String stylesText = new String(styles.readAllBytes(), StandardCharsets.UTF_8);
+            assertThat(theme).isNotNull();
+            assertThat(new String(theme.readAllBytes(), StandardCharsets.UTF_8)).contains("--citrus-orange: #f5921d");
             assertThat(stylesText)
-                    .contains("--citrus-orange: #f5921d")
                     .contains(".btn-danger")
                     .contains(".session-failure-banner")
                     .contains(".pager {")
@@ -153,7 +182,7 @@ class DistributionUiResourcesTest {
                     .contains("function testExecutionRoute()", "link.tab === 'logs' ? '/logs' : ''", "parts[4] === 'logs'")
                     .contains("function resolveLinkedTestExecution()", "function detailRouteOf(hash)")
                     // Opening, closing or switching tabs in a test window keeps the scroll position of the page behind it.
-                    .contains("const route = detailRouteOf(buildHash());")
+                    .contains("detailRouteOf(buildHash())", "const samePage = route === renderedRoute;")
                     // A not-found log is fetched again when the tab reopens or a live session refreshes.
                     .contains("cached.status !== 'error' && cached.status !== 'missing'", "function refreshMissingTestLog()")
                     .contains("const tab = state.selectedTestExecution.status === 'FAILED' ? executionTab : 'failure';")

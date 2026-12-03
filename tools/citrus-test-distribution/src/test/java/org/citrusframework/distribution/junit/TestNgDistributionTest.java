@@ -16,6 +16,8 @@
 
 package org.citrusframework.distribution.junit;
 
+import org.citrusframework.distribution.coordinator.AuthenticatedTestCluster;
+
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.Map;
@@ -42,6 +44,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.platform.engine.discovery.DiscoverySelectors.selectClass;
 
 class TestNgDistributionTest {
+    @org.junit.jupiter.api.BeforeAll
+    static void trustCoordinator() throws java.security.NoSuchAlgorithmException {
+        AuthenticatedTestCluster.trustTestCoordinator();
+    }
+
+    @org.junit.jupiter.api.AfterAll
+    static void restoreCoordinatorTrust() {
+        AuthenticatedTestCluster.restoreTrust();
+    }
 
     private static final String EXPECTED_SHARED_JVM = "testng.distribution.expectedSharedJvm";
     private static final String LAUNCHER_PID = "testng.distribution.launcherPid";
@@ -60,17 +71,20 @@ class TestNgDistributionTest {
     }
 
     private void executeOnWorker(WorkerForkMode mode) throws Exception {
-        try (var coordinator = new DistributionCoordinatorServer(DistributionCoordinatorConfig.builder()
+        try (var coordinator = new DistributionCoordinatorServer(AuthenticatedTestCluster.configuration()
                 .port(0)
                 .cacheDir(tempDir.resolve("coordinator"))
                 .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
                 .jdbcUsername(PostgresTestDatabase.username())
                 .jdbcPassword(PostgresTestDatabase.password())
                 .build())) {
-            coordinator.start();
+            var identity = AuthenticatedTestCluster.start(coordinator);
             try (var worker = new DistributionWorkerClient(DistributionWorkerConfig.builder()
                     .workerId("testng-worker")
                     .coordinatorUrl(coordinator.baseUrl())
+                    .poolId(AuthenticatedTestCluster.pool(coordinator).pool().poolId())
+                    .registrationKeyId(AuthenticatedTestCluster.pool(coordinator).generatedKey().metadata().keyId())
+                    .registrationKey(AuthenticatedTestCluster.pool(coordinator).generatedKey().secretKey())
                     .cacheDir(tempDir.resolve("worker"))
                     .forkMode(mode)
                     .build())) {
@@ -78,6 +92,8 @@ class TestNgDistributionTest {
                 assertThat(worker.awaitRegistration(5, TimeUnit.SECONDS)).isTrue();
 
                 Map<String, String> previous = new HashMap<>();
+                setProperty(previous, DistributionSettings.CI_CLIENT_ID_PROPERTY,identity.clientId);
+                setProperty(previous, DistributionSettings.CI_CLIENT_SECRET_PROPERTY,identity.clientSecret);
                 setProperty(previous, DistributionSettings.ROLE_PROPERTY, null);
                 setProperty(previous, DistributionSettings.ENABLED_PROPERTY, "true");
                 setProperty(previous, DistributionSettings.COORDINATOR_URL_PROPERTY, coordinator.baseUrl());

@@ -38,7 +38,8 @@ public final class DistributionCoordinatorConfig {
 
     private final String host;
     private final int port;
-    private final String authToken;
+    private final Path tlsCertificate;
+    private final Path tlsPrivateKey;
     private final Path cacheDir;
     private final String jdbcUrl;
     private final String jdbcUsername;
@@ -58,9 +59,13 @@ public final class DistributionCoordinatorConfig {
     private final LongSupplier clock;
 
     private DistributionCoordinatorConfig(Builder builder) {
+        if ((builder.tlsCertificate == null) != (builder.tlsPrivateKey == null)) {
+            throw new IllegalArgumentException("TLS requires both the server certificate and its private key");
+        }
+        tlsCertificate = builder.tlsCertificate;
+        tlsPrivateKey = builder.tlsPrivateKey;
         this.host = builder.host;
         this.port = builder.port;
-        this.authToken = builder.authToken;
         this.cacheDir = builder.cacheDir;
         this.jdbcUrl = builder.jdbcUrl;
         this.jdbcUsername = builder.jdbcUsername;
@@ -87,7 +92,6 @@ public final class DistributionCoordinatorConfig {
 
     public static DistributionCoordinatorConfig fromSettings() {
         return builder()
-                .authToken(DistributionSettings.getAuthToken())
                 .cacheDir(Path.of(DistributionSettings.getCacheDir()))
                 .jdbcUrl(DistributionSettings.getJdbcUrl())
                 .jdbcUsername(DistributionSettings.getJdbcUser())
@@ -102,13 +106,14 @@ public final class DistributionCoordinatorConfig {
         return host;
     }
 
+    public Path tlsCertificate() { return tlsCertificate; }
+
+    public Path tlsPrivateKey() { return tlsPrivateKey; }
+
     public int port() {
         return port;
     }
 
-    public String authToken() {
-        return authToken;
-    }
 
     public Path cacheDir() {
         return cacheDir;
@@ -175,6 +180,14 @@ public final class DistributionCoordinatorConfig {
         return usageRetentionMs;
     }
 
+    public String encryptionKey() {
+        return DistributionSettings.getString("citrus.test.distribution.encryptionKey", "CITRUS_DIST_ENCRYPTION_KEY", null);
+    }
+
+    public String publicOrigin(String fallback) {
+        return DistributionSettings.getString("citrus.test.distribution.publicOrigin", "CITRUS_DIST_PUBLIC_ORIGIN", fallback);
+    }
+
     public LongSupplier clock() {
         return clock;
     }
@@ -182,7 +195,6 @@ public final class DistributionCoordinatorConfig {
     public static final class Builder {
         private String host = "0.0.0.0";
         private int port = 8084;
-        private String authToken;
         private Path cacheDir = Path.of(System.getProperty("user.home"), ".citrus", "dist-coordinator-cache");
         private String jdbcUrl = "jdbc:hsqldb:file:" + Path.of(System.getProperty("user.home"), ".citrus", "dist-db", "citrus_dist");
         private String jdbcUsername = "SA";
@@ -213,10 +225,6 @@ public final class DistributionCoordinatorConfig {
             return this;
         }
 
-        public Builder authToken(String authToken) {
-            this.authToken = authToken;
-            return this;
-        }
 
         public Builder cacheDir(Path cacheDir) {
             this.cacheDir = cacheDir;
@@ -319,6 +327,20 @@ public final class DistributionCoordinatorConfig {
                 throw new IllegalArgumentException("Invalid usageRetentionMs");
             }
             this.usageRetentionMs = usageRetentionMs;
+            return this;
+        }
+
+        private Path tlsCertificate = tlsPath("tlsCertificate", "CITRUS_DIST_TLS_CERTIFICATE");
+        private Path tlsPrivateKey = tlsPath("tlsPrivateKey", "CITRUS_DIST_TLS_PRIVATE_KEY");
+
+        private static Path tlsPath(String property, String env) {
+            String value = DistributionSettings.getString("citrus.test.distribution." + property, env, "");
+            return value.isBlank() ? null : Path.of(value);
+        }
+
+        public Builder tls(Path certificate, Path key) {
+            tlsCertificate = certificate;
+            tlsPrivateKey = key;
             return this;
         }
 

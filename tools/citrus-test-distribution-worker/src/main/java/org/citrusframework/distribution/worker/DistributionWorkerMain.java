@@ -35,13 +35,13 @@ import org.citrusframework.distribution.config.WorkerCacheCliOptions;
  */
 public final class DistributionWorkerMain {
 
-    static final String DEFAULT_COORDINATOR_URL = "http://localhost:8765";
+    static final String DEFAULT_COORDINATOR_URL = "https://localhost:8765";
 
     private static final CommandLineOptions OPTIONS = CommandLineOptions
             .builder("Usage: java -jar citrus-test-distribution-worker.jar [options]")
             .value("coordinator-url", 'u', "Coordinator base URL (default: " + DEFAULT_COORDINATOR_URL + ")")
             .value("worker-id", 'w', "Unique worker identifier")
-            .value("auth-token", null, "Shared Bearer authentication token")
+            .value("registration-key-id", null, "ID of the pool registration key")
             .value("pool", 'p', "Agent pool ID used for worker registration")
             .value("registration-key", 'k', "Registration key used to join the worker pool")
             .value("capabilities", 'C', "Comma-separated capability tags (e.g. docker=true,gpu=true)")
@@ -100,15 +100,12 @@ public final class DistributionWorkerMain {
         DistributionWorkerConfig.Builder builder = DistributionWorkerConfig.builder()
                 .coordinatorUrl(effectiveUrl)
                 .poolId(parsed.value("pool"))
+                .registrationKeyId(parsed.value("registration-key-id"))
                 .registrationKey(parsed.value("registration-key"))
                 .addCapabilitiesCsv(parsed.value("capabilities"));
         String workerId = parsed.value("worker-id");
         if (workerId != null && !workerId.isBlank()) {
             builder.workerId(workerId);
-        }
-        String authToken = parsed.value("auth-token");
-        if (authToken != null && !authToken.isBlank()) {
-            builder.authToken(authToken);
         }
         if (cache.cacheDir() != null && !cache.cacheDir().isBlank()) {
             builder.cacheDir(Paths.get(cache.cacheDir()));

@@ -16,6 +16,8 @@
 
 package org.citrusframework.distribution.worker;
 
+import org.citrusframework.distribution.coordinator.AuthenticatedTestCluster;
+
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
@@ -55,6 +57,15 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 class DistributionWorkerMainTest {
+    @org.junit.jupiter.api.BeforeAll
+    static void trustLocalCoordinator() throws java.security.NoSuchAlgorithmException {
+        AuthenticatedTestCluster.trustTestCoordinator();
+    }
+
+    @org.junit.jupiter.api.AfterAll
+    static void restoreCoordinatorTrust() {
+        AuthenticatedTestCluster.restoreTrust();
+    }
 
     @TempDir
     Path tempDir;
@@ -71,6 +82,7 @@ class DistributionWorkerMainTest {
         assertThat(DistributionWorkerMain.run(new String[]{"--help"}, out)).isZero();
         assertThat(output())
                 .contains("Usage: java -jar citrus-test-distribution-worker.jar [options]")
+                .contains("https://localhost:8765")
                 .contains("--cache-dir")
                 .contains("--cache-cleanup")
                 .contains("--no-cache-cleanup")
@@ -138,9 +150,9 @@ class DistributionWorkerMainTest {
         // The token after a value option is never parsed as a cache option; the shared parser then rejects it
         // as a missing value (values starting with '-' are only accepted with '=')
         assertThatThrownBy(() -> DistributionWorkerMain.parse(
-                new String[]{"--auth-token", "--cache-x", "--worker-id", "--no-cache-cleanup"}))
+                new String[]{"--registration-key-id", "--cache-x", "--worker-id", "--no-cache-cleanup"}))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessage("Missing parameter value for --auth-token option");
+                .hasMessage("Missing parameter value for --registration-key-id option");
         assertThatThrownBy(() -> DistributionWorkerMain.parse(
                 new String[]{"--pool", "--cache-dir", "--registration-key", "--cache-x"}))
                 .isInstanceOf(IllegalArgumentException.class)
@@ -324,6 +336,9 @@ class DistributionWorkerMainTest {
         try (DistributionCoordinatorServer coordinator = startCoordinator("bounded")) {
             assertThat(DistributionWorkerMain.run(new String[]{
                     "--no-cache-cleanup", "-u", coordinator.baseUrl(),
+                    "--pool", AuthenticatedTestCluster.pool(coordinator).pool().poolId(),
+                    "--registration-key-id", AuthenticatedTestCluster.pool(coordinator).generatedKey().metadata().keyId(),
+                    "--registration-key", AuthenticatedTestCluster.pool(coordinator).generatedKey().secretKey(),
                     "--worker-id", "main-worker-1",
                     "--cache-dir", tempDir.resolve("wcache").toString(),
                     "--duration-seconds", "1"}, out)).isZero();
@@ -336,6 +351,9 @@ class DistributionWorkerMainTest {
         try (DistributionCoordinatorServer coordinator = startCoordinator("cache_opts")) {
             assertThat(DistributionWorkerMain.run(new String[]{
                     "--coordinator-url", coordinator.baseUrl(),
+                    "--pool", AuthenticatedTestCluster.pool(coordinator).pool().poolId(),
+                    "--registration-key-id", AuthenticatedTestCluster.pool(coordinator).generatedKey().metadata().keyId(),
+                    "--registration-key", AuthenticatedTestCluster.pool(coordinator).generatedKey().secretKey(),
                     "--worker-id", "main-cache-worker",
                     "--cache-dir", tempDir.resolve("cache-opts-wcache").toString(),
                     "--no-cache-cleanup",
@@ -353,6 +371,9 @@ class DistributionWorkerMainTest {
                 output.reset();
                 assertThat(DistributionWorkerMain.run(new String[]{
                         "--coordinator-url", coordinator.baseUrl(),
+                        "--pool", AuthenticatedTestCluster.pool(coordinator).pool().poolId(),
+                        "--registration-key-id", AuthenticatedTestCluster.pool(coordinator).generatedKey().metadata().keyId(),
+                        "--registration-key", AuthenticatedTestCluster.pool(coordinator).generatedKey().secretKey(),
                         "--worker-id", workerId,
                         "--cache-dir", workerCache.toString(),
                         "--duration-seconds", "1"}, out)).isZero();
@@ -363,18 +384,18 @@ class DistributionWorkerMainTest {
 
     @Test
     void shouldExitIndefiniteWorkerOnRegistrationRejection() throws Exception {
-        var config = DistributionCoordinatorConfig.builder().port(0).requireAgentPool(true)
+        var config = AuthenticatedTestCluster.configuration().port(0).requireAgentPool(true)
                 .cacheDir(tempDir.resolve("coordinator"))
                 .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
                 .jdbcUsername(PostgresTestDatabase.username())
                 .jdbcPassword(PostgresTestDatabase.password()).build();
         try (var coordinator = new DistributionCoordinatorServer(config)) {
-            coordinator.start();
+            AuthenticatedTestCluster.start(coordinator);
             assertTimeoutPreemptively(Duration.ofSeconds(5), () ->
                     assertThat(DistributionWorkerMain.run(new String[]{"-u", coordinator.baseUrl(),
-                            "-p", "missing-pool", "-k", "test-key",
+                            "-p", "missing-pool", "-k", "test-key", "--registration-key-id", "missing-id",
                             "--cache-dir", tempDir.resolve("worker").toString()}, out)).isEqualTo(1));
-            assertThat(output()).contains("POOL_NOT_FOUND").doesNotContain("test-key");
+            assertThat(output()).contains("INVALID_REGISTRATION_KEY").doesNotContain("test-key");
         }
     }
 
@@ -382,14 +403,14 @@ class DistributionWorkerMainTest {
     void shouldExitIndefiniteWorkerOnRenewalRejection() throws Exception {
         withFakeCoordinator((socket, type) -> {
             if (WorkerWsMessage.WORKER_REGISTER.equals(type)) {
-                socket.writeTextMessage(DistributionJson.toJson(new WorkerWsMessage(WorkerWsMessage.WORKER_REGISTERED, Map.of("poolId", "pool1"))));
+                socket.writeTextMessage(DistributionJson.toJson(new WorkerWsMessage(WorkerWsMessage.WORKER_REGISTERED, Map.of("poolId","pool1","connectionCredential","test-connection"))));
             } else if (WorkerWsMessage.WORKER_RENEW.equals(type)) {
                 socket.writeTextMessage(DistributionJson.toJson(new WorkerWsMessage(WorkerWsMessage.WORKER_REJECTED,
                         Map.of("code", "INVALID_REGISTRATION_KEY", "message", "Key revoked: test-secret"))));
             }
         }, port -> {
-            var config = DistributionWorkerConfig.builder().coordinatorUrl("http://127.0.0.1:" + port)
-                    .poolId("pool1").registrationKey("test-secret").registrationRenewalIntervalMs(100)
+            var config = DistributionWorkerConfig.builder().coordinatorUrl("https://127.0.0.1:" + port)
+                    .poolId("pool1").registrationKeyId("key1").registrationKey("test-secret").registrationRenewalIntervalMs(100)
                     .cacheDir(tempDir.resolve("worker")).build();
             assertTimeoutPreemptively(Duration.ofSeconds(5),
                     () -> assertThat(DistributionWorkerMain.runWorker(config, 0, out)).isEqualTo(1));
@@ -401,12 +422,12 @@ class DistributionWorkerMainTest {
     void shouldExitZeroOnCoordinatorDrainRequest() throws Exception {
         withFakeCoordinator((socket, type) -> {
             if (WorkerWsMessage.WORKER_REGISTER.equals(type)) {
-                socket.writeTextMessage(DistributionJson.toJson(new WorkerWsMessage(WorkerWsMessage.WORKER_REGISTERED, Map.of())));
+                socket.writeTextMessage(DistributionJson.toJson(new WorkerWsMessage(WorkerWsMessage.WORKER_REGISTERED, Map.of("poolId","pool1","connectionCredential","test-connection"))));
                 socket.writeTextMessage(DistributionJson.toJson(new WorkerWsMessage(WorkerWsMessage.WORKER_DRAIN, Map.of())));
             }
         }, port -> {
-            var config = DistributionWorkerConfig.builder().coordinatorUrl("http://127.0.0.1:" + port)
-                    .workerId("drain-worker").drainTimeout(Duration.ofSeconds(2))
+            var config = DistributionWorkerConfig.builder().coordinatorUrl("https://127.0.0.1:" + port)
+                    .poolId("pool1").registrationKeyId("key1").registrationKey("test-secret").workerId("drain-worker").drainTimeout(Duration.ofSeconds(2))
                     .cacheDir(tempDir.resolve("drain-worker")).build();
             assertTimeoutPreemptively(Duration.ofSeconds(10),
                     () -> assertThat(DistributionWorkerMain.runWorker(config, 0, out)).isZero());
@@ -424,6 +445,9 @@ class DistributionWorkerMainTest {
         SignalHandler previousInt = Signal.handle(interrupt, SignalHandler.SIG_DFL);
         try (DistributionCoordinatorServer coordinator = startCoordinator("signal")) {
             var config = DistributionWorkerConfig.builder().coordinatorUrl(coordinator.baseUrl())
+                    .poolId(AuthenticatedTestCluster.pool(coordinator).pool().poolId())
+                    .registrationKeyId(AuthenticatedTestCluster.pool(coordinator).generatedKey().metadata().keyId())
+                    .registrationKey(AuthenticatedTestCluster.pool(coordinator).generatedKey().secretKey())
                     .workerId("signal-worker").drainTimeout(Duration.ofSeconds(2))
                     .cacheDir(tempDir.resolve("signal-wcache")).build();
             CompletableFuture<Integer> exitCode = CompletableFuture.supplyAsync(
@@ -460,8 +484,8 @@ class DistributionWorkerMainTest {
         assertThat(hook.isAlive()).isFalse();
     }
 
-    private DistributionCoordinatorServer startCoordinator(String name) {
-        DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder()
+    private DistributionCoordinatorServer startCoordinator(String name) throws Exception {
+        DistributionCoordinatorConfig config = AuthenticatedTestCluster.configuration()
                 .port(0)
                 .cacheDir(tempDir.resolve(name + "-coordinator-cache"))
                 .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
@@ -469,7 +493,7 @@ class DistributionWorkerMainTest {
                 .jdbcPassword(PostgresTestDatabase.password())
                 .build();
         DistributionCoordinatorServer coordinator = new DistributionCoordinatorServer(config);
-        coordinator.start();
+        AuthenticatedTestCluster.start(coordinator);
         return coordinator;
     }
 
@@ -477,7 +501,7 @@ class DistributionWorkerMainTest {
     private static void withFakeCoordinator(FakeCoordinatorHandler handler, FakeCoordinatorTest test) throws Exception {
         var vertx = Vertx.vertx();
         try {
-            var server = vertx.createHttpServer().webSocketHandler(socket -> socket.textMessageHandler(json ->
+            var server = vertx.createHttpServer(AuthenticatedTestCluster.serverTls()).webSocketHandler(socket -> socket.textMessageHandler(json ->
                     handler.handle(socket, DistributionJson.fromJson(json, WorkerWsMessage.class).type())))
                     .listen(0, "127.0.0.1").toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
             test.run(server.actualPort());

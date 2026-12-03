@@ -22,10 +22,6 @@ import java.io.StringReader;
 import java.lang.reflect.Field;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -43,12 +39,10 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
-import org.citrusframework.testsupport.PostgresTestDatabase;
-import org.citrusframework.distribution.coordinator.DistributionCoordinatorConfig;
-import org.citrusframework.distribution.coordinator.DistributionCoordinatorServer;
 import org.citrusframework.distribution.cache.BlobCacheDirectory;
 import org.citrusframework.distribution.cache.ClasspathPackager;
 import org.citrusframework.distribution.cache.WorkspacePackager;
+import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.DistributionSettings.WorkerForkMode;
 import org.citrusframework.distribution.logs.TestLogReader;
@@ -435,16 +429,8 @@ class ForkedPartitionRunnerTest {
 
     @Test
     void shouldMaterializeRelativeCwdInputsRewriteBasedirAndExportDifferentialOutputs() throws Exception {
-        DistributionCoordinatorConfig coordinatorConfig = DistributionCoordinatorConfig.builder()
-                .port(0)
-                .cacheDir(tempDir.resolve("coordinator-cache"))
-                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
-                .jdbcUsername(PostgresTestDatabase.username())
-                .jdbcPassword(PostgresTestDatabase.password())
-                .build();
-        try (DistributionCoordinatorServer coordinator = new DistributionCoordinatorServer(coordinatorConfig)) {
-            coordinator.start();
-            DistributionWorkerConfig config = workerConfig(tempDir.resolve("worker-cache"), coordinator.baseUrl());
+        try (StubCoordinator coordinator = new StubCoordinator(201)) {
+            DistributionWorkerConfig config = workerConfig(tempDir.resolve("worker-cache"), coordinator.url());
             BlobCacheDirectory cache = new BlobCacheDirectory(config.cacheDir());
 
             Path module = Files.createDirectories(tempDir.resolve("module"));
@@ -479,10 +465,11 @@ class ForkedPartitionRunnerTest {
                     .as("only the new file, not the unchanged input")
                     .containsExactly("target/docs/report.html");
 
-            HttpResponse<Void> uploaded = HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create(
-                    coordinator.baseUrl() + "/api/v1/cache/blobs/" + result.outputArtifacts().getFirst().artifact().sha256())).GET().build(),
-                    HttpResponse.BodyHandlers.discarding());
-            assertThat(uploaded.statusCode()).as("output blob uploaded to the coordinator").isEqualTo(200);
+            String digest = result.outputArtifacts().getFirst().artifact().sha256();
+            assertThat(coordinator.puts).anySatisfy(put -> {
+                assertThat(put.path()).endsWith("/" + digest);
+                assertThat(ClasspathPackager.sha256Hex(put.body())).isEqualTo(digest);
+            });
         }
     }
 
@@ -537,16 +524,8 @@ class ForkedPartitionRunnerTest {
 
     @Test
     void shouldRunTestsInTheRequestedWorkingDirectoryInsideTheWorkspace() throws Exception {
-        DistributionCoordinatorConfig coordinatorConfig = DistributionCoordinatorConfig.builder()
-                .port(0)
-                .cacheDir(tempDir.resolve("coordinator-cache"))
-                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
-                .jdbcUsername(PostgresTestDatabase.username())
-                .jdbcPassword(PostgresTestDatabase.password())
-                .build();
-        try (DistributionCoordinatorServer coordinator = new DistributionCoordinatorServer(coordinatorConfig)) {
-            coordinator.start();
-            DistributionWorkerConfig config = workerConfig(tempDir.resolve("worker-cache"), coordinator.baseUrl());
+        try (StubCoordinator coordinator = new StubCoordinator(201)) {
+            DistributionWorkerConfig config = workerConfig(tempDir.resolve("worker-cache"), coordinator.url());
             BlobCacheDirectory cache = new BlobCacheDirectory(config.cacheDir());
             PartitionAssignPayload base = assignment(cache, Map.of(), List.of(), List.of("target"),
                     unit(WorkingDirectoryFixture.class, "runInTargetDirectory"));
@@ -821,16 +800,8 @@ class ForkedPartitionRunnerTest {
 
     @Test
     void shouldRunChildShutdownHooksBeforePackagingOutputs() throws Exception {
-        DistributionCoordinatorConfig coordinatorConfig = DistributionCoordinatorConfig.builder()
-                .port(0)
-                .cacheDir(tempDir.resolve("coordinator-cache"))
-                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
-                .jdbcUsername(PostgresTestDatabase.username())
-                .jdbcPassword(PostgresTestDatabase.password())
-                .build();
-        try (DistributionCoordinatorServer coordinator = new DistributionCoordinatorServer(coordinatorConfig)) {
-            coordinator.start();
-            DistributionWorkerConfig config = workerConfig(tempDir.resolve("worker-cache"), coordinator.baseUrl());
+        try (StubCoordinator coordinator = new StubCoordinator(201)) {
+            DistributionWorkerConfig config = workerConfig(tempDir.resolve("worker-cache"), coordinator.url());
             BlobCacheDirectory cache = new BlobCacheDirectory(config.cacheDir());
 
             IsolatedPartitionRunner.PartitionExecutionResult result = new ForkedPartitionRunner(config).execute(
@@ -1182,6 +1153,12 @@ class ForkedPartitionRunnerTest {
                     puts.add(new Put(exchange.getRequestURI().getPath(),
                             exchange.getRequestHeaders().getFirst("Authorization"), body));
                     exchange.sendResponseHeaders(status, -1);
+                } else if (exchange.getRequestURI().getPath().equals("/api/v1/cache/missing")) {
+                    var request = DistributionJson.fromJson(new String(body, StandardCharsets.UTF_8),
+                            org.citrusframework.distribution.model.MissingDigestsRequest.class);
+                    byte[] response = DistributionJson.toJson(Map.of("missing", request.digests())).getBytes(StandardCharsets.UTF_8);
+                    exchange.sendResponseHeaders(200, response.length);
+                    exchange.getResponseBody().write(response);
                 } else {
                     exchange.sendResponseHeaders(404, -1);
                 }

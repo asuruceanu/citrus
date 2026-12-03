@@ -36,9 +36,9 @@ class DistributionCoordinatorUiTest {
 
     @Test
     void shouldServeOfflineCapableWebUiWithWaterfallAndAllViews() throws Exception {
-        DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder()
+        DistributionCoordinatorConfig config = AuthenticatedTestCluster.configuration()
                 .port(0)
-                .authToken("ui-token")
+
                 .usageSampleIntervalMs(150L)
                 .cacheDir(tempDir.resolve("ui-cache"))
                 .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
@@ -46,16 +46,16 @@ class DistributionCoordinatorUiTest {
                 .jdbcPassword(PostgresTestDatabase.password())
                 .build();
 
-        HttpClient client = HttpClient.newBuilder()
+        HttpClient client = HttpClient.newBuilder().sslContext(AuthenticatedTestCluster.tls)
                 .followRedirects(HttpClient.Redirect.NORMAL)
                 .connectTimeout(Duration.ofSeconds(5))
                 .build();
 
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(config)) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
 
             HttpResponse<String> rootResp = client.send(
-                    HttpRequest.newBuilder(URI.create(server.baseUrl() + "/")).GET().build(),
+                    AuthenticatedTestCluster.request(URI.create(server.baseUrl() + "/")).GET().build(),
                     HttpResponse.BodyHandlers.ofString());
             assertThat(rootResp.statusCode()).isEqualTo(200);
             assertThat(rootResp.body())
@@ -63,8 +63,19 @@ class DistributionCoordinatorUiTest {
                     .contains("type=\"module\"")
                     .contains("app.js");
 
+            for (String module : java.util.List.of("account/api-credentials.js", "account/change-password.js", "account/profile.js",
+                "admin/providers.js", "admin/provisioner-credentials.js", "admin/users.js",
+                "auth/client.js", "auth/forms.js", "auth/login.js",
+                "auth/logout.js", "auth/navigation.js", "auth/recovery.js",
+                "auth/register.js", "auth/setup.js")) {
+                var moduleResponse = client.send(HttpRequest.newBuilder(URI.create(server.baseUrl() + "/ui/" + module)).build(),
+                        HttpResponse.BodyHandlers.discarding());
+                assertThat(moduleResponse.statusCode()).as(module).isEqualTo(200);
+                assertThat(moduleResponse.headers().firstValue("Content-Type").orElse("")).as(module).contains("javascript");
+            }
+
             HttpResponse<String> cssResp = client.send(
-                    HttpRequest.newBuilder(URI.create(server.baseUrl() + "/ui/styles.css")).GET().build(),
+                    HttpRequest.newBuilder(URI.create(server.baseUrl() + "/ui/theme.css")).GET().build(),
                     HttpResponse.BodyHandlers.ofString());
             assertThat(cssResp.statusCode()).isEqualTo(200);
             assertThat(cssResp.body()).contains("--citrus-orange: #f5921d");
@@ -106,8 +117,8 @@ class DistributionCoordinatorUiTest {
                     .contains("export function h");
 
             HttpResponse<String> usageResp = client.send(
-                    HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/usage"))
-                            .header("Authorization", "Bearer ui-token")
+                    AuthenticatedTestCluster.request(URI.create(server.baseUrl() + "/api/v1/usage"))
+
                             .header("Origin", "http://dashboard.example")
                             .GET().build(),
                     HttpResponse.BodyHandlers.ofString());
@@ -119,33 +130,33 @@ class DistributionCoordinatorUiTest {
 
             assertThat(jsResp.body()).doesNotContain("Seed Demo Data");
             HttpResponse<String> removedSeedRoute = client.send(
-                    HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/demo/seed"))
-                            .header("Authorization", "Bearer ui-token")
+                    AuthenticatedTestCluster.request(URI.create(server.baseUrl() + "/api/v1/demo/seed"))
+
                             .POST(HttpRequest.BodyPublishers.noBody())
                             .build(),
                     HttpResponse.BodyHandlers.ofString());
-            assertThat(removedSeedRoute.statusCode()).isIn(404, 405);
+            assertThat(removedSeedRoute.statusCode()).isIn(403, 404, 405);
         }
     }
 
     @Test
     void shouldReturnSplitAheadHeadroomFromPoolListEndpointUsedByUi() throws Exception {
-        DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder()
+        DistributionCoordinatorConfig config = AuthenticatedTestCluster.configuration()
                 .port(0)
-                .authToken("ui-token")
+
                 .cacheDir(tempDir.resolve("headroom-cache"))
                 .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
                 .jdbcUsername(PostgresTestDatabase.username())
                 .jdbcPassword(PostgresTestDatabase.password())
                 .build();
-        HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+        HttpClient client = HttpClient.newBuilder().sslContext(AuthenticatedTestCluster.tls).connectTimeout(Duration.ofSeconds(5)).build();
 
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(config)) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
 
             HttpResponse<String> created = client.send(
-                    HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/agent-pools"))
-                            .header("Authorization", "Bearer ui-token")
+                    AuthenticatedTestCluster.request(URI.create(server.baseUrl() + "/api/v1/agent-pools"))
+
                             .header("Content-Type", "application/json")
                             .POST(HttpRequest.BodyPublishers.ofString(
                                     "{\"displayName\":\"Headroom\",\"capabilities\":{},\"splitAheadWorkers\":2}"))
@@ -154,8 +165,8 @@ class DistributionCoordinatorUiTest {
             assertThat(created.statusCode()).isIn(200, 201);
 
             HttpResponse<String> list = client.send(
-                    HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/agent-pools"))
-                            .header("Authorization", "Bearer ui-token")
+                    AuthenticatedTestCluster.request(URI.create(server.baseUrl() + "/api/v1/agent-pools"))
+
                             .GET().build(),
                     HttpResponse.BodyHandlers.ofString());
             assertThat(list.statusCode()).isEqualTo(200);

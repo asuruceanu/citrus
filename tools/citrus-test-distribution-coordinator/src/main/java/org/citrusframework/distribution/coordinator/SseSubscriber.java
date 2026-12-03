@@ -191,7 +191,14 @@ final class SseSubscriber {
         }
     }
 
+    private java.util.function.BooleanSupplier allowed = () -> true;
+
+    void guard(java.util.function.BooleanSupplier access) {
+        allowed = access;
+    }
+
     boolean closed() {
+        if (!closed && !allowed.getAsBoolean()) close();
         return closed || response.closed() || response.ended();
     }
 

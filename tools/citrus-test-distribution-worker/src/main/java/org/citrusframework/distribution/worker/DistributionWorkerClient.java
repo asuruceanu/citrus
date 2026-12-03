@@ -123,6 +123,12 @@ public final class DistributionWorkerClient implements AutoCloseable {
             return;
         }
         try {
+            if (!"https".equalsIgnoreCase(URI.create(config.coordinatorUrl()).getScheme())) {
+                throw new IllegalStateException("CITRUS_DIST_COORDINATOR_URL must use HTTPS");
+            }
+            requireSetting(config.poolId(), "CITRUS_DIST_WORKER_POOL");
+            requireSetting(config.registrationKeyId(), "CITRUS_DIST_WORKER_REGISTRATION_KEY_ID");
+            requireSetting(config.registrationKey(), "CITRUS_DIST_WORKER_REGISTRATION_KEY");
             openCache();
         } catch (RuntimeException | Error e) {
             running.set(false);
@@ -134,6 +140,10 @@ public final class DistributionWorkerClient implements AutoCloseable {
                 config.heartbeatIntervalMs(),
                 config.heartbeatIntervalMs(),
                 TimeUnit.MILLISECONDS);
+    }
+
+    private static void requireSetting(String value, String setting) {
+        if (value == null || value.isBlank()) throw new IllegalStateException("Missing " + setting);
     }
 
     /** Synchronized with {@link #closeResources()}, so a cache is never opened after it released the last one. */
@@ -316,21 +326,30 @@ public final class DistributionWorkerClient implements AutoCloseable {
         }
         WebSocket.Builder builder = httpClient.newWebSocketBuilder()
                 .connectTimeout(Duration.ofSeconds(10));
-        if (config.authToken() != null && !config.authToken().isBlank()) {
-            builder.header("Authorization", "Bearer " + config.authToken());
-        }
+        builder.header("X-CTD-Pool-Id", config.poolId());
+        builder.header("X-CTD-Registration-Key-Id", config.registrationKeyId());
+        builder.header("Authorization", "Bearer " + config.registrationKey());
 
         WorkerWsListener listener = new WorkerWsListener();
         connection = listener;
         builder.buildAsync(buildWsUri(), listener).whenComplete((ws, err) -> {
             if (err != null) {
+                Throwable cause = err;
+                while (cause.getCause() != null && !(cause instanceof java.net.http.WebSocketHandshakeException)) cause = cause.getCause();
+                boolean denied = cause instanceof java.net.http.WebSocketHandshakeException handshake
+                        && handshake.getResponse().statusCode() == 401;
                 synchronized (this) {
-                    if (connection == listener) {
-                        connection = null;
+                    if (connection != listener) return;
+                    connection = null;
+                    if (denied) {
+                        rejectionReason = new WorkerRejectedPayload("INVALID_REGISTRATION_KEY", "Worker upgrade credentials were rejected");
+                        registeredLatch.countDown();
+                    } else {
                         LOG.warn("Worker {} failed to connect to {}", config.workerId(), config.coordinatorUrl());
                         scheduleReconnect();
                     }
                 }
+                if (denied) rejectionNotification.complete(null);
             }
         });
     }
@@ -345,27 +364,14 @@ public final class DistributionWorkerClient implements AutoCloseable {
         Map<String, String> caps = new LinkedHashMap<>(config.capabilities());
         caps.put("citrus-worker", "true");
         WorkerRegisterPayload register = new WorkerRegisterPayload(config.workerId(), config.hostName(),
-                config.version(), config.poolId(), config.registrationKey(), caps, cacheStats(),
+                config.version(), config.poolId(), null, caps, cacheStats(),
                 Boolean.getBoolean("citrus.test.distribution.worker.overflowSlot"));
         sendMessageSafe(WorkerWsMessage.WORKER_REGISTER, DistributionJson.convert(register, Map.class));
         ws.request(1);
     }
 
     private URI buildWsUri() {
-        String base = config.coordinatorUrl();
-        String wsBase;
-        if (base.startsWith("https://")) {
-            wsBase = "wss://" + base.substring("https://".length());
-        } else if (base.startsWith("http://")) {
-            wsBase = "ws://" + base.substring("http://".length());
-        } else {
-            wsBase = base;
-        }
-        String url = wsBase + "/ws/v1/worker";
-        if (config.authToken() != null && !config.authToken().isBlank()) {
-            url += "?token=" + URLEncoder.encode(config.authToken(), StandardCharsets.UTF_8);
-        }
-        return URI.create(url);
+        return URI.create("wss://" + config.coordinatorUrl().substring("https://".length()) + "/ws/v1/worker");
     }
 
     private void scheduleReconnect() {
@@ -503,11 +509,12 @@ public final class DistributionWorkerClient implements AutoCloseable {
         }
         switch (message.type()) {
             case WorkerWsMessage.WORKER_REGISTERED -> {
+                blobClient.connectionCredential((String) message.payload().get("connectionCredential"));
                 supportsEventBatches = Boolean.TRUE.equals(message.payload().get(WorkerWsMessage.TEST_EVENTS));
                 supportsTestOutput = Boolean.TRUE.equals(message.payload().get(WorkerWsMessage.TEST_OUTPUT));
                 if (!closed.get() && registeredLatch.getCount() > 0) {
                     if (requiresPoolConfirmation()) {
-                        long interval = config.registrationRenewalIntervalMs();
+                        long interval = Math.min(config.registrationRenewalIntervalMs(), TimeUnit.MINUTES.toMillis(5));
                         renewal = scheduler.scheduleWithFixedDelay(() -> renewRegistration(ws),
                                 interval, interval, TimeUnit.MILLISECONDS);
                     }
@@ -592,12 +599,13 @@ public final class DistributionWorkerClient implements AutoCloseable {
     @SuppressWarnings("unchecked")
     private synchronized void renewRegistration(WebSocket ws) {
         if (ws == activeWebSocket.get() && !closed.get()) {
-            WorkerRenewPayload payload = new WorkerRenewPayload(config.workerId(), config.poolId(), config.registrationKey());
+            WorkerRenewPayload payload = new WorkerRenewPayload(config.workerId(), config.poolId(), null);
             sendMessageSafe(WorkerWsMessage.WORKER_RENEW, DistributionJson.convert(payload, Map.class));
         }
     }
 
     private void cancelRenewal() {
+        if (blobClient != null) blobClient.connectionCredential(null);
         if (renewal != null) {
             renewal.cancel(false);
             renewal = null;
@@ -619,7 +627,8 @@ public final class DistributionWorkerClient implements AutoCloseable {
         }
         if (requiresPoolConfirmation()) {
             boolean unconfirmed = WorkerWsMessage.WORKER_REGISTERED.equals(message.type())
-                    && (message.payload() == null || !config.poolId().equals(message.payload().get("poolId")));
+                    && (message.payload() == null || !config.poolId().equals(message.payload().get("poolId"))
+                    || !(message.payload().get("connectionCredential") instanceof String secret && !secret.isBlank()));
             boolean prematureAssignment = WorkerWsMessage.PARTITION_ASSIGN.equals(message.type()) && registeredLatch.getCount() > 0;
             if (unconfirmed || prematureAssignment) {
                 return new WorkerRejectedPayload("POOL_NOT_CONFIRMED", "The coordinator did not confirm the configured agent pool");
@@ -632,10 +641,9 @@ public final class DistributionWorkerClient implements AutoCloseable {
         if (value == null) {
             return null;
         }
-        for (String credential : new String[] {config.registrationKey(), config.authToken()}) {
-            if (credential != null && !credential.isEmpty()) {
-                value = value.replace(credential, "[redacted]");
-            }
+        String credential = config.registrationKey();
+        if (credential != null && !credential.isEmpty()) {
+            value = value.replace(credential, "[redacted]");
         }
         return value.replace('\r', ' ').replace('\n', ' ');
     }

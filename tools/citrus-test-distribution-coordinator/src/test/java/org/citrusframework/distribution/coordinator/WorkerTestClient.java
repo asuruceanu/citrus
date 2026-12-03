@@ -38,36 +38,58 @@ import static org.assertj.core.api.Assertions.assertThat;
 /** HTTP and WebSocket helpers that drive a {@link DistributionCoordinatorServer} like a client and a worker. */
 final class WorkerTestClient {
 
-    private static final HttpClient HTTP_CLIENT = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(5))
-            .build();
+    private static final HttpClient HTTP_CLIENT = AuthenticatedTestCluster.http;
 
     private WorkerTestClient() {
     }
 
     static HttpResponse<String> api(String method, String url, Object body) throws Exception {
-        var request = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(5))
-                .header("Authorization", "Bearer top-secret-token").header("Content-Type", "application/json")
+        var request = AuthenticatedTestCluster.request(URI.create(url)).timeout(Duration.ofSeconds(5))
+                .header("Content-Type", "application/json")
                 .method(method, body == null ? HttpRequest.BodyPublishers.noBody()
                         : HttpRequest.BodyPublishers.ofString(DistributionJson.toJson(body)));
         return HTTP_CLIENT.send(request.build(), HttpResponse.BodyHandlers.ofString());
     }
 
     static HttpResponse<String> postJson(String url, Object body) throws Exception {
-        return HTTP_CLIENT.send(
-                HttpRequest.newBuilder(URI.create(url))
-                        .header("Content-Type", "application/json")
-                        .POST(HttpRequest.BodyPublishers.ofString(DistributionJson.toJson(body)))
-                        .build(),
-                HttpResponse.BodyHandlers.ofString());
+        URI uri = URI.create(url);
+        if (body instanceof org.citrusframework.distribution.model.SubmitWorkRequest work && work.classpathArtifacts() != null) {
+            String cache = url.substring(0,url.lastIndexOf('/'))+"/cache";
+            for (var artifact : work.classpathArtifacts()) {
+                assertThat(AuthenticatedTestCluster.declare(cache, java.util.List.of(artifact.sha256())).statusCode()).isEqualTo(200);
+                var upload = AuthenticatedTestCluster.ci(URI.create(cache+"/blobs/"+artifact.sha256()))
+                        .PUT(HttpRequest.BodyPublishers.ofByteArray(new byte[Math.toIntExact(artifact.sizeBytes())])).build();
+                assertThat(HTTP_CLIENT.send(upload,HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(201);
+            }
+        }
+        var builder = uri.getPath().startsWith("/api/v1/sessions") ? AuthenticatedTestCluster.ci(uri) : AuthenticatedTestCluster.request(uri);
+        return HTTP_CLIENT.send(builder.header("Content-Type","application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(DistributionJson.toJson(body))).build(), HttpResponse.BodyHandlers.ofString());
     }
 
     static WebSocket connectWorker(String wsUrl, WsCollector collector, WorkerRegisterPayload registerPayload) {
-        WebSocket ws = HTTP_CLIENT.newWebSocketBuilder()
-                .buildAsync(URI.create(wsUrl), collector)
-                .join();
+        var fixture = AuthenticatedTestCluster.forUri(URI.create(wsUrl));
+        String pool = registerPayload.poolId();
+        String secret = registerPayload.registrationKey();
+        String keyId;
+        if (pool == null) {
+            var testPool = fixture.workerPool(registerPayload.capabilities());
+            pool = testPool.pool().poolId();
+            secret = testPool.generatedKey().secretKey();
+            keyId = testPool.generatedKey().metadata().keyId();
+        } else {
+            String candidate = secret;
+            keyId = fixture.server.store().listRegistrationKeys(pool).stream()
+                    .filter(key -> RegistrationKeyCrypto.verifySecret(candidate,key.keyHash()))
+                    .findFirst().orElseThrow().metadata().keyId();
+        }
+        WebSocket ws = HTTP_CLIENT.newWebSocketBuilder().header("X-CTD-Pool-Id",pool)
+                .header("X-CTD-Registration-Key-Id",keyId).header("Authorization","Bearer "+secret)
+                .buildAsync(URI.create(wsUrl), collector).join();
         @SuppressWarnings("unchecked")
         Map<String, Object> payloadMap = DistributionJson.convert(registerPayload, Map.class);
+        payloadMap.remove("registrationKey");
+        payloadMap.put("poolId",pool);
         sendWs(ws, WorkerWsMessage.WORKER_REGISTER, payloadMap);
         return ws;
     }

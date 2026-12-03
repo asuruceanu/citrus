@@ -1,0 +1,247 @@
+[[ctd-dashboard-guide]]
+= Citrus Test Distribution dashboard guide
+ifndef::imagesdir[:imagesdir: images]
+ifndef::doctype-book[:!webfonts:]
+
+[.ctd-guide-intro]
+****
+image:ctd/wordmark.png[Citrus Test Distribution,220]
+
+To investigate a failing build, look for the session that ran it, the test attempt that failed, and the output captured on its worker or Maven host. Start in *Build Sessions* and follow those clues, or use *Historical Usage* to see whether the team had enough workers at the time.
+
+<<ctd-guide-runs,Investigate a build>> · <<ctd-guide-fleet,Inspect the fleet>> · <<ctd-guide-access,Sign in>> · <<ctd-guide-account,Manage your account>> · <<ctd-guide-admin,Administer CTD>>
+****
+
+Open `/ui/` on your coordinator. Everyone signed in sees the same team runs, history and logs. Members can submit builds. Maintainers and administrators can also stop a running build and manage workers. At the foot of the sidebar, *Account* opens your settings and *Help* opens this guide in a new tab. Administrators also see *Administration*. The top-right theme control switches between light and dark.
+
+[[ctd-guide-runs]]
+== Investigate a build
+
+=== Overview
+
+Start here to see whether builds are progressing and workers are available. *Session Pass Rate* counts completed sessions. A running session contributes to the active count. Select a recent build to open its timeline, or open *Workers* when the online count is lower than expected.
+
+.The recent builds and worker health panels put the headline counts in context.
+[.ctd-guide-shot]
+image::ctd/overview.png[Overview with session metrics and worker health grouped by pool,link={imagesdir}/ctd/overview.png]
+
+=== Build Sessions
+
+Find the build by project, branch, commit or session ID. In the example, searching for `feature/order-status` finds the Orders integration run. Expand a sharded build to compare its individual sessions. Open a session to inspect its partitions, tests, failures and files.
+
+.The branch and commit identify which revision produced a result.
+[.ctd-guide-shot]
+image::ctd/sessions.png[Build Sessions showing the Orders integration run on the feature branch,link={imagesdir}/ctd/sessions.png]
+
+=== Session Waterfall
+
+Open *Waterfall & Partitions* within a session. Read a worker lane from left to right to see when a partition ran. Select a module to isolate its work, or use *Show Maven build time (estimated)* to see time between modules. Below the chart, search the partition table by module, worker or work unit.
+
+.The module legend and worker timeline show how work was distributed over time.
+[.ctd-guide-shot]
+image::ctd/waterfall.png[Waterfall chart for the order-service module,link={imagesdir}/ctd/waterfall.png]
+
+Select a bar or partition ID for the attempt number, assigned worker, required capabilities and work units. If a worker was lost, compare that attempt with the retry to see where execution continued.
+
+.A partition detail window connects one assignment to the tests it was meant to execute.
+[.ctd-guide-shot]
+image::ctd/partition.png[Partition detail showing assignment and work units,link={imagesdir}/ctd/partition.png]
+
+=== Test Executions
+
+Use the status filters or search for a class, method, worker or partition. *Maven host* narrows the table to tests that ran locally. In the Orders example, three checks passed and one failed. Select the failed execution to inspect that specific attempt.
+
+.The execution list separates individual test results within one session.
+[.ctd-guide-shot]
+image::ctd/tests.png[Test Executions showing passing and failing order checks,link={imagesdir}/ctd/tests.png]
+
+=== Failing Tests
+
+Open *Failing Tests* for the assertion message and available stack trace. Here, the service returned `pending` when the test expected `accepted`. Choose *View logs* for the surrounding output. A partition that crashed before reporting a test can still have a diagnostic entry here.
+
+.The failure message identifies the first discrepancy to investigate.
+[.ctd-guide-shot]
+image::ctd/failures.png[Failing Tests with the unexpected order status and a link to logs,link={imagesdir}/ctd/failures.png]
+
+=== Execution logs
+
+Open the log icon on a test or choose *Logs* in its detail window. Switch among *All*, *Output* and *Errors*, then search for a value such as `pending`. The arrows move between matches. Use the link to the execution when sharing a failure with a teammate who can access the dashboard.
+
+.Output and error lines preserve the sequence around the failed assertion.
+[.ctd-guide-shot]
+image::ctd/logs.png[Execution log with standard output and error lines for the failed order test,link={imagesdir}/ctd/logs.png]
+
+=== Changed Files
+
+Open *Changed Files* to inspect the tracked workspace changes captured when the session started. Expand a file to see its recorded diff. Here, the changed expectation gives the team a concrete line to compare with the failure. Older runs or files without a captured patch may show only a path.
+
+.Expanding the Orders test resource reveals the changed expectation.
+[.ctd-guide-shot]
+image::ctd/files.png[Changed Files with the orders.xml diff expanded,link={imagesdir}/ctd/files.png]
+
+=== Test History & Flakiness
+
+Use this page when you know the test name but not the build. Search across sessions, narrow by project, and select *Last attempt failed* or *Flaky*. In CTD, a flaky result means a test recovered on a worker retry. Sorting by duration helps surface repeatedly slow tests.
+
+.The history table combines attempt counts, pass rate and average duration.
+[.ctd-guide-shot]
+image::ctd/history.png[Test History with project and outcome filters above order test results,link={imagesdir}/ctd/history.png]
+
+Choose *View runs* on a row to see the attempts grouped by session. Open the relevant session to return to its execution details.
+
+.The run list takes you from an aggregate result back to its evidence.
+[.ctd-guide-shot]
+image::ctd/history-runs.png[View runs dialog showing historical attempts grouped by session,link={imagesdir}/ctd/history-runs.png]
+
+[[ctd-guide-fleet]]
+== Inspect the fleet
+
+=== Workers
+
+Search by worker ID, host or capability. Workers are grouped by pool, so you can see where a busy worker is serving a build. Use *Warning* for registration issues or *Low Disk* for workers short of cache space. Check the last heartbeat before investigating a slow assignment.
+
+.The worker row places its state, host and capabilities together.
+[.ctd-guide-shot]
+image::ctd/workers.png[Workers grouped under the Linux integration pool,link={imagesdir}/ctd/workers.png]
+
+=== Worker Pools
+
+Pools group workers with common capabilities. Use the list to compare capacity and scheduling priority. A Maintainer or Administrator can choose *Create Pool*, give it a recognizable name and add requirements such as `jdk=21`. Open the pool name to inspect or edit it.
+
+.The pool list is the starting point for managing worker groups.
+[.ctd-guide-shot]
+image::ctd/pools.png[Worker Pools listing the Linux integration workers pool,link={imagesdir}/ctd/pools.png]
+
+On the pool detail page, save mandatory capabilities and split-ahead headroom. Administrators can generate a *registration key* for workers joining this pool. Copy a new key when it is shown. For a tool that creates or maintains pools, use <<ctd-guide-pool-credentials,Pool credentials>>.
+
+.The pool detail page keeps registration keys alongside the pool they belong to.
+[.ctd-guide-shot]
+image::ctd/pool-detail.png[Linux pool detail with its editable settings and registration key controls,link={imagesdir}/ctd/pool-detail.png]
+
+=== Historical Usage
+
+Choose *1 hour*, *24 hours* or *7 days*. Compare *Connected* workers with *Utilized* workers and *Desired* capacity. If desired capacity exceeds the connected count, filter by a requirement such as `jdk=21` to see which part of the fleet was under pressure. Point at a chart bucket or use the arrow keys to inspect it.
+
+.Use the same time window and capability filter across the usage charts.
+[.ctd-guide-shot]
+image::ctd/usage.png[Historical Usage showing the capability editor and capacity charts,link={imagesdir}/ctd/usage.png]
+
+[[ctd-guide-access]]
+== Sign in and recover access
+
+=== First administrator setup
+
+An uninitialized coordinator opens *Welcome to Citrus Test Distribution*. Enter the first administrator’s email, choose a password and confirm it. Complete this step before sharing the instance with your team. The local Docker desktop launcher can perform this setup and open the dashboard signed in.
+
+.The welcome form creates the administrator who will manage the team.
+[.ctd-guide-shot]
+image::ctd/setup.png[Welcome page with the first administrator registration form,link={imagesdir}/ctd/setup.png]
+
+=== Sign up and account confirmation
+
+Choose *Sign up* from Login when local registration is open. A local signup creates an active Member. Use at least 15 characters with uppercase and lowercase letters, a number and a symbol. If GitHub is enabled, the form also offers GitHub registration.
+
+.The registration form checks the password and its confirmation before submission.
+[.ctd-guide-shot]
+image::ctd/register.png[Create your account form with password guidance and confirmation,link={imagesdir}/ctd/register.png]
+
+After local registration or first-admin setup, copy the *Default API Credential* if you intend to use it, then continue to sign in. The secret is shown once. The example masks the issued values.
+
+.The confirmation page is the opportunity to save the initial credential.
+[.ctd-guide-shot]
+image::ctd/account-created.png[Administrator created confirmation with the credential values concealed,link={imagesdir}/ctd/account-created.png]
+
+=== Login
+
+Use your CTD email and password, or choose GitHub if your administrator has enabled it. *Keep me signed in* is checked on Login and off on Registration. On a shared computer, clear it before signing in.
+
+.Login offers the sign-in methods enabled for this coordinator.
+[.ctd-guide-shot]
+image::ctd/login.png[Login page with email, password, Keep me signed in and recovery controls,link={imagesdir}/ctd/login.png]
+
+=== Forgot password
+
+For a local account, choose *Forgot password?* and *Copy checklist*. Send the checklist with your CTD sign-in email to a team administrator so they can reset the password in *User Management*. For a GitHub account, follow the GitHub recovery link and return to CTD afterward.
+
+.The checklist identifies the account and the coordinator where help is needed.
+[.ctd-guide-shot]
+image::ctd/recovery.png[Forgot password page with the administrator checklist and GitHub recovery option,link={imagesdir}/ctd/recovery.png]
+
+=== Resume session
+
+After 30 minutes of inactivity, a remembered browser offers *Resume session*. Choose it to return to CTD, or *Sign in instead* to use another account. Live updates and background polling do not count as user activity. The remembered sign-in lasts up to 30 days.
+
+.Resuming requires a deliberate action in the remembered browser.
+[.ctd-guide-shot]
+image::ctd/resume.png[Paused session page with Resume session and Sign in instead,link={imagesdir}/ctd/resume.png]
+
+[[ctd-guide-account]]
+== Manage your account
+
+=== Profile
+
+Open *Account → Profile* to edit your first and last name. Email is read-only. Choose *Save changes* to update the name shown in the dashboard. For GitHub accounts, CTD imports names on first sign-in and keeps later edits made here.
+
+.The profile card shows the account identity and the names you can edit.
+[.ctd-guide-shot]
+image::ctd/profile.png[Profile page with editable names and a read-only sign-in email,link={imagesdir}/ctd/profile.png]
+
+=== Change password
+
+Local-password users can open *Account → Change password*. Enter the current password, choose a new one that satisfies the checklist, and repeat it in the confirmation field. If you have forgotten the current password, use the administrator-assisted recovery flow.
+
+.The password requirements and confirmation field provide feedback as you type.
+[.ctd-guide-shot]
+image::ctd/change-password.png[Change password page with current, new and confirmation fields,link={imagesdir}/ctd/change-password.png]
+
+=== API credentials
+
+Open *Account → API credentials* to create a named credential for a build or integration. New credentials created here inherit your account permissions and can have an expiry. Copy the secret when issued. Choose *Rotate secret* when updating an integration. Existing bearer tokens can run until expiry. Choose *Revoke* to invalidate the credential and its tokens immediately.
+
+.Separate names help you rotate or revoke the intended integration.
+[.ctd-guide-shot]
+image::ctd/api-credentials.png[API credential list showing the default credential and Orders CI,link={imagesdir}/ctd/api-credentials.png]
+
+=== Sign out
+
+Open *Account → Sign out*, check the identity shown, and confirm to end the session in this browser. Use this when you finish working on a shared computer.
+
+.The confirmation identifies which browser session you are ending.
+[.ctd-guide-shot]
+image::ctd/logout.png[Sign out confirmation showing the signed-in account,link={imagesdir}/ctd/logout.png]
+
+[[ctd-guide-admin]]
+== Administer CTD
+
+=== User Management
+
+Open *Administration → Users*. Search by name or email and filter by role or activation status. Choose *Edit* to manage a teammate’s role, activation or local password. GitHub-only users recover their passwords through GitHub. CTD requires at least one active administrator with a local password.
+
+.The directory shows the sign-in method beside each person’s role and status.
+[.ctd-guide-shot]
+image::ctd/users.png[User Management showing an administrator and a Member with local accounts,link={imagesdir}/ctd/users.png]
+
+=== Authentication Providers
+
+*Username and password* is the default provider. Turn off *Allow local sign-up* to remove the Login link and close direct local registration. Existing local users can still sign in. The GitHub card starts disabled and shows the provider’s current state.
+
+.The local registration switch and GitHub settings are independent.
+[.ctd-guide-shot]
+image::ctd/providers.png[Authentication Providers with local sign-up enabled and GitHub disabled,link={imagesdir}/ctd/providers.png]
+
+Before enabling GitHub, configure the coordinator with a stable `CITRUS_DIST_ENCRYPTION_KEY` (`base64:` followed by a Base64-encoded 32-byte key) and set `CITRUS_DIST_PUBLIC_ORIGIN` to the dashboard’s public HTTPS origin. Keep the encryption key across restarts so the coordinator can read the saved client secret.
+
+Choose *Configure* for the GitHub OAuth application settings. Use the displayed callback URL in GitHub, enter the client ID and secret, and optionally restrict sign-in by organization. GitHub sign-in requires a verified primary email. Disabling GitHub blocks new and in-progress sign-ins while retaining saved settings and existing sessions.
+
+.The expanded GitHub card contains the callback and sign-in configuration.
+[.ctd-guide-shot]
+image::ctd/github-settings.png[Expanded GitHub provider settings with the configuration fields,link={imagesdir}/ctd/github-settings.png]
+
+[[ctd-guide-pool-credentials]]
+=== Pool credentials
+
+Open *Administration → Pool credentials*, or choose *Issue provisioner credential* from Worker Pools. Give the credential a label and select the pools the provisioner may manage. You can reserve a name for a pool that has yet to be created. Copy the secret on issuance. Any active administrator can review the bindings or revoke the credential here.
+
+.The bindings column shows exactly which pools a provisioner can manage.
+[.ctd-guide-shot]
+image::ctd/provisioners.png[Pool credentials listing a provisioner bound to Linux integration workers,link={imagesdir}/ctd/provisioners.png]

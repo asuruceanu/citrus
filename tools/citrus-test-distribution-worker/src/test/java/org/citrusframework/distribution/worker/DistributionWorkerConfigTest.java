@@ -61,6 +61,16 @@ class DistributionWorkerConfigTest {
         });
     }
 
+    @Test
+    void resolvesRegistrationKeyIdFromTheSameCredentialSourceAsTheSecret() {
+        var properties = new Properties();
+        String property = "citrus.test.distribution.worker.registrationKeyId";
+        String env = "CITRUS_DIST_WORKER_REGISTRATION_KEY_ID";
+        properties.setProperty(property, "old-key");
+        assertThat(new DistributionWorkerConfig.Builder(properties, Map.of(env, "rotated-key")).build().registrationKeyId()).isEqualTo("rotated-key");
+        assertThat(new DistributionWorkerConfig.Builder(properties, Map.of(env, " ")).build().registrationKeyId()).isEqualTo("old-key");
+    }
+
     @ParameterizedTest
     @CsvSource({"10m,600000", "90s,90000", "1h30m,5400000", "10m30s,630000", "500ms,500", "0,0"})
     void parsesComposeDurations(String value, long millis) {
@@ -100,11 +110,13 @@ class DistributionWorkerConfigTest {
     @Test
     void shouldResolvePoolIdentityAndCapabilitiesFromEnvironmentAliases() {
         var builder = new DistributionWorkerConfig.Builder(new Properties(), Map.of(
+                "CITRUS_DIST_WORKER_REGISTRATION_KEY_ID", "key-id",
                 "TEST_DISTRIBUTION_AGENT_POOL", "pool1", "TEST_DISTRIBUTION_AGENT_REGISTRATION_KEY", "test-key",
                 "TEST_DISTRIBUTION_AGENT_NAME", "build-agent", "TEST_DISTRIBUTION_AGENT_CAPABILITIES", "docker,zone=eu"));
         var config = builder.build();
         assertThat(config.poolId()).isEqualTo("pool1");
         assertThat(config.registrationKey()).isEqualTo("test-key");
+        assertThat(config.registrationKeyId()).isEqualTo("key-id");
         assertThat(config.workerId()).isEqualTo("build-agent");
         assertThat(config.capabilities()).containsEntry("docker", "true").containsEntry("zone", "eu");
         assertThat(config.version()).isNotBlank();

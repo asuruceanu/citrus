@@ -71,7 +71,7 @@ if [ -z "$coordinator_url" ]; then
         printf 'The Compose coordinator has no published address. Run %s/start.sh first.\n' "$script_dir" >&2
         exit 1
     fi
-    coordinator_url="http://$address"
+    coordinator_url="https://$address"
 fi
 
 repo_dir=$(CDPATH= cd "$script_dir/../../.." && pwd -P)

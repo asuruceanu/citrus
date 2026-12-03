@@ -74,8 +74,8 @@ public class TestDistributionLifecycleParticipant extends AbstractMavenLifecycle
 
         String coordinatorUrl = resolveProperty(session, DistributionSettings.COORDINATOR_URL_PROPERTY,
                 DistributionSettings.getCoordinatorUrl());
-        String authToken = resolveProperty(session, DistributionSettings.AUTH_TOKEN_PROPERTY,
-                DistributionSettings.getAuthToken());
+        String clientId = resolveProperty(session, DistributionSettings.CI_CLIENT_ID_PROPERTY, DistributionSettings.ciClientId());
+        String clientSecret = resolveProperty(session, DistributionSettings.CI_CLIENT_SECRET_PROPERTY, DistributionSettings.ciClientSecret());
         boolean fallbackLocal = Boolean.parseBoolean(resolveProperty(
                 session, DistributionSettings.FALLBACK_LOCAL_PROPERTY,
                 Boolean.toString(DistributionSettings.isFallbackLocal())));
@@ -114,7 +114,7 @@ public class TestDistributionLifecycleParticipant extends AbstractMavenLifecycle
 
         GitDiffDetector.GitWorkspaceInfo gitInfo = GitDiffDetector.inspect(rootDir);
         CoordinatorHttpClient client = new CoordinatorHttpClient(
-                coordinatorUrl, authToken, DistributionSettings.getConnectTimeoutMs());
+                coordinatorUrl, clientId, clientSecret, DistributionSettings.getConnectTimeoutMs());
 
         String sessionId = null;
         String resumeId = resolveProperty(session, DistributionSettings.RESUME_SESSION_ID_PROPERTY, null);
@@ -152,8 +152,11 @@ public class TestDistributionLifecycleParticipant extends AbstractMavenLifecycle
         List<Path> runtimeJars = resolveInterceptorClasspathJars();
         Map<String, String> sharedProps = new LinkedHashMap<>();
         sharedProps.put(DistributionSettings.COORDINATOR_URL_PROPERTY, coordinatorUrl);
-        if (authToken != null && !authToken.isBlank()) {
-            sharedProps.put(DistributionSettings.AUTH_TOKEN_PROPERTY, authToken);
+        if (clientId != null && !clientId.equals(System.getenv("CITRUS_DIST_CI_CLIENT_ID"))) {
+            sharedProps.put(DistributionSettings.CI_CLIENT_ID_PROPERTY, clientId);
+        }
+        if (clientSecret != null && !clientSecret.equals(System.getenv("CITRUS_DIST_CI_CLIENT_SECRET"))) {
+            sharedProps.put(DistributionSettings.CI_CLIENT_SECRET_PROPERTY, clientSecret);
         }
         sharedProps.put(DistributionSettings.FALLBACK_LOCAL_PROPERTY, Boolean.toString(fallbackLocal));
         maxPartitionSize.ifPresent(value ->

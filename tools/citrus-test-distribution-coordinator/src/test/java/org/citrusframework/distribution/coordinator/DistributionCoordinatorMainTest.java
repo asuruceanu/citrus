@@ -36,10 +36,10 @@ class DistributionCoordinatorMainTest {
     Path tempDir;
 
     @Test
-    void shouldUseConfiguredJdbcCredentialsAndAllowAuthTokenOverride() {
+    void shouldUseConfiguredJdbcCredentialsAndRejectLegacyAuthToken() {
         var settings = Map.of(DistributionSettings.JDBC_USER_PROPERTY, "citrus",
                 DistributionSettings.JDBC_PASSWORD_PROPERTY, "db-password",
-                DistributionSettings.AUTH_TOKEN_PROPERTY, "shared-token");
+                "citrus.test.distribution.authToken", "shared-token");
         var saved = new HashMap<String, String>();
         settings.forEach((key, value) -> saved.put(key, System.setProperty(key, value)));
         try {
@@ -48,11 +48,9 @@ class DistributionCoordinatorMainTest {
             assertThat(config.jdbcUrl()).isEqualTo(jdbcUrl);
             assertThat(config.jdbcUsername()).isEqualTo("citrus");
             assertThat(config.jdbcPassword()).isEqualTo("db-password");
-            assertThat(config.authToken()).isEqualTo("shared-token");
-
-            var overridden = DistributionCoordinatorMain.parse(
-                    new String[]{"--jdbc-url", jdbcUrl, "--auth-token", "cli-token"}).config();
-            assertThat(overridden.authToken()).isEqualTo("cli-token");
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> DistributionCoordinatorMain.parse(
+                    new String[]{"--jdbc-url", jdbcUrl, "--auth-token", "cli-token"}))
+                    .isInstanceOf(IllegalArgumentException.class);
         } finally {
             saved.forEach((key, value) -> {
                 if (value == null) {

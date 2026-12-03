@@ -18,11 +18,14 @@ set -eu
 
 if [ "${CITRUS_DIST_COMPOSE_WORKER:-}" = true ]; then
     {
-        read -r CITRUS_DIST_WORKER_POOL
-        read -r key_id
-        read -r CITRUS_DIST_WORKER_REGISTRATION_KEY
+        read -r CITRUS_DIST_WORKER_POOL || true
+        read -r CITRUS_DIST_WORKER_REGISTRATION_KEY_ID || true
+        read -r CITRUS_DIST_WORKER_REGISTRATION_KEY || true
     } < /registration/credentials
-    export CITRUS_DIST_WORKER_POOL CITRUS_DIST_WORKER_REGISTRATION_KEY
+    : "${CITRUS_DIST_WORKER_POOL:?Missing CITRUS_DIST_WORKER_POOL}"
+    : "${CITRUS_DIST_WORKER_REGISTRATION_KEY_ID:?Missing CITRUS_DIST_WORKER_REGISTRATION_KEY_ID}"
+    : "${CITRUS_DIST_WORKER_REGISTRATION_KEY:?Missing CITRUS_DIST_WORKER_REGISTRATION_KEY}"
+    export CITRUS_DIST_WORKER_POOL CITRUS_DIST_WORKER_REGISTRATION_KEY_ID CITRUS_DIST_WORKER_REGISTRATION_KEY
     # Docker DNS registers the Compose replica name even when the container is recreated.
     ip=$(hostname -i | awk '{print $1}')
     replica=$(getent -s dns hosts "$ip" | sed -n 's/^[^ ]*[[:space:]]*[^ ]*-worker-\([0-9][0-9]*\)\..*/\1/p' | head -1)
@@ -34,6 +37,13 @@ if [ "${CITRUS_DIST_COMPOSE_WORKER:-}" = true ]; then
 fi
 
 read -r -a java_opts <<< "${CITRUS_DIST_WORKER_JAVA_OPTS:-}"
+if [ -n "${CITRUS_DIST_CA_FILE:-}" ]; then
+    trust_dir=$(mktemp -d)
+    chmod 700 "$trust_dir"
+    keytool -importcert -noprompt -alias coordinator -file "$CITRUS_DIST_CA_FILE" \
+        -keystore "$trust_dir/trust.p12" -storetype PKCS12 -storepass changeit
+    java_opts+=("-Djavax.net.ssl.trustStore=$trust_dir/trust.p12" "-Djavax.net.ssl.trustStorePassword=changeit")
+fi
 worker_command=("${java_opts[@]}" "-Dcitrus.test.distribution.worker.handshakeTimeoutMs=${CITRUS_DIST_WORKER_HANDSHAKE_TIMEOUT_MS:-90000}" -jar /opt/citrus/worker/citrus-test-distribution-worker.jar)
 case "${CITRUS_DIST_WORKER_MAX_SLOTS:-1}" in
     1) exec java "${worker_command[@]}" "$@" ;;

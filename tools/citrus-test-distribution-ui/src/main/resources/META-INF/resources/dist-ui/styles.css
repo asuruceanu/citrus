@@ -5,90 +5,6 @@
  * Citrus Test Distribution UI — aligned with Citrus Simulator UI palette & layout.
  */
 
-:root,
-[data-theme="light"] {
-  --citrus-orange: #f5921d;
-  --citrus-orange-deep: #f15a24;
-  --citrus-amber: #f7ad19;
-  --citrus-orange-soft: rgba(245, 146, 29, 0.12);
-
-  --nav-bg: #0f172a;
-  --nav-surface: #1e293b;
-  --nav-border: rgba(255, 255, 255, 0.08);
-  --nav-text: #f8fafc;
-  --nav-muted: #94a3b8;
-
-  --bg-canvas: #f8fafc;
-  --bg-card: #ffffff;
-  --bg-subtle: #f1f5f9;
-  --bg-hover: #f8fafc;
-  --bg-code: #0f172a;
-  --text-code: #e2e8f0;
-
-  --text-primary: #0f172a;
-  --text-secondary: #475569;
-  --text-muted: #64748b;
-
-  --border-color: #e2e8f0;
-  --border-strong: #cbd5e1;
-  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
-  --shadow-md: 0 4px 12px rgba(15, 23, 42, 0.07);
-  --shadow-lg: 0 20px 36px rgba(15, 23, 42, 0.18);
-
-  --emerald: #10b981;
-  --emerald-bg: rgba(16, 185, 129, 0.12);
-  --emerald-text: #047857;
-
-  --rose: #ef4444;
-  --rose-bg: rgba(239, 68, 68, 0.12);
-  --rose-text: #b91c1c;
-
-  --blue: #3b82f6;
-  --blue-bg: rgba(59, 130, 246, 0.12);
-  --blue-text: #1d4ed8;
-
-  --amber: #f59e0b;
-  --amber-bg: rgba(245, 158, 11, 0.14);
-  --amber-text: #b45309;
-
-  --slate-bg: rgba(100, 116, 139, 0.14);
-  --slate-text: #475569;
-}
-
-[data-theme="dark"] {
-  --bg-canvas: #0b1120;
-  --bg-card: #111827;
-  --bg-subtle: #1e293b;
-  --bg-hover: #172033;
-  --bg-code: #020617;
-  --text-code: #e2e8f0;
-
-  --text-primary: #f1f5f9;
-  --text-secondary: #cbd5e1;
-  --text-muted: #94a3b8;
-
-  --border-color: #1e293b;
-  --border-strong: #334155;
-  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.35);
-  --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.45);
-  --shadow-lg: 0 24px 48px rgba(0, 0, 0, 0.65);
-
-  --emerald-bg: rgba(16, 185, 129, 0.18);
-  --emerald-text: #34d399;
-
-  --rose-bg: rgba(239, 68, 68, 0.18);
-  --rose-text: #f87171;
-
-  --blue-bg: rgba(59, 130, 246, 0.2);
-  --blue-text: #60a5fa;
-
-  --amber-bg: rgba(245, 158, 11, 0.2);
-  --amber-text: #fbbf24;
-
-  --slate-bg: rgba(148, 163, 184, 0.18);
-  --slate-text: #cbd5e1;
-}
-
 *,
 *::before,
 *::after {
@@ -2210,3 +2126,42 @@ tbody + .shard-group > tr:first-child > td,
   cursor: pointer;
 }
 .waterfall-build-toggle input { margin: 0; accent-color: var(--blue); }
+
+/* Account and administration screens use the dashboard palette and controls. */
+a.brand { color: var(--nav-text); text-decoration: none; }
+.account-shell { min-height: 100vh; }
+.sidebar-footer { padding: 10px 0 0; margin-top: 20px; }
+.sidebar-footer-text {
+  padding: 8px 12px 0;
+  color: var(--nav-muted);
+  font-size: 12px;
+  letter-spacing: .025em;
+}
+.sidebar-footer-text strong { color: #ffd38a; font-weight: 650; }
+.account-menu { display: grid; gap: 3px; }
+.account-menu a { text-decoration: none; }
+.sidebar-identity { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; padding: 0 12px 4px 41px; font-weight: 500; }
+.sidebar.collapsed .sidebar-footer { display: grid; justify-items: center; }
+.sidebar.collapsed .sidebar-identity { display: none; }
+@media (min-width: 901px) {
+  .sidebar { position: sticky; top: 56px; align-self: flex-start; height: calc(100dvh - 56px); }
+}
+@media (max-height: 680px), (max-width: 900px) {
+  .sidebar { overflow-y: auto; }
+}
+@media (max-width: 900px) {
+  .sidebar:not(.mobile-open) { visibility: hidden; }
+}
+.settings-workspace { flex: 1; min-width: 0; padding: 24px clamp(14px, 2.5vw, 40px) 48px; }
+.settings-workspace > * { max-width: 1060px; }
+.account-main { width: min(100%, 960px); margin: 0 auto; padding: clamp(28px, 7vh, 76px) clamp(16px, 3vw, 34px); }
+.account-panel { border: 1px solid var(--border-color); border-radius: 12px; background: var(--bg-card); box-shadow: var(--shadow-sm); }
+.account-heading, .account-body { padding: clamp(18px, 2.4vw, 28px); }
+.account-heading { padding-bottom: 20px; border-bottom: 1px solid var(--border-color); }
+.account-heading h1 { margin: 0; font-size: 22px; line-height: 1.25; letter-spacing: -.02em; overflow-wrap: anywhere; }
+.account-body { min-width: 0; }
+.account-message:empty { display: none; }
+.account-message:not(:empty) { border-left: 3px solid var(--citrus-orange); padding: 10px 12px; }
+@media (max-width: 720px) {
+  .account-main { padding: 20px 14px; }
+}

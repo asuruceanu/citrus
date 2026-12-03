@@ -41,33 +41,58 @@ services:
     environment:
       CITRUS_DIST_JDBC_USER: citrus
       CITRUS_DIST_JDBC_PASSWORD: ${CITRUS_DIST_JDBC_PASSWORD:-citrus}
-      CITRUS_DIST_AUTH_TOKEN: ${CITRUS_DIST_AUTH_TOKEN:-}
+      CITRUS_DIST_TLS_CERTIFICATE: /tls/server.pem
+      CITRUS_DIST_TLS_PRIVATE_KEY: /tls/server.key
+      CITRUS_DIST_AUDIT_RETENTION_DAYS: ${CITRUS_DIST_AUDIT_RETENTION_DAYS:-90}
+      CITRUS_DIST_ENCRYPTION_KEY: ${CITRUS_DIST_ENCRYPTION_KEY:-}
+      CITRUS_DIST_PUBLIC_ORIGIN: ${CITRUS_DIST_PUBLIC_ORIGIN:-}
     ports:
       - "127.0.0.1:${CITRUS_DIST_HOST_PORT:-8765}:8765"
     volumes:
       - coordinator-data:/var/lib/citrus
+      - ${CITRUS_DIST_SERVER_CERT_FILE:-./tls/server.pem}:/tls/server.pem:ro
+      - ${CITRUS_DIST_SERVER_KEY_FILE:-./tls/server.key}:/tls/server.key:ro
+      - ${CITRUS_DIST_CA_FILE:-./tls/ca.pem}:/tls/ca.pem:ro
     depends_on:
       postgres:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8765/health"]
+      test: ["CMD", "curl", "--fail", "--silent", "--cacert", "/tls/ca.pem", "https://coordinator:8765/health"]
       interval: 2s
       timeout: 3s
       retries: 20
     init: true
     restart: unless-stopped
 
+  local-admin:
+    image: python:3.13-alpine
+    command: ["python", "/local-admin.py"]
+    environment:
+      CITRUS_DIST_LOCAL_ADMIN_EMAIL: ${CITRUS_DIST_LOCAL_ADMIN_EMAIL:-admin@citrus.org}
+      CITRUS_DIST_LOCAL_ADMIN_PASSWORD: ${CITRUS_DIST_LOCAL_ADMIN_PASSWORD:-}
+    volumes:
+      - ${CITRUS_DIST_CA_FILE:-./tls/ca.pem}:/tls/ca.pem:ro
+      - ./local-admin.py:/local-admin.py:ro
+      - local-admin-data:/state
+    depends_on:
+      coordinator:
+        condition: service_healthy
+
   pool-init:
     image: python:3.13-alpine
     command: ["python", "/provision-pool.py"]
     environment:
-      CITRUS_DIST_AUTH_TOKEN: ${CITRUS_DIST_AUTH_TOKEN:-}
+      CITRUS_DIST_PROVISIONER_CLIENT_ID: ${CITRUS_DIST_PROVISIONER_CLIENT_ID:-}
+      CITRUS_DIST_PROVISIONER_CLIENT_SECRET: ${CITRUS_DIST_PROVISIONER_CLIENT_SECRET:-}
+      CITRUS_DIST_COORDINATOR_URL: https://coordinator:8765
+      CITRUS_DIST_CA_FILE: /tls/ca.pem
     volumes:
+      - ${CITRUS_DIST_CA_FILE:-./tls/ca.pem}:/tls/ca.pem:ro
       - ./provision-pool.py:/provision-pool.py:ro
       - pool-registration:/registration
     depends_on:
-      coordinator:
-        condition: service_healthy
+      local-admin:
+        condition: service_completed_successfully
 
   worker:
     build:
@@ -82,8 +107,8 @@ services:
       CITRUS_DIST_WORKER_DRAIN_TIMEOUT: ${CITRUS_DIST_WORKER_DRAIN_TIMEOUT:-10m}
       CITRUS_DIST_SHARED_INPUTS_DIR: /var/lib/citrus/shared-base-inputs
       CITRUS_DIST_COMPOSE_WORKER: "true"
-      CITRUS_DIST_COORDINATOR_URL: http://coordinator:8765
-      CITRUS_DIST_AUTH_TOKEN: ${CITRUS_DIST_AUTH_TOKEN:-}
+      CITRUS_DIST_COORDINATOR_URL: https://coordinator:8765
+      CITRUS_DIST_CA_FILE: /tls/ca.pem
       CITRUS_DIST_WORKER_CAPABILITIES: ${CITRUS_DIST_WORKER_CAPABILITIES:-docker=true}
       TESTCONTAINERS_HOST_OVERRIDE: citrus-docker-host
       TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE: ${CITRUS_DIST_DOCKER_SOCKET:-/var/run/docker.sock}
@@ -92,6 +117,7 @@ services:
     group_add:
       - "${CITRUS_DIST_DOCKER_GID:-0}"
     volumes:
+      - ${CITRUS_DIST_CA_FILE:-./tls/ca.pem}:/tls/ca.pem:ro
       - pool-registration:/registration:ro
       - type: bind
         source: ${CITRUS_DIST_DOCKER_SOCKET:-/var/run/docker.sock}
@@ -109,6 +135,7 @@ services:
     restart: on-failure
 
 volumes:
+  local-admin-data:
   postgres-data:
   coordinator-data:
   pool-registration:
