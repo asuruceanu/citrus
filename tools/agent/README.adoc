@@ -1,5 +1,17 @@
 = Citrus Agent
 
-The Citrus agent is a Quarkus web application capable of running Citrus tests.
-The agent can be used as a local service or as a Docker image deployed to Kubernetes to run tests inside the platform.
+Citrus Agent is a Vert.x HTTP server for running Citrus tests. It exposes a REST API and a Web UI.
+It runs matching tests at startup by default and accepts on-demand test requests.
 
+With the executable `citrus-agent.jar` and its packaged `lib/` directory beside it, start the standalone server
+and open http://localhost:4567[the agent Web UI].
+
+[source,bash]
+----
+java -jar citrus-agent.jar
+----
+
+To run a Test Distribution worker, use `java -jar citrus-test-distribution-worker.jar` (see the link:../../src/manual/tools-test-distribution.adoc#tools-test-distribution-workers[worker installation section] of the manual). Citrus Agent does not act as a Test Distribution worker.
+
+See the link:../../src/manual/agent.adoc[agent manual] for REST operations and deployment examples, and the
+link:../../src/manual/tools-test-distribution.adoc[Test Distribution manual] for worker settings and lifecycle.

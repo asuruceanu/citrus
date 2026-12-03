@@ -34,6 +34,7 @@ public class CitrusFrameworkMethod extends FrameworkMethod implements TestSource
     private final String testName;
     private final String packageName;
 
+    private String sourceDisplayName;
     private String sourceType;
     private TestSource source;
 
@@ -68,6 +69,14 @@ public class CitrusFrameworkMethod extends FrameworkMethod implements TestSource
         this.sourceType = type;
         this.testName = testName;
         this.packageName = packageName;
+    }
+
+    void distinguishSource() {
+        sourceDisplayName = getName() + "[" + (source != null ? source.getFilePath() : packageName + "." + testName) + "]";
+    }
+
+    public String getSourceDisplayName() {
+        return sourceDisplayName;
     }
 
     public String getSourceType() {
