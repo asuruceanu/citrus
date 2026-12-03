@@ -1,4 +1,5 @@
 import { validateFields } from './auth/validation.js';
+import { dashboardTheme, STORAGE_THEME_KEY } from './theme.js';
 import { citrusLogoSvg, brandWords } from './brand.js';
 /*
  * Copyright the original author or authors.
@@ -13,7 +14,6 @@ import { html } from './vendor/htm-mini.js';
 import { openPicker } from './search-picker.js';
 import { renderUsageChart } from './usage-chart.js';
 
-const STORAGE_THEME_KEY = 'citrus.dist.theme';
 const STORAGE_LOG_WRAP_KEY = 'citrus.dist.logWrap';
 const POLL_INTERVAL_MS = 4000;
 const AGENT_POOLS_API = '/api/v1/agent-pools';
@@ -34,7 +34,7 @@ const state = {
   detailTab: 'waterfall', // 'waterfall' | 'tests' | 'failures' | 'files'
   sidebarCollapsed: false,
   mobileMenuOpen: false,
-  theme: localStorage.getItem(STORAGE_THEME_KEY) || 'dark',
+  theme: dashboardTheme(),
   authError: '',
   sseConnected: false,
   toastMessage: '',

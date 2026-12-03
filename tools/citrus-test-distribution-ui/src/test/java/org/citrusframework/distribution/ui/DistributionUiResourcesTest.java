@@ -58,6 +58,7 @@ class DistributionUiResourcesTest {
         ClassLoader cl = Thread.currentThread().getContextClassLoader();
 
         try (InputStream index = cl.getResourceAsStream("META-INF/resources/dist-ui/index.html");
+             InputStream theme = cl.getResourceAsStream("META-INF/resources/dist-ui/theme.css");
              InputStream styles = cl.getResourceAsStream("META-INF/resources/dist-ui/styles.css");
              InputStream app = cl.getResourceAsStream("META-INF/resources/dist-ui/app.js");
              InputStream chart = cl.getResourceAsStream("META-INF/resources/dist-ui/usage-chart.js");
@@ -70,8 +71,9 @@ class DistributionUiResourcesTest {
             assertThat(htm).isNotNull();
 
             String stylesText = new String(styles.readAllBytes(), StandardCharsets.UTF_8);
+            assertThat(theme).isNotNull();
+            assertThat(new String(theme.readAllBytes(), StandardCharsets.UTF_8)).contains("--citrus-orange: #f5921d");
             assertThat(stylesText)
-                    .contains("--citrus-orange: #f5921d")
                     .contains(".btn-danger")
                     .contains(".session-failure-banner")
                     .contains(".pager {")

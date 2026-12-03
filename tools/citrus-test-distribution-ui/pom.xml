@@ -56,7 +56,7 @@
               <outputDirectory>${project.build.outputDirectory}/META-INF/resources/dist-ui/help</outputDirectory>
               <outputFile>index.html</outputFile>
               <attributes>
-                <docinfo>shared-head</docinfo>
+                <docinfo>shared-head,private-head</docinfo>
                 <nofooter>true</nofooter>
                 <toc>left</toc>
                 <toc-title>Dashboard guide</toc-title>

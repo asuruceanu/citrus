@@ -75,7 +75,7 @@ class DistributionCoordinatorUiTest {
             }
 
             HttpResponse<String> cssResp = client.send(
-                    HttpRequest.newBuilder(URI.create(server.baseUrl() + "/ui/styles.css")).GET().build(),
+                    HttpRequest.newBuilder(URI.create(server.baseUrl() + "/ui/theme.css")).GET().build(),
                     HttpResponse.BodyHandlers.ofString());
             assertThat(cssResp.statusCode()).isEqualTo(200);
             assertThat(cssResp.body()).contains("--citrus-orange: #f5921d");

@@ -21,5 +21,29 @@ it('Help opens the packaged guide beside the current dashboard page', async ({
   await it.expect(guide.locator('#footer, #footer-sponsor')).toHaveCount(0);
   const logo = await guide.locator('#toctitle').evaluate(title => getComputedStyle(title,'::before').backgroundImage);
   it.expect(logo).toContain('/images/ctd/wordmark.png');
+  const sections = guide.getByRole('navigation', { name: 'Guide sections' });
+  const headings = await guide.locator('#content h2[id], #content h3[id]').evaluateAll(nodes => nodes.map(node => '#' + node.id));
+  const links = await sections.getByRole('link').evaluateAll(nodes => nodes.map(node => node.getAttribute('href')));
+  it.expect(links).toEqual(headings);
+  const pools = sections.getByRole('link', { name: 'Pool credentials', exact: true });
+  await pools.click();
+  await it.expect(guide).toHaveURL(/#ctd-guide-pool-credentials$/);
+  await it.expect(pools).toHaveAttribute('aria-current', 'location');
+
+  // Use the dashboard's real toggle to verify the already-open Help tab updates.
+  await it.expect(guide.locator('html')).toHaveAttribute('data-theme', 'dark');
+  await page.getByRole('button', { name: 'Toggle dark or light theme' }).click();
+  await it.expect(guide.locator('html')).toHaveAttribute('data-theme', 'light');
+  await guide.reload();
+  await it.expect(guide.locator('html')).toHaveAttribute('data-theme', 'light');
+
+  await guide.setViewportSize({ width: 390, height: 844 });
+  const menu = guide.getByRole('button', { name: 'Guide sections' });
+  await it.expect(menu).toHaveAttribute('aria-expanded', 'false');
+  await menu.click();
+  await sections.getByRole('link', { name: 'Build Sessions', exact: true }).click();
+  await it.expect(guide).toHaveURL(/#_build_sessions$/);
+  await it.expect(menu).toHaveAttribute('aria-expanded', 'false');
+  await it.expect(guide.locator('#_build_sessions')).toBeInViewport();
   await it.expect(page).toHaveURL(/#providers$/);
 });
