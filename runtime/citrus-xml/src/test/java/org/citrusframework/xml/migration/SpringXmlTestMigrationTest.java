@@ -30,6 +30,7 @@ import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
@@ -209,7 +210,7 @@ public class SpringXmlTestMigrationTest extends AbstractXmlActionTest {
         RepeatOnErrorUntilTrue repeatOnError = (RepeatOnErrorUntilTrue) result.getTestAction(actionIndex++);
         Assertions.assertEquals("e gt= 2", repeatOnError.getCondition());
         Assertions.assertEquals("e", repeatOnError.getIndexName());
-        Assertions.assertEquals(10L, repeatOnError.getAutoSleep());
+        Assertions.assertEquals(Duration.ofMillis(10), repeatOnError.getAutoSleepDuration());
 
         Assertions.assertEquals("1 = 1", ((Conditional) result.getTestAction(actionIndex++)).getCondition());
         Assertions.assertEquals("org.citrusframework.exceptions.CitrusRuntimeException", ((Catch) result.getTestAction(actionIndex++)).getException());
@@ -668,18 +669,20 @@ public class SpringXmlTestMigrationTest extends AbstractXmlActionTest {
     }
 
     @Test
-    public void shouldMarkUnsupportedElements() throws Exception {
+    public void shouldMigrateSupportedElementsAndMarkUnsupportedWaitTimeout() throws Exception {
         String migrated = migrateTest("UnsupportedIT.xml");
 
         List<String> warnings = SpringXmlTestMigration.getWarnings(migrated);
-        Assertions.assertEquals(3, warnings.size());
-        Assertions.assertEquals("Unsupported test action 'java' (http://www.citrusframework.org/schema/testcase) has been copied as is - please migrate it manually", warnings.get(0));
-        Assertions.assertEquals("Unsupported test action 'input' (http://www.citrusframework.org/schema/testcase) has been copied as is - please migrate it manually", warnings.get(1));
-        Assertions.assertEquals("Unable to convert wait timeout of '${waitTime}' seconds - please set the timeout in milliseconds manually", warnings.get(2));
+        Assertions.assertEquals(1, warnings.size());
+        Assertions.assertEquals("Unable to convert wait timeout of '${waitTime}' seconds - please set the timeout in milliseconds manually", warnings.get(0));
 
         Document document = parse(migrated);
-        assertXPath(document, "sayHello", "/t:test/t:actions/s:java/s:method/@name");
-        assertXPath(document, "answer", "/t:test/t:actions/s:input/@variable");
+        assertXPath(document, "sayHello", "/t:test/t:actions/t:java/t:method/@name");
+        assertXPath(document, "sampleBean", "/t:test/t:actions/t:java[2]/@ref");
+        assertXPath(document, "Reference invocation", "/t:test/t:actions/t:java[2]/t:description");
+        assertXPath(document, "Continue?", "/t:test/t:actions/t:input/@message");
+        assertXPath(document, "answer", "/t:test/t:actions/t:input/@variable");
+        assertXPath(document, "yes/no", "/t:test/t:actions/t:input/@valid-answers");
         assertXPath(document, "zookeeperClient", "/t:test/t:actions/t:zookeeper/@client");
         assertXPath(document, "1", "count(/t:test/t:actions/t:zookeeper/t:info)");
         assertXPath(document, "i lt 3", "/t:test/t:actions/t:iterate/@condition");
@@ -715,7 +718,7 @@ public class SpringXmlTestMigrationTest extends AbstractXmlActionTest {
             Assertions.assertEquals(SpringXmlTestMigration.getWarnings(content), migrated.warnings());
         }
 
-        Assertions.assertEquals(3, result.migrated().get(6).warnings().size());
+        Assertions.assertEquals(1, result.migrated().get(6).warnings().size());
 
         Template template = new XmlTemplateLoader()
                 .withReferenceResolver(context.getReferenceResolver())

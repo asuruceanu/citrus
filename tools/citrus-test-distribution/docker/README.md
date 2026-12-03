@@ -115,6 +115,24 @@ detects the socket group and adds it to each worker. Tests connect to published 
 the engine's host gateway. Run trusted tests on this local stack because the socket gives
 worker code control over the developer's Docker engine.
 
+## Profile Java processes
+
+Use [capture-jfr.sh](capture-jfr.sh) to collect a bounded Java Flight Recorder profile from a running Docker
+container. It attaches to one JVM without restarting the container. Use it during a diagnostic run so that
+sampling overhead stays out of your wall-time benchmark.
+
+```sh
+docker exec citrus-test-distribution-coordinator-1 jcmd -l
+mkdir -p target
+./tools/citrus-test-distribution/docker/capture-jfr.sh citrus-test-distribution-coordinator-1 7 60 target/coordinator.jfr
+"$JAVA_HOME/bin/jfr" summary target/coordinator.jfr
+```
+
+Use the PID reported by `jcmd -l` and choose a new output file. Profile the coordinator for scheduling, HTTP,
+and database activity. Profile a worker slot for artifact preparation and result reporting. For tests in a
+forked JVM, list the processes in the assigned worker container while the partition runs and select
+`ForkedPartitionMain`. That JVM includes any coordinator instantiated inside the test.
+
 ## Run tests from the checkout
 
 With the stack running, use [run-tests.sh](run-tests.sh) to run Maven `verify` for a module by its

@@ -46,6 +46,7 @@ import java.util.function.Predicate;
 import java.util.stream.Stream;
 
 import com.sun.net.httpserver.HttpServer;
+import org.citrusframework.testsupport.PostgresTestDatabase;
 import org.citrusframework.distribution.annotations.LocalOnly;
 import org.citrusframework.distribution.annotations.RemoteOnly;
 import org.citrusframework.distribution.coordinator.DistributionCoordinatorConfig;
@@ -501,7 +502,9 @@ class DistributedLauncherTest {
             DistributionCoordinatorServer coordinator = new DistributionCoordinatorServer(AuthenticatedTestCluster.configuration()
                     .port(0)
                     .cacheDir(tempDir.resolve("coordinator-cache"))
-                    .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("launcher_ws_" + System.nanoTime()) + ";shutdown=true")
+                    .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+                    .jdbcUsername(PostgresTestDatabase.username())
+                    .jdbcPassword(PostgresTestDatabase.password())
                     .build());
             var identity = AuthenticatedTestCluster.start(coordinator);
             System.setProperty(DistributionSettings.CI_CLIENT_ID_PROPERTY,identity.clientId);
@@ -564,7 +567,9 @@ class DistributedLauncherTest {
         DistributionCoordinatorConfig coordinatorCfg = AuthenticatedTestCluster.configuration()
                 .port(0)
                 .cacheDir(tempDir.resolve("coordinator-cache"))
-                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("junit_dist_" + System.nanoTime()) + ";shutdown=true")
+                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+                .jdbcUsername(PostgresTestDatabase.username())
+                .jdbcPassword(PostgresTestDatabase.password())
                 .build();
 
         try (DistributionCoordinatorServer coordinator = new DistributionCoordinatorServer(coordinatorCfg)) {
@@ -1233,7 +1238,9 @@ class DistributedLauncherTest {
         DistributionCoordinatorServer coordinator = new DistributionCoordinatorServer(AuthenticatedTestCluster.configuration()
                 .port(0)
                 .cacheDir(coordinatorCacheDir)
-                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("launcher_warm_" + System.nanoTime()) + ";shutdown=true")
+                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+                .jdbcUsername(PostgresTestDatabase.username())
+                .jdbcPassword(PostgresTestDatabase.password())
                 .build());
         var identity = AuthenticatedTestCluster.start(coordinator);
             System.setProperty(DistributionSettings.CI_CLIENT_ID_PROPERTY,identity.clientId);

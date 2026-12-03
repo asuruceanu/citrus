@@ -33,6 +33,7 @@ import java.util.stream.Stream;
 
 import io.vertx.core.Vertx;
 import io.vertx.core.http.ServerWebSocket;
+import org.citrusframework.testsupport.PostgresTestDatabase;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.WorkerCacheCliOptions;
@@ -385,7 +386,9 @@ class DistributionWorkerMainTest {
     void shouldExitIndefiniteWorkerOnRegistrationRejection() throws Exception {
         var config = AuthenticatedTestCluster.configuration().port(0).requireAgentPool(true)
                 .cacheDir(tempDir.resolve("coordinator"))
-                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("main-reject") + ";shutdown=true").build();
+                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+                .jdbcUsername(PostgresTestDatabase.username())
+                .jdbcPassword(PostgresTestDatabase.password()).build();
         try (var coordinator = new DistributionCoordinatorServer(config)) {
             AuthenticatedTestCluster.start(coordinator);
             assertTimeoutPreemptively(Duration.ofSeconds(5), () ->
@@ -485,7 +488,9 @@ class DistributionWorkerMainTest {
         DistributionCoordinatorConfig config = AuthenticatedTestCluster.configuration()
                 .port(0)
                 .cacheDir(tempDir.resolve(name + "-coordinator-cache"))
-                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("worker_main_" + name + "_" + System.nanoTime()) + ";shutdown=true")
+                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+                .jdbcUsername(PostgresTestDatabase.username())
+                .jdbcPassword(PostgresTestDatabase.password())
                 .build();
         DistributionCoordinatorServer coordinator = new DistributionCoordinatorServer(config);
         AuthenticatedTestCluster.start(coordinator);

@@ -1,10 +1,10 @@
 import { Interaction } from '@serenity-js/core';
 import type { Locator } from '@playwright/test';
-import { Click, Enter, Key, Press } from '@serenity-js/web';
+import { Enter, Key, Press } from '@serenity-js/web';
 import { administrator } from './actors';
 import { it } from './fixtures/coordinator.fixture';
 import { open, setup, signIn } from './tasks/accounts';
-import { button, field } from './ui/account';
+import { field } from './ui/account';
 
 it('Historical Usage explains invalid capability filters on blur and accepts a correction', async ({
   coordinator: c, actorCalled, page,
@@ -41,7 +41,8 @@ it('Test History distinguishes a failed load from an empty result and supports r
   await it.expect(empty).toHaveCount(0);
 
   await page.unroute(history);
-  await actor.attemptsTo(Click.on(button('Retry')));
+  // Dashboard refreshes can replace the button while the browser is preparing the click.
+  await actor.attemptsTo(Interaction.where('#actor retries loading test history', () => retry.click()));
   await it.expect(empty).toBeVisible();
   await it.expect(retry).toHaveCount(0);
 });

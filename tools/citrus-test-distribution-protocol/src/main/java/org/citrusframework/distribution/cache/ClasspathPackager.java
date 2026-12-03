@@ -30,13 +30,18 @@ import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.security.DigestOutputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.regex.Pattern;
 import java.util.zip.Deflater;
 import java.util.zip.ZipEntry;
@@ -65,6 +70,17 @@ public final class ClasspathPackager {
      * epoch would need one). Not 1980-01-01T00:00, which the JDK reserves as its "before 1980" marker.
      */
     private static final LocalDateTime ZIP_ENTRY_TIME = LocalDateTime.of(1980, 2, 1, 0, 0);
+
+    private record JarStamp(long device, long inode, long size, FileTime changed) { }
+
+    private record HashedJar(JarStamp stamp, String digest) { }
+
+    private static final Map<Path, HashedJar> HASHED_JARS = Collections.synchronizedMap(new LinkedHashMap<>(256, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<Path, HashedJar> eldest) {
+            return size() > 2048;
+        }
+    });
 
     private ClasspathPackager() {
     }
@@ -111,10 +127,42 @@ public final class ClasspathPackager {
             return new PackagedArtifact(ref, null, zipBytes);
         }
         long size = Files.size(normalized);
-        String sha256 = sha256Hex(normalized);
+        String sha256 = classpathDigest(normalized);
         String name = normalized.getFileName() != null ? normalized.getFileName().toString() : "artifact.jar";
         ArtifactRef ref = new ArtifactRef(name, sha256, ArtifactKind.JAR, size);
         return new PackagedArtifact(ref, normalized, null);
+    }
+
+    // A launcher can submit the same large libraries repeatedly in one JVM. Cache only sender-side packaging.
+    // The receiving cache still hashes the bytes it gets, and explicit integrity checks always read the file.
+    private static String classpathDigest(Path path) throws IOException {
+        if (!path.getFileName().toString().endsWith(".jar")
+                || !path.getFileSystem().supportedFileAttributeViews().contains("unix")) {
+            return sha256Hex(path);
+        }
+        JarStamp before = jarStamp(path);
+        if (before == null) {
+            return sha256Hex(path);
+        }
+        HashedJar cached = HASHED_JARS.get(path);
+        if (cached != null && before.equals(cached.stamp())) {
+            return cached.digest();
+        }
+        String digest = sha256Hex(path);
+        if (before.equals(jarStamp(path))) {
+            HASHED_JARS.put(path, new HashedJar(before, digest));
+        }
+        return digest;
+    }
+
+    private static JarStamp jarStamp(Path path) throws IOException {
+        var attrs = Files.readAttributes(path, "unix:isRegularFile,dev,ino,size,ctime", LinkOption.NOFOLLOW_LINKS);
+        FileTime changed = (FileTime) attrs.get("ctime");
+        // ctime changes even if a writer restores mtime. Wait out coarse timestamp resolution before reuse.
+        if (!Boolean.TRUE.equals(attrs.get("isRegularFile")) || !changed.toInstant().isBefore(Instant.now().minusSeconds(2))) {
+            return null;
+        }
+        return new JarStamp((long) attrs.get("dev"), (long) attrs.get("ino"), (long) attrs.get("size"), changed);
     }
 
     /**

@@ -34,6 +34,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.function.UnaryOperator;
 
+import org.citrusframework.testsupport.PostgresTestDatabase;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.coordinator.WorkerTestClient.WsCollector;
 import org.citrusframework.distribution.model.ArtifactKind;
@@ -430,7 +431,7 @@ class CoordinatorPoolExhaustionTest {
     @Test
     void shouldKeepAndRetryAWorkerRowTheWriterCouldNotStore() throws Exception {
         var settings = new ConnectionPoolSettings(POOL_SIZE, 0, Duration.ofMillis(MAX_WAIT_MS));
-        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:pool_writer_" + System.nanoTime(), "SA", "", settings)) {
+        try (var store = new JdbcDistributionStore(PostgresTestDatabase.newDatabaseUrl(), PostgresTestDatabase.username(), PostgresTestDatabase.password(), settings)) {
             store.initialize();
             var failures = new Semaphore(0);
             try (var writer = new LatestValueWriter<WorkerRecord>("pool-test-writer", (id, row) -> {
@@ -492,7 +493,9 @@ class CoordinatorPoolExhaustionTest {
         return AuthenticatedTestCluster.configuration()
                 .port(0)
                 .cacheDir(tempDir.resolve(name + "-cache"))
-                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("pool_" + name + "_" + System.nanoTime()) + ";shutdown=true")
+                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+                .jdbcUsername(PostgresTestDatabase.username())
+                .jdbcPassword(PostgresTestDatabase.password())
                 .jdbcPoolMaxTotal(POOL_SIZE)
                 .jdbcPoolMinIdle(0)
                 .jdbcPoolMaxWaitMs(MAX_WAIT_MS);
