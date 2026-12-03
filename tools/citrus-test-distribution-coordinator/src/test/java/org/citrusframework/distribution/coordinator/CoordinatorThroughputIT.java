@@ -83,7 +83,7 @@ class CoordinatorThroughputIT {
     private static final int DASHBOARD_READERS = 12;
 
     /** The reader tolerates slow reads (they are what the benchmark measures) instead of timing out after 5s. */
-    private static final HttpClient READER = HttpClient.newHttpClient();
+    private static final HttpClient READER = AuthenticatedTestCluster.http;
 
     @TempDir
     Path tempDir;
@@ -110,13 +110,18 @@ class CoordinatorThroughputIT {
         runBenchmark("postgres", postgres(), true);
     }
 
+    @Test
+    void dashboardAndWorkerResultsRemainAvailableDuringAuthenticationLoad() throws Exception {
+        runBenchmark("hsqldb", hsqldb("bench-auth"), true, true);
+    }
+
     private DistributionCoordinatorConfig.Builder hsqldb(String name) {
-        return DistributionCoordinatorConfig.builder().port(0).cacheDir(tempDir.resolve(name + "-cache"))
+        return AuthenticatedTestCluster.configuration().port(0).cacheDir(tempDir.resolve(name + "-cache"))
                 .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve(name) + ";shutdown=true");
     }
 
     private DistributionCoordinatorConfig.Builder postgres() {
-        return DistributionCoordinatorConfig.builder().port(0).cacheDir(tempDir.resolve("cache"))
+        return AuthenticatedTestCluster.configuration().port(0).cacheDir(tempDir.resolve("cache"))
                 .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
                 .jdbcUsername(PostgresTestDatabase.username())
                 .jdbcPassword(PostgresTestDatabase.password());
@@ -124,9 +129,14 @@ class CoordinatorThroughputIT {
 
     private void runBenchmark(String store, DistributionCoordinatorConfig.Builder configBuilder, boolean dashboard)
             throws Exception {
+        runBenchmark(store, configBuilder, dashboard, false);
+    }
+
+    private void runBenchmark(String store, DistributionCoordinatorConfig.Builder configBuilder, boolean dashboard,
+                              boolean authenticationLoad) throws Exception {
         DistributionCoordinatorConfig config = configBuilder.build();
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(config)) {
-            server.start();
+            var identity = AuthenticatedTestCluster.start(server);
             String sessionUrl = createSessionAndSubmitWork(server);
             List<String> readUrls = dashboard ? List.of(sessionUrl, server.baseUrl() + "/api/v1/sessions",
                     server.baseUrl() + "/api/v1/tests/history", server.baseUrl() + "/api/v1/workers") : List.of(sessionUrl);
@@ -134,12 +144,20 @@ class CoordinatorThroughputIT {
             Metrics metrics = new Metrics();
             AtomicBoolean reading = new AtomicBoolean(true);
             ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
-            ExecutorService pool = Executors.newFixedThreadPool(WORKERS + readers);
+            int authClients = authenticationLoad ? 12 : 0;
+            ExecutorService pool = Executors.newFixedThreadPool(WORKERS + readers + authClients);
             try {
                 List<Future<?>> readerTasks = new ArrayList<>();
                 for (int i = 0; i < readers; i++) {
                     int offset = i;
                     readerTasks.add(pool.submit(() -> readRepeatedly(readUrls, offset, dashboard ? 0 : 20, reading, metrics)));
+                }
+                for (int i = 0; i < authClients; i++) {
+                    boolean exchange = i % 2 == 0;
+                    readerTasks.add(pool.submit(() -> {
+                        sendAuthRequests(server.baseUrl(), identity, exchange, reading, metrics);
+                        return null;
+                    }));
                 }
                 List<Future<?>> workers = new ArrayList<>();
                 for (int i = 0; i < WORKERS; i++) {
@@ -172,9 +190,39 @@ class CoordinatorThroughputIT {
             Collections.sort(reads);
             System.out.printf("BENCHMARK store=%s scenario=%s poolMaxTotal=%d workers=%d readers=%d events=%d wallMs=%d "
                             + "eventsPerSec=%d reads=%d readErrors=%d readP50Ms=%d readP95Ms=%d readMaxMs=%d%n", store,
-                    dashboard ? "dashboard" : "single-reader", config.jdbcPool().maxTotal(), WORKERS, readers, events,
+                    authenticationLoad ? "authentication" : dashboard ? "dashboard" : "single-reader", config.jdbcPool().maxTotal(), WORKERS, readers, events,
                     wallMs, wallMs == 0 ? 0 : events * 1000L / wallMs, reads.size(), metrics.readErrors.get(),
                     percentileMs(reads, 0.50), percentileMs(reads, 0.95), percentileMs(reads, 1.0));
+            if (authenticationLoad) {
+                assertThat(metrics.readErrors.get()).isZero();
+                assertThat(metrics.authAttempts.get()).isPositive();
+                System.out.printf("Authentication requests=%d retryable=%d%n", metrics.authAttempts.get(), metrics.overloaded.get());
+            }
+        }
+    }
+
+    private void sendAuthRequests(String base, AuthenticatedTestCluster identity, boolean exchange,
+                                  AtomicBoolean reading, Metrics metrics) throws Exception {
+        String path = exchange ? "/token" : "/api/authenticate";
+        String form = exchange ? "grant_type=client_credentials" : "username=fixture%40example.org&password=incorrect";
+        var request = HttpRequest.newBuilder(URI.create(base + path)).header("Content-Type", "application/x-www-form-urlencoded")
+                .POST(HttpRequest.BodyPublishers.ofString(form));
+        if (exchange) {
+            String credentials = identity.clientId + ":" + identity.clientSecret;
+            request.header("Authorization", "Basic " + java.util.Base64.getEncoder().encodeToString(
+                    credentials.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        }
+        var probe = request.build();
+        while (reading.get()) {
+            var reply = READER.send(probe, HttpResponse.BodyHandlers.discarding());
+            metrics.authAttempts.incrementAndGet();
+            if (reply.statusCode() == 503) {
+                assertThat(reply.headers().firstValue("Retry-After")).isPresent();
+                metrics.overloaded.incrementAndGet();
+                Thread.sleep(100);
+            } else {
+                assertThat(reply.statusCode()).isEqualTo(exchange ? 200 : 401);
+            }
         }
     }
 
@@ -189,7 +237,7 @@ class CoordinatorThroughputIT {
             String className = "org.example.Bench" + i;
             units.add(new WorkUnitSpec(className, className, null, null, Map.of(), 1_000L));
         }
-        var artifact = new ArtifactRef("test.jar", "b".repeat(64), ArtifactKind.JAR, 128L);
+        var artifact = AuthenticatedTestCluster.artifact(128);
         var submitted = postJson(server.baseUrl() + "/api/v1/sessions/" + session.sessionId() + "/work",
                 new SubmitWorkRequest("bench", "citrus-bench", List.of(artifact), Map.of(), units, 1, 0));
         assertThat(submitted.statusCode()).isEqualTo(200);
@@ -277,7 +325,7 @@ class CoordinatorThroughputIT {
             for (int i = offset; reading.get(); i++) {
                 String url = urls.get(i % urls.size());
                 long start = System.nanoTime();
-                var response = READER.send(HttpRequest.newBuilder(URI.create(url))
+                var response = READER.send(AuthenticatedTestCluster.request(URI.create(url))
                         .timeout(Duration.ofSeconds(WAIT_SECONDS)).GET().build(), HttpResponse.BodyHandlers.discarding());
                 metrics.readNanos.add(System.nanoTime() - start);
                 if (response.statusCode() != 200) {
@@ -319,6 +367,8 @@ class CoordinatorThroughputIT {
         final AtomicLong firstAssignNanos = new AtomicLong(Long.MAX_VALUE);
         final AtomicLong lastAckNanos = new AtomicLong(Long.MIN_VALUE);
         final List<Long> readNanos = Collections.synchronizedList(new ArrayList<>());
+        final AtomicLong authAttempts = new AtomicLong();
+        final AtomicLong overloaded = new AtomicLong();
         final AtomicLong readErrors = new AtomicLong();
     }
 }

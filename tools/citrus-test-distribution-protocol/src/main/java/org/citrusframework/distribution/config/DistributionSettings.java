@@ -70,10 +70,19 @@ public final class DistributionSettings {
 
     public static final String COORDINATOR_URL_PROPERTY = "citrus.test.distribution.coordinatorUrl";
     public static final String COORDINATOR_URL_ENV = "CITRUS_DIST_COORDINATOR_URL";
-    public static final String DEFAULT_COORDINATOR_URL = "http://localhost:8567";
+    public static final String DEFAULT_COORDINATOR_URL = "https://localhost:8567";
 
-    public static final String AUTH_TOKEN_PROPERTY = "citrus.test.distribution.authToken";
-    public static final String AUTH_TOKEN_ENV = "CITRUS_DIST_AUTH_TOKEN";
+    public static final String CI_CLIENT_ID_PROPERTY = "citrus.test.distribution.ciClientId";
+    public static final String CI_CLIENT_SECRET_PROPERTY = "citrus.test.distribution.ciClientSecret";
+
+    public static String ciClientId() {
+        return getString(CI_CLIENT_ID_PROPERTY, "CITRUS_DIST_CI_CLIENT_ID", null);
+    }
+
+    public static String ciClientSecret() {
+        return getString(CI_CLIENT_SECRET_PROPERTY, "CITRUS_DIST_CI_CLIENT_SECRET", null);
+    }
+
 
     public static final String FALLBACK_LOCAL_PROPERTY = "citrus.test.distribution.fallbackLocal";
     public static final String FALLBACK_LOCAL_ENV = "CITRUS_DIST_FALLBACK_LOCAL";
@@ -465,9 +474,6 @@ public final class DistributionSettings {
         return getString(prop, env, COORDINATOR_URL_PROPERTY, COORDINATOR_URL_ENV, defaultValue);
     }
 
-    public static String getAuthToken() {
-        return getString(AUTH_TOKEN_PROPERTY, AUTH_TOKEN_ENV, "");
-    }
 
     public static boolean isFallbackLocal() {
         return getBoolean(FALLBACK_LOCAL_PROPERTY, FALLBACK_LOCAL_ENV, true);

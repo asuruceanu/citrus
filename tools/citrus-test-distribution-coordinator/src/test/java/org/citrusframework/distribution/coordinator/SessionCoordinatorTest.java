@@ -2116,6 +2116,105 @@ class SessionCoordinatorTest {
         worker.send(WorkerWsMessage.WORKER_RENEW, Map.of("workerId", worker.connectionId, "poolId", pool, "registrationKey", key));
     }
 
+    @Test
+    void upgradeBindsKeyAndRechecksRevocationBeforeCredentialIssuance() {
+        var pool = coordinator.createAgentPool("TLS workers", JDK, true, null);
+        String id = pool.pool().poolId();
+        var key = pool.generatedKey();
+        var binding = coordinator.verifyWorkerUpgrade(id, key.metadata().keyId(), key.secretKey());
+        assertThat(binding).isPresent();
+        assertThat(coordinator.verifyWorkerUpgrade("other", key.metadata().keyId(), key.secretKey())).isEmpty();
+        assertThat(coordinator.verifyWorkerUpgrade(id, key.metadata().keyId(), "invalid")).isEmpty();
+        var registration = new WorkerRegisterPayload("replica", "host", "5.0", id, null, JDK, null);
+        var first = new java.util.ArrayList<WorkerWsMessage>();
+        var second = new java.util.ArrayList<WorkerWsMessage>();
+        coordinator.registerBoundWorker("first", binding.orElseThrow(), registration, first::add, () -> {});
+        coordinator.registerBoundWorker("second", binding.orElseThrow(), registration, second::add, () -> {});
+        assertThat(first.getFirst().payload().get("connectionCredential")).isInstanceOf(String.class)
+                .isNotEqualTo(second.getFirst().payload().get("connectionCredential"));
+        coordinator.revokeRegistrationKey(id, key.metadata().keyId());
+        assertThat(coordinator.verifyWorkerUpgrade(id, key.metadata().keyId(), key.secretKey())).isEmpty();
+        var late = new java.util.ArrayList<WorkerWsMessage>();
+        var closed = new java.util.concurrent.atomic.AtomicBoolean();
+        coordinator.registerBoundWorker("late", binding.orElseThrow(), registration, late::add, () -> closed.set(true));
+        assertThat(closed.get()).isTrue();
+        assertThat(late).extracting(WorkerWsMessage::type).containsExactly(WorkerWsMessage.WORKER_REJECTED);
+    }
+
+    @Test
+    void anExpiredConnectionCannotRenewItsOldTransferCredential() {
+        var clock = useControlledClock(true);
+        var pool = coordinator.createAgentPool("renewal", JDK, true, null);
+        var id = pool.pool().poolId();
+        var key = pool.generatedKey();
+        var binding = coordinator.verifyWorkerUpgrade(id, key.metadata().keyId(), key.secretKey()).orElseThrow();
+        var worker = new Worker("replica");
+        coordinator.registerBoundWorker("replica", binding, new WorkerRegisterPayload("replica", "host", JDK),
+                worker.received::add, () -> worker.closed = true);
+        clock.addAndGet(TimeUnit.MINUTES.toMillis(10));
+        worker.send(WorkerWsMessage.WORKER_RENEW, Map.of("workerId", "replica", "poolId", id));
+        assertThat(worker.closed).isTrue();
+        assertThat(worker.messagesOfType(WorkerWsMessage.WORKER_RENEWED)).isEmpty();
+    }
+
+    @Test
+    void durableResultsFromABoundWorkerRequireTheOriginalPoolAndKey() {
+        var pool = coordinator.createAgentPool("assignments", JDK, true, null);
+        var id = pool.pool().poolId();
+        var first = pool.generatedKey();
+        var second = coordinator.generateRegistrationKey(id, "different replica group").orElseThrow();
+        var registration = new WorkerRegisterPayload("replica", "host", JDK);
+        var assigned = new Worker("assigned");
+        coordinator.registerBoundWorker(assigned.connectionId,
+                coordinator.verifyWorkerUpgrade(id, first.metadata().keyId(), first.secretKey()).orElseThrow(),
+                registration, assigned.received::add, () -> {});
+        String session = newSession(1);
+        demand(session, "assigned", JDK);
+        var assignment = assigned.lastAssignment();
+        assigned.complete(assignment, assignment.attempt(), List.of());
+        var replacement = new Worker("replacement");
+        coordinator.registerBoundWorker(replacement.connectionId,
+                coordinator.verifyWorkerUpgrade(id, second.metadata().keyId(), second.secretKey()).orElseThrow(),
+                registration, replacement.received::add, () -> {});
+        var batch = passedBatch(assignment, "0000000000000000001-00000000-0000-0000-0000-000000000001", "late");
+        replacement.send(WorkerWsMessage.TEST_EVENTS, batch);
+        assertThat(store.listTestExecutions(session)).isEmpty();
+        assigned.send(WorkerWsMessage.TEST_EVENTS, batch);
+        assertThat(store.listTestExecutions(session)).hasSize(1);
+    }
+
+    @Test
+    void connectionTransfersStayWithTheirAssignedRunAndStopAtGraceDeadline() {
+        var now = useControlledClock(true);
+        var pool = coordinator.createAgentPool("assigned", JDK, true, null);
+        var id = pool.pool().poolId();
+        var key = pool.generatedKey();
+        var binding = coordinator.verifyWorkerUpgrade(id, key.metadata().keyId(), key.secretKey()).orElseThrow();
+        var worker = new Worker("first");
+        coordinator.registerBoundWorker("first", binding, new WorkerRegisterPayload("one", "host", JDK),
+                worker.received::add, () -> {});
+        String token = (String) worker.received.getFirst().payload().get("connectionCredential");
+        assertThatThrownBy(() -> coordinator.workerTransfer(token, "POST", "/api/v1/cache/missing"))
+                .isInstanceOf(org.citrusframework.distribution.store.JdbcBrowserSessionStore.Forbidden.class);
+        var session = newSession(1);
+        demand(session, "assigned", JDK);
+        String digest = "a".repeat(64);
+        String log = "/api/v1/sessions/" + session + "/test-log-blobs/" + digest;
+        coordinator.workerTransfer(token, "PUT", log);
+        assertThatThrownBy(() -> coordinator.workerTransfer(token, "PUT", log.replace(session, "other")))
+                .isInstanceOf(org.citrusframework.distribution.store.JdbcBrowserSessionStore.Forbidden.class);
+        assertThatThrownBy(() -> coordinator.workerTransfer(token, "GET", "/api/v1/cache/blobs/" + digest))
+                .isInstanceOf(org.citrusframework.distribution.store.JdbcBrowserSessionStore.Forbidden.class);
+        coordinator.revokeRegistrationKey(id, key.metadata().keyId());
+        coordinator.workerTransfer(token, "PUT", log);
+        now.addAndGet(3_600_000);
+        assertThatThrownBy(() -> coordinator.workerTransfer(token, "PUT", log))
+                .isInstanceOf(org.citrusframework.distribution.store.JdbcBrowserSessionStore.Unauthorized.class);
+        coordinator.handleWorkerDisconnect("first");
+        assertThatThrownBy(() -> coordinator.workerTransfer(token, "PUT", log))
+                .isInstanceOf(org.citrusframework.distribution.store.JdbcBrowserSessionStore.Unauthorized.class);
+    }
+
     private void assertRejected(Worker worker, String code) {
         assertThat(worker.messagesOfType(WorkerWsMessage.WORKER_REJECTED)).singleElement()
                 .satisfies(m -> assertThat(m.payload()).containsEntry("code", code));

@@ -70,6 +70,12 @@ final class CoordinatorBlobClient implements AutoCloseable {
     static final Duration TEST_LOG_UPLOAD_TIMEOUT = Duration.ofSeconds(30);
     static final String TEST_LOG_NAME = "test-logs.gz";
 
+    private volatile String connectionCredential;
+
+    void connectionCredential(String value) {
+        connectionCredential = value;
+    }
+
     private final DistributionWorkerConfig config;
     private final WorkerFileCache cache;
     private final HttpClient httpClient;
@@ -316,8 +322,9 @@ final class CoordinatorBlobClient implements AutoCloseable {
 
     private HttpRequest.Builder request(String path) {
         HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(config.coordinatorUrl() + path));
-        if (config.authToken() != null && !config.authToken().isBlank()) {
-            builder.header("Authorization", "Bearer " + config.authToken());
+        String secret = connectionCredential;
+        if (secret != null) {
+            builder.header("Authorization", "Bearer " + secret);
         }
         return builder;
     }

@@ -81,13 +81,13 @@ class CoordinatorPoolExhaustionTest {
     @TempDir
     Path tempDir;
 
-    private final HttpClient httpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+    private final HttpClient httpClient = HttpClient.newBuilder().sslContext(AuthenticatedTestCluster.tls).connectTimeout(Duration.ofSeconds(5)).build();
 
     @Test
     void shouldNotAcknowledgeATestBatchWhoseCommitCannotGetAConnection() throws Exception {
         var gate = new PoolGate();
         try (var server = new DistributionCoordinatorServer(config("batch").build(), gate)) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
             BuildSessionResponse session = createSession(server);
             WorkUnitSpec unit = new WorkUnitSpec("org.example.PoolIT", "org.example.PoolIT", null, null, Map.of(), 1_000L);
             submitWork(server, session, unit);
@@ -129,7 +129,7 @@ class CoordinatorPoolExhaustionTest {
     void shouldAcceptAResentCompletionWhoseFirstCommitCouldNotGetAConnection() throws Exception {
         var gate = new PoolGate();
         try (var server = new DistributionCoordinatorServer(config("completion").build(), gate)) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
             BuildSessionResponse session = createSession(server);
             WorkUnitSpec unit = new WorkUnitSpec("org.example.PoolIT", "org.example.PoolIT", null, null, Map.of(), 1_000L);
             submitWork(server, session, unit);
@@ -173,7 +173,7 @@ class CoordinatorPoolExhaustionTest {
     void shouldKeepAPartitionAssignedWhenItsStartCannotBeCommitted() throws Exception {
         var gate = new PoolGate();
         try (var server = new DistributionCoordinatorServer(config("started").build(), gate)) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
             BuildSessionResponse session = createSession(server);
             WorkUnitSpec unit = new WorkUnitSpec("org.example.PoolIT", "org.example.PoolIT", null, null, Map.of(), 1_000L);
             submitWork(server, session, unit);
@@ -210,7 +210,7 @@ class CoordinatorPoolExhaustionTest {
     void shouldKeepInputPreparationUnchangedWhenItCannotBeCommitted() throws Exception {
         var gate = new PoolGate();
         try (var server = new DistributionCoordinatorServer(config("inputs").build(), gate)) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
             BuildSessionResponse session = createSession(server);
             WorkUnitSpec unit = new WorkUnitSpec("org.example.PoolIT", "org.example.PoolIT", null, null, Map.of(), 1_000L);
             submitWork(server, session, unit);
@@ -246,7 +246,7 @@ class CoordinatorPoolExhaustionTest {
         long leaseMs = 60_000L;
         var config = config("sweep").leaseTimeoutMs(leaseMs).clock(clock::get).build();
         try (var server = new DistributionCoordinatorServer(config, gate)) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
             BuildSessionResponse session = createSession(server);
             WorkUnitSpec unit = new WorkUnitSpec("org.example.PoolIT", "org.example.PoolIT", null, null, Map.of(), 1_000L);
             submitWork(server, session, unit);
@@ -308,7 +308,7 @@ class CoordinatorPoolExhaustionTest {
     void shouldLeaveTheSessionRunningWhenItsAbortCannotBeCommitted() throws Exception {
         var gate = new PoolGate();
         try (var server = new DistributionCoordinatorServer(config("abort").build(), gate)) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
             BuildSessionResponse session = createSession(server);
             WorkUnitSpec unit = new WorkUnitSpec("org.example.PoolIT", "org.example.PoolIT", null, null, Map.of(), 1_000L);
             submitWork(server, session, unit);
@@ -387,7 +387,7 @@ class CoordinatorPoolExhaustionTest {
     void shouldAnswerRestCallsWithServiceUnavailableWhileThePoolIsExhausted() throws Exception {
         var gate = new PoolGate();
         try (var server = new DistributionCoordinatorServer(config("rest").build(), gate)) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
             try {
                 gate.hold();
                 HttpResponse<String> list = get(server.baseUrl() + "/api/v1/sessions");
@@ -409,17 +409,17 @@ class CoordinatorPoolExhaustionTest {
     void shouldEndEventStreamsWhoseReplayCannotGetAConnection() throws Exception {
         var gate = new PoolGate();
         try (var server = new DistributionCoordinatorServer(config("sse").build(), gate)) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
             BuildSessionResponse session = createSession(server);
             try {
                 gate.hold();
-                // Ending the stream makes EventSource reconnect with Last-Event-ID.
+                // The identity lookup must succeed before opening a replay stream.
                 for (String path : List.of("/api/v1/events/stream", "/api/v1/sessions/" + session.sessionId() + "/events")) {
                     HttpResponse<String> stream = httpClient.sendAsync(
-                            HttpRequest.newBuilder(URI.create(server.baseUrl() + path)).GET().build(),
+                            AuthenticatedTestCluster.request(URI.create(server.baseUrl() + path)).GET().build(),
                             HttpResponse.BodyHandlers.ofString()).get(BOUND_SECONDS, TimeUnit.SECONDS);
-                    assertThat(stream.statusCode()).as(path).isEqualTo(200);
-                    assertThat(stream.body()).as(path).startsWith(": connected");
+                    assertThat(stream.statusCode()).as(path).isEqualTo(503);
+                    assertThat(stream.headers().firstValue("Retry-After")).isPresent();
                 }
             } finally {
                 gate.release();
@@ -457,7 +457,7 @@ class CoordinatorPoolExhaustionTest {
     void shouldKeepSamplingUsageAfterTheStoreWasUnavailable() throws Exception {
         var gate = new PoolGate();
         try (var server = new DistributionCoordinatorServer(config("maintenance").usageSampleIntervalMs(50L).build(), gate)) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
             try {
                 gate.hold();
                 assertThat(gate.awaitFailures("recordUsageSample", 2)).as("failed samples while held").isTrue();
@@ -489,7 +489,7 @@ class CoordinatorPoolExhaustionTest {
     }
 
     private DistributionCoordinatorConfig.Builder config(String name) {
-        return DistributionCoordinatorConfig.builder()
+        return AuthenticatedTestCluster.configuration()
                 .port(0)
                 .cacheDir(tempDir.resolve(name + "-cache"))
                 .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("pool_" + name + "_" + System.nanoTime()) + ";shutdown=true")
@@ -499,7 +499,7 @@ class CoordinatorPoolExhaustionTest {
     }
 
     private HttpResponse<String> get(String url) throws Exception {
-        return httpClient.send(HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(BOUND_SECONDS)).GET().build(),
+        return httpClient.send(AuthenticatedTestCluster.request(URI.create(url)).timeout(Duration.ofSeconds(BOUND_SECONDS)).GET().build(),
                 HttpResponse.BodyHandlers.ofString());
     }
 
@@ -512,7 +512,7 @@ class CoordinatorPoolExhaustionTest {
 
     private static void submitWork(DistributionCoordinatorServer server, BuildSessionResponse session, WorkUnitSpec unit)
             throws Exception {
-        ArtifactRef artifact = new ArtifactRef("test.jar", "c".repeat(64), ArtifactKind.JAR, 128L);
+        ArtifactRef artifact = AuthenticatedTestCluster.artifact(128);
         assertThat(postJson(server.baseUrl() + "/api/v1/sessions/" + session.sessionId() + "/work",
                 new SubmitWorkRequest("sub-1", "citrus-http", List.of(artifact), Map.of(), List.of(unit), 1, 0))
                 .statusCode()).isEqualTo(200);

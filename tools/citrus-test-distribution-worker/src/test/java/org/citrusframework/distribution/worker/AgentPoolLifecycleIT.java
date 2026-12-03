@@ -16,6 +16,8 @@
 
 package org.citrusframework.distribution.worker;
 
+import org.citrusframework.distribution.coordinator.AuthenticatedTestCluster;
+
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -56,6 +58,15 @@ import org.junit.jupiter.api.io.TempDir;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class AgentPoolLifecycleIT {
+    @org.junit.jupiter.api.BeforeAll
+    static void trustLocalCoordinator() throws java.security.NoSuchAlgorithmException {
+        AuthenticatedTestCluster.trustTestCoordinator();
+    }
+
+    @org.junit.jupiter.api.AfterAll
+    static void restoreCoordinatorTrust() {
+        AuthenticatedTestCluster.restoreTrust();
+    }
 
     private static final String POOLS = "/agent-pools";
     private static final Map<String, String> DOCKER = Map.of("docker", "true");
@@ -68,15 +79,15 @@ class AgentPoolLifecycleIT {
     @TempDir
     Path tempDir;
     private String baseUrl;
-    private final HttpClient http = HttpClient.newHttpClient();
+    private final HttpClient http = AuthenticatedTestCluster.http;
 
     @Test
     void routesWorkToAuthenticatedPoolsAndRecordsUsageUntilKeyRevocation() throws Exception {
-        var config = DistributionCoordinatorConfig.builder().host("127.0.0.1").port(0)
+        var config = AuthenticatedTestCluster.configuration().host("127.0.0.1").port(0)
                 .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("db") + ";shutdown=true")
                 .cacheDir(tempDir.resolve("coordinator-cache")).requireAgentPool(true).usageSampleIntervalMs(100).build();
         try (var coordinator = new DistributionCoordinatorServer(config)) {
-            coordinator.start();
+            AuthenticatedTestCluster.start(coordinator);
             baseUrl = coordinator.baseUrl();
             var high = createPool("high-prio");
             var low = createPool("low-prio");
@@ -109,7 +120,7 @@ class AgentPoolLifecycleIT {
 
     private DistributionWorkerClient worker(String id, CreatedAgentPool pool, String key, Map<String, String> caps) {
         return new DistributionWorkerClient(DistributionWorkerConfig.builder().workerId(id).coordinatorUrl(baseUrl)
-                .poolId(pool.pool().poolId()).registrationKey(key).capabilities(caps).version("test-version")
+                .poolId(pool.pool().poolId()).registrationKeyId(pool.generatedKey().metadata().keyId()).registrationKey(key).capabilities(caps).version("test-version")
                 .cacheDir(tempDir.resolve(id)).cacheFreeSpaceBufferBytes(0).registrationRenewalIntervalMs(3_000)
                 .forkMode(DistributionSettings.WorkerForkMode.AUTO).cwdCheckMode(DistributionSettings.WorkerCwdCheckMode.OFF)
                 .build());
@@ -140,10 +151,9 @@ class AgentPoolLifecycleIT {
     private void exerciseBothPools(CreatedAgentPool high, CreatedAgentPool low) throws Exception {
         var artifact = ClasspathPackager.packagePath(Path.of(BlockingFixture.class.getProtectionDomain()
                 .getCodeSource().getLocation().toURI()));
-        var upload = HttpRequest.newBuilder(api("/cache/blobs/" + artifact.ref().sha256()))
-                .timeout(Duration.ofSeconds(10))
-                .PUT(HttpRequest.BodyPublishers.ofByteArray(artifact.bytes())).build();
-        assertThat(http.send(upload, HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(201);
+        var upload = AuthenticatedTestCluster.stage(AuthenticatedTestCluster.forUri(URI.create(baseUrl)).stagingCache(),
+                artifact.ref().sha256(),artifact.bytes());
+        assertThat(upload.statusCode()).isEqualTo(201);
 
         Path release = tempDir.resolve("release");
         String first = submit(artifact.ref(), release, "first");
@@ -179,6 +189,7 @@ class AgentPoolLifecycleIT {
         String session = "/sessions/" + DistributionJson.fromJson(created, BuildSessionResponse.class).sessionId();
         String fixture = BlockingFixture.class.getName();
         var unit = new WorkUnitSpec(fixture + "#hold", fixture, "hold", null, DOCKER, 500L);
+        AuthenticatedTestCluster.declare(api(session+"/cache").toString(),List.of(artifact.sha256()));
         request("POST", session + "/work", new SubmitWorkRequest(label, "pool-it", List.of(artifact),
                 Map.of("pool.it.release", release.toString(), "pool.it.started", tempDir.resolve(label).toString()),
                 List.of(unit), 0, 1), 200);
@@ -233,7 +244,7 @@ class AgentPoolLifecycleIT {
     }
 
     private String request(String method, String path, Object payload, int status) throws Exception {
-        var req = HttpRequest.newBuilder(api(path)).timeout(Duration.ofSeconds(10)).header("Content-Type", "application/json")
+        var req = (path.startsWith("/sessions") ? AuthenticatedTestCluster.ci(api(path)) : AuthenticatedTestCluster.request(api(path))).timeout(Duration.ofSeconds(10)).header("Content-Type", "application/json")
                 .method(method, payload == null ? HttpRequest.BodyPublishers.noBody()
                         : HttpRequest.BodyPublishers.ofString(DistributionJson.toJson(payload))).build();
         var response = http.send(req, HttpResponse.BodyHandlers.ofString());

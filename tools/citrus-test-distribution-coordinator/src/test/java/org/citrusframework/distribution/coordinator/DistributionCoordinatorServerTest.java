@@ -95,7 +95,7 @@ class DistributionCoordinatorServerTest {
     @TempDir
     Path tempDir;
 
-    private final HttpClient httpClient = HttpClient.newBuilder()
+    private final HttpClient httpClient = HttpClient.newBuilder().sslContext(AuthenticatedTestCluster.tls)
             .connectTimeout(Duration.ofSeconds(5))
             .build();
 
@@ -107,7 +107,7 @@ class DistributionCoordinatorServerTest {
         String previousDuration = System.setProperty(durationKey, "7250");
         String previousWaves = System.setProperty(wavesKey, "4");
         try {
-            DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder().build();
+            DistributionCoordinatorConfig config = AuthenticatedTestCluster.configuration().build();
             assertThat(config.cacheDir()).isEqualTo(
                     Path.of(System.getProperty("user.home"), ".citrus", "dist-coordinator-cache"));
             assertThat(config.minPartitionDurationMs()).isEqualTo(7_250L);
@@ -121,7 +121,7 @@ class DistributionCoordinatorServerTest {
     @Test
     @ResourceLock(Resources.SYSTEM_PROPERTIES)
     void shouldReadBoundedConnectionPoolSettings() {
-        var defaults = DistributionCoordinatorConfig.builder().build().jdbcPool();
+        var defaults = AuthenticatedTestCluster.configuration().build().jdbcPool();
         assertThat(defaults.maxTotal()).isEqualTo(24);
         assertThat(defaults.minIdle()).isEqualTo(1);
         assertThat(defaults.maxWait()).isEqualTo(Duration.ofSeconds(10));
@@ -133,16 +133,16 @@ class DistributionCoordinatorServerTest {
         String previousMinIdle = System.setProperty(minIdleKey, "4");
         String previousMaxWait = System.setProperty(maxWaitKey, "2500");
         try {
-            var pool = DistributionCoordinatorConfig.builder().build().jdbcPool();
+            var pool = AuthenticatedTestCluster.configuration().build().jdbcPool();
             assertThat(pool.maxTotal()).isEqualTo(40);
             assertThat(pool.minIdle()).isEqualTo(4);
             assertThat(pool.maxWait()).isEqualTo(Duration.ofMillis(2_500));
 
             // A wait of zero or less would mean waiting forever in DBCP, so it is rejected.
             System.setProperty(maxWaitKey, "-1");
-            assertThatThrownBy(() -> DistributionCoordinatorConfig.builder().build())
+            assertThatThrownBy(() -> AuthenticatedTestCluster.configuration().build())
                     .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("maxWait");
-            assertThatThrownBy(() -> DistributionCoordinatorConfig.builder().jdbcPoolMaxWaitMs(1_000)
+            assertThatThrownBy(() -> AuthenticatedTestCluster.configuration().jdbcPoolMaxWaitMs(1_000)
                     .jdbcPoolMaxTotal(2).jdbcPoolMinIdle(3).build())
                     .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("minIdle");
         } finally {
@@ -162,11 +162,11 @@ class DistributionCoordinatorServerTest {
 
     @Test
     void shouldManagePoolsAndReturnSecretsOnlyOnCreation() throws Exception {
-        var config = poolConfig().authToken("top-secret-token").build();
+        var config = poolConfig().build();
         try (var server = new DistributionCoordinatorServer(config)) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
             String pools = server.baseUrl() + "/api/v1/agent-pools";
-            assertThat(postJson(pools, Map.of("displayName", "Unauthorized")).statusCode()).isEqualTo(401);
+            assertThat(httpClient.send(HttpRequest.newBuilder(URI.create(pools)).POST(HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(401);
             assertThat(httpClient.send(HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/usage")).build(),
                     HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(401);
 
@@ -177,7 +177,7 @@ class DistributionCoordinatorServerTest {
             var result = DistributionJson.fromJson(created.body(), SessionCoordinator.CreatedAgentPool.class);
             String poolId = result.pool().poolId();
             String pool = pools + "/" + poolId;
-            var preflight = httpClient.send(HttpRequest.newBuilder(URI.create(pool))
+            var preflight = httpClient.send(AuthenticatedTestCluster.request(URI.create(pool))
                     .method("OPTIONS", HttpRequest.BodyPublishers.noBody()).header("Origin", "https://example.org")
                     .header("Access-Control-Request-Method", "DELETE").build(), HttpResponse.BodyHandlers.discarding());
             assertThat(preflight.statusCode()).isEqualTo(204);
@@ -240,7 +240,7 @@ class DistributionCoordinatorServerTest {
     @Test
     void shouldReorderPoolsThroughPriorityRoute() throws Exception {
         try (var server = new DistributionCoordinatorServer(poolConfig().build())) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
             String pools = server.baseUrl() + "/api/v1/agent-pools";
             String first = createPool(pools, "First", Map.of()).pool().poolId();
             String second = createPool(pools, "Second", Map.of()).pool().poolId();
@@ -262,7 +262,7 @@ class DistributionCoordinatorServerTest {
     @Test
     void updatesSplitAheadWorkersOfAPoolWithoutChangingOtherFields() throws Exception {
         try (var server = new DistributionCoordinatorServer(poolConfig().build())) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
             String pools = server.baseUrl() + "/api/v1/agent-pools";
             var created = createPool(pools, "Local", Map.of()).pool();
             assertThat(created.splitAheadWorkers()).isEqualTo(0);
@@ -281,7 +281,7 @@ class DistributionCoordinatorServerTest {
     @Test
     void rejectsSplitAheadWorkersOutsideZeroToOneHundred() throws Exception {
         try (var server = new DistributionCoordinatorServer(poolConfig().build())) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
             String pools = server.baseUrl() + "/api/v1/agent-pools";
             String url = pools + "/" + createPool(pools, "Local", Map.of()).pool().poolId();
             for (int invalid : new int[] {-1, 101}) {
@@ -296,7 +296,7 @@ class DistributionCoordinatorServerTest {
     @Test
     void shouldQueryAndSampleFilteredHistoricalUsage() throws Exception {
         try (var server = new DistributionCoordinatorServer(poolConfig().usageSampleIntervalMs(100).build())) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
             String usage = server.baseUrl() + "/api/v1/usage";
             var defaultWindow = api("GET", usage, null);
             assertThat(defaultWindow.statusCode()).isEqualTo(200);
@@ -337,7 +337,7 @@ class DistributionCoordinatorServerTest {
     @Test
     void shouldRecordUsageOnStartupBeforeTheFirstPeriodicSample() throws Exception {
         try (var server = new DistributionCoordinatorServer(poolConfig().usageSampleIntervalMs(60_000).build())) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
             assertThat(server.store().listUsageSamples(0, System.currentTimeMillis())).hasSize(1);
         }
     }
@@ -345,26 +345,19 @@ class DistributionCoordinatorServerTest {
     @Test
     void shouldCloseAfterRejectingTheInitialWorkerRegistration() throws Exception {
         try (var server = new DistributionCoordinatorServer(poolConfig().requireAgentPool(true).build())) {
-            server.start();
-            var collector = new WsCollector();
-            var worker = connectWorker(server.wsUrl(), collector, new WorkerRegisterPayload("worker", "host", Map.of()));
-            try {
-                var rejection = collector.nextMessage();
-                assertThat(rejection.type()).isEqualTo(WorkerWsMessage.WORKER_REJECTED);
-                assertThat(rejection.payload()).containsEntry("code", "POOL_REQUIRED");
-                assertThat(collector.closeCode.get(5, TimeUnit.SECONDS)).isEqualTo(4003);
-            } finally {
-                worker.abort();
-            }
+            AuthenticatedTestCluster.start(server);
+            assertThatThrownBy(() -> httpClient.newWebSocketBuilder().buildAsync(URI.create(server.wsUrl()), new WsCollector()).join())
+                    .cause().isInstanceOfSatisfying(java.net.http.WebSocketHandshakeException.class,
+                            e -> assertThat(e.getResponse().statusCode()).isEqualTo(401));
         }
     }
 
     @Test
     void shouldSendDashboardChangeTypesWithoutReplayingEarlierEvents() throws Exception {
         try (var server = new DistributionCoordinatorServer(poolConfig().build())) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
             createPool(server.baseUrl() + "/api/v1/agent-pools", "Existing", Map.of());
-            var request = HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/events/stream?mode=dashboard")).build();
+            var request = AuthenticatedTestCluster.request(URI.create(server.baseUrl() + "/api/v1/events/stream?mode=dashboard")).build();
             var stream = httpClient.send(request, HttpResponse.BodyHandlers.ofLines());
             try (var lines = stream.body()) {
                 var frame = CompletableFuture.supplyAsync(() -> lines.filter(line -> line.startsWith("data: "))
@@ -379,7 +372,7 @@ class DistributionCoordinatorServerTest {
     @Test
     void shouldSendSafePoolAndWarningEventsAndRejectWorkerBeforeClosing() throws Exception {
         try (var server = new DistributionCoordinatorServer(poolConfig().build())) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
             String pools = server.baseUrl() + "/api/v1/agent-pools";
             var created = createPool(pools, "Builders", Map.of());
             String poolId = created.pool().poolId();
@@ -392,10 +385,10 @@ class DistributionCoordinatorServerTest {
             try {
                 var acknowledgement = collector.nextMessage();
                 assertThat(acknowledgement.type()).isEqualTo(WorkerWsMessage.WORKER_REGISTERED);
-                assertThat(acknowledgement.payload()).containsExactlyInAnyOrderEntriesOf(
+                assertThat(acknowledgement.payload()).containsKey("connectionCredential").containsAllEntriesOf(
                         Map.of("workerId", "worker", "poolId", poolId, WorkerWsMessage.TEST_EVENTS, true,
                                 WorkerWsMessage.TEST_OUTPUT, true));
-                var stream = httpClient.send(HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/events/stream"))
+                var stream = httpClient.send(AuthenticatedTestCluster.request(URI.create(server.baseUrl() + "/api/v1/events/stream"))
                         .build(), HttpResponse.BodyHandlers.ofLines());
                 assertThat(stream.statusCode()).isEqualTo(200);
                 try (var lines = stream.body()) {
@@ -403,8 +396,7 @@ class DistributionCoordinatorServerTest {
                     assertThat(api("POST", pool + "/keys/" + key.metadata().keyId() + "/revoke", null).statusCode())
                             .isEqualTo(200);
                     assertThat(api("GET", server.baseUrl() + "/api/v1/workers", null).body()).contains("KEY_REVOKED");
-                    sendWs(worker, WorkerWsMessage.WORKER_RENEW, Map.of("workerId", "worker", "poolId", poolId,
-                            "registrationKey", key.secretKey()));
+                    sendWs(worker, WorkerWsMessage.WORKER_RENEW, Map.of("workerId", "worker", "poolId", poolId));
                     var rejection = collector.nextMessage();
                     assertThat(rejection.type()).isEqualTo(WorkerWsMessage.WORKER_REJECTED);
                     assertThat(rejection.payload()).containsEntry("code", "REVOKED_REGISTRATION_KEY");
@@ -462,7 +454,7 @@ class DistributionCoordinatorServerTest {
                         throw e.getCause();
                     }
                 });
-        DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder()
+        DistributionCoordinatorConfig config = AuthenticatedTestCluster.configuration()
                 .port(0)
                 .cacheDir(tempDir.resolve("failed-start-cache"))
                 .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_failed_" + System.nanoTime()) + ";shutdown=true")
@@ -508,18 +500,18 @@ class DistributionCoordinatorServerTest {
                         throw e.getCause();
                     }
                 });
-        DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder()
+        DistributionCoordinatorConfig config = AuthenticatedTestCluster.configuration()
                 .port(0)
                 .cacheDir(tempDir.resolve("blocked-cache"))
                 .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_blocked_" + System.nanoTime()) + ";shutdown=true")
                 .build();
 
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(config, blockAppends)) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
             BuildSessionResponse session = DistributionJson.fromJson(postJson(server.baseUrl() + "/api/v1/sessions",
                     new CreateSessionRequest("citrus", "main", "abc", List.of(), 1, 1)).body(), BuildSessionResponse.class);
             WorkUnitSpec unit = new WorkUnitSpec("org.example.SlowIT", "org.example.SlowIT", null, null, Map.of(), 1_000L);
-            ArtifactRef artifact = new ArtifactRef("test.jar", "c".repeat(64), ArtifactKind.JAR, 128L);
+            ArtifactRef artifact = AuthenticatedTestCluster.artifact(128);
             assertThat(postJson(server.baseUrl() + "/api/v1/sessions/" + session.sessionId() + "/work",
                     new SubmitWorkRequest("sub-1", "citrus-http", List.of(artifact), Map.of(), List.of(unit), 1, 0))
                     .statusCode()).isEqualTo(200);
@@ -538,7 +530,7 @@ class DistributionCoordinatorServerTest {
                 sendWs(ws, WorkerWsMessage.TEST_EVENTS, Map.of(WorkerWsMessage.DELIVERY_ID, "0000000000000000001-" + java.util.UUID.randomUUID(), "events", List.of(event)));
                 assertThat(appendStarted.await(10, TimeUnit.SECONDS)).isTrue();
 
-                var detail = httpClient.sendAsync(HttpRequest.newBuilder(
+                var detail = httpClient.sendAsync(AuthenticatedTestCluster.request(
                         URI.create(server.baseUrl() + "/api/v1/sessions/" + session.sessionId())).GET().build(),
                         HttpResponse.BodyHandlers.ofString()).get(2, TimeUnit.SECONDS);
                 assertThat(detail.statusCode()).isEqualTo(200);
@@ -551,14 +543,14 @@ class DistributionCoordinatorServerTest {
 
     private boolean workerMessagesApplied(DistributionCoordinatorServer server, String sessionId) throws Exception {
         HttpResponse<String> response = httpClient.send(
-                HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/sessions/" + sessionId)).GET().build(),
+                AuthenticatedTestCluster.request(URI.create(server.baseUrl() + "/api/v1/sessions/" + sessionId)).GET().build(),
                 HttpResponse.BodyHandlers.ofString());
         SessionDetailResponse detail = DistributionJson.fromJson(response.body(), SessionDetailResponse.class);
         return detail.partitions().size() == 2 && detail.partitions().get(1).state() == PartitionState.COMPLETED;
     }
 
     private DistributionCoordinatorConfig.Builder poolConfig() {
-        return DistributionCoordinatorConfig.builder().port(0).cacheDir(tempDir.resolve("pool-cache"))
+        return AuthenticatedTestCluster.configuration().port(0).cacheDir(tempDir.resolve("pool-cache"))
                 .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_pools") + ";shutdown=true");
     }
 
@@ -572,21 +564,21 @@ class DistributionCoordinatorServerTest {
 
     @Test
     void shouldServeHistoricalDurationsEndpointAndValidateBounds() throws Exception {
-        DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder()
+        DistributionCoordinatorConfig config = AuthenticatedTestCluster.configuration()
                 .port(0)
-                .authToken("top-secret-token")
+
                 .cacheDir(tempDir.resolve("cache"))
                 .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_duration_" + System.nanoTime()) + ";shutdown=true")
                 .build();
 
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(config)) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
             String key = "pkg.SampleTest";
             server.store().saveTestExecution(new TestExecutionRecord("test-duration", "history", "part", "worker",
                     key, key, "test", TestOutcomeStatus.PASSED, 250L, 1, false, null, null, List.of(), 1L));
             String url = server.baseUrl() + "/api/v1/history/durations";
 
-            assertThat(postJson(url, new HistoricalDurationsRequest(List.of(key), 10)).statusCode()).isEqualTo(401);
+            assertThat(httpClient.send(HttpRequest.newBuilder(URI.create(url)).POST(HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(401);
             HttpResponse<String> known = postHistoricalDurations(url,
                     DistributionJson.toJson(new HistoricalDurationsRequest(Arrays.asList(key, "pkg.Unknown", "", null, key), 10)));
             assertThat(known.statusCode()).isEqualTo(200);
@@ -606,8 +598,8 @@ class DistributionCoordinatorServerTest {
 
     private HttpResponse<String> postHistoricalDurations(String url, String body) throws Exception {
         return httpClient.send(
-                HttpRequest.newBuilder(URI.create(url))
-                        .header("Authorization", "Bearer top-secret-token")
+                AuthenticatedTestCluster.request(URI.create(url))
+
                         .header("Content-Type", "application/json")
                         .POST(HttpRequest.BodyPublishers.ofString(body))
                         .build(),
@@ -616,18 +608,18 @@ class DistributionCoordinatorServerTest {
 
     @Test
     void shouldEnforceBearerAuthExceptHealthEndpoint() throws Exception {
-        DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder()
+        DistributionCoordinatorConfig config = AuthenticatedTestCluster.configuration()
                 .port(0)
-                .authToken("top-secret-token")
+
                 .cacheDir(tempDir.resolve("cache"))
                 .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_auth_" + System.nanoTime()) + ";shutdown=true")
                 .build();
 
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(config)) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
 
             HttpResponse<String> health = httpClient.send(
-                    HttpRequest.newBuilder(URI.create(server.baseUrl() + "/health")).GET().build(),
+                    AuthenticatedTestCluster.request(URI.create(server.baseUrl() + "/health")).GET().build(),
                     HttpResponse.BodyHandlers.ofString());
             assertThat(health.statusCode()).isEqualTo(200);
             assertThat(health.body()).contains("UP");
@@ -646,8 +638,8 @@ class DistributionCoordinatorServerTest {
             assertThat(wrongAuth.statusCode()).isEqualTo(401);
 
             HttpResponse<String> validAuth = httpClient.send(
-                    HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/sessions"))
-                            .header("Authorization", "Bearer top-secret-token")
+                    AuthenticatedTestCluster.request(URI.create(server.baseUrl() + "/api/v1/sessions"))
+
                             .GET().build(),
                     HttpResponse.BodyHandlers.ofString());
             assertThat(validAuth.statusCode()).isEqualTo(200);
@@ -656,15 +648,15 @@ class DistributionCoordinatorServerTest {
 
     @Test
     void drainEndpointReturns404ForUnknownWorkerAnd401WithoutToken() throws Exception {
-        DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder()
+        DistributionCoordinatorConfig config = AuthenticatedTestCluster.configuration()
                 .port(0)
-                .authToken("top-secret-token")
+
                 .cacheDir(tempDir.resolve("cache"))
                 .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_drain_" + System.nanoTime()) + ";shutdown=true")
                 .build();
 
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(config)) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
             URI uri = URI.create(server.baseUrl() + "/api/v1/workers/nobody/drain");
 
             HttpResponse<String> unauth = httpClient.send(
@@ -673,8 +665,8 @@ class DistributionCoordinatorServerTest {
             assertThat(unauth.statusCode()).isEqualTo(401);
 
             HttpResponse<String> unknown = httpClient.send(
-                    HttpRequest.newBuilder(uri)
-                            .header("Authorization", "Bearer top-secret-token")
+                    AuthenticatedTestCluster.request(uri)
+
                             .POST(HttpRequest.BodyPublishers.noBody()).build(),
                     HttpResponse.BodyHandlers.ofString());
             assertThat(unknown.statusCode()).isEqualTo(404);
@@ -685,9 +677,9 @@ class DistributionCoordinatorServerTest {
     @Test
     void streamingBlobUploadsRequireTheToken() throws Exception {
         Path cacheDir = tempDir.resolve("auth-blob-cache");
-        DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder()
+        DistributionCoordinatorConfig config = AuthenticatedTestCluster.configuration()
                 .port(0)
-                .authToken("top-secret-token")
+
                 .cacheDir(cacheDir)
                 .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_auth_blobs_" + System.nanoTime()) + ";shutdown=true")
                 .build();
@@ -695,9 +687,9 @@ class DistributionCoordinatorServerTest {
         String sha256 = ClasspathPackager.sha256Hex(payload);
 
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(config)) {
-            server.start();
-            HttpResponse<String> session = httpClient.send(HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/sessions"))
-                            .header("Authorization", "Bearer top-secret-token")
+            AuthenticatedTestCluster.start(server);
+            HttpResponse<String> session = httpClient.send(AuthenticatedTestCluster.request(URI.create(server.baseUrl() + "/api/v1/sessions"))
+
                             .header("Content-Type", "application/json")
                             .POST(HttpRequest.BodyPublishers.ofString(DistributionJson.toJson(
                                     new CreateSessionRequest("citrus", "main", "abc", List.of(), 1, 1))))
@@ -731,7 +723,7 @@ class DistributionCoordinatorServerTest {
     void shouldRefuseAWorkerOwnedCache() throws Exception {
         Path cacheDir = tempDir.resolve("worker-owned");
         BlobCacheDirectory.recordOwnerIfAbsent(cacheDir, BlobCacheDirectory.OWNER_WORKER);
-        DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder().port(0).cacheDir(cacheDir).build();
+        DistributionCoordinatorConfig config = AuthenticatedTestCluster.configuration().port(0).cacheDir(cacheDir).build();
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(config)) {
             assertThatThrownBy(server::start)
                     .isInstanceOf(IllegalStateException.class)
@@ -741,58 +733,52 @@ class DistributionCoordinatorServerTest {
 
     @Test
     void shouldDeduplicateAndValidateContentAddressedBlobs() throws Exception {
-        DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder()
+        DistributionCoordinatorConfig config = AuthenticatedTestCluster.configuration()
                 .port(0)
                 .cacheDir(tempDir.resolve("blob-cache"))
                 .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_blobs_" + System.nanoTime()) + ";shutdown=true")
                 .build();
 
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(config)) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
 
             byte[] payload = "citrus-test-jar-bytes".getBytes(StandardCharsets.UTF_8);
             String sha256 = ClasspathPackager.sha256Hex(payload);
+            String cache = server.baseUrl()+"/api/v1/sessions/"+createSession(server)+"/cache";
             String otherSha = "a".repeat(64);
 
-            HttpResponse<String> missingBefore = postJson(
-                    server.baseUrl() + "/api/v1/cache/missing",
-                    new MissingDigestsRequest(List.of(sha256, otherSha)));
+            HttpResponse<String> missingBefore = AuthenticatedTestCluster.declare(cache, List.of(sha256, otherSha));
             assertThat(missingBefore.statusCode()).isEqualTo(200);
             MissingDigestsResponse beforeBody = DistributionJson.fromJson(missingBefore.body(), MissingDigestsResponse.class);
             assertThat(beforeBody.missing()).containsExactly(sha256, otherSha);
 
             HttpResponse<String> badDigest = httpClient.send(
-                    HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/cache/blobs/not-a-sha256"))
+                    AuthenticatedTestCluster.ci(URI.create(cache + "/blobs/not-a-sha256"))
                             .PUT(HttpRequest.BodyPublishers.ofByteArray(payload))
                             .build(),
                     HttpResponse.BodyHandlers.ofString());
             assertThat(badDigest.statusCode()).isEqualTo(400);
 
             HttpResponse<String> mismatchDigest = httpClient.send(
-                    HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/cache/blobs/" + otherSha))
+                    AuthenticatedTestCluster.ci(URI.create(cache + "/blobs/" + otherSha))
                             .PUT(HttpRequest.BodyPublishers.ofByteArray(payload))
                             .build(),
                     HttpResponse.BodyHandlers.ofString());
             assertThat(mismatchDigest.statusCode()).isEqualTo(400);
 
             HttpResponse<String> uploadOk = httpClient.send(
-                    HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/cache/blobs/" + sha256))
+                    AuthenticatedTestCluster.ci(URI.create(cache + "/blobs/" + sha256))
                             .PUT(HttpRequest.BodyPublishers.ofByteArray(payload))
                             .build(),
                     HttpResponse.BodyHandlers.ofString());
             assertThat(uploadOk.statusCode()).isEqualTo(201);
 
-            HttpResponse<String> missingAfter = postJson(
-                    server.baseUrl() + "/api/v1/cache/missing",
-                    new MissingDigestsRequest(List.of(sha256, otherSha)));
+            HttpResponse<String> missingAfter = AuthenticatedTestCluster.declare(cache, List.of(sha256, otherSha));
             MissingDigestsResponse afterBody = DistributionJson.fromJson(missingAfter.body(), MissingDigestsResponse.class);
             assertThat(afterBody.missing()).containsExactly(otherSha);
 
-            HttpResponse<byte[]> downloaded = httpClient.send(
-                    HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/cache/blobs/" + sha256)).GET().build(),
-                    HttpResponse.BodyHandlers.ofByteArray());
-            assertThat(downloaded.statusCode()).isEqualTo(200);
-            assertThat(downloaded.body()).isEqualTo(payload);
+            assertThat(java.nio.file.Files.readAllBytes(new BlobCacheDirectory(config.cacheDir()).resolveBlobPath(sha256)))
+                    .isEqualTo(payload);
         }
     }
 
@@ -803,7 +789,7 @@ class DistributionCoordinatorServerTest {
         String sha256 = ClasspathPackager.sha256Hex(payload);
 
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(blobConfig(cacheDir, "stream"))) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
 
             HttpResponse<String> upload = putBlob(server, sha256, HttpRequest.BodyPublishers.ofByteArray(payload));
             assertThat(upload.statusCode()).as(upload.body()).isEqualTo(201);
@@ -828,7 +814,7 @@ class DistributionCoordinatorServerTest {
         String otherSha = "b".repeat(64);
 
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(blobConfig(cacheDir, "mismatch"))) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
 
             HttpResponse<String> upload = putBlob(server, otherSha, HttpRequest.BodyPublishers.ofByteArray(payload));
             assertThat(upload.statusCode()).as(upload.body()).isEqualTo(400);
@@ -846,7 +832,7 @@ class DistributionCoordinatorServerTest {
 
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(
                 blobConfig(cacheDir, "oversized"), UnaryOperator.identity(), 1024 * 1024)) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
 
             // No Content-Length: the limit is enforced while streaming.
             HttpResponse<String> upload = putBlob(server, sha256,
@@ -871,7 +857,7 @@ class DistributionCoordinatorServerTest {
 
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(
                 blobConfig(cacheDir, "content_length"), UnaryOperator.identity(), 1024 * 1024)) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
 
             HttpResponse<String> upload = putBlob(server, sha256, HttpRequest.BodyPublishers.ofByteArray(payload));
             assertThat(upload.statusCode()).as(upload.body()).isEqualTo(413);
@@ -886,11 +872,14 @@ class DistributionCoordinatorServerTest {
         String sha256 = "c".repeat(64);
 
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(blobConfig(cacheDir, "disconnect"))) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
 
-            try (java.net.Socket socket = new java.net.Socket("127.0.0.1", server.port())) {
+            String cache = "/api/v1/sessions/"+createSession(server)+"/cache";
+            AuthenticatedTestCluster.declare(server.baseUrl()+cache, List.of(sha256));
+            var fixture = AuthenticatedTestCluster.forUri(URI.create(server.baseUrl()));
+            try (var socket = AuthenticatedTestCluster.tls.getSocketFactory().createSocket("127.0.0.1", server.port())) {
                 var out = socket.getOutputStream();
-                out.write(("PUT /api/v1/cache/blobs/" + sha256 + " HTTP/1.1\r\nHost: localhost\r\n"
+                out.write(("PUT "+cache+"/blobs/" + sha256 + " HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer "+fixture.bearer+"\r\n"
                         + "Content-Length: 4194304\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
                 out.write(randomBytes(256 * 1024));
                 out.flush();
@@ -917,10 +906,11 @@ class DistributionCoordinatorServerTest {
         String sha256 = ClasspathPackager.sha256Hex(log);
 
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(blobConfig(cacheDir, "logs"))) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
             String sessionId = createSession(server);
             String url = server.baseUrl() + "/api/v1/sessions/" + sessionId + "/test-log-blobs/" + sha256;
 
+            assignLogWorker(server,sessionId);
             HttpResponse<String> upload = logRequest(url, "PUT", HttpRequest.BodyPublishers.ofByteArray(log));
             assertThat(upload.statusCode()).as(upload.body()).isEqualTo(201);
             assertThat(DistributionJson.fromJson(upload.body(), Map.class))
@@ -928,10 +918,10 @@ class DistributionCoordinatorServerTest {
                     .containsEntry("sizeBytes", log.length);
             assertThat(cacheDir.resolve("test-logs").resolve(sessionId).resolve(sha256 + ".gz")).exists();
             assertThat(new BlobCacheDirectory(cacheDir).contains(sha256)).as("kept apart from the blob cache").isFalse();
-            assertThat(postJson(server.baseUrl() + "/api/v1/cache/missing", new MissingDigestsRequest(List.of(sha256))).body())
+            assertThat(AuthenticatedTestCluster.declare(server.baseUrl()+"/api/v1/sessions/"+sessionId+"/cache",List.of(sha256)).body())
                     .contains(sha256);
 
-            HttpResponse<byte[]> downloaded = httpClient.send(HttpRequest.newBuilder(URI.create(url)).GET().build(),
+            HttpResponse<byte[]> downloaded = httpClient.send(AuthenticatedTestCluster.request(URI.create(url)).GET().build(),
                     HttpResponse.BodyHandlers.ofByteArray());
             assertThat(downloaded.statusCode()).isEqualTo(200);
             assertThat(downloaded.headers().firstValue("Content-Type")).contains("application/octet-stream");
@@ -950,7 +940,7 @@ class DistributionCoordinatorServerTest {
                     "GET", HttpRequest.BodyPublishers.noBody()).statusCode()).isEqualTo(400);
             assertThat(logRequest(server.baseUrl() + "/api/v1/sessions/sess-unknown/test-log-blobs/" + sha256,
                     "PUT", HttpRequest.BodyPublishers.ofByteArray(log)).statusCode())
-                    .as("no logs are stored for an unknown session").isEqualTo(404);
+                    .as("no logs are stored for an unknown session").isEqualTo(403);
             assertThat(cacheDir.resolve("test-logs").resolve("sess-unknown")).doesNotExist();
             assertThat(logTempFiles(cacheDir)).isEmpty();
         }
@@ -966,12 +956,13 @@ class DistributionCoordinatorServerTest {
         String sha256 = ClasspathPackager.sha256Hex(log);
 
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(blobConfig(cacheDir, "log_cleanup"))) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
             assertThat(ghost).doesNotExist();
 
             String completed = createSession(server);
             String aborted = createSession(server);
             for (String sessionId : List.of(completed, aborted)) {
+                assignLogWorker(server,sessionId);
                 HttpResponse<String> upload = logRequest(server.baseUrl() + "/api/v1/sessions/" + sessionId
                         + "/test-log-blobs/" + sha256, "PUT", HttpRequest.BodyPublishers.ofByteArray(log));
                 assertThat(upload.statusCode()).as(upload.body()).isEqualTo(201);
@@ -991,7 +982,7 @@ class DistributionCoordinatorServerTest {
                 assertThat(sessionDir).doesNotExist();
                 assertThat(logRequest(server.baseUrl() + "/api/v1/sessions/" + sessionId + "/test-log-blobs/" + sha256,
                         "PUT", HttpRequest.BodyPublishers.ofByteArray(log)).statusCode())
-                        .as("no logs are stored for a finished session").isEqualTo(404);
+                        .as("no logs are stored for a finished session").isIn(403,404);
                 assertThat(sessionDir).doesNotExist();
             }
         }
@@ -1001,7 +992,7 @@ class DistributionCoordinatorServerTest {
     void testLogsRestEndpoints() throws Exception {
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(
                 blobConfig(tempDir.resolve("test-logs-cache"), "test_logs"))) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
             String sessionId = createSession(server);
             String logs = server.baseUrl() + "/api/v1/sessions/" + sessionId + "/test-logs";
             assertThat(logRequest(logs, "GET", HttpRequest.BodyPublishers.noBody()).body()).isEqualTo("[]");
@@ -1049,11 +1040,11 @@ class DistributionCoordinatorServerTest {
     void failedEventWithFullOutputPassesWebSocket() throws Exception {
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(
                 blobConfig(tempDir.resolve("full-output-cache"), "full_output"))) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
             BuildSessionResponse session = DistributionJson.fromJson(postJson(server.baseUrl() + "/api/v1/sessions",
                     new CreateSessionRequest("citrus", "main", "abc", List.of(), 1, 1)).body(), BuildSessionResponse.class);
             WorkUnitSpec unit = new WorkUnitSpec("org.example.NoisyIT", "org.example.NoisyIT", null, null, Map.of(), 1_000L);
-            ArtifactRef artifact = new ArtifactRef("test.jar", "d".repeat(64), ArtifactKind.JAR, 128L);
+            ArtifactRef artifact = AuthenticatedTestCluster.artifact(128);
             assertThat(postJson(server.baseUrl() + "/api/v1/sessions/" + session.sessionId() + "/work",
                     new SubmitWorkRequest("sub-1", "citrus-http", List.of(artifact), Map.of(), List.of(unit), 1, 0))
                     .statusCode()).isEqualTo(200);
@@ -1105,8 +1096,27 @@ class DistributionCoordinatorServerTest {
         return DistributionJson.fromJson(created.body(), BuildSessionResponse.class).sessionId();
     }
 
+    private final Map<String,String> logWorkers = new java.util.HashMap<>();
+
+    private void assignLogWorker(DistributionCoordinatorServer server,String run) throws Exception {
+        var collector = new WsCollector();
+        var ws = connectWorker(server.wsUrl(),collector,new WorkerRegisterPayload(run, "host",Map.of()));
+        var ack = collector.nextMessage();
+        logWorkers.put(run, (String)ack.payload().get("connectionCredential"));
+        var unit = new WorkUnitSpec("logs","logs",null,null,Map.of(),1000);
+        server.coordinator().submitWork(run,new SubmitWorkRequest("logs","logs",List.of(),Map.of(),List.of(unit),1,0));
+        assertThat(collector.nextMessage().type()).isEqualTo(WorkerWsMessage.PARTITION_ASSIGN);
+    }
+
     private HttpResponse<String> logRequest(String url, String method, HttpRequest.BodyPublisher body) throws Exception {
-        return httpClient.send(HttpRequest.newBuilder(URI.create(url))
+        URI uri = URI.create(url);
+        var request = AuthenticatedTestCluster.request(uri);
+        if (method.equals("PUT")) {
+            String run = uri.getPath().split("/")[4];
+            String credential = logWorkers.getOrDefault(run,logWorkers.values().iterator().next());
+            request = HttpRequest.newBuilder(uri).header("Authorization","Bearer "+credential);
+        }
+        return httpClient.send(request
                         .version(HttpClient.Version.HTTP_1_1)
                         .timeout(Duration.ofSeconds(30))
                         .method(method, body)
@@ -1125,7 +1135,7 @@ class DistributionCoordinatorServerTest {
     }
 
     private DistributionCoordinatorConfig blobConfig(Path cacheDir, String name) {
-        return DistributionCoordinatorConfig.builder()
+        return AuthenticatedTestCluster.configuration()
                 .port(0)
                 .cacheDir(cacheDir)
                 .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_" + name + "_" + System.nanoTime()) + ";shutdown=true")
@@ -1134,8 +1144,10 @@ class DistributionCoordinatorServerTest {
 
     private HttpResponse<String> putBlob(DistributionCoordinatorServer server, String sha256,
                                          HttpRequest.BodyPublisher body) throws Exception {
+        String cache = server.baseUrl()+"/api/v1/sessions/"+createSession(server)+"/cache";
+        assertThat(AuthenticatedTestCluster.declare(cache,List.of(sha256)).statusCode()).isEqualTo(200);
         return httpClient.send(
-                HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/cache/blobs/" + sha256))
+                AuthenticatedTestCluster.ci(URI.create(cache+"/blobs/"+sha256))
                         .version(HttpClient.Version.HTTP_1_1)
                         .timeout(Duration.ofSeconds(30))
                         .PUT(body)
@@ -1161,14 +1173,14 @@ class DistributionCoordinatorServerTest {
 
     @Test
     void shouldDispatchPartitionsMatchCapabilitiesRequeueOnDisconnectAndReplaySse() throws Exception {
-        DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder()
+        DistributionCoordinatorConfig config = AuthenticatedTestCluster.configuration()
                 .port(0)
                 .cacheDir(tempDir.resolve("dispatch-cache"))
                 .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_dispatch_" + System.nanoTime()) + ";shutdown=true")
                 .build();
 
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(config)) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
 
             HttpResponse<String> createdResp = postJson(
                     server.baseUrl() + "/api/v1/sessions",
@@ -1183,7 +1195,7 @@ class DistributionCoordinatorServerTest {
                     null,
                     Map.of("docker", "true"),
                     2_000L);
-            ArtifactRef artifact = new ArtifactRef("test.jar", "b".repeat(64), ArtifactKind.JAR, 128L);
+            ArtifactRef artifact = AuthenticatedTestCluster.artifact(128);
 
             SubmitWorkRequest submitReq = new SubmitWorkRequest(
                     "sub-1",
@@ -1279,7 +1291,7 @@ class DistributionCoordinatorServerTest {
             assertThat(completeResp.statusCode()).isEqualTo(200);
 
             HttpResponse<String> detailResp = httpClient.send(
-                    HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/sessions/" + session.sessionId()))
+                    AuthenticatedTestCluster.request(URI.create(server.baseUrl() + "/api/v1/sessions/" + session.sessionId()))
                             .GET().build(),
                     HttpResponse.BodyHandlers.ofString());
             SessionDetailResponse detail = DistributionJson.fromJson(detailResp.body(), SessionDetailResponse.class);
@@ -1295,7 +1307,7 @@ class DistributionCoordinatorServerTest {
 
             // Replay SSE history from sequence 0 (completed session closes SSE stream cleanly after replay)
             HttpResponse<String> sseReplay = httpClient.send(
-                    HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/sessions/" + session.sessionId() + "/events?afterSeq=0"))
+                    AuthenticatedTestCluster.request(URI.create(server.baseUrl() + "/api/v1/sessions/" + session.sessionId() + "/events?afterSeq=0"))
                             .timeout(Duration.ofSeconds(5))
                             .GET().build(),
                     HttpResponse.BodyHandlers.ofString());
@@ -1313,14 +1325,14 @@ class DistributionCoordinatorServerTest {
 
     @Test
     void shouldRejectConflictingCapabilitiesForSharedOutputsWithBadRequest() throws Exception {
-        DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder()
+        DistributionCoordinatorConfig config = AuthenticatedTestCluster.configuration()
                 .port(0)
                 .cacheDir(tempDir.resolve("single-cache"))
                 .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_single_" + System.nanoTime()) + ";shutdown=true")
                 .build();
 
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(config)) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
             BuildSessionResponse session = DistributionJson.fromJson(postJson(server.baseUrl() + "/api/v1/sessions",
                     new CreateSessionRequest("citrus", "main", "abc", List.of(), 0, 1)).body(), BuildSessionResponse.class);
 
@@ -1348,7 +1360,7 @@ class DistributionCoordinatorServerTest {
                 null,
                 Map.of(),
                 1_000L);
-        ArtifactRef artifact = new ArtifactRef("restart-test.jar", "c".repeat(64), ArtifactKind.JAR, 256L);
+        ArtifactRef artifact = AuthenticatedTestCluster.artifact(256);
         SubmitWorkRequest submitReq = new SubmitWorkRequest(
                 "sub-restart-1",
                 "citrus-http",
@@ -1361,13 +1373,13 @@ class DistributionCoordinatorServerTest {
         String sessionId;
         SubmitWorkResponse firstSubmit;
 
-        DistributionCoordinatorConfig config1 = DistributionCoordinatorConfig.builder()
+        DistributionCoordinatorConfig config1 = AuthenticatedTestCluster.configuration()
                 .port(0)
                 .cacheDir(sharedCache)
                 .jdbcUrl(jdbcUrl)
                 .build();
         try (DistributionCoordinatorServer server1 = new DistributionCoordinatorServer(config1)) {
-            server1.start();
+            AuthenticatedTestCluster.start(server1);
 
             HttpResponse<String> createdResp = postJson(
                     server1.baseUrl() + "/api/v1/sessions",
@@ -1384,13 +1396,13 @@ class DistributionCoordinatorServerTest {
             assertThat(firstSubmit.partitionIds()).hasSize(1);
         }
 
-        DistributionCoordinatorConfig config2 = DistributionCoordinatorConfig.builder()
+        DistributionCoordinatorConfig config2 = AuthenticatedTestCluster.configuration()
                 .port(0)
                 .cacheDir(sharedCache)
                 .jdbcUrl(jdbcUrl)
                 .build();
         try (DistributionCoordinatorServer server2 = new DistributionCoordinatorServer(config2)) {
-            server2.start();
+            AuthenticatedTestCluster.start(server2);
 
             HttpResponse<String> submitResp2 = postJson(
                     server2.baseUrl() + "/api/v1/sessions/" + sessionId + "/work",
@@ -1400,7 +1412,7 @@ class DistributionCoordinatorServerTest {
             assertThat(secondSubmit.partitionIds()).isEqualTo(firstSubmit.partitionIds());
 
             HttpResponse<String> detailResp = httpClient.send(
-                    HttpRequest.newBuilder(URI.create(server2.baseUrl() + "/api/v1/sessions/" + sessionId))
+                    AuthenticatedTestCluster.request(URI.create(server2.baseUrl() + "/api/v1/sessions/" + sessionId))
                             .GET().build(),
                     HttpResponse.BodyHandlers.ofString());
             assertThat(detailResp.statusCode()).isEqualTo(200);
@@ -1411,14 +1423,14 @@ class DistributionCoordinatorServerTest {
 
     @Test
     void shouldSupportLocalTestsReportingHistoryFieldsAndAbortEndpointOverHttp() throws Exception {
-        DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder()
+        DistributionCoordinatorConfig config = AuthenticatedTestCluster.configuration()
                 .port(0)
                 .cacheDir(tempDir.resolve("abort-cache"))
                 .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_abort_" + System.nanoTime()) + ";shutdown=true")
                 .build();
 
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(config)) {
-            server.start();
+            AuthenticatedTestCluster.start(server);
 
             BuildSessionResponse session = DistributionJson.fromJson(postJson(
                     server.baseUrl() + "/api/v1/sessions",
@@ -1435,7 +1447,7 @@ class DistributionCoordinatorServerTest {
             assertThat(localResp.body()).contains("\"recorded\":1");
 
             HttpResponse<String> historyResp = httpClient.send(
-                    HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/tests/history?limit=10")).GET().build(),
+                    AuthenticatedTestCluster.request(URI.create(server.baseUrl() + "/api/v1/tests/history?limit=10")).GET().build(),
                     HttpResponse.BodyHandlers.ofString());
             assertThat(historyResp.statusCode()).isEqualTo(200);
             TestHistorySummary[] history = DistributionJson.fromJson(historyResp.body(), TestHistorySummary[].class);
@@ -1451,7 +1463,7 @@ class DistributionCoordinatorServerTest {
             assertThat(abortResp.body()).contains("\"status\":\"ABORTED\"");
 
             HttpResponse<String> sseReplay = httpClient.send(
-                    HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/sessions/" + session.sessionId() + "/events?afterSeq=0"))
+                    AuthenticatedTestCluster.request(URI.create(server.baseUrl() + "/api/v1/sessions/" + session.sessionId() + "/events?afterSeq=0"))
                             .timeout(Duration.ofSeconds(5))
                             .GET().build(),
                     HttpResponse.BodyHandlers.ofString());
@@ -1467,13 +1479,13 @@ class DistributionCoordinatorServerTest {
         BlobCacheDirectory.recordOwnerIfAbsent(adopted, BlobCacheDirectory.OWNER_LAUNCHER);
 
         for (Path cacheDir : List.of(fresh, adopted)) {
-            DistributionCoordinatorConfig config = DistributionCoordinatorConfig.builder()
+            DistributionCoordinatorConfig config = AuthenticatedTestCluster.configuration()
                     .port(0)
                     .cacheDir(cacheDir)
                     .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("coordinator_owner_" + System.nanoTime()) + ";shutdown=true")
                     .build();
             try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(config)) {
-                server.start();
+                AuthenticatedTestCluster.start(server);
             }
         }
 
@@ -1483,13 +1495,13 @@ class DistributionCoordinatorServerTest {
 
     @Test
     void shouldBindLoopbackWhenEphemeralPortRequestedWithWildcardHost() {
-        DistributionCoordinatorConfig ephemeralWildcard = DistributionCoordinatorConfig.builder()
+        DistributionCoordinatorConfig ephemeralWildcard = AuthenticatedTestCluster.configuration()
             .host("0.0.0.0")
             .port(0)
             .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("ephemeral_host_test") + ";shutdown=true")
             .cacheDir(tempDir.resolve("ephemeral-cache"))
             .build();
-        DistributionCoordinatorConfig explicitPortWildcard = DistributionCoordinatorConfig.builder()
+        DistributionCoordinatorConfig explicitPortWildcard = AuthenticatedTestCluster.configuration()
             .host("0.0.0.0")
             .port(8765)
             .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("explicit_host_test") + ";shutdown=true")

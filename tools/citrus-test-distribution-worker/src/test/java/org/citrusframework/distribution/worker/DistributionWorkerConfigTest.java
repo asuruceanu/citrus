@@ -100,11 +100,13 @@ class DistributionWorkerConfigTest {
     @Test
     void shouldResolvePoolIdentityAndCapabilitiesFromEnvironmentAliases() {
         var builder = new DistributionWorkerConfig.Builder(new Properties(), Map.of(
+                "CITRUS_DIST_WORKER_REGISTRATION_KEY_ID", "key-id",
                 "TEST_DISTRIBUTION_AGENT_POOL", "pool1", "TEST_DISTRIBUTION_AGENT_REGISTRATION_KEY", "test-key",
                 "TEST_DISTRIBUTION_AGENT_NAME", "build-agent", "TEST_DISTRIBUTION_AGENT_CAPABILITIES", "docker,zone=eu"));
         var config = builder.build();
         assertThat(config.poolId()).isEqualTo("pool1");
         assertThat(config.registrationKey()).isEqualTo("test-key");
+        assertThat(config.registrationKeyId()).isEqualTo("key-id");
         assertThat(config.workerId()).isEqualTo("build-agent");
         assertThat(config.capabilities()).containsEntry("docker", "true").containsEntry("zone", "eu");
         assertThat(config.version()).isNotBlank();

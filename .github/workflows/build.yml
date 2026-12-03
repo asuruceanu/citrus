@@ -48,6 +48,40 @@ concurrency:
 # from a workflow artifact and only runs `verify` on its own modules. Separate
 # runners also keep the tests that bind fixed ports from colliding.
 jobs:
+  distribution-browser:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: tools/citrus-test-distribution-ui/package-lock.json
+      - name: Package the coordinator and its test launcher
+        run: ./mvnw -B -ntp -pl tools/citrus-test-distribution-coordinator -am package -DskipTests
+      - name: Verify dashboard and authentication journeys
+        working-directory: tools/citrus-test-distribution-ui
+        run: |
+          npm ci
+          npm test
+          npx playwright install --with-deps chromium
+          npm run test:e2e
+      - name: Verify TLS, pool provisioning and worker transfers in Compose
+        run: python3 tools/citrus-test-distribution/docker/tests/authentication.py
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: distribution-browser-diagnostics
+          path: tools/citrus-test-distribution-ui/target/playwright-results/**/coordinator*.log
+          if-no-files-found: ignore
+          retention-days: 7
   compile:
     name: compile
     runs-on: ubuntu-latest
@@ -288,13 +322,14 @@ jobs:
   # so this name must not change. It keeps meaning "compiled and tested".
   build:
     name: build
-    needs: [compile, test]
+    needs: [compile, test, distribution-browser]
     if: always()
     runs-on: ubuntu-latest
     permissions: {}
     steps:
       - name: Check build result
         run: |
+          [ "${{ needs.distribution-browser.result }}" = "success" ] || exit 1
           echo "compile: ${{ needs.compile.result }}, test: ${{ needs.test.result }}"
           [ "${{ needs.compile.result }}" = "success" ] || exit 1
           # `skipped` means the incremental build selected no module with tests.

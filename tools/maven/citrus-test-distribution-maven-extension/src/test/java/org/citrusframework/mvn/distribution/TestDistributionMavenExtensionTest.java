@@ -44,11 +44,24 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.mockito.Mockito;
+import org.citrusframework.distribution.coordinator.AuthenticatedTestCluster;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.AfterAll;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.when;
 
 class TestDistributionMavenExtensionTest {
+
+    @BeforeAll
+    static void configureTrust() throws Exception {
+        AuthenticatedTestCluster.trustTestCoordinator();
+    }
+
+    @AfterAll
+    static void restoreTrust() {
+        AuthenticatedTestCluster.restoreTrust();
+    }
 
     @TempDir
     Path tempDir;
@@ -70,14 +83,14 @@ class TestDistributionMavenExtensionTest {
 
     @Test
     void shouldOpenReactorSessionMutateSurefireAndFailsafeAndCompleteSession() throws Exception {
-        DistributionCoordinatorConfig coordinatorConfig = DistributionCoordinatorConfig.builder()
+        DistributionCoordinatorConfig coordinatorConfig = AuthenticatedTestCluster.configuration()
                 .port(0)
                 .cacheDir(tempDir.resolve("coordinator-cache"))
                 .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("mvn_ext_" + System.nanoTime()) + ";shutdown=true")
                 .build();
 
         try (DistributionCoordinatorServer coordinator = new DistributionCoordinatorServer(coordinatorConfig)) {
-            coordinator.start();
+            var fixture = AuthenticatedTestCluster.start(coordinator);
 
             MavenProject modA = createSampleProject("citrus-mod-a", tempDir.resolve("mod-a"));
             MavenProject modB = createSampleProject("citrus-mod-b", tempDir.resolve("mod-b"));
@@ -85,6 +98,8 @@ class TestDistributionMavenExtensionTest {
             Properties userProps = new Properties();
             userProps.setProperty(DistributionSettings.ENABLED_PROPERTY, "true");
             userProps.setProperty(DistributionSettings.COORDINATOR_URL_PROPERTY, coordinator.baseUrl());
+            userProps.setProperty(DistributionSettings.CI_CLIENT_ID_PROPERTY, fixture.clientId);
+            userProps.setProperty(DistributionSettings.CI_CLIENT_SECRET_PROPERTY, fixture.clientSecret);
             MavenSession session = mockSession(List.of(modA, modB), userProps);
 
             TestDistributionLifecycleParticipant participant = new TestDistributionLifecycleParticipant();
@@ -177,18 +192,20 @@ class TestDistributionMavenExtensionTest {
 
     @Test
     void shouldNotDoubleCountRemoteTestFailureAndShouldAbortOnInterruptedBuild() throws Exception {
-        DistributionCoordinatorConfig coordinatorConfig = DistributionCoordinatorConfig.builder()
+        DistributionCoordinatorConfig coordinatorConfig = AuthenticatedTestCluster.configuration()
                 .port(0)
                 .cacheDir(tempDir.resolve("coordinator-cache-outcomes"))
                 .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("mvn_ext_outcomes_" + System.nanoTime()) + ";shutdown=true")
                 .build();
 
         try (DistributionCoordinatorServer coordinator = new DistributionCoordinatorServer(coordinatorConfig)) {
-            coordinator.start();
+            var fixture = AuthenticatedTestCluster.start(coordinator);
 
             Properties userProps = new Properties();
             userProps.setProperty(DistributionSettings.ENABLED_PROPERTY, "true");
             userProps.setProperty(DistributionSettings.COORDINATOR_URL_PROPERTY, coordinator.baseUrl());
+            userProps.setProperty(DistributionSettings.CI_CLIENT_ID_PROPERTY, fixture.clientId);
+            userProps.setProperty(DistributionSettings.CI_CLIENT_SECRET_PROPERTY, fixture.clientSecret);
 
             // 1. Reactor session with 1 recorded test failure + Surefire build exception -> failedTests stays 1
             MavenProject modFail = createSampleProject("citrus-mod-fail", tempDir.resolve("mod-fail"));
@@ -198,7 +215,7 @@ class TestDistributionMavenExtensionTest {
             p1.afterProjectsRead(failSession);
             String sid1 = p1.getActiveSessionId();
             java.net.http.HttpClient.newHttpClient().send(
-                    java.net.http.HttpRequest.newBuilder(java.net.URI.create(coordinator.baseUrl() + "/api/v1/sessions/" + sid1 + "/local-tests"))
+                    AuthenticatedTestCluster.ci(java.net.URI.create(coordinator.baseUrl() + "/api/v1/sessions/" + sid1 + "/local-tests"))
                             .header("Content-Type", "application/json")
                             .POST(java.net.http.HttpRequest.BodyPublishers.ofString(
                                     "{\"workerId\":\"local-host\",\"executions\":[{\"sessionId\":\"" + sid1

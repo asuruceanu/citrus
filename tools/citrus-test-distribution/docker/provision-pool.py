@@ -3,10 +3,14 @@
 
 """Provision the local Compose pool before its worker replicas start."""
 
+import fcntl
+import base64
 import json
+import ssl
 import os
 from pathlib import Path
-from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 POOL_NAME = "Local Docker"
 # The coordinator matches partition requirements against both the pool and its workers.
@@ -21,18 +25,35 @@ POOL_CAPABILITIES = {
 CREDENTIALS = Path("/registration/credentials")
 
 
-def api(path="", body=None, method=None):
-    headers = {"Content-Type": "application/json"}
-    token = os.environ.get("CITRUS_DIST_AUTH_TOKEN")
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    request = Request("http://coordinator:8765/api/v1/agent-pools" + path,
-                      data=None if body is None else json.dumps(body).encode(), headers=headers, method=method)
-    with urlopen(request, timeout=30) as response:
-        return json.load(response)
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def provision():
+    base = os.environ["CITRUS_DIST_COORDINATOR_URL"].rstrip("/")
+    parsed = urlsplit(base)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.query or parsed.fragment:
+        raise SystemExit("The provisioner requires an HTTPS coordinator URL")
+    opener = build_opener(NoRedirect(), HTTPSHandler(context=ssl.create_default_context(
+        cafile=os.environ.get("CITRUS_DIST_CA_FILE"))))
+    client_id = os.environ["CITRUS_DIST_PROVISIONER_CLIENT_ID"]
+    secret = os.environ["CITRUS_DIST_PROVISIONER_CLIENT_SECRET"]
+    if not client_id or not secret:
+        raise SystemExit("Supply the pool provisioner client ID and secret")
+    basic = base64.b64encode(f"{client_id}:{secret}".encode()).decode()
+    exchange = Request(base + "/token", data=b"grant_type=client_credentials",
+                       headers={"Authorization": "Basic " + basic, "Content-Type": "application/x-www-form-urlencoded"})
+    with opener.open(exchange, timeout=30) as response:
+        token = json.load(response)["access_token"]
+
+    def api(path="", body=None, method=None):
+        request = Request(base + "/api/v1/agent-pools" + path,
+                          data=None if body is None else json.dumps(body).encode(),
+                          headers={"Content-Type": "application/json", "Authorization": "Bearer " + token}, method=method)
+        with opener.open(request, timeout=30) as response:
+            return json.load(response)
+
     matches = [pool for pool in api() if pool["displayName"] == POOL_NAME]
     if len(matches) > 1:
         raise SystemExit("Multiple pools are named Local Docker. Give each pool a unique name.")
@@ -60,4 +81,7 @@ def provision():
 
 
 if __name__ == "__main__":
-    provision()
+    # All replicas share this volume. Serialize inspection, issuance and atomic file replacement.
+    with CREDENTIALS.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        provision()

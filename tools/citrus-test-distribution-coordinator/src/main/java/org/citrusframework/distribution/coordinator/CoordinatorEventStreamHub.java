@@ -56,6 +56,14 @@ public final class CoordinatorEventStreamHub {
     private final Set<HttpServerResponse> dashboardSubscribers = new CopyOnWriteArraySet<>();
     private final Set<String> dashboardChanges = new HashSet<>();
 
+    private final Map<HttpServerResponse, java.util.function.BooleanSupplier> guards = new ConcurrentHashMap<>();
+
+    void guard(HttpServerResponse response, java.util.function.BooleanSupplier allowed) {
+        guards.put(response, allowed);
+    }
+
+    void forget(HttpServerResponse response) { guards.remove(response); }
+
     // The dashboard reads snapshots. It only needs to know which kinds of data changed.
     void subscribeDashboard(HttpServerResponse response) {
         prepareSseHeaders(response);
@@ -75,7 +83,7 @@ public final class CoordinatorEventStreamHub {
         }
         String frame = "event: dashboard.updated\ndata: " + DistributionJson.toJson(changes) + "\n\n";
         for (HttpServerResponse response : dashboardSubscribers) {
-            if (response.writeQueueFull()) {
+            if (!guards.getOrDefault(response, () -> true).getAsBoolean() || response.writeQueueFull()) {
                 // EventSource reconnects and the UI fetches a fresh snapshot.
                 dashboardSubscribers.remove(response);
                 closeQuietly(response);
@@ -212,6 +220,7 @@ public final class CoordinatorEventStreamHub {
         prepareSseHeaders(response);
         var subscriber = new SseSubscriber(response, afterSequence, true, "session", slowClientDisconnects::increment,
                 replayWait);
+        subscriber.guard(guards.getOrDefault(response, () -> true));
         response.closeHandler(v -> removeSessionSubscriber(sessionId, subscriber));
         response.exceptionHandler(err -> removeSessionSubscriber(sessionId, subscriber));
         synchronized (this) {
@@ -250,6 +259,7 @@ public final class CoordinatorEventStreamHub {
         prepareSseHeaders(response);
         var subscriber = new SseSubscriber(response, afterSequence, false, "global", slowClientDisconnects::increment,
                 replayWait);
+        subscriber.guard(guards.getOrDefault(response, () -> true));
         response.closeHandler(v -> globalSubscribers.remove(subscriber));
         response.exceptionHandler(err -> globalSubscribers.remove(subscriber));
         synchronized (this) {

@@ -38,7 +38,6 @@ public final class DistributionCoordinatorMain {
             .value("port", 'p', "HTTP/WebSocket port (default: 8765)")
             .value("jdbc-url", null, "JDBC URL for session/history persistence (default: embedded HSQLDB)")
             .value("cache-dir", null, "Content-addressed blob cache directory")
-            .value("auth-token", null, "Shared Bearer authentication token")
             .value("max-partition-size", null, "Maximum tests per partition (default: 10)")
             .value("max-retries", null, "Maximum partition requeue retries (default: 1)")
             .value("duration-seconds", null, "Optional bounded run duration in seconds (default: 0, runs until stopped)")
@@ -92,10 +91,7 @@ public final class DistributionCoordinatorMain {
         if (cacheDir != null && !cacheDir.isBlank()) {
             builder.cacheDir(Paths.get(cacheDir));
         }
-        String authToken = parsed.value("auth-token");
-        String effectiveToken = authToken != null && !authToken.isBlank() ? authToken : DistributionSettings.getAuthToken();
-
-        return new CommandLine(false, parsed.intValue("duration-seconds", 0), builder.authToken(effectiveToken).build());
+        return new CommandLine(false, parsed.intValue("duration-seconds", 0), builder.build());
     }
 
     static int runCoordinator(DistributionCoordinatorConfig config, int durationSeconds, PrintStream out) {

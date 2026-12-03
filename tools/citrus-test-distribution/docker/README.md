@@ -7,19 +7,27 @@ images from the same checkout. Both use Java 21 and run as a non-root user.
 ## Start the stack
 
 Install Docker and Docker Compose with BuildKit enabled. Use Java 21 or later on the host to run Maven.
-Run the commands in this guide from the Citrus repository root.
+Run the commands from the Citrus repository root. Supply a PEM server certificate and private key to the coordinator
+using `CITRUS_DIST_SERVER_CERT_FILE` and `CITRUS_DIST_SERVER_KEY_FILE`. The certificate must cover the DNS name
+`coordinator` and the dashboard hostname or IP. Export `CITRUS_DIST_CA_FILE` pointing to the issuing CA certificate.
+The coordinator process (UID 10001) needs read access to its private key. Trust the CA on the host running the dashboard and Maven.
+
+1. For the local desktop launcher, install its browser once with `(cd tools/citrus-test-distribution-ui && npm ci && npx playwright install chromium)`. Run `./tools/citrus-test-distribution/docker/start.sh`.
+2. On a fresh database, the `local-admin` Compose service creates **admin@citrus.org** with a randomly generated password through the coordinator’s first-admin setup endpoint. On a desktop, the launcher opens Overview in a separate Chromium window, signed in as that administrator. The usual 30-minute idle timeout still applies.
+3. In **Worker pools → Pool provisioner credentials**, issue a credential reserving **Local Docker**. Export its client ID and secret as `CITRUS_DIST_PROVISIONER_CLIENT_ID` and `CITRUS_DIST_PROVISIONER_CLIENT_SECRET`, then run `start.sh` again to start workers.
+4. For Maven submissions, issue a separate personal credential with run submission and read permission. Export `CITRUS_DIST_CI_CLIENT_ID` and `CITRUS_DIST_CI_CLIENT_SECRET` on the Maven host.
+
+To choose the local administrator before first startup, set `CITRUS_DIST_LOCAL_ADMIN_EMAIL` and `CITRUS_DIST_LOCAL_ADMIN_PASSWORD` in the local Compose environment. Choose a password of at least 15 characters, including uppercase and lowercase letters, a number and a symbol. On a database where you previously completed setup yourself, the launcher opens your usual browser and uses its existing CTD session. Supply that account’s existing email and password to enable automatic sign-in in the dedicated window.
+
+For a headless host or a direct Compose deployment, run the following from this directory to finish onboarding before opening the dashboard:
 
 ```sh
-./tools/citrus-test-distribution/docker/start.sh
+docker compose up -d --wait coordinator
+docker compose up -d local-admin
+docker compose wait local-admin
 ```
 
-[start.sh](start.sh) builds the images and starts the stack. Compose starts the coordinator when PostgreSQL
-is ready and starts the workers after the coordinator passes its health check. The first build downloads
-Maven dependencies. Later builds reuse the Docker build cache.
-
-The script prints the published dashboard URL and opens it on supported macOS and Linux desktops.
-The default is [http://127.0.0.1:8765/ui/](http://127.0.0.1:8765/ui/). On a headless machine,
-use the printed URL. Open the **Workers** view and check that eight workers have registered.
+The launcher prints the published dashboard URL. The default is [https://127.0.0.1:8765/ui/](https://127.0.0.1:8765/ui/). To sign in from a different browser, retrieve the generated login from the stopped `local-admin` container with `docker compose cp local-admin:/state/login.json ./tls/login.json`. The initial, one-time API credential from automatic setup is available at `/state/initial-api-credential.json` in the same container. Keep exported files in the private, Git-ignored `tls` directory. The `local-admin-data` volume retains these files across deployments.
 
 ## Coordinator
 
@@ -39,7 +47,7 @@ runs before the workers start and reuses the pool and its active registration ke
 starts. The key is stored in the project’s `pool-registration` volume, mounted read-only by
 the workers. The Overview summarizes pool capacity, and Workers lists each replica and its slots.
 
-Each worker connects to `http://coordinator:8765` on the Compose network with one execution slot by default.
+Each worker connects to `https://coordinator:8765` on the Compose network with one execution slot by default.
 Run `CITRUS_DIST_WORKER_MAX_SLOTS=2 ./start.sh` to enable a standby slot on each worker.
 The coordinator assigns queued partitions to eligible idle workers first. Once those workers are busy,
 a worker with a standby slot can run a second partition in an independent JVM. Both slots use the same worker ID.
@@ -165,7 +173,7 @@ Then run its Maven wrapper with distribution enabled and the coordinator's host 
 ```sh
 ./mvnw verify \
   -Dcitrus.test.distribution.enabled=true \
-  -Dcitrus.test.distribution.coordinatorUrl=http://127.0.0.1:8765
+  -Dcitrus.test.distribution.coordinatorUrl=https://127.0.0.1:8765
 ```
 
 ## Local configuration
@@ -183,15 +191,19 @@ stop, and cleanup when you select a project name.
 | `CITRUS_DIST_WORKERS` | `8` | Sets the number of worker replicas. |
 | `CITRUS_DIST_WORKER_DRAIN_TIMEOUT` | `10m` | How long a worker waits for its running batch after `SIGTERM` or a drain. Same duration format as `stop_grace_period` (`90s`, `1.5m`, `1h30m`). Use at least 2 minutes. Also the container stop grace period. |
 | `CITRUS_DIST_JDBC_PASSWORD` | `citrus` | Sets the initial PostgreSQL password and the coordinator's JDBC password. Configure it before creating the database volume. To change it later, update the PostgreSQL role as well. |
-| `CITRUS_DIST_AUTH_TOKEN` | Empty | Enables bearer authentication on the coordinator and supplies the token to the workers. Export the same value for Maven. |
+| `CITRUS_DIST_AUDIT_RETENTION_DAYS` | 90 | Days to retain authentication and administration audit events. |
+| `CITRUS_DIST_ENCRYPTION_KEY` | Empty | Coordinator-only AES-256-GCM key for the saved GitHub client secret. |
 | `CITRUS_DIST_DOCKER_GID` | Detected by `start.sh` | Group that can access the Docker engine socket. |
 | `CITRUS_DIST_DOCKER_SOCKET` | `/var/run/docker.sock` | Absolute socket path on the engine host. For Rancher Desktop, use the path inside its Linux VM. |
 | `CITRUS_DIST_WORKER_CAPABILITIES` | `docker=true` | Sets comma-separated capability tags to each worker, for example `suite=local`. |
 | `CITRUS_DIST_COORDINATOR_URL` | Published Compose address | Overrides the coordinator URL used by `run-tests.sh`. |
 
-When bearer authentication is enabled, send the token with API requests. For dashboard access with
-authentication, use the trusted reverse proxy described in the
-[dashboard authentication section](../../../src/manual/tools-test-distribution.adoc#tools-test-distribution-ui).
+For GitHub, generate 32 random bytes with `openssl rand -base64 32`, prefix the value with `base64:`,
+and store it securely as `CITRUS_DIST_ENCRYPTION_KEY`. The JVM property `citrus.test.distribution.encryptionKey`
+overrides the environment. Set `CITRUS_DIST_PUBLIC_ORIGIN` to the public HTTPS origin and restart the coordinator.
+In **Administration → Authentication Providers** enter the GitHub OAuth app settings and register the displayed callback URL.
+To replace the encryption key, disable GitHub first, retain the old key for rollback, change the coordinator key and restart.
+Re-enter the GitHub client secret with the new key and enable the provider. Local password sign-in remains available.
 
 ## Inspect, stop, and clean up
 
@@ -241,8 +253,7 @@ describes using the images with deployment tooling and connecting a worker to an
 | Property | Effect |
 | --- | --- |
 | `-Dcitrus.test.distribution.enabled=true` | Enables distribution for the Maven build. The runner sets it to `false` during its prerequisite build. |
-| `-Dcitrus.test.distribution.coordinatorUrl=http://127.0.0.1:8765` | Targets the coordinator. Use the published port from `start.sh` if you changed it. |
-| `-Dcitrus.test.distribution.authToken=<token>` | Sets the shared bearer token for Maven. You can supply it with the `CITRUS_DIST_AUTH_TOKEN` environment variable. |
+| `-Dcitrus.test.distribution.coordinatorUrl=https://127.0.0.1:8765` | Targets the coordinator. Use the published port from `start.sh` if you changed it. |
 | `-Dcitrus.test.distribution.fallbackLocal=false` | Disables local fallback. `run-tests.sh` sets this automatically. |
 | `-Dcitrus.test.distribution.minRemoteDurationMs=0` | Disables duration-based local execution. `run-tests.sh` sets this automatically. |
 | `-Dcitrus.test.distribution.minRemoteColdUnits=0` | Disables the local shortcut based on the number of work units when duration history is missing. `run-tests.sh` sets this automatically. |
@@ -255,7 +266,6 @@ The Dockerfile uses these flags while building the images.
 | Property | Effect |
 | --- | --- |
 | `-DskipTests` | Skips test execution during packaging. The test runner also uses this for prerequisites. |
-| `-Dmaven.test.skip=true` | Skips compiling test sources for the image build. |
 | `-Dmaven.source.skip=true` | Skips source JAR generation. |
 | `-Dmaven.javadoc.skip=true` | Skips Javadoc JAR generation. |
 | `-DincludeScope=runtime` | In the `playwright-cli` stage, copies the runtime dependencies of `connectors/citrus-playwright`. |

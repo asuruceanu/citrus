@@ -153,7 +153,7 @@ public class DistributedLauncher implements Launcher {
         if (extracted.remoteUnits().isEmpty()) {
             String sharedSessionId = System.getProperty(DistributionSettings.SESSION_ID_PROPERTY);
             var delivery = new LocalResultDelivery(new CoordinatorHttpClient(DistributionSettings.getCoordinatorUrl(),
-                    DistributionSettings.getAuthToken(), DistributionSettings.getConnectTimeoutMs()), sharedSessionId, "local-host");
+                    DistributionSettings.ciClientId(), DistributionSettings.ciClientSecret(), DistributionSettings.getConnectTimeoutMs()), sharedSessionId, "local-host");
             delivery.flush();
             LocalFallbackExecutor.executeLocally(delegate, extracted.localUnits(),
                     combineListeners(callListeners).toArray(TestExecutionListener[]::new), delivery);
@@ -166,13 +166,12 @@ public class DistributedLauncher implements Launcher {
         List<String> testJvmOptions = ForkedJvmOptions.capture();
 
         String coordinatorUrl = DistributionSettings.getCoordinatorUrl();
-        String authToken = DistributionSettings.getAuthToken();
         boolean fallbackLocal = DistributionSettings.isFallbackLocal();
         String externalSessionId = System.getProperty(DistributionSettings.SESSION_ID_PROPERTY);
         boolean ownsSession = externalSessionId == null || externalSessionId.isBlank();
 
         CoordinatorHttpClient client = new CoordinatorHttpClient(
-                coordinatorUrl, authToken, DistributionSettings.getConnectTimeoutMs());
+                coordinatorUrl, DistributionSettings.ciClientId(), DistributionSettings.ciClientSecret(), DistributionSettings.getConnectTimeoutMs());
 
         Path rootName = workspace.hostBaseDir().getFileName();
         String configuredProjectName = System.getProperty(DistributionSettings.PROJECT_NAME_PROPERTY);
@@ -280,13 +279,13 @@ public class DistributedLauncher implements Launcher {
                         input.artifact(), workspace.cache().resolveBlobPath(input.artifact().sha256()), null));
             }
             List<String> allDigests = List.copyOf(uploadable.keySet());
-            List<String> missing = client.findMissingDigests(allDigests);
+            List<String> missing = client.findMissingDigests(sessionId, allDigests);
             Set<String> missingSet = new HashSet<>(missing);
 
             for (String sha : missing) {
                 ClasspathPackager.PackagedArtifact artifact = uploadable.get(sha);
                 if (artifact != null) {
-                    client.uploadArtifact(artifact);
+                    client.uploadArtifact(sessionId, artifact);
                 }
             }
 
@@ -1040,7 +1039,7 @@ public class DistributedLauncher implements Launcher {
                     if (cache.getVerifiedPath(sha256) == null) {
                         Path download = cache.newTempFile("output-");
                         try {
-                            client.downloadBlobToFile(sha256, download);
+                            client.downloadBlobToFile(event.sessionId(), sha256, download);
                             cache.putFromFile(sha256, download);
                         } finally {
                             Files.deleteIfExists(download);

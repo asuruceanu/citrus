@@ -45,9 +45,9 @@ public final class DistributionWorkerConfig {
     private final String workerId;
     private final String hostName;
     private final String coordinatorUrl;
-    private final String authToken;
     private final String poolId;
     private final String registrationKey;
+    private final String registrationKeyId;
     private final String version;
     private final long registrationRenewalIntervalMs;
     private final Path cacheDir;
@@ -65,9 +65,9 @@ public final class DistributionWorkerConfig {
     private DistributionWorkerConfig(Builder builder) {
         this.hostName = builder.hostName;
         this.coordinatorUrl = builder.coordinatorUrl;
-        this.authToken = builder.authToken;
         this.poolId = builder.poolId;
         this.registrationKey = builder.registrationKey;
+        this.registrationKeyId = builder.registrationKeyId;
         this.version = builder.version;
         this.registrationRenewalIntervalMs = builder.registrationRenewalIntervalMs;
         // Cache settings fall back to system property / environment / default only when not set explicitly, so an
@@ -138,12 +138,13 @@ public final class DistributionWorkerConfig {
         return coordinatorUrl;
     }
 
-    public String authToken() {
-        return authToken;
-    }
 
     public String poolId() {
         return poolId;
+    }
+
+    public String registrationKeyId() {
+        return registrationKeyId;
     }
 
     public String registrationKey() {
@@ -232,9 +233,9 @@ public final class DistributionWorkerConfig {
         private String workerId;
         private String hostName = resolveHostName();
         private String coordinatorUrl = normalizeCoordinatorBaseUrl(DistributionSettings.getCoordinatorUrl());
-        private String authToken = DistributionSettings.getAuthToken();
         private String poolId;
         private String registrationKey;
+        private String registrationKeyId;
         private String version = DEFAULT_VERSION;
         private long registrationRenewalIntervalMs = Duration.ofHours(1).toMillis();
         /** Explicit cache settings; {@code null} means "resolve from settings in {@link #build()}". */
@@ -257,6 +258,8 @@ public final class DistributionWorkerConfig {
         Builder(Properties properties, Map<String, String> environment) {
             workerId = DistributionSettings.resolveWorkerId(properties, environment);
             poolId = DistributionSettings.resolveWorkerPool(properties, environment);
+            registrationKeyId = properties.getProperty("citrus.test.distribution.worker.registrationKeyId",
+                    environment.get("CITRUS_DIST_WORKER_REGISTRATION_KEY_ID"));
             registrationKey = DistributionSettings.resolveWorkerRegistrationKey(properties, environment);
             capabilities = DistributionSettings.detectHostCapabilities(
                     DistributionSettings.resolveWorkerCapabilitiesCsv(properties, environment));
@@ -266,6 +269,11 @@ public final class DistributionWorkerConfig {
             if (poolId != null && !poolId.isBlank()) {
                 this.poolId = poolId;
             }
+            return this;
+        }
+
+        public Builder registrationKeyId(String value) {
+            if (value != null) registrationKeyId = value;
             return this;
         }
 
@@ -328,10 +336,6 @@ public final class DistributionWorkerConfig {
             return normalized;
         }
 
-        public Builder authToken(String authToken) {
-            this.authToken = authToken == null ? "" : authToken;
-            return this;
-        }
 
         /**
          * @throws NullPointerException if {@code cacheDir} is {@code null}

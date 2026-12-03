@@ -126,6 +126,12 @@ public class JdbcDistributionStore implements DistributionStore {
                     .thenComparing(DurationObservation::id)
                     .thenComparingInt(DurationObservation::candidateKind);
 
+    private final JdbcAccountStore accounts;
+
+    public JdbcAccountStore accounts() {
+        return accounts;
+    }
+
     private final String jdbcUrl;
     private final BasicDataSource dataSource;
     /** Set when a borrow timed out, cleared by the next successful one. */
@@ -145,6 +151,12 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     public JdbcDistributionStore(String jdbcUrl, String username, String password, ConnectionPoolSettings pool) {
+        this(jdbcUrl, username, password, pool, System::currentTimeMillis);
+    }
+
+    public JdbcDistributionStore(String jdbcUrl, String username, String password, ConnectionPoolSettings pool,
+                                 java.util.function.LongSupplier clock) {
+        this.accounts = new JdbcAccountStore(this, clock);
         Objects.requireNonNull(pool, "pool");
         this.jdbcUrl = jdbcUrl;
         this.dialect = UpsertStatement.Dialect.of(jdbcUrl);
@@ -235,7 +247,7 @@ public class JdbcDistributionStore implements DistributionStore {
      * Borrows a pooled connection, waiting at most the configured {@link ConnectionPoolSettings#maxWait()}. Throws
      * {@link StoreUnavailableException}, and logs the pool's state, when none became free in time.
      */
-    private Connection connection() throws SQLException {
+    Connection connection() throws SQLException {
         // After a timeout, callers queued behind it fail at once while every connection is still taken, instead of
         // each waiting out maxWait in turn (some of them while holding the event hub's lock).
         if (exhausted && dataSource.getNumIdle() == 0 && dataSource.getNumActive() >= dataSource.getMaxTotal()) {
@@ -398,8 +410,24 @@ public class JdbcDistributionStore implements DistributionStore {
 
     private void saveSession(BuildSessionRecord s, Integer requestedMaxPartitionSize, String historyScope,
                              Integer maxRetries) {
-        try (Connection conn = connection();
-             PreparedStatement ps = conn.prepareStatement(upsertSessionSql)) {
+        try (Connection conn = connection()) {
+            writeSession(conn, s, requestedMaxPartitionSize, historyScope, maxRetries);
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to save build session " + s.sessionId(), e);
+        }
+    }
+
+    @Override
+    public void createOwnedSession(BuildSessionRecord session, int partitionSize, String historyScope, int maxRetries, String owner) {
+        inTransaction("create owned run", conn -> {
+            writeSession(conn, session, partitionSize, historyScope, maxRetries);
+            JdbcAccountStore.update(conn, "INSERT INTO dist_run_owners (session_id,client_id) VALUES (?,?)", session.sessionId(), owner);
+        });
+    }
+
+    private void writeSession(Connection conn, BuildSessionRecord s, Integer requestedMaxPartitionSize, String historyScope,
+                              Integer maxRetries) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(upsertSessionSql)) {
             ps.setString(1, s.sessionId());
             ps.setString(2, s.projectName());
             ps.setString(3, s.gitBranch());
@@ -421,8 +449,6 @@ public class JdbcDistributionStore implements DistributionStore {
             ps.setObject(19, maxRetries, Types.INTEGER);
             ps.setString(20, s.runGroup());
             ps.executeUpdate();
-        } catch (SQLException e) {
-            throw new IllegalStateException("Failed to save build session " + s.sessionId(), e);
         }
     }
 
@@ -685,7 +711,14 @@ public class JdbcDistributionStore implements DistributionStore {
 
     @Override
     public synchronized void upsertAgentPool(AgentPoolRecord pool) {
-        try (Connection conn = connection()) {
+        inTransaction("update agent pool " + pool.poolId(), conn -> {
+            JdbcAccountStore.flag(conn, "SELECT completed FROM dist_auth_setup WHERE singleton_id=1 FOR UPDATE");
+            if (JdbcBrowserSessionStore.value(conn, """
+                    SELECT client_id FROM dist_provisioner_reservations
+                    WHERE pool_name=? AND (bound_pool_id IS NULL OR bound_pool_id<>?)
+                    """, pool.displayName(), pool.poolId()) != null) {
+                throw new JdbcAccountStore.Conflict("Pool name reserved for a provisioner");
+            }
             // Parameters bind values first for the plain INSERT (POOL_COLUMNS), so bind keys-then-values here.
             try (PreparedStatement ps = conn.prepareStatement(upsertAgentPoolSql)) {
                 ps.setString(1, pool.poolId());
@@ -697,9 +730,7 @@ public class JdbcDistributionStore implements DistributionStore {
                 ps.setInt(7, pool.splitAheadWorkers());
                 ps.executeUpdate();
             }
-        } catch (SQLException e) {
-            throw new IllegalStateException("Failed to save agent pool " + pool.poolId(), e);
-        }
+        });
     }
 
     @Override
@@ -708,6 +739,10 @@ public class JdbcDistributionStore implements DistributionStore {
             throw new IllegalArgumentException("Initial registration key belongs to a different pool");
         }
         inTransaction("create agent pool " + pool.poolId(), conn -> {
+            JdbcAccountStore.flag(conn,"SELECT completed FROM dist_auth_setup WHERE singleton_id=1 FOR UPDATE");
+            if (JdbcBrowserSessionStore.value(conn,"SELECT client_id FROM dist_provisioner_reservations WHERE pool_name=?",pool.displayName())!=null) {
+                throw new JdbcAccountStore.Conflict("Pool name reserved for a provisioner");
+            }
             insertPool(conn, pool);
             if (initialKey != null) {
                 insertRegistrationKey(conn, initialKey);
@@ -715,7 +750,7 @@ public class JdbcDistributionStore implements DistributionStore {
         });
     }
 
-    private static void insertPool(Connection conn, AgentPoolRecord pool) throws SQLException {
+    static void insertPool(Connection conn, AgentPoolRecord pool) throws SQLException {
         writePool(conn, "INSERT INTO dist_agent_pools (" + POOL_COLUMNS + ") VALUES (?, ?, ?, ?, ?, ?, ?)", pool);
     }
 
@@ -941,11 +976,36 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     private void inTransaction(String operation, SqlTransaction action) {
+        transact(operation, conn -> {
+            action.execute(conn);
+            return null;
+        });
+    }
+
+    @FunctionalInterface
+    interface SqlOperation<T> {
+        T execute(Connection conn) throws SQLException;
+    }
+
+    private volatile Runnable accessChanged = () -> {};
+
+    public void onAccessChanged(Runnable listener) {
+        accessChanged = listener;
+    }
+
+    <T> T changeAccess(String operation, SqlOperation<T> action) {
+        T result = transact(operation, action);
+        accessChanged.run();
+        return result;
+    }
+
+    <T> T transact(String operation, SqlOperation<T> action) {
         try (Connection conn = connection()) {
             conn.setAutoCommit(false);
             try {
-                action.execute(conn);
+                T result = action.execute(conn);
                 conn.commit();
+                return result;
             } catch (SQLException | RuntimeException e) {
                 try {
                     conn.rollback();

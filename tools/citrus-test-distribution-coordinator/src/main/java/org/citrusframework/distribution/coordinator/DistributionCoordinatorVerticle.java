@@ -16,9 +16,7 @@
 
 package org.citrusframework.distribution.coordinator;
 
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -57,6 +55,8 @@ import org.citrusframework.distribution.model.TestLogRecord;
 import org.citrusframework.distribution.model.WorkerRegisterPayload;
 import org.citrusframework.distribution.model.WorkerWsMessage;
 import org.citrusframework.distribution.store.StoreUnavailableException;
+import org.citrusframework.distribution.store.JdbcAccountStore;
+import org.citrusframework.distribution.store.JdbcBrowserSessionStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import tools.jackson.core.JacksonException;
@@ -81,7 +81,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
     private static final ObjectReader HISTORY_REQUEST_READER = DistributionJson.mapper()
             .readerFor(HistoricalDurationsRequest.class)
             .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
-    private static final ObjectReader POOL_REQUEST_READER = DistributionJson.mapper().rebuild()
+    static final ObjectReader JSON_REQUEST_READER = DistributionJson.mapper().rebuild()
             .disable(MapperFeature.ALLOW_COERCION_OF_SCALARS)
             .withCoercionConfig(LogicalType.Textual, coercion -> coercion
                     .setCoercion(CoercionInputShape.Integer, CoercionAction.Fail)
@@ -108,9 +108,14 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
     private final TestLogBlobStore testLogs;
     private final CoordinatorEventStreamHub eventHub;
     private final SessionCoordinator coordinator;
+    private final DistributionAccess access;
+    private final AccountRoutes accountRoutes;
     private final long maxBlobUploadBytes;
 
     private HttpServer httpServer;
+    private final java.util.Set<Future<Void>> workerDisconnects = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private long streamTimerId = -1L;
+    private Future<Void> streamSweep = Future.succeededFuture();
     private long dashboardTimerId = -1L;
     private long leaseTimerId = -1L;
     private long usageTimerId = -1L;
@@ -122,7 +127,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                                       CoordinatorEventStreamHub eventHub,
                                       SessionCoordinator coordinator) {
         this(config, blobCache, new TestLogBlobStore(blobCache.getRootDir().resolve(TEST_LOGS_DIR)), eventHub,
-                coordinator, MAX_BODY_BYTES);
+                coordinator, MAX_BODY_BYTES, null, null);
     }
 
     /** {@code maxBlobUploadBytes} lets tests lower the blob upload limit. */
@@ -131,7 +136,9 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                                     TestLogBlobStore testLogs,
                                     CoordinatorEventStreamHub eventHub,
                                     SessionCoordinator coordinator,
-                                    long maxBlobUploadBytes) {
+                                    long maxBlobUploadBytes, AccountRoutes accountRoutes, DistributionAccess access) {
+        this.access = access;
+        this.accountRoutes = accountRoutes;
         this.config = config;
         this.blobCache = blobCache;
         this.testLogs = testLogs;
@@ -167,9 +174,14 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         // Mount WebSocket upgrade route BEFORE BodyHandler so HTTP upgrade stream is untouched
         router.get("/ws/v1/worker").handler(this::handleWorkerWebSocket);
 
+        if (accountRoutes != null) {
+            accountRoutes.mount(router);
+        }
+
         // Auth + BodyHandler on /api/*
         router.route("/api/*").handler(this::enforceAuth);
         // Streaming uploads go before the BodyHandler so their bodies are never buffered in memory.
+        router.put("/api/v1/sessions/:sessionId/cache/blobs/:sha256").handler(this::handlePutBlob);
         router.put("/api/v1/cache/blobs/:sha256").handler(this::handlePutBlob);
         router.put(TEST_LOG_BLOB_ROUTE).handler(this::handlePutTestLog);
         router.post("/api/*").handler(BodyHandler.create().setBodyLimit(MAX_BODY_BYTES));
@@ -214,7 +226,9 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         router.get("/api/v1/sessions/:sessionId/events").handler(this::handleSessionEvents);
         router.get("/api/v1/events/stream").handler(this::handleGlobalEvents);
 
+        router.post("/api/v1/sessions/:sessionId/cache/missing").handler(this::handleMissingDigests);
         router.post("/api/v1/cache/missing").handler(this::handleMissingDigests);
+        router.get("/api/v1/sessions/:sessionId/output-blobs/:sha256").handler(this::handleGetBlob);
         router.get("/api/v1/cache/blobs/:sha256").handler(this::handleGetBlob);
         router.get(TEST_LOG_BLOB_ROUTE).handler(this::handleGetTestLog);
         router.get("/api/v1/sessions/:sessionId/test-logs").handler(this::handleListFailureOutputs);
@@ -233,12 +247,21 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         router.get("/api/v1/tests/history/runs").handler(this::handleTestHistoryRuns);
         router.post("/api/v1/history/durations").handler(this::handleHistoricalDurations);
 
-        httpServer = vertx.createHttpServer(new HttpServerOptions()
+        var options = new HttpServerOptions()
                         .setMaxWebSocketFrameSize(MAX_WEB_SOCKET_BYTES)
-                        .setMaxWebSocketMessageSize(MAX_WEB_SOCKET_BYTES))
-                .requestHandler(router);
+                        .setMaxWebSocketMessageSize(MAX_WEB_SOCKET_BYTES);
+        if (config.tlsCertificate() != null) {
+            options.setSsl(true).setKeyCertOptions(new io.vertx.core.net.PemKeyCertOptions()
+                    .setCertPath(config.tlsCertificate().toString()).setKeyPath(config.tlsPrivateKey().toString()));
+        }
+        httpServer = vertx.createHttpServer(options).requestHandler(router);
         sampleUsage().onComplete(initial -> httpServer.listen(config.port(), resolveListenHost(config))
                 .onSuccess(server -> {
+                    streamTimerId = vertx.setPeriodic(100L, id -> {
+                        if (!streams.isEmpty()) {
+                            streamSweep = runMaintenance(streamSweep, () -> checkStreams(false), "Stream expiry");
+                        }
+                    });
                     dashboardTimerId = vertx.setPeriodic(1_000L, id -> eventHub.flushDashboardChanges());
                     leaseTimerId = vertx.setPeriodic(5_000L, id -> leaseSweep =
                             runMaintenance(leaseSweep, coordinator::sweepExpiredLeases, "Lease sweep"));
@@ -279,6 +302,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
 
     @Override
     public void stop(Promise<Void> stopPromise) {
+        if (streamTimerId != -1L) vertx.cancelTimer(streamTimerId);
         if (dashboardTimerId != -1L) {
             vertx.cancelTimer(dashboardTimerId);
         }
@@ -289,39 +313,55 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
             vertx.cancelTimer(usageTimerId);
         }
         if (httpServer != null) {
-            Future.join(leaseSweep, usageSample).onComplete(done -> httpServer.close().onComplete(stopPromise));
+            Future.join(leaseSweep, usageSample, streamSweep).onComplete(done -> httpServer.close()
+                    .compose(closed -> Future.join(java.util.List.copyOf(workerDisconnects)).<Void>mapEmpty())
+                    .onComplete(stopPromise));
         } else {
             stopPromise.complete();
         }
     }
 
     private void enforceAuth(RoutingContext ctx) {
-        if (!isAuthorized(ctx)) {
-            writeJson(ctx, 401, Map.of("error", "Unauthorized"));
+        if (access == null) {
+            writeJson(ctx, 401, Map.of("error","Authentication required"));
             return;
         }
-        ctx.next();
+        if (!ctx.request().method().equals(HttpMethod.GET) && !ctx.request().isEnded()) {
+            ctx.request().pause();
+            ctx.addEndHandler(done -> {
+                if (!ctx.request().isEnded()) ctx.request().resume();
+            });
+        }
+        String header = ctx.request().getHeader("Authorization");
+        if (header != null && header.startsWith("Bearer ctdw_")) {
+            if (!ctx.request().isSSL()) {
+                writeJson(ctx, 401, Map.of("error", "TLS required"));
+                return;
+            }
+            unordered(() -> coordinator.workerTransfer(header.substring(7), ctx.request().method().name(), ctx.normalizedPath()))
+                    .onSuccess(transfer -> {
+                        ctx.put("workerTransfer", transfer);
+                        long timer = vertx.setPeriodic(100L, tick -> {
+                            try {
+                                coordinator.checkTransfer(transfer);
+                            } catch (JdbcBrowserSessionStore.Unauthorized | JdbcBrowserSessionStore.Forbidden denied) {
+                                vertx.cancelTimer(tick);
+                                ctx.request().connection().close();
+                            }
+                        });
+                        ctx.addEndHandler(done -> vertx.cancelTimer(timer));
+                        ctx.next();
+                    }).onFailure(error -> writeError(ctx, error));
+            return;
+        }
+        unordered(() -> access.check(ctx)).onSuccess(identity -> {
+            ctx.put("distributionCaller",identity);
+            ctx.next();
+        }).onFailure(error -> writeError(ctx,error));
     }
 
-    private boolean isAuthorized(RoutingContext ctx) {
-        String expected = config.authToken();
-        if (expected == null || expected.isBlank()) {
-            return true;
-        }
-        String candidate = null;
-        String authHeader = ctx.request().getHeader("Authorization");
-        if (authHeader != null && authHeader.startsWith("Bearer ")) {
-            candidate = authHeader.substring("Bearer ".length()).trim();
-        }
-        if (candidate == null || candidate.isEmpty()) {
-            candidate = ctx.request().getParam("token");
-        }
-        if (candidate == null) {
-            return false;
-        }
-        return MessageDigest.isEqual(
-                expected.getBytes(StandardCharsets.UTF_8),
-                candidate.getBytes(StandardCharsets.UTF_8));
+    private DistributionAccess.Caller identity(RoutingContext ctx) {
+        return ctx.get("distributionCaller");
     }
 
     private record PoolRequest(String displayName, Map<String, String> capabilities, Boolean generateRegistrationKey,
@@ -337,11 +377,23 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
     private void registerAgentPoolRoutes(Router router) {
         String pools = "/api/v1/agent-pools";
         String pool = pools + "/:poolId";
-        router.get(pools).handler(ctx -> respond(ctx, 200, coordinator::listAgentPools));
+        router.get(pools).handler(ctx -> respond(ctx, 200, () -> {
+            var all = coordinator.listAgentPools();
+            if (!"PROVISIONER".equals(identity(ctx).kind())) return all;
+            var allowed = access.provisioners.pools(identity(ctx).owner());
+            return all.stream().filter(summary -> allowed.contains(summary.poolId())).toList();
+        }));
         router.post(pools).handler(ctx -> {
             ctx.response().putHeader("Cache-Control", "no-store");
             respond(ctx, 201, () -> {
                 var request = readPoolRequest(ctx, PoolRequest.class);
+                var caller = identity(ctx);
+                if (Boolean.TRUE.equals(request.generateRegistrationKey())) DistributionAccess.require(caller,"pools.keys");
+                if ("PROVISIONER".equals(caller.kind())) {
+                    if (Boolean.TRUE.equals(request.generateRegistrationKey())) throw new IllegalArgumentException("Issue keys from the bound pool");
+                    return coordinator.createDelegatedPool(request.displayName(),request.capabilities(),
+                            request.splitAheadWorkers()==null ? 0 : request.splitAheadWorkers(),caller.bearerHash(),access.provisioners);
+                }
                 return coordinator.createAgentPool(request.displayName(), request.capabilities(),
                         request.splitAheadWorkers() == null ? 0 : request.splitAheadWorkers(),
                         Boolean.TRUE.equals(request.generateRegistrationKey()), request.keyDescription());
@@ -377,7 +429,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         String body = ctx.body().asString();
         if (body != null && !body.isBlank()) {
             try {
-                T request = POOL_REQUEST_READER.forType(type).readValue(body);
+                T request = JSON_REQUEST_READER.forType(type).readValue(body);
                 if (request != null) {
                     return request;
                 }
@@ -417,7 +469,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
     private void handleCreateSession(RoutingContext ctx) {
         unordered(() -> {
             CreateSessionRequest req = DistributionJson.fromJson(ctx.body().asString(), CreateSessionRequest.class);
-            return coordinator.createSession(req);
+            return coordinator.createSession(req, identity(ctx).owner());
         }).onSuccess((BuildSessionResponse res) -> writeJson(ctx, 201, res))
           .onFailure(err -> writeError(ctx, err));
     }
@@ -447,6 +499,15 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         String sessionId = ctx.pathParam("sessionId");
         unordered(() -> {
             SubmitWorkRequest req = DistributionJson.fromJson(ctx.body().asString(), SubmitWorkRequest.class);
+            var caller = identity(ctx);
+            var inputs = new ArrayList<String>();
+            if (req.classpathArtifacts() != null) req.classpathArtifacts().forEach(ref -> inputs.add(ref.sha256()));
+            req.inputArtifacts().forEach(file -> inputs.add(file.artifact().sha256()));
+            if (caller.machine()) {
+                access.staging.requireReady(caller.bearerHash(), sessionId, inputs, blobCache::contains);
+            } else if (!inputs.isEmpty()) {
+                throw new JdbcBrowserSessionStore.Forbidden();
+            }
             return coordinator.submitWork(sessionId, req);
         }).onSuccess((SubmitWorkResponse res) -> writeJson(ctx, 200, res))
           .onFailure(err -> writeError(ctx, err));
@@ -492,6 +553,52 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
           .onFailure(err -> writeError(ctx, err));
     }
 
+    private static final class StreamAccess {
+        final RoutingContext context;
+        volatile long expiresAt;
+        StreamAccess(RoutingContext context) { this.context = context; }
+    }
+
+    private final java.util.Set<StreamAccess> streams = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private java.util.function.LongSupplier authenticationClock = System::currentTimeMillis;
+
+    void authenticationClock(java.util.function.LongSupplier value) { authenticationClock = value; }
+
+    private synchronized void watchStream(RoutingContext ctx) {
+        var stream = new StreamAccess(ctx);
+        stream.expiresAt = access.check(ctx).expiresAt();
+        streams.add(stream);
+        ctx.addEndHandler(done -> {
+            streams.remove(stream);
+            eventHub.forget(ctx.response());
+        });
+        eventHub.guard(ctx.response(), () -> authenticationClock.getAsLong() < stream.expiresAt);
+    }
+
+    private final java.util.Set<Future<Void>> closingStreams = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    synchronized Future<Void> checkStreams(boolean refresh) {
+        for (var stream : streams) {
+            if (refresh) {
+                try {
+                    stream.expiresAt = access.check(stream.context).expiresAt();
+                } catch (RuntimeException denied) {
+                    stream.expiresAt = 0;
+                }
+            }
+            if (authenticationClock.getAsLong() >= stream.expiresAt) {
+                var response = stream.context.response();
+                if (!response.ended() && !response.closed()) {
+                    Future<Void> closing = response.end();
+                    closingStreams.add(closing);
+                    closing.onComplete(done -> closingStreams.remove(closing));
+                }
+                streams.remove(stream);
+            }
+        }
+        return Future.all(java.util.List.copyOf(closingStreams)).mapEmpty();
+    }
+
     private void handleSessionEvents(RoutingContext ctx) {
         String sessionId = ctx.pathParam("sessionId");
         long afterSeq = resolveAfterSequence(ctx);
@@ -500,7 +607,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
 
     private void handleGlobalEvents(RoutingContext ctx) {
         if ("dashboard".equals(ctx.request().getParam("mode"))) {
-            eventHub.subscribeDashboard(ctx.response());
+            subscribeOffEventLoop(ctx, () -> eventHub.subscribeDashboard(ctx.response()));
             return;
         }
         long afterSeq = resolveAfterSequence(ctx);
@@ -510,6 +617,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
     // Replaying history reads the store, so it runs on a worker. Vert.x allows writing the response from there.
     private void subscribeOffEventLoop(RoutingContext ctx, Runnable subscribe) {
         vertx.<Void>executeBlocking(() -> {
+            watchStream(ctx);
             subscribe.run();
             return null;
         }, false).onFailure(err -> {
@@ -528,28 +636,40 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
     private void handleMissingDigests(RoutingContext ctx) {
         unordered(() -> {
             MissingDigestsRequest req = DistributionJson.fromJson(ctx.body().asString(), MissingDigestsRequest.class);
-            List<String> missing = new ArrayList<>();
-            if (req.digests() != null) {
-                for (String digest : req.digests()) {
-                    BlobCacheDirectory.validateDigest(digest);
-                    if (!blobCache.contains(digest)) {
-                        missing.add(digest);
-                    }
-                }
+            if (ctx.pathParam("sessionId") != null) {
+                return new MissingDigestsResponse(access.staging.declare(identity(ctx).bearerHash(),ctx.pathParam("sessionId"),
+                        req.digests() == null ? List.of() : req.digests(),blobCache::contains));
             }
-            return new MissingDigestsResponse(missing);
+            return new MissingDigestsResponse(coordinator.declareWorkerOutputs(ctx.get("workerTransfer"),
+                    req.digests() == null ? List.of() : req.digests()));
         }).onSuccess(res -> writeJson(ctx, 200, res))
           .onFailure(err -> writeError(ctx, err));
     }
 
     private void handlePutBlob(RoutingContext ctx) {
         String sha256 = ctx.pathParam("sha256");
-        StreamingBlobUpload.receive(vertx, ctx, sha256, maxBlobUploadBytes,
-                        () -> blobCache.newTempFile(sha256.substring(0, 8) + "-"))
+        String run = ctx.pathParam("sessionId");
+        var caller = identity(ctx);
+        if (!ctx.request().isEnded()) ctx.request().pause();
+        vertx.<Void>executeBlocking(() -> {
+            if (run != null) access.staging.upload(caller.bearerHash(), run, sha256, false);
+            else coordinator.checkTransfer(ctx.get("workerTransfer"));
+            return null;
+        }, false).compose(ignored -> StreamingBlobUpload.receive(vertx, ctx, sha256, maxBlobUploadBytes,
+                        () -> blobCache.newTempFile(sha256.substring(0, 8) + "-")))
                 .compose(tmp -> unordered(() -> {
                     try {
                         long size = Files.size(tmp);
+                        if (run == null) coordinator.checkTransfer(ctx.get("workerTransfer"));
                         blobCache.moveVerifiedTempBlob(sha256, tmp);
+                        if (run != null) access.staging.upload(caller.bearerHash(), run, sha256, true);
+                        else {
+                            SessionCoordinator.Transfer transfer = ctx.get("workerTransfer");
+                            synchronized (coordinator) {
+                                coordinator.checkTransfer(transfer);
+                                access.staging.recordOutput(transfer.sessionId(), sha256);
+                            }
+                        }
                         return size;
                     } finally {
                         Files.deleteIfExists(tmp);
@@ -567,6 +687,9 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         String sha256 = ctx.pathParam("sha256");
         unordered(() -> {
             BlobCacheDirectory.validateDigest(sha256);
+            if (ctx.pathParam("sessionId") != null && !access.staging.hasOutput(ctx.pathParam("sessionId"), sha256)) {
+                throw new JdbcBrowserSessionStore.Forbidden();
+            }
             if (!blobCache.contains(sha256)) {
                 return null;
             }
@@ -608,6 +731,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                             throw new SessionNotRunningException(sessionId);
                         }
                         long size = Files.size(tmp);
+                        coordinator.checkTransfer(ctx.get("workerTransfer"));
                         testLogs.store(sessionId, sha256, tmp);
                         if (!coordinator.isSessionRunning(sessionId)) {
                             throw new SessionNotRunningException(sessionId);
@@ -726,11 +850,27 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
     }
 
     private void handleWorkerWebSocket(RoutingContext ctx) {
-        if (!isAuthorized(ctx)) {
+        String auth = ctx.request().getHeader("Authorization");
+        if (!ctx.request().isSSL() || auth == null || !auth.startsWith("Bearer ") || ctx.request().query() != null) {
             writeJson(ctx, 401, Map.of("error", "Unauthorized"));
             return;
         }
+        String pool = ctx.request().getHeader("X-CTD-Pool-Id");
+        String key = ctx.request().getHeader("X-CTD-Registration-Key-Id");
+        ctx.request().pause();
+        unordered(() -> coordinator.verifyWorkerUpgrade(pool, key, auth.substring(7))).onSuccess(binding -> {
+            if (binding.isEmpty()) {
+                ctx.request().resume();
+                writeJson(ctx, 401, Map.of("error", "Unauthorized"));
+            } else {
+                upgradeWorker(ctx, binding.get());
+            }
+        }).onFailure(err -> writeError(ctx, err));
+    }
+
+    private void upgradeWorker(RoutingContext ctx, SessionCoordinator.WorkerBinding binding) {
         Future<ServerWebSocket> wsFuture = ctx.request().toWebSocket();
+        ctx.request().resume();
         wsFuture.onSuccess(ws -> {
             String connectionId = UUID.randomUUID().toString();
             var transport = new WorkerSocket(ws);
@@ -743,9 +883,11 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                     // An expiry sweep can reject this socket while another registration frame is queued.
                     synchronized (coordinator) {
                         if (!transport.closing) {
-                            coordinator.registerWorker(connectionId, reg, transport::send, transport::closeRejected);
+                            coordinator.registerBoundWorker(connectionId, binding, reg, transport::send, transport::closeRejected);
                         }
                     }
+                } else if (!transport.registered) {
+                    transport.closeRejected();
                 } else {
                     coordinator.handleWorkerMessage(connectionId, msg);
                 }
@@ -759,10 +901,13 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                 }
             }));
 
-            ws.closeHandler(v -> connectionQueue.submit(() -> {
+            Promise<Void> disconnected = Promise.promise();
+            workerDisconnects.add(disconnected.future());
+            disconnected.future().onComplete(done -> workerDisconnects.remove(disconnected.future()));
+            ws.closeHandler(v -> connectionQueue.<Void>submit(() -> {
                 coordinator.handleWorkerDisconnect(connectionId);
                 return null;
-            }).onFailure(err -> LOG.warn("Error handling worker WebSocket close", err)));
+            }).onFailure(err -> LOG.warn("Error handling worker WebSocket close", err)).onComplete(disconnected));
             ws.exceptionHandler(err -> LOG.debug("Worker WebSocket error ({}): {}", connectionId, err.getMessage()));
         }).onFailure(err -> LOG.warn("Failed to upgrade worker WebSocket", err));
     }
@@ -772,12 +917,14 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         // The coordinator serializes calls to send and closeRejected, including from maintenance sweeps.
         private Future<Void> rejectionWrite = Future.succeededFuture();
         private boolean closing;
+        private boolean registered;
 
         private WorkerSocket(ServerWebSocket socket) {
             this.socket = socket;
         }
 
         private void send(WorkerWsMessage outbound) {
+            if (WorkerWsMessage.WORKER_REGISTERED.equals(outbound.type())) registered = true;
             var written = socket.writeTextMessage(DistributionJson.toJson(outbound));
             if (WorkerWsMessage.WORKER_REJECTED.equals(outbound.type())) {
                 rejectionWrite = written;
@@ -821,7 +968,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         }
     }
 
-    private void writeJson(RoutingContext ctx, int statusCode, Object body) {
+    static void writeJson(RoutingContext ctx, int statusCode, Object body) {
         ctx.response()
                 .setStatusCode(statusCode)
                 .putHeader("Content-Type", "application/json;charset=UTF-8")
@@ -834,7 +981,11 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
             writeJson(ctx, 503, Map.of("error", "Coordinator database connection pool exhausted; retry later"));
             return;
         }
-        int code = err instanceof StreamingBlobUpload.BlobTooLargeException ? 413
+        if (err instanceof JdbcBrowserSessionStore.Unauthorized || err instanceof JdbcBrowserSessionStore.Forbidden) {
+            writeJson(ctx, err instanceof JdbcBrowserSessionStore.Unauthorized ? 401 : 403, Map.of("error","Access denied"));
+            return;
+        }
+        int code = err instanceof JdbcAccountStore.Conflict ? 409 : err instanceof StreamingBlobUpload.BlobTooLargeException ? 413
                 : err instanceof SessionNotRunningException ? 404
                 : (err instanceof IllegalArgumentException) ? 400 : 500;
         writeJson(ctx, code, Map.of("error", err.getMessage() != null ? err.getMessage() : err.getClass().getSimpleName()));

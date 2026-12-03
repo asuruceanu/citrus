@@ -36,4 +36,46 @@
       <scope>test</scope>
     </dependency>
   </dependencies>
+
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.asciidoctor</groupId>
+        <artifactId>asciidoctor-maven-plugin</artifactId>
+        <version>${asciidoctor.maven.plugin.version}</version>
+        <executions>
+          <execution>
+            <id>dashboard-help</id>
+            <phase>generate-resources</phase>
+            <goals>
+              <goal>process-asciidoc</goal>
+            </goals>
+            <configuration>
+              <sourceDirectory>${project.basedir}/../../src/manual</sourceDirectory>
+              <sourceDocumentName>tools-test-distribution-dashboard.adoc</sourceDocumentName>
+              <outputDirectory>${project.build.outputDirectory}/META-INF/resources/dist-ui/help</outputDirectory>
+              <outputFile>index.html</outputFile>
+              <attributes>
+                <docinfo>shared</docinfo>
+                <toc>left</toc>
+                <toc-title>Dashboard guide</toc-title>
+                <toclevels>2</toclevels>
+              </attributes>
+              <resources>
+                <resource>
+                  <directory>${project.basedir}/../../src/manual</directory>
+                  <includes>
+                    <include>images/ctd/*.png</include>
+                    <include>images/citrus-logo-tiny.png</include>
+                    <include>images/bmi_logo_eng.png</include>
+                    <include>images/sponsor-logo.png</include>
+                  </includes>
+                </resource>
+              </resources>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+    </plugins>
+  </build>
 </project>

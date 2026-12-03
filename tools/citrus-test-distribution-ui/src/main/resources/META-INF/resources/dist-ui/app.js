@@ -1,3 +1,5 @@
+import { validateFields } from './auth/validation.js';
+import { citrusLogoSvg, brandWords } from './brand.js';
 /*
  * Copyright the original author or authors.
  * Licensed under the Apache License, Version 2.0.
@@ -5,6 +7,8 @@
  * Citrus Test Distribution Dashboard — Zero-Node ESM SPA (htm-mini).
  */
 
+import { client } from './auth/client.js';
+import { startNavigation, accountMenu, dashboardPermissions } from './auth/navigation.js';
 import { html } from './vendor/htm-mini.js';
 import { openPicker } from './search-picker.js';
 import { renderUsageChart } from './usage-chart.js';
@@ -30,7 +34,7 @@ const state = {
   detailTab: 'waterfall', // 'waterfall' | 'tests' | 'failures' | 'files'
   sidebarCollapsed: false,
   mobileMenuOpen: false,
-  theme: localStorage.getItem(STORAGE_THEME_KEY) || 'light',
+  theme: localStorage.getItem(STORAGE_THEME_KEY) || 'dark',
   authError: '',
   sseConnected: false,
   toastMessage: '',
@@ -41,6 +45,8 @@ const state = {
   sessionDetailError: null,
   workers: [],
   history: [],
+  historyLoaded: false,
+  historyError: false,
   pools: null,
   poolListError: '',
   selectedPoolId: null,
@@ -48,12 +54,13 @@ const state = {
   poolDetailError: '',
   poolDraft: null,
   poolKeyDescription: '',
+  poolKeyTouched: new Set(),
   poolMutationError: '',
   poolMutationInFlight: false,
   poolSecret: null,
   draggedPoolId: null,
   usageWindow: '1h',
-  usageFilter: { chips: {}, input: '', error: '' },
+  usageFilter: { chips: {}, input: '', touched: new Set() },
   usage: null,
   usageError: '',
   usageSelections: new Map(),
@@ -93,6 +100,8 @@ const state = {
 
 document.documentElement.setAttribute('data-theme', state.theme);
 
+const permissions = () => dashboardPermissions(client.account);
+let dashboardActive = false;
 let eventSource = null;
 let toastTimer = null;
 let refreshTimer = null;
@@ -248,6 +257,7 @@ function changeView(view, poolId = null) {
     state.poolDetailError = '';
     state.poolDraft = null;
     state.poolKeyDescription = '';
+    state.poolKeyTouched.clear();
     state.poolMutationError = '';
     state.poolSecret = null;
     state.draggedPoolId = null;
@@ -293,7 +303,8 @@ function requireApiAccess(response) {
 }
 
 async function apiGetResponse(path, signal) {
-  const res = await fetch(path, { headers: { 'Accept': 'application/json' }, signal });
+  if (!dashboardActive) throw new Error('Dashboard closed');
+  const res = await client.response(path, { headers: { 'Accept': 'application/json' }, signal });
   signal?.throwIfAborted();
   requireApiAccess(res);
   if (!res.ok) {
@@ -309,7 +320,7 @@ async function apiGet(path, signal) {
 async function apiWrite(method, path, body) {
   const headers = { 'Accept': 'application/json' };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
-  const res = await fetch(path, { method, headers, body: JSON.stringify(body), cache: 'no-store' });
+  const res = await client.response(path, { method, headers, body: JSON.stringify(body), cache: 'no-store' });
   requireApiAccess(res);
   if (!res.ok) {
     throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
@@ -353,13 +364,16 @@ async function loadHistory(force = false) {
   try {
     const history = await apiGet('/api/v1/tests/history?limit=2000');
     state.history = Array.isArray(history) ? history : [];
-    if (HISTORY_VIEWS.has(state.view)) renderApp();
+    state.historyLoaded = true;
+    state.historyError = false;
   } catch (err) {
     if (err.message !== 'Unauthorized') {
+      state.historyError = true;
       console.warn('History refresh error:', err.message);
     }
   } finally {
     historyInFlight = false;
+    if (HISTORY_VIEWS.has(state.view)) renderApp();
   }
 }
 
@@ -577,7 +591,7 @@ function toggleTheme() {
   state.theme = state.theme === 'light' ? 'dark' : 'light';
   localStorage.setItem(STORAGE_THEME_KEY, state.theme);
   document.documentElement.setAttribute('data-theme', state.theme);
-  renderApp();
+  updateChrome();
 }
 
 async function handleAbortSession(sessionId) {
@@ -625,23 +639,15 @@ function statusBadge(status) {
   return html`<span class=${`badge badge-${s.toLowerCase()}`}>${s}</span>`;
 }
 
-function citrusLogoSvg() {
-  return html`
-    <svg class="brand-logo" viewBox="0 0 64 64" aria-hidden="true">
-      <circle cx="32" cy="32" r="30" fill="#f5921d" />
-      <circle cx="32" cy="32" r="24" fill="#fff7ed" />
-      <g fill="#f7ad19">
-        <path d="M32 10 A22 22 0 0 1 46 16 L33 30 Z" />
-        <path d="M48 18 A22 22 0 0 1 54 31 L34 31 Z" fill="#f5921d" />
-        <path d="M54 33 A22 22 0 0 1 48 46 L34 33 Z" />
-        <path d="M46 48 A22 22 0 0 1 33 54 L33 34 Z" fill="#f15a24" />
-        <path d="M31 54 A22 22 0 0 1 18 48 L31 34 Z" />
-        <path d="M16 46 A22 22 0 0 1 10 33 L30 33 Z" fill="#f5921d" />
-        <path d="M10 31 A22 22 0 0 1 16 18 L30 31 Z" />
-        <path d="M18 16 A22 22 0 0 1 31 10 L31 30 Z" fill="#f15a24" />
-      </g>
-    </svg>
-  `;
+function updateChrome() {
+  if (dashboardActive) return renderApp();
+  const shell = document.querySelector('[data-settings-page]');
+  const publicBar = document.querySelector('[data-public] .topbar');
+  if (publicBar) publicBar.replaceWith(publicHeader());
+  if (shell) {
+    shell.querySelector('.topbar').replaceWith(renderTopbar());
+    shell.querySelector('.sidebar').replaceWith(renderSidebar(shell.dataset.settingsPage));
+  }
 }
 
 function renderTopbar() {
@@ -650,28 +656,27 @@ function renderTopbar() {
       <div class="topbar-left">
         <button
           class="icon-btn mobile-only"
-          aria-label="Toggle navigation menu"
-          onClick=${() => { state.mobileMenuOpen = !state.mobileMenuOpen; renderApp(); }}
+          aria-label="Toggle navigation menu" aria-expanded=${state.mobileMenuOpen}
+          onClick=${() => { state.mobileMenuOpen = !state.mobileMenuOpen; updateChrome(); }}
         >
           ☰ Menu
         </button>
         <button
           class="icon-btn desktop-only"
-          aria-label="Collapse sidebar"
+          aria-label="Collapse sidebar" aria-expanded=${!state.sidebarCollapsed}
           title="Collapse / expand sidebar"
-          onClick=${() => { state.sidebarCollapsed = !state.sidebarCollapsed; renderApp(); }}
+          onClick=${() => { state.sidebarCollapsed = !state.sidebarCollapsed; updateChrome(); }}
         >
           ${state.sidebarCollapsed ? '»' : '«'}
         </button>
-        <div class="brand" onClick=${() => setView('overview')}>
+        <a class="brand" href="#overview">
           ${citrusLogoSvg()}
-          <span class="brand-title">Citrus</span>
-          <span class="brand-subtitle">Test Distribution</span>
-        </div>
+          ${brandWords()}
+        </a>
       </div>
 
       <div class="topbar-right">
-        <span class="connection-help">
+        ${dashboardActive ? html`<span class="connection-help">
           <span class=${`sse-pill ${state.sseConnected ? '' : 'offline'}`} tabindex="0"
               data-focus-id="connection-status" aria-describedby="connection-tooltip">
             <span class="sse-dot" aria-hidden="true"></span>
@@ -682,7 +687,7 @@ function renderTopbar() {
               ? 'The coordinator sends updates to this dashboard as tests run.'
               : 'While the live connection is unavailable, the dashboard checks the coordinator for updates.'}
           </span>
-        </span>
+        </span>` : null}
         <button class="icon-btn" onClick=${toggleTheme} aria-label="Toggle dark or light theme">
           ${state.theme === 'light' ? '☾ Dark' : '☀ Light'}
         </button>
@@ -691,7 +696,7 @@ function renderTopbar() {
   `;
 }
 
-function renderSidebar() {
+function renderSidebar(settingsPage) {
   const activeWorkers = state.workers.filter(w => w.state !== 'OFFLINE').length;
   const flakyCount = state.history.filter(h => h.flakyRuns > 0).length;
   const classes = [
@@ -703,12 +708,16 @@ function renderSidebar() {
   const navItem = (id, label, iconPath, badgeVal, onOpen) => html`
     <button
       data-view=${id}
-      aria-current=${state.view === id ? 'page' : undefined}
-      class=${`nav-btn ${state.view === id ? 'active' : ''}`}
+      aria-current=${!settingsPage && state.view === id ? 'page' : undefined}
+      class=${`nav-btn ${!settingsPage && state.view === id ? 'active' : ''}`}
       aria-label=${label}
       data-nav-label=${label}
       title=${state.sidebarCollapsed ? undefined : onOpen ? 'Show tests recovered on retry' : label}
       onClick=${() => {
+        if (settingsPage) {
+          location.hash = id;
+          return;
+        }
         if (onOpen) {
           onOpen();
           return;
@@ -746,10 +755,11 @@ function renderSidebar() {
         ${navItem('workers', 'Workers', 'M3 4h18v6H3z M3 14h18v6H3z M6.5 7h1 M6.5 17h1', `${activeWorkers}/${state.workers.length}`)}
         ${navItem('pools', 'Worker Pools', 'M8 3h8v5H8z M12 8v4 M6 16v-4h12v4 M3 16h6v5H3z M15 16h6v5h-6z', null)}
         ${navItem('history', 'Test History & Flakiness', 'M3 12h4l3-8 4 16 3-8h4',
-          flakyCount > 0 ? `${flakyCount} flaky` : (lastHistoryLoadAt ? state.history.length : null), flakyCount > 0 ? openFlakyHistory : null)}
+          flakyCount > 0 ? `${flakyCount} flaky` : (state.historyLoaded ? state.history.length : null), flakyCount > 0 ? openFlakyHistory : null)}
       </div>
 
       <div class="sidebar-footer">
+        ${accountMenu(client.account, settingsPage)}
         <div class="sidebar-footer-text">Citrus Framework 5.3 · Apache-2.0</div>
       </div>
     </aside>
@@ -887,7 +897,7 @@ function renderOverview() {
         </div>
         <div class="kpi-card accent-amber">
           <div class="kpi-label">Flaky Tests Detected</div>
-          <div class="kpi-value">${flakySuites}</div>
+          <div class="kpi-value">${state.historyLoaded ? flakySuites : '—'}</div>
           <div class="kpi-meta">Passed on automatic worker retry</div>
         </div>
       </div>
@@ -947,6 +957,7 @@ const deleteTargets = {
 };
 
 function deleteRecordButton(type, id, running = false) {
+  if (!permissions().admin) return null;
   const label = 'Delete ' + type;
   const focusId = `delete-${type}-${id}`;
   return html`<button class="record-delete" type="button" disabled=${running}
@@ -1233,6 +1244,7 @@ function renderSessionsExplorer() {
           ${statuses.map(st => html`
             <button
               class=${`filter-pill ${state.sessionStatusFilter === st ? 'active' : ''}`}
+              aria-pressed=${String(state.sessionStatusFilter === st)} data-focus-id=${`session-status-${st}`}
               onClick=${() => { state.sessionStatusFilter = st; renderApp(); }}
             >${st}</button>
           `)}
@@ -1938,7 +1950,7 @@ function renderSessionDetail() {
         </div>
 
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-          ${session.status === 'RUNNING' ? html`
+          ${permissions().manage && session.status === 'RUNNING' ? html`
             <button
               class="btn btn-danger"
               onClick=${() => handleAbortSession(session.sessionId)}
@@ -2076,13 +2088,14 @@ function renderSessionDetail() {
             />
             <div class="pill-group">
               ${localCount > 0 ? html`<button class=${'filter-pill' + (localOnly ? ' active' : '')}
-                aria-pressed=${String(localOnly)} onClick=${() => {
+                aria-pressed=${String(localOnly)} data-focus-id="test-local-only" onClick=${() => {
                   state.localTestsSession = localOnly ? null : session.sessionId;
                   renderApp();
                 }}>Maven host (${localCount})</button>` : null}
               ${testFilterPills.map(st => html`
                 <button
                   class=${`filter-pill ${state.testStatusFilter === st ? 'active' : ''}`}
+                  aria-pressed=${String(state.testStatusFilter === st)} data-focus-id=${`test-status-${st}`}
                   onClick=${() => { state.testStatusFilter = st; renderApp(); }}
                 >${st}</button>
               `)}
@@ -2345,7 +2358,7 @@ function renderWorkerRow(w, now) {
         </td>
         <td class="worker-activity">${w.state === 'IDLE' ? `Idle for ${compactElapsed(now - (w.stateUpdatedAt || now))}` : renderWorkerStatus(w, now)}
           <small class="muted">Last heartbeat ${formatAgo(w.lastHeartbeatAt)}</small>
-          ${w.state === 'IDLE' || w.state === 'BUSY' ? html`<button class="btn btn-sm" type="button" data-action="drain-worker"
+          ${permissions().manage && (w.state === 'IDLE' || w.state === 'BUSY') ? html`<button class="btn btn-sm" type="button" data-action="drain-worker"
             data-focus-id=${`drain-${w.workerId}`} aria-label=${'Drain ' + w.workerId}
             onClick=${() => drainWorker(w.workerId)}>Drain</button>` : null}
         </td>
@@ -2357,7 +2370,7 @@ function renderWorkerRow(w, now) {
             <div><strong>Hostname</strong> <span class="mono">${w.host || '—'}</span></div>
             <div><strong>Version</strong> <span class="mono">${w.version || '—'}</span></div>
             <div class="worker-mobile-activity">${renderWorkerStatus(w, now)} · Last heartbeat ${formatAgo(w.lastHeartbeatAt)}
-              ${w.state === 'IDLE' || w.state === 'BUSY' ? html`<button class="btn btn-sm" type="button" data-action="drain-worker"
+              ${permissions().manage && (w.state === 'IDLE' || w.state === 'BUSY') ? html`<button class="btn btn-sm" type="button" data-action="drain-worker"
                 data-focus-id=${`drain-mobile-${w.workerId}`} aria-label=${'Drain ' + w.workerId}
                 onClick=${() => drainWorker(w.workerId)}>Drain</button>` : null}
             </div>
@@ -2455,7 +2468,7 @@ function renderWorkersPool() {
           ${states.map(st => html`
             <button
               class=${`filter-pill ${state.workerStateFilter === st ? 'active' : ''}`}
-              aria-pressed=${String(state.workerStateFilter === st)}
+              aria-pressed=${String(state.workerStateFilter === st)} data-focus-id=${`worker-state-${st}`}
               onClick=${() => { state.workerStateFilter = st; renderApp(); }}
             >${st === 'LOW_DISK' ? 'LOW DISK' : st}</button>
           `)}
@@ -2473,10 +2486,11 @@ function poolPath(poolId) {
 
 function newPoolDraft(pool) {
   return {
+    touched: new Set(),
     displayName: pool?.displayName || '',
     edited: false,
     splitAheadWorkers: String(pool?.splitAheadWorkers ?? 0),
-    capabilities: { chips: { ...pool?.capabilities }, input: '', error: '' }
+    capabilities: { chips: { ...pool?.capabilities }, input: '' }
   };
 }
 
@@ -2543,30 +2557,33 @@ function schedulePoolRefresh() {
   }, 140);
 }
 
-function commitCapabilityChips(editor) {
-  if (!editor.input.trim()) {
-    editor.input = '';
-    editor.error = '';
-    return true;
-  }
+const capabilityHint = 'Enter a key or key=value using letters, numbers, periods, underscores, or hyphens.';
+
+function capabilityEntries(value) {
+  if (!value.trim()) return [];
   const entries = [];
-  for (const entry of editor.input.split(',')) {
+  for (const entry of value.split(',')) {
     const [key, value = 'true', extra] = entry.split('=').map(part => part.trim());
     const token = /^[A-Za-z0-9._-]+$/;
-    if (extra !== undefined || !token.test(key) || !token.test(value)) {
-      editor.error = 'Enter a key or key=value using letters, numbers, periods, underscores, or hyphens.';
-      return false;
-    }
+    if (extra !== undefined || !token.test(key) || !token.test(value)) return null;
     entries.push([key, value]);
   }
+  return entries;
+}
+
+function commitCapabilityChips(editor) {
+  const entries = capabilityEntries(editor.input);
+  if (!entries) return false;
   editor.chips = { ...editor.chips, ...Object.fromEntries(entries) };
   editor.input = '';
-  editor.error = '';
   return true;
 }
 
-function renderCapabilityEditor({ label, id, editor, disabled, onChange, onInput }) {
+const capabilityRules = { capabilities: value => !capabilityEntries(value) && capabilityHint };
+
+function renderCapabilityEditor({ label, id, editor, touched, disabled, onChange, onInput }) {
   const add = () => {
+    touched.add('capabilities');
     if (commitCapabilityChips(editor)) onChange?.();
     renderApp();
   };
@@ -2574,12 +2591,10 @@ function renderCapabilityEditor({ label, id, editor, disabled, onChange, onInput
     <div class="capability-editor">
       <label class="dashboard-label" for=${id}>${label}</label>
       <div class="dashboard-actions">
-        <input class="search-input" id=${id} data-focus-id=${id} type="text" autocomplete="off"
+        <input class="search-input" id=${id} name="capabilities" data-focus-id=${id} type="text" autocomplete="off"
           placeholder="e.g. docker, jdk=21" value=${editor.input} disabled=${disabled}
-          aria-invalid=${editor.error ? 'true' : undefined}
-          aria-describedby=${editor.error ? `${id}-error` : undefined}
           onInput=${e => { editor.input = e.target.value; onInput?.(); }}
-          onKeyDown=${e => { if (e.key === 'Enter') { e.preventDefault(); add(); } }} />
+          onKeyDown=${e => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); add(); } }} />
         <button class="btn btn-sm" type="button" disabled=${disabled} onClick=${add}>Add</button>
       </div>
       <div class="dashboard-actions">
@@ -2592,7 +2607,7 @@ function renderCapabilityEditor({ label, id, editor, disabled, onChange, onInput
           </span>
         `)}
       </div>
-      ${editor.error ? html`<p class="form-error" id=${`${id}-error`} role="alert">${editor.error}</p>` : null}
+      <small class="form-error" id=${`${id}-error`} hidden></small>
     </div>
   `;
 }
@@ -2625,23 +2640,28 @@ function revealPoolSecret(poolId, generated) {
   }
 }
 
+function bindPoolFields(form, rules, touched) {
+  if (!form) return;
+  const validation = validateFields(form, rules, touched);
+  form.addEventListener('submit', event => {
+    if (validation.valid()) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }, true);
+}
+
 function saveAgentPool(e) {
   e.preventDefault();
   const draft = state.poolDraft;
   const poolId = state.selectedPoolId;
   const generate = e.submitter?.value === 'generate';
   const displayName = draft.displayName.trim();
-  if (!displayName || !commitCapabilityChips(draft.capabilities)) {
-    state.poolMutationError = displayName ? '' : 'Enter a display name.';
+  if (!commitCapabilityChips(draft.capabilities)) {
     renderApp();
+    document.getElementById('pool-capabilities')?.focus();
     return;
   }
   const headroom = Number(draft.splitAheadWorkers);
-  if (draft.splitAheadWorkers.trim() === '' || !Number.isInteger(headroom) || headroom < 0 || headroom > 100) {
-    state.poolMutationError = 'Split-ahead headroom must be a whole number from 0 to 100.';
-    renderApp();
-    return;
-  }
   const request = { displayName, capabilities: draft.capabilities.chips, splitAheadWorkers: headroom };
   runPoolMutation('save worker pool', async isCurrent => {
     if (!poolId) {
@@ -2753,7 +2773,7 @@ function renderAgentPoolTable() {
             }} onDrop=${e => dropOnPool(e, pool.poolId)}>
               <td>
                 <div class="dashboard-actions">
-                  <span class="pool-drag-handle" draggable="true" aria-hidden="true" title="Drag to reorder"
+                  ${permissions().manage ? html`<span class="pool-drag-handle" draggable="true" aria-hidden="true" title="Drag to reorder"
                     onDragStart=${e => startPoolDrag(e, pool.poolId)}
                     onDragEnd=${() => { state.draggedPoolId = null; renderApp(); }}>⠿</span>
                   <span class="mono">${i + 1}</span>
@@ -2763,6 +2783,7 @@ function renderAgentPoolTable() {
                   <button class="btn btn-sm" aria-label=${`Move ${pool.displayName} down`}
                     aria-disabled=${String(busy || i === pools.length - 1)} data-focus-id=${`pool-down-${pool.poolId}`}
                     onClick=${() => moveAgentPool(pool.poolId, i + 1)}>Down</button>
+                ` : html`<span class="mono">${i + 1}</span>`}
                 </div>
               </td>
               <td><strong>${pool.displayName}</strong></td>
@@ -2781,8 +2802,8 @@ function renderAgentPoolTable() {
               </td>
               <td>${pool.activeKeyCount} active</td>
               <td><div class="dashboard-actions">
-                <button class="btn btn-sm" onClick=${() => setView('pools', null, pool.poolId)}>Manage</button>
-                <button class="btn btn-sm btn-danger" disabled=${busy} onClick=${() => deleteAgentPool(pool)}>Delete</button>
+                ${permissions().manage ? html`<button class="btn btn-sm" onClick=${() => setView('pools', null, pool.poolId)}>Manage</button>` : null}
+                ${permissions().admin ? html`<button class="btn btn-sm btn-danger" disabled=${busy} onClick=${() => deleteAgentPool(pool)}>Delete</button>` : null}
               </div></td>
             </tr>
           `;
@@ -2802,9 +2823,9 @@ function renderAgentPoolForm() {
         <h2 class="card-title">${pool ? 'Edit Pool' : 'Create Pool'}</h2>
         ${pool ? html`<code class="mono pool-id">${pool.poolId}</code>` : null}
       </div>
-      <form class="card-body dashboard-form" onSubmit=${saveAgentPool}>
+      <form id="pool-editor" class="card-body dashboard-form" onSubmit=${saveAgentPool}>
         <label class="dashboard-label">Display name
-          <input class="search-input" data-focus-id="pool-name" type="text" required
+          <input class="search-input" name="displayName" data-focus-id="pool-name" type="text" required
             value=${draft.displayName} disabled=${busy}
             onInput=${e => { draft.displayName = e.target.value; draft.edited = true; }} />
         </label>
@@ -2816,13 +2837,13 @@ function renderAgentPoolForm() {
           <small class="muted" id="pool-split-ahead-help">Extra batches per submission for workers you plan to add. Set before the build starts. 0 = split as today.</small>
         </label>
         ${renderCapabilityEditor({
-          label: 'Mandatory capabilities', id: 'pool-capabilities', editor: draft.capabilities, disabled: busy,
+          label: 'Mandatory capabilities', id: 'pool-capabilities', editor: draft.capabilities, touched: draft.touched, disabled: busy,
           onInput: () => { draft.edited = true; }, onChange: () => { draft.edited = true; }
         })}
         <div class="dashboard-actions">
           <button class="btn btn-primary" type="submit" disabled=${busy}>Save</button>
-          <button class="btn" type="submit" value="generate" disabled=${busy}>Save and generate registration key</button>
-          ${pool
+          ${permissions().admin ? html`<button class="btn" type="submit" value="generate" disabled=${busy}>Save and generate registration key</button>` : null}
+          ${pool && permissions().admin
             ? html`<button class="btn btn-danger" type="button" disabled=${busy} onClick=${() => deleteAgentPool(pool)}>Delete</button>`
             : html`<button class="btn" type="button" disabled=${busy}
                 onClick=${() => { state.poolDraft = null; state.poolMutationError = ''; renderApp(); }}>Cancel</button>`}
@@ -2839,6 +2860,7 @@ function generatePoolKey(e, poolId) {
     const generated = await apiPost(`${poolPath(poolId)}/keys`, { description });
     if (isCurrent()) {
       state.poolKeyDescription = '';
+      state.poolKeyTouched.clear();
       revealPoolSecret(poolId, generated);
     }
   });
@@ -2880,9 +2902,9 @@ function renderRegistrationKeys() {
   return html`
     <section class="card">
       <div class="card-header"><h2 class="card-title">Registration Keys</h2></div>
-      <form class="card-body dashboard-actions" onSubmit=${e => generatePoolKey(e, poolId)}>
+      <form id="pool-key-editor" class="card-body dashboard-actions" onSubmit=${e => generatePoolKey(e, poolId)}>
         <label class="dashboard-label">Key description (optional)
-          <input class="search-input" type="text" value=${state.poolKeyDescription} data-focus-id="pool-key-description"
+          <input class="search-input" type="text" name="description" value=${state.poolKeyDescription} data-focus-id="pool-key-description"
             disabled=${busy} onInput=${e => { state.poolKeyDescription = e.target.value; }} />
         </label>
         <button class="btn" type="submit" disabled=${busy}>Generate key</button>
@@ -2929,14 +2951,15 @@ function renderAgentPools() {
             ? html`<p class="page-subtitle">${pool.connectedWorkers} connected · ${pool.busyWorkers} busy · ${pool.idleWorkers} idle</p>`
             : html`<p class="page-subtitle">Manage worker groups, scheduling priority, and registration keys.</p>`}
         </div>
-        ${poolId ? html`<button class="btn" onClick=${() => setView('pools')}>All Worker Pools</button>` : html`
+        ${permissions().admin ? html`<a class="btn" href="#provisioners">Issue provisioner credential</a>` : null}
+        ${poolId ? html`<button class="btn" onClick=${() => setView('pools')}>All Worker Pools</button>` : permissions().manage ? html`
           <button class="btn btn-primary" disabled=${state.poolDraft !== null || state.poolMutationInFlight}
-            onClick=${() => { state.poolDraft = newPoolDraft(); state.poolMutationError = ''; renderApp(); }}>Create Pool</button>`}
+            onClick=${() => { state.poolDraft = newPoolDraft(); state.poolMutationError = ''; renderApp(); }}>Create Pool</button>` : null}
       </div>
       ${error ? html`<div class="alert-banner alert-banner-rose" role="alert">${error}</div>` : null}
       ${poolId ? renderPoolSecret(poolId) : null}
-      ${state.poolDraft && (!poolId || pool) ? renderAgentPoolForm() : null}
-      ${pool ? renderRegistrationKeys() : (!poolId ? renderAgentPoolTable() : (!state.poolDetailError
+      ${permissions().manage && state.poolDraft && (!poolId || pool) ? renderAgentPoolForm() : null}
+      ${pool ? (permissions().admin ? renderRegistrationKeys() : null) : (!poolId ? renderAgentPoolTable() : (!state.poolDetailError
         ? html`<div class="card"><div class="empty-state" role="status">Loading worker pool…</div></div>` : null))}
     </div>
   `;
@@ -3000,10 +3023,12 @@ function renderHistoricalUsage() {
     <div>
       <div class="page-header"><h1 class="page-title">Historical Usage</h1></div>
       <section class="card card-body usage-controls">
-        ${renderCapabilityEditor({
-          label: 'Filter by capability or requirement', id: 'usage-filter', editor: state.usageFilter,
-          onChange: () => loadUsage(true)
-        })}
+        <form id="usage-filter-form" onSubmit=${e => e.preventDefault()}>
+          ${renderCapabilityEditor({
+            label: 'Filter by capability or requirement', id: 'usage-filter', editor: state.usageFilter,
+            touched: state.usageFilter.touched, onChange: () => loadUsage(true)
+          })}
+        </form>
         <div class="pill-group" aria-label="Usage time window">
           ${USAGE_WINDOWS.map(([value, label]) => html`
             <button class=${`filter-pill ${state.usageWindow === value ? 'active' : ''}`}
@@ -3121,7 +3146,7 @@ function renderTestHistory() {
                 aria-pressed=${String(state.historyOutcome === id)}
                 data-focus-id=${`history-filter-${id}`}
                 onClick=${() => { state.historyOutcome = id; syncHash(); renderApp(); }}>
-              ${label} <span class="history-filter-count">${count}</span>
+              ${label} <span class="history-filter-count">${state.historyLoaded ? count : '—'}</span>
             </button>
           `)}
         </div>
@@ -3130,9 +3155,17 @@ function renderTestHistory() {
         ` : null}
       </div>
 
-      <div class="card">
-        ${filtered.length === 0
-          ? html`<div class="empty-state">No test records match these filters.</div>`
+      ${state.historyError ? html`
+        <div class="alert-banner alert-banner-amber" role="status">
+          <span>${state.historyLoaded ? 'Could not refresh test history. Showing the last loaded results.' : 'Could not load test history.'}</span>
+          <button type="button" class="btn btn-sm" aria-label="Retry loading test history"
+              data-focus-id="history-retry" onClick=${() => loadHistory(true)}>Retry</button>
+        </div>` : null}
+      <div class="card" hidden=${state.historyError && !state.historyLoaded}>
+        ${!state.historyLoaded
+          ? (state.historyError ? null : html`<div class="empty-state" role="status">Loading test history…</div>`)
+          : filtered.length === 0
+          ? html`<div class="empty-state" role="status">No test records match these filters.</div>`
           : html`
             <div class="table-wrap" data-scroll-key="history">
               <table>
@@ -3938,10 +3971,10 @@ function applyPendingLogView(root) {
 
 export function renderApp() {
   const root = document.getElementById('app');
-  if (!root || state.draggedPoolId) return;
+  if (!dashboardActive || !root || state.draggedPoolId) return;
 
-  // Opening, closing or switching tabs in a test window keeps the page behind it: compare without the test part.
-  const route = detailRouteOf(buildHash());
+  // A test window or a change of history filter keeps focus and scroll on the underlying page.
+  const route = state.view === 'history' ? '#history' : detailRouteOf(buildHash());
   const samePage = route === renderedRoute;
   const pageX = window.scrollX;
   const pageY = window.scrollY;
@@ -3976,6 +4009,21 @@ export function renderApp() {
   `;
 
   root.replaceChildren(tree);
+  const usageFilter = root.querySelector('#usage-filter-form');
+  if (usageFilter) validateFields(usageFilter, capabilityRules, state.usageFilter.touched);
+  const poolEditor=root.querySelector('#pool-editor');
+  if (poolEditor) {
+    bindPoolFields(poolEditor, {
+      displayName: value => !value.trim() ? 'Enter a pool display name.' :
+        value.trim().length > 255 && 'Use 255 characters or fewer for the display name.',
+      splitAheadWorkers: (value, form, field) => (!value || !field.validity.valid || !Number.isInteger(Number(value)))
+        && 'Enter a whole number from 0 to 100.',
+      ...capabilityRules,
+    }, state.poolDraft.touched);
+  }
+  bindPoolFields(root.querySelector('#pool-key-editor'), {
+    description: value => value.trim().length > 512 && 'Use 512 characters or fewer for the key description.',
+  }, state.poolKeyTouched);
 
   if (samePage && focusId) {
     const nextInput = root.querySelector(`[data-focus-id="${CSS.escape(focusId)}"]`);
@@ -4000,7 +4048,7 @@ export function renderApp() {
   renderedRoute = route;
 }
 
-window.addEventListener('hashchange', () => {
+function dashboardRoute() {
   if (suppressHashChange) return;
   const prevSid = state.selectedSessionId;
   if (!applyHashFromLocation()) changeView('overview');
@@ -4013,7 +4061,7 @@ window.addEventListener('hashchange', () => {
     loadSessionDetail(state.selectedSessionId, false);
   }
   if (state.view === 'history') loadHistory();
-});
+}
 
 window.addEventListener('pagehide', () => {
   poolViewSeq++;
@@ -4045,9 +4093,42 @@ window.addEventListener('keydown', e => {
   }
 });
 
-applyHashFromLocation();
-refreshCurrentView();
-renderApp();
-ensurePollingLoop();
-connectSse();
-refreshAll();
+function startDashboard() {
+  if (dashboardActive) { dashboardRoute(); return; }
+  dashboardActive = true;
+  state.mobileMenuOpen = false;
+  state.authError = '';
+  applyHashFromLocation();
+  refreshCurrentView();
+  renderApp();
+  ensurePollingLoop();
+  connectSse();
+  refreshAll();
+}
+
+function stopDashboard() {
+  dashboardActive = false;
+  eventSource?.close();
+  eventSource = null;
+  clearInterval(pollTimer);
+  clearTimeout(refreshTimer);
+  clearTimeout(detailTimer);
+  clearTimeout(poolRefreshTimer);
+  stopUsageRefresh();
+  detailRequestSeq++;
+  poolViewSeq++;
+  state.poolSecret = null;
+}
+
+function settingsShell(path, panel) {
+  state.mobileMenuOpen = false;
+  return html`<div class="app-layout" data-settings-page=${path}>${renderTopbar()}
+    <div class="shell">${renderSidebar(path)}<div class="settings-workspace">${panel}</div></div></div>`;
+}
+
+function publicHeader() {
+  return html`<header class="topbar"><a class="brand" href="#overview">${citrusLogoSvg()}${brandWords()}</a>
+    <button class="icon-btn" aria-label="Toggle dark or light theme" onClick=${toggleTheme}>${state.theme === 'light' ? '☾ Dark' : '☀ Light'}</button></header>`;
+}
+
+startNavigation(startDashboard, stopDashboard, settingsShell, publicHeader);

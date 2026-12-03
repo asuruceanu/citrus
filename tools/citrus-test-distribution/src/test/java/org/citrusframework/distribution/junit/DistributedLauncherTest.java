@@ -16,6 +16,8 @@
 
 package org.citrusframework.distribution.junit;
 
+import org.citrusframework.distribution.coordinator.AuthenticatedTestCluster;
+
 import java.io.File;
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -86,6 +88,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class DistributedLauncherTest {
+    @org.junit.jupiter.api.BeforeAll
+    static void trustCoordinator() throws java.security.NoSuchAlgorithmException {
+        AuthenticatedTestCluster.trustTestCoordinator();
+    }
+
+    @org.junit.jupiter.api.AfterAll
+    static void restoreCoordinatorTrust() {
+        AuthenticatedTestCluster.restoreTrust();
+    }
 
     @TempDir
     Path tempDir;
@@ -104,6 +115,8 @@ class DistributedLauncherTest {
         if (outerRole != null) {
             System.setProperty(DistributionSettings.ROLE_PROPERTY, outerRole);
         }
+        System.clearProperty(DistributionSettings.CI_CLIENT_ID_PROPERTY);
+        System.clearProperty(DistributionSettings.CI_CLIENT_SECRET_PROPERTY);
         System.clearProperty(DistributionSettings.ENABLED_PROPERTY);
         System.clearProperty(DistributionSettings.COORDINATOR_URL_PROPERTY);
         System.clearProperty(DistributionSettings.FALLBACK_LOCAL_PROPERTY);
@@ -118,6 +131,12 @@ class DistributedLauncherTest {
         System.clearProperty(DistributionSettings.MIN_REMOTE_COLD_UNITS_PROPERTY);
         System.clearProperty(DistributionSettings.OUTPUT_CAPTURE_PROPERTY);
         System.clearProperty("custom.data.dir");
+    }
+
+    @Test
+    void launcherRequiresHttpsBeforeExchangingClientCredentials() {
+        assertThatThrownBy(() -> new CoordinatorHttpClient("http://127.0.0.1:1", "client", "secret", 500))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("HTTPS");
     }
 
     @Test
@@ -385,7 +404,7 @@ class DistributedLauncherTest {
             assertThatThrownBy(() -> run(RemoteWorkspaceFixture.class))
                     .hasMessageContaining("src/test/resources");
             HttpResponse<String> sessions = HttpClient.newHttpClient().send(
-                    HttpRequest.newBuilder(URI.create(cluster.coordinator.baseUrl() + "/api/v1/sessions")).GET().build(),
+                    AuthenticatedTestCluster.request(URI.create(cluster.coordinator.baseUrl() + "/api/v1/sessions")).GET().build(),
                     HttpResponse.BodyHandlers.ofString());
             assertThat(sessions.body()).as("nothing reached the coordinator").isEqualTo("[]");
         }
@@ -479,17 +498,22 @@ class DistributedLauncherTest {
             implements AutoCloseable {
 
         static Cluster start(Path tempDir) throws Exception {
-            DistributionCoordinatorServer coordinator = new DistributionCoordinatorServer(DistributionCoordinatorConfig.builder()
+            DistributionCoordinatorServer coordinator = new DistributionCoordinatorServer(AuthenticatedTestCluster.configuration()
                     .port(0)
                     .cacheDir(tempDir.resolve("coordinator-cache"))
                     .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("launcher_ws_" + System.nanoTime()) + ";shutdown=true")
                     .build());
-            coordinator.start();
+            var identity = AuthenticatedTestCluster.start(coordinator);
+            System.setProperty(DistributionSettings.CI_CLIENT_ID_PROPERTY,identity.clientId);
+            System.setProperty(DistributionSettings.CI_CLIENT_SECRET_PROPERTY,identity.clientSecret);
             List<DistributionWorkerClient> workers = new ArrayList<>();
             for (int i = 0; i < 2; i++) {
                 DistributionWorkerClient worker = new DistributionWorkerClient(DistributionWorkerConfig.builder()
                         .workerId("ws-worker-" + i)
                         .coordinatorUrl(coordinator.baseUrl())
+                    .poolId(AuthenticatedTestCluster.pool(coordinator).pool().poolId())
+                    .registrationKeyId(AuthenticatedTestCluster.pool(coordinator).generatedKey().metadata().keyId())
+                    .registrationKey(AuthenticatedTestCluster.pool(coordinator).generatedKey().secretKey())
                         .cacheDir(tempDir.resolve("worker-cache-" + i))
                         .forkJvmArgs(List.of("-Xmx384m"))
                         .build());
@@ -497,7 +521,7 @@ class DistributedLauncherTest {
                 assertThat(worker.awaitRegistration(5, TimeUnit.SECONDS)).isTrue();
                 workers.add(worker);
             }
-            return new Cluster(coordinator, workers, new CoordinatorHttpClient(coordinator.baseUrl(), "", 3_000L));
+            return new Cluster(coordinator, workers, new CoordinatorHttpClient(coordinator.baseUrl(), identity.clientId, identity.clientSecret, 3_000L));
         }
 
         /**
@@ -512,7 +536,9 @@ class DistributedLauncherTest {
                 }
                 ClasspathPackager.PackagedArtifact packaged =
                         ClasspathPackager.packagePath(path);
-                client.uploadArtifact(packaged);
+                if (!client.findMissingDigests(sessionId, List.of(packaged.ref().sha256())).isEmpty()) {
+                    client.uploadArtifact(sessionId, packaged);
+                }
                 classpath.add(packaged.ref());
             }
             return new SubmitWorkRequest("sibling-3", "sibling", classpath, Map.of(), List.of(unit(fixture)), 0, 0,
@@ -535,18 +561,23 @@ class DistributedLauncherTest {
         LocalPinnedFixture.EXECUTED_ON_LAUNCHER_HOST.set(false);
         RemoteSampleFixture.EXECUTED_ON_LAUNCHER_HOST.set(false);
 
-        DistributionCoordinatorConfig coordinatorCfg = DistributionCoordinatorConfig.builder()
+        DistributionCoordinatorConfig coordinatorCfg = AuthenticatedTestCluster.configuration()
                 .port(0)
                 .cacheDir(tempDir.resolve("coordinator-cache"))
                 .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("junit_dist_" + System.nanoTime()) + ";shutdown=true")
                 .build();
 
         try (DistributionCoordinatorServer coordinator = new DistributionCoordinatorServer(coordinatorCfg)) {
-            coordinator.start();
+            var identity = AuthenticatedTestCluster.start(coordinator);
+            System.setProperty(DistributionSettings.CI_CLIENT_ID_PROPERTY,identity.clientId);
+            System.setProperty(DistributionSettings.CI_CLIENT_SECRET_PROPERTY,identity.clientSecret);
 
             DistributionWorkerConfig workerCfg = DistributionWorkerConfig.builder()
                     .workerId("worker-1")
                     .coordinatorUrl(coordinator.baseUrl())
+                    .poolId(AuthenticatedTestCluster.pool(coordinator).pool().poolId())
+                    .registrationKeyId(AuthenticatedTestCluster.pool(coordinator).generatedKey().metadata().keyId())
+                    .registrationKey(AuthenticatedTestCluster.pool(coordinator).generatedKey().secretKey())
                     .cacheDir(tempDir.resolve("worker-cache"))
                     .capabilities(Map.of("os", "linux"))
                     .build();
@@ -655,7 +686,7 @@ class DistributedLauncherTest {
                     exchange.sendResponseHeaders(404, -1);
                 }
             });
-            oldCoordinator.createContext("/api/v1/cache/missing", exchange -> {
+            oldCoordinator.createContext("/api/v1/sessions/" + sessionId + "/cache/missing", exchange -> {
                 try (exchange) {
                     byte[] body = "{\"missing\":[]}".getBytes(StandardCharsets.UTF_8);
                     exchange.sendResponseHeaders(200, body.length);
@@ -675,6 +706,8 @@ class DistributedLauncherTest {
             oldCoordinator.start();
             try {
                 String oldCoordinatorUrl = "http://127.0.0.1:" + oldCoordinator.getAddress().getPort();
+                System.clearProperty(DistributionSettings.CI_CLIENT_ID_PROPERTY);
+                System.clearProperty(DistributionSettings.CI_CLIENT_SECRET_PROPERTY);
                 System.setProperty(DistributionSettings.COORDINATOR_URL_PROPERTY, oldCoordinatorUrl);
                 assertThat(new CoordinatorHttpClient(oldCoordinatorUrl, "", 500).findHistoricalDurations(List.of(key), 10)).isEmpty();
                 RemoteSampleFixture.EXECUTED_ON_LAUNCHER_HOST.set(false);
@@ -790,7 +823,7 @@ class DistributedLauncherTest {
                     exchange.sendResponseHeaders(404, -1);
                 }
             });
-            server.createContext("/api/v1/cache/missing", exchange -> {
+            server.createContext("/api/v1/sessions/" + SESSION_ID + "/cache/missing", exchange -> {
                 try (exchange) {
                     respond(exchange, 200, "{\"missing\":[]}");
                 }
@@ -1197,14 +1230,16 @@ class DistributedLauncherTest {
         Files.createDirectories(module.resolve("src/test/resources"));
         Files.writeString(module.resolve("src/test/resources/data.txt"), WarmCacheFixture.EXPECTED_DATA);
 
-        DistributionCoordinatorServer coordinator = new DistributionCoordinatorServer(DistributionCoordinatorConfig.builder()
+        DistributionCoordinatorServer coordinator = new DistributionCoordinatorServer(AuthenticatedTestCluster.configuration()
                 .port(0)
                 .cacheDir(coordinatorCacheDir)
                 .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("launcher_warm_" + System.nanoTime()) + ";shutdown=true")
                 .build());
-        coordinator.start();
+        var identity = AuthenticatedTestCluster.start(coordinator);
+            System.setProperty(DistributionSettings.CI_CLIENT_ID_PROPERTY,identity.clientId);
+            System.setProperty(DistributionSettings.CI_CLIENT_SECRET_PROPERTY,identity.clientSecret);
         try {
-            CoordinatorHttpClient client = new CoordinatorHttpClient(coordinator.baseUrl(), "", 3_000L);
+            CoordinatorHttpClient client = new CoordinatorHttpClient(coordinator.baseUrl(), identity.clientId, identity.clientSecret, 3_000L);
             System.setProperty(DistributionSettings.ENABLED_PROPERTY, "true");
             System.setProperty(DistributionSettings.COORDINATOR_URL_PROPERTY, coordinator.baseUrl());
             System.setProperty(DistributionSettings.BASEDIR_PROPERTY, module.toString());
@@ -1229,7 +1264,7 @@ class DistributedLauncherTest {
                 assertThat(stats.lowDiskSpace()).isFalse();
             }
 
-            // The coordinator loses every blob: session 2 can only run from the worker's local file cache.
+            // Simulate coordinator cache loss while the worker keeps its verified local inputs.
             DistributedLauncher.WorkspaceSettings workspace = DistributedLauncher.WorkspaceSettings.resolve();
             assertThat(workspace.inputArtifacts()).hasSize(1);
             Path coordinatorInputBlob = new BlobCacheDirectory(coordinatorCacheDir)
@@ -1238,21 +1273,30 @@ class DistributedLauncherTest {
             deleteRecursively(coordinatorCacheDir.resolve("blobs"));
             assertThat(coordinatorInputBlob).doesNotExist();
 
-            // Session 2: a restarted worker on the same cache directory. Submitted directly, without the launcher's
-            // upload step, so nothing repopulates the coordinator's blob cache.
+            // Session 2: a restarted worker on the same cache directory. Stage the new manifest before submitting it.
             try (DistributionWorkerClient worker = startCachingWorker(coordinator, "warm-worker-2", workerCacheDir)) {
                 WorkerCacheStats restarted = awaitCacheStats(coordinator.baseUrl(), "warm-worker-2", s -> s.blobCount() > 0);
                 assertThat(restarted.cachedBytes()).as("cache survives the worker restart").isPositive();
 
+                String sessionId = client.createSession(
+                        new CreateSessionRequest("citrus", "main", "abc", List.of(), 5, 0)).sessionId();
                 List<ArtifactRef> classpath = new ArrayList<>();
                 for (String entry : System.getProperty("java.class.path").split(File.pathSeparator)) {
                     Path path = Path.of(entry);
                     if (!entry.isBlank() && Files.exists(path)) {
-                        classpath.add(ClasspathPackager.packagePath(path).ref());
+                        var artifact = ClasspathPackager.packagePath(path);
+                        if (!client.findMissingDigests(sessionId,List.of(artifact.ref().sha256())).isEmpty()) {
+                            client.uploadArtifact(sessionId,artifact);
+                        }
+                        classpath.add(artifact.ref());
                     }
                 }
-                String sessionId = client.createSession(
-                        new CreateSessionRequest("citrus", "main", "abc", List.of(), 5, 0)).sessionId();
+                for (var input : workspace.inputArtifacts()) {
+                    var ref = input.artifact();
+                    if (!client.findMissingDigests(sessionId,List.of(ref.sha256())).isEmpty()) {
+                        client.uploadArtifact(sessionId,new ClasspathPackager.PackagedArtifact(ref, workspace.cache().getVerifiedPath(ref.sha256()), null));
+                    }
+                }
                 Set<String> partitions = Set.copyOf(client.submitWork(sessionId, new SubmitWorkRequest(
                         "warm-2", "default", classpath, Map.of(), List.of(unit(WarmCacheFixture.class)),
                         classpath.size() + 1, 0, workspace.inputArtifacts(), List.of(), true, PartitionPolicy.LPT,
@@ -1289,7 +1333,7 @@ class DistributedLauncherTest {
 
                 assertThat(partitionStates).containsExactly("partition.completed:COMPLETED");
                 assertThat(testStatuses).containsExactly("readInputFromWarmCache():PASSED");
-                assertThat(coordinatorInputBlob).as("nothing re-uploaded the input to the coordinator").doesNotExist();
+                assertThat(coordinatorInputBlob).as("verified input restored for the new run").isRegularFile();
             }
         } finally {
             coordinator.close();
@@ -1324,6 +1368,9 @@ class DistributedLauncherTest {
         DistributionWorkerClient worker = new DistributionWorkerClient(DistributionWorkerConfig.builder()
                 .workerId(workerId)
                 .coordinatorUrl(coordinator.baseUrl())
+                    .poolId(AuthenticatedTestCluster.pool(coordinator).pool().poolId())
+                    .registrationKeyId(AuthenticatedTestCluster.pool(coordinator).generatedKey().metadata().keyId())
+                    .registrationKey(AuthenticatedTestCluster.pool(coordinator).generatedKey().secretKey())
                 .cacheDir(cacheDir)
                 .cacheCleanup(true)
                 .cacheFreeSpaceBufferBytes(0L)
@@ -1347,7 +1394,7 @@ class DistributedLauncherTest {
     private static WorkerCacheStats awaitCacheStats(String coordinatorUrl, String workerId,
                                                     Predicate<WorkerCacheStats> condition)
             throws Exception {
-        HttpRequest request = HttpRequest.newBuilder(URI.create(coordinatorUrl + "/api/v1/workers")).GET().build();
+        HttpRequest request = AuthenticatedTestCluster.request(URI.create(coordinatorUrl + "/api/v1/workers")).GET().build();
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         WorkerCacheStats last = null;
         try (HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build()) {

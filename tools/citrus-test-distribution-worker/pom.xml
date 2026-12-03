@@ -57,6 +57,13 @@
       <scope>test</scope>
     </dependency>
     <dependency>
+      <groupId>org.citrusframework</groupId>
+      <artifactId>citrus-test-distribution-coordinator</artifactId>
+      <version>${project.version}</version>
+      <type>test-jar</type>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
       <groupId>org.junit.jupiter</groupId>
       <artifactId>junit-jupiter-params</artifactId>
       <scope>test</scope>

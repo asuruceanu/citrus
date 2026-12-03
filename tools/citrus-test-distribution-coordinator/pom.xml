@@ -35,6 +35,16 @@
 
   <dependencies>
     <dependency>
+      <groupId>io.vertx</groupId>
+      <artifactId>vertx-auth-oauth2</artifactId>
+      <version>${vertx.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>org.springframework.security</groupId>
+      <artifactId>spring-security-crypto</artifactId>
+      <version>7.1.2</version>
+    </dependency>
+    <dependency>
       <groupId>org.citrusframework</groupId>
       <artifactId>citrus-test-distribution-protocol</artifactId>
       <version>${project.version}</version>
@@ -134,6 +144,17 @@
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-jar-plugin</artifactId>
+        <executions>
+          <execution>
+            <id>distribution-test-fixture</id>
+            <phase>process-test-classes</phase>
+            <goals><goal>test-jar</goal></goals>
+            <configuration>
+              <outputDirectory>${project.build.directory}</outputDirectory>
+              <includes><include>**/AuthenticatedTestCluster*.class</include></includes>
+            </configuration>
+          </execution>
+        </executions>
         <configuration>
           <outputDirectory>${project.build.directory}/lib</outputDirectory>
         </configuration>

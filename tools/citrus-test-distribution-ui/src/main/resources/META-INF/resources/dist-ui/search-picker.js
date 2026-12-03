@@ -58,7 +58,7 @@ export function openPicker({ trigger, title, prompt, options, selected, recentLi
       </div>`));
     message.textContent = matches.every(o => o.pinned) ? 'No matches' : '';
     const first = query ? matches.findIndex(o => !o.pinned) : matches.findIndex(o => o.key === selected);
-    highlight(matches.length ? Math.max(0, first) : -1);
+    highlight(first < 0 && !query && matches.length ? 0 : first);
   }
 
   input.addEventListener('input', filter);
@@ -76,7 +76,7 @@ export function openPicker({ trigger, title, prompt, options, selected, recentLi
       highlight(Math.max(0, Math.min(active + (e.key === 'ArrowDown' ? 1 : -1), matches.length - 1)));
     } else if (e.key === 'Enter') {
       e.preventDefault();
-      choose(matches[active]);
+      if (active >= 0) choose(matches[active]);
     }
   });
   const dismiss = () => dialog.close();

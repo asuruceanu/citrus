@@ -16,6 +16,8 @@
 
 package org.citrusframework.distribution.worker;
 
+import org.citrusframework.distribution.coordinator.AuthenticatedTestCluster;
+
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -73,21 +75,40 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTimeout;
 
 class DistributionWorkerClientTest {
+    @org.junit.jupiter.api.BeforeAll
+    static void trustLocalCoordinator() throws java.security.NoSuchAlgorithmException {
+        AuthenticatedTestCluster.trustTestCoordinator();
+    }
+
+    @org.junit.jupiter.api.AfterAll
+    static void restoreCoordinatorTrust() {
+        AuthenticatedTestCluster.restoreTrust();
+    }
 
     private static DistributionWorkerConfig.Builder testWorkerBuilder() {
         // These clients register with test coordinators, independently of the outer worker's pool identity.
-        return new DistributionWorkerConfig.Builder(new Properties(), Map.of());
+        return new DistributionWorkerConfig.Builder(new Properties(), Map.of()).poolId("pool1").registrationKeyId("key1").registrationKey("test-key");
     }
 
     @TempDir
     Path tempDir;
 
-    private final HttpClient httpClient = HttpClient.newBuilder()
+    private final HttpClient httpClient = HttpClient.newBuilder().sslContext(AuthenticatedTestCluster.tls)
             .connectTimeout(Duration.ofSeconds(5))
             .build();
 
     public static class SampleRemoteTest {
         @Test
+    void startupReportsOnlyTheMissingRegistrationSetting() {
+        var config = DistributionWorkerConfig.builder().coordinatorUrl("https://localhost:8765")
+                .poolId("test-pool").registrationKey("hidden-worker-secret").build();
+        try (var worker = new DistributionWorkerClient(config)) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(worker::start).isInstanceOf(IllegalStateException.class)
+                    .hasMessage("Missing CITRUS_DIST_WORKER_REGISTRATION_KEY_ID");
+        }
+    }
+
+    @Test
         void shouldPassOnWorker() {
             assertEquals("worker", System.getProperty("citrus.test.distribution.role"));
             assertEquals("hello-remote", System.getProperty("sample.custom.prop", "hello-remote"));
@@ -190,15 +211,12 @@ class DistributionWorkerClientTest {
     }
 
     @Test
-    void acceptsLegacyRegistrationAcknowledgementForAnUnpooledWorker() throws Exception {
-        try (var peer = new WorkerPeer(); var worker = new DistributionWorkerClient(testWorkerBuilder()
-                .workerId("worker1").cacheDir(tempDir).coordinatorUrl("http://127.0.0.1:" + peer.server.actualPort()).build())) {
-            worker.start();
-            var socket = peer.nextSocket();
-            peer.nextMessage(WorkerWsMessage.WORKER_REGISTER);
-            peer.write(socket, WorkerWsMessage.WORKER_REGISTERED, Map.of("workerId", "worker1"));
-            assertThat(worker.awaitRegistration(2, TimeUnit.SECONDS)).isTrue();
-            assertThat(worker.rejectionReason()).isEmpty();
+    void rejectsWorkersWithoutAnUpgradeIdentityBeforeOpeningTheSocket() throws Exception {
+        try (var peer = new WorkerPeer(); var worker = new DistributionWorkerClient(
+                new DistributionWorkerConfig.Builder(new Properties(), Map.of()).workerId("worker1")
+                        .cacheDir(tempDir).coordinatorUrl("https://127.0.0.1:" + peer.server.actualPort()).build())) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(worker::start).isInstanceOf(IllegalStateException.class);
+            assertThat(peer.sockets.poll(200,TimeUnit.MILLISECONDS)).isNull();
         }
     }
 
@@ -209,15 +227,15 @@ class DistributionWorkerClientTest {
             for (int connection = 0; connection < 2; connection++) {
                 var socket = peer.nextSocket();
                 var register = peer.nextMessage(WorkerWsMessage.WORKER_REGISTER);
-                assertThat(register.payload()).containsEntry("poolId", "pool1").containsEntry("registrationKey", "test-key")
+                assertThat(register.payload()).containsEntry("poolId", "pool1").doesNotContainValue("test-key")
                         .containsEntry("version", "v1");
                 assertThat(peer.messages.poll(300, TimeUnit.MILLISECONDS)).isNull();
-                peer.write(socket, WorkerWsMessage.WORKER_REGISTERED, Map.of("poolId", "pool1"));
+                peer.write(socket, WorkerWsMessage.WORKER_REGISTERED, Map.of("poolId","pool1","connectionCredential","test-connection"));
                 assertThat(worker.awaitRegistration(2, TimeUnit.SECONDS)).isTrue();
                 for (int renewal = 0; renewal < 2; renewal++) {
                     var renew = peer.nextMessage(WorkerWsMessage.WORKER_RENEW);
                     assertThat(renew.payload()).containsEntry("workerId", "worker1").containsEntry("poolId", "pool1")
-                            .containsEntry("registrationKey", "test-key");
+                            .doesNotContainValue("test-key");
                 }
                 if (connection == 0) {
                     socket.close((short) 1012, "restart");
@@ -240,7 +258,7 @@ class DistributionWorkerClientTest {
             worker.start();
             var socket = peer.nextSocket();
             peer.nextMessage(WorkerWsMessage.WORKER_REGISTER);
-            peer.write(socket, WorkerWsMessage.WORKER_REGISTERED, Map.of("poolId", "pool1"));
+            peer.write(socket, WorkerWsMessage.WORKER_REGISTERED, Map.of("poolId","pool1","connectionCredential","test-connection"));
             assertThat(worker.awaitRegistration(2, TimeUnit.SECONDS)).isTrue();
 
             peer.write(socket, WorkerWsMessage.WORKER_DRAIN, Map.of("workerId", "worker1"));
@@ -270,8 +288,8 @@ class DistributionWorkerClientTest {
             try {
                 assertThat(DrainBlockingFixture.STARTED.await(10, TimeUnit.SECONDS)).isTrue();
                 HttpResponse<String> drain = httpClient.send(
-                        HttpRequest.newBuilder(URI.create(coordinator.baseUrl() + "/api/v1/workers/worker-drain/drain"))
-                                .header("Authorization", "Bearer worker-secret")
+                        AuthenticatedTestCluster.request(URI.create(coordinator.baseUrl() + "/api/v1/workers/worker-drain/drain"))
+
                                 .POST(HttpRequest.BodyPublishers.noBody()).build(),
                         HttpResponse.BodyHandlers.ofString());
                 assertThat(drain.statusCode()).isEqualTo(200);
@@ -304,8 +322,8 @@ class DistributionWorkerClientTest {
             // Give the forked JVM time to start its test.
             Thread.sleep(2_000L);
             HttpResponse<String> drain = httpClient.send(
-                    HttpRequest.newBuilder(URI.create(coordinator.baseUrl() + "/api/v1/workers/worker-drain-lost/drain"))
-                            .header("Authorization", "Bearer worker-secret")
+                    AuthenticatedTestCluster.request(URI.create(coordinator.baseUrl() + "/api/v1/workers/worker-drain-lost/drain"))
+
                             .POST(HttpRequest.BodyPublishers.noBody()).build(),
                     HttpResponse.BodyHandlers.ofString());
             assertThat(drain.statusCode()).isEqualTo(200);
@@ -328,8 +346,8 @@ class DistributionWorkerClientTest {
         long deadline = System.currentTimeMillis() + 30_000L;
         while (System.currentTimeMillis() < deadline) {
             HttpResponse<String> workers = httpClient.send(
-                    HttpRequest.newBuilder(URI.create(coordinator.baseUrl() + "/api/v1/workers"))
-                            .header("Authorization", "Bearer worker-secret").GET().build(),
+                    AuthenticatedTestCluster.request(URI.create(coordinator.baseUrl() + "/api/v1/workers"))
+                            .GET().build(),
                     HttpResponse.BodyHandlers.ofString());
             if (workers.body().contains("\"workerId\":\"" + workerId + "\"") && workers.body().contains("\"state\":\"" + state + "\"")) {
                 return;
@@ -369,7 +387,7 @@ class DistributionWorkerClientTest {
     void sendsNoOutputToACoordinatorThatDoesNotAdvertiseIt() throws Exception {
         try (var peer = new WorkerPeer()) {
             DistributionWorkerConfig config = testWorkerBuilder().workerId("worker1").reconnectDelayMs(50)
-                    .cacheDir(tempDir).coordinatorUrl("http://127.0.0.1:" + peer.server.actualPort()).build();
+                    .cacheDir(tempDir).coordinatorUrl("https://127.0.0.1:" + peer.server.actualPort()).build();
             // An event with output waits in the durable outbox, as after a disconnect.
             String scope = java.util.UUID.nameUUIDFromBytes((config.coordinatorUrl() + "\n" + config.workerId())
                     .getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
@@ -389,7 +407,7 @@ class DistributionWorkerClientTest {
                 var socket = peer.nextSocket();
                 peer.nextMessage(WorkerWsMessage.WORKER_REGISTER);
                 // An older coordinator: batches, but no test output.
-                peer.write(socket, WorkerWsMessage.WORKER_REGISTERED, Map.of("workerId", "worker1",
+                peer.write(socket, WorkerWsMessage.WORKER_REGISTERED, Map.of("workerId", "worker1","poolId","pool1","connectionCredential","test-connection",
                         WorkerWsMessage.TEST_EVENTS, true));
                 assertThat(worker.awaitRegistration(2, TimeUnit.SECONDS)).isTrue();
                 var replayed = peer.nextMessage(WorkerWsMessage.TEST_EVENT);
@@ -401,7 +419,7 @@ class DistributionWorkerClientTest {
                 socket.close((short) 1012, "upgrade");
                 var upgraded = peer.nextSocket();
                 peer.nextMessage(WorkerWsMessage.WORKER_REGISTER);
-                peer.write(upgraded, WorkerWsMessage.WORKER_REGISTERED, Map.of("workerId", "worker1",
+                peer.write(upgraded, WorkerWsMessage.WORKER_REGISTERED, Map.of("workerId", "worker1","poolId","pool1","connectionCredential","test-connection",
                         WorkerWsMessage.TEST_EVENTS, true, WorkerWsMessage.TEST_OUTPUT, true));
                 assertThat(worker.awaitRegistration(2, TimeUnit.SECONDS)).isTrue();
                 assertThat(peer.nextMessage(WorkerWsMessage.TEST_EVENT).payload()).containsKey("output");
@@ -419,7 +437,7 @@ class DistributionWorkerClientTest {
         private final HttpServer server;
 
         WorkerPeer() throws Exception {
-            server = vertx.createHttpServer().webSocketHandler(socket -> {
+            server = vertx.createHttpServer(AuthenticatedTestCluster.serverTls()).webSocketHandler(socket -> {
                 socket.textMessageHandler(json -> messages.add(DistributionJson.fromJson(json, WorkerWsMessage.class)));
                 sockets.add(socket);
             }).listen(0, "127.0.0.1").toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
@@ -428,7 +446,7 @@ class DistributionWorkerClientTest {
         DistributionWorkerConfig config(Path cacheDir) {
             return testWorkerBuilder().workerId("worker1").poolId("pool1").registrationKey("test-key")
                     .version("v1").registrationRenewalIntervalMs(150).reconnectDelayMs(50).cacheDir(cacheDir)
-                    .coordinatorUrl("http://127.0.0.1:" + server.actualPort()).build();
+                    .coordinatorUrl("https://127.0.0.1:" + server.actualPort()).build();
         }
 
         ServerWebSocket nextSocket() throws InterruptedException {
@@ -457,20 +475,23 @@ class DistributionWorkerClientTest {
 
     @Test
     void shouldDownloadClasspathBlobExecuteJUnitTestAndStreamResultsToCoordinator() throws Exception {
-        DistributionCoordinatorConfig coordinatorConfig = DistributionCoordinatorConfig.builder()
+        DistributionCoordinatorConfig coordinatorConfig = AuthenticatedTestCluster.configuration()
                 .port(0)
-                .authToken("worker-secret")
+
                 .cacheDir(tempDir.resolve("coordinator-cache"))
                 .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("worker_it_" + System.nanoTime()) + ";shutdown=true")
                 .build();
 
         try (DistributionCoordinatorServer coordinator = new DistributionCoordinatorServer(coordinatorConfig)) {
-            coordinator.start();
+            AuthenticatedTestCluster.start(coordinator);
 
             DistributionWorkerConfig workerConfig = testWorkerBuilder()
                     .workerId("worker-1")
                     .coordinatorUrl(coordinator.baseUrl())
-                    .authToken("worker-secret")
+                    .poolId(AuthenticatedTestCluster.pool(coordinator, Map.of("zone","eu-central")).pool().poolId())
+                    .registrationKeyId(AuthenticatedTestCluster.pool(coordinator, Map.of("zone","eu-central")).generatedKey().metadata().keyId())
+                    .registrationKey(AuthenticatedTestCluster.pool(coordinator, Map.of("zone","eu-central")).generatedKey().secretKey())
+
                     .cacheDir(tempDir.resolve("worker-cache"))
                     .forkMode(DistributionSettings.WorkerForkMode.AUTO) // exercises the shared worker JVM
                     .addCapabilitiesCsv("zone=eu-central")
@@ -484,12 +505,8 @@ class DistributionWorkerClientTest {
                 Path testClassesDir = Paths.get(SampleRemoteTest.class.getProtectionDomain().getCodeSource().getLocation().toURI());
                 ClasspathPackager.PackagedArtifact packaged = ClasspathPackager.packagePath(testClassesDir);
 
-                HttpResponse<String> uploadResp = httpClient.send(
-                        HttpRequest.newBuilder(URI.create(coordinator.baseUrl() + "/api/v1/cache/blobs/" + packaged.ref().sha256()))
-                                .header("Authorization", "Bearer worker-secret")
-                                .PUT(HttpRequest.BodyPublishers.ofByteArray(packaged.bytes()))
-                                .build(),
-                        HttpResponse.BodyHandlers.ofString());
+                HttpResponse<String> uploadResp = AuthenticatedTestCluster.stage(
+                        AuthenticatedTestCluster.forUri(URI.create(coordinator.baseUrl())).stagingCache(),packaged.ref().sha256(),packaged.bytes());
                 assertThat(uploadResp.statusCode()).isEqualTo(201);
 
                 HttpResponse<String> createResp = postJson(
@@ -545,28 +562,34 @@ class DistributionWorkerClientTest {
 
     @Test
     void shouldIsolatePartitionSystemPropertiesAcrossConcurrentWorkersInSameJvm() throws Exception {
-        DistributionCoordinatorConfig coordinatorConfig = DistributionCoordinatorConfig.builder()
+        DistributionCoordinatorConfig coordinatorConfig = AuthenticatedTestCluster.configuration()
                 .port(0)
-                .authToken("worker-secret")
+
                 .cacheDir(tempDir.resolve("coordinator-concurrent-cache"))
                 .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("worker_concurrent_" + System.nanoTime()) + ";shutdown=true")
                 .defaultMaxPartitionSize(1)
                 .build();
 
         try (DistributionCoordinatorServer coordinator = new DistributionCoordinatorServer(coordinatorConfig)) {
-            coordinator.start();
+            AuthenticatedTestCluster.start(coordinator);
 
             DistributionWorkerConfig alphaConfig = testWorkerBuilder()
                     .workerId("worker-alpha")
                     .coordinatorUrl(coordinator.baseUrl())
-                    .authToken("worker-secret")
+                    .poolId(AuthenticatedTestCluster.pool(coordinator).pool().poolId())
+                    .registrationKeyId(AuthenticatedTestCluster.pool(coordinator).generatedKey().metadata().keyId())
+                    .registrationKey(AuthenticatedTestCluster.pool(coordinator).generatedKey().secretKey())
+
                     .cacheDir(tempDir.resolve("worker-alpha-cache"))
                     .forkMode(DistributionSettings.WorkerForkMode.AUTO) // exercises the shared worker JVM
                     .build();
             DistributionWorkerConfig betaConfig = testWorkerBuilder()
                     .workerId("worker-beta")
                     .coordinatorUrl(coordinator.baseUrl())
-                    .authToken("worker-secret")
+                    .poolId(AuthenticatedTestCluster.pool(coordinator).pool().poolId())
+                    .registrationKeyId(AuthenticatedTestCluster.pool(coordinator).generatedKey().metadata().keyId())
+                    .registrationKey(AuthenticatedTestCluster.pool(coordinator).generatedKey().secretKey())
+
                     .cacheDir(tempDir.resolve("worker-beta-cache"))
                     .forkMode(DistributionSettings.WorkerForkMode.AUTO) // exercises the shared worker JVM
                     .build();
@@ -581,12 +604,8 @@ class DistributionWorkerClientTest {
                 Path testClassesDir = Paths.get(AlphaTenantRemoteTest.class.getProtectionDomain().getCodeSource().getLocation().toURI());
                 ClasspathPackager.PackagedArtifact packaged = ClasspathPackager.packagePath(testClassesDir);
 
-                HttpResponse<String> uploadResp = httpClient.send(
-                        HttpRequest.newBuilder(URI.create(coordinator.baseUrl() + "/api/v1/cache/blobs/" + packaged.ref().sha256()))
-                                .header("Authorization", "Bearer worker-secret")
-                                .PUT(HttpRequest.BodyPublishers.ofByteArray(packaged.bytes()))
-                                .build(),
-                        HttpResponse.BodyHandlers.ofString());
+                HttpResponse<String> uploadResp = AuthenticatedTestCluster.stage(
+                        AuthenticatedTestCluster.forUri(URI.create(coordinator.baseUrl())).stagingCache(),packaged.ref().sha256(),packaged.bytes());
                 assertThat(uploadResp.statusCode()).isEqualTo(201);
 
                 HttpResponse<String> createResp = postJson(
@@ -736,18 +755,20 @@ class DistributionWorkerClientTest {
 
         Vertx vertx = Vertx.vertx();
         try {
-            HttpServer coordinator = vertx.createHttpServer()
+            HttpServer coordinator = vertx.createHttpServer(AuthenticatedTestCluster.serverTls())
                     .requestHandler(request -> request.response().setChunked(true).write(Buffer.buffer(new byte[128]))
                             .onSuccess(ignored -> bodyStarted.countDown()))
                     .webSocketHandler(socket -> socket.textMessageHandler(message -> {
                         if (WorkerWsMessage.WORKER_REGISTER.equals(DistributionJson.fromJson(message, WorkerWsMessage.class).type())) {
+                            socket.writeTextMessage(DistributionJson.toJson(new WorkerWsMessage(WorkerWsMessage.WORKER_REGISTERED,
+                                    Map.of("poolId","pool1","connectionCredential","test-connection"))));
                             socket.writeTextMessage(assignmentMessage);
                         }
                     }))
                     .listen(0, "127.0.0.1").toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
             Path cacheDir = tempDir.resolve("stalled-worker-cache");
             DistributionWorkerConfig config = testWorkerBuilder()
-                    .coordinatorUrl("http://127.0.0.1:" + coordinator.actualPort())
+                    .coordinatorUrl("https://127.0.0.1:" + coordinator.actualPort())
                     .cacheDir(cacheDir)
                     .cacheCleanup(false)
                     .forkMode(DistributionSettings.WorkerForkMode.AUTO)
@@ -850,7 +871,7 @@ class DistributionWorkerClientTest {
     void shouldNotHoldTheClientMonitorWhileCloseWaitsForTheCache() throws Exception {
         DistributionWorkerConfig config = testWorkerBuilder()
                 .workerId("worker-close-latency")
-                .coordinatorUrl("http://127.0.0.1:9")
+                .coordinatorUrl("https://127.0.0.1:9")
                 .cacheDir(tempDir.resolve("close-latency-cache"))
                 .cacheCleanup(true)
                 .cacheFreeSpaceBufferBytes(Long.MAX_VALUE / 2)
@@ -904,14 +925,14 @@ class DistributionWorkerClientTest {
         }
     }
 
-    private DistributionCoordinatorServer startCoordinator(String dbPrefix) {
-        DistributionCoordinatorServer coordinator = new DistributionCoordinatorServer(DistributionCoordinatorConfig.builder()
+    private DistributionCoordinatorServer startCoordinator(String dbPrefix) throws Exception {
+        DistributionCoordinatorServer coordinator = new DistributionCoordinatorServer(AuthenticatedTestCluster.configuration()
                 .port(0)
-                .authToken("worker-secret")
+
                 .cacheDir(tempDir.resolve("coordinator-" + dbPrefix + "cache"))
                 .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve(dbPrefix + System.nanoTime()) + ";shutdown=true")
                 .build());
-        coordinator.start();
+        AuthenticatedTestCluster.start(coordinator);
         return coordinator;
     }
 
@@ -919,7 +940,10 @@ class DistributionWorkerClientTest {
         return testWorkerBuilder()
                 .workerId(workerId)
                 .coordinatorUrl(coordinator.baseUrl())
-                .authToken("worker-secret")
+                    .poolId(AuthenticatedTestCluster.pool(coordinator).pool().poolId())
+                    .registrationKeyId(AuthenticatedTestCluster.pool(coordinator).generatedKey().metadata().keyId())
+                    .registrationKey(AuthenticatedTestCluster.pool(coordinator).generatedKey().secretKey())
+
                 .cacheDir(cacheDir)
                 .cacheCleanup(true)
                 .cacheFreeSpaceBufferBytes(0L)
@@ -938,12 +962,8 @@ class DistributionWorkerClientTest {
     }
 
     private void uploadBytes(DistributionCoordinatorServer coordinator, String sha256, byte[] bytes) throws Exception {
-        HttpResponse<String> response = httpClient.send(
-                HttpRequest.newBuilder(URI.create(coordinator.baseUrl() + "/api/v1/cache/blobs/" + sha256))
-                        .header("Authorization", "Bearer worker-secret")
-                        .PUT(HttpRequest.BodyPublishers.ofByteArray(bytes))
-                        .build(),
-                HttpResponse.BodyHandlers.ofString());
+        HttpResponse<String> response = AuthenticatedTestCluster.stage(
+                AuthenticatedTestCluster.forUri(URI.create(coordinator.baseUrl())).stagingCache(),sha256,bytes);
         assertThat(response.statusCode()).isIn(200, 201);
     }
 
@@ -1021,8 +1041,7 @@ class DistributionWorkerClientTest {
 
     private SessionDetailResponse fetchDetail(String baseUrl, String token, String sessionId) throws Exception {
         HttpResponse<String> resp = httpClient.send(
-                HttpRequest.newBuilder(URI.create(baseUrl + "/api/v1/sessions/" + sessionId))
-                        .header("Authorization", "Bearer " + token)
+                AuthenticatedTestCluster.ci(URI.create(baseUrl + "/api/v1/sessions/" + sessionId))
                         .GET()
                         .build(),
                 HttpResponse.BodyHandlers.ofString());
@@ -1030,9 +1049,14 @@ class DistributionWorkerClientTest {
     }
 
     private HttpResponse<String> postJson(String url, String token, Object payload) throws Exception {
+        if (payload instanceof SubmitWorkRequest work) {
+            var digests = new java.util.ArrayList<String>();
+            work.classpathArtifacts().forEach(artifact -> digests.add(artifact.sha256()));
+            work.inputArtifacts().forEach(input -> digests.add(input.artifact().sha256()));
+            AuthenticatedTestCluster.declare(url.substring(0,url.lastIndexOf('/'))+"/cache",digests);
+        }
         return httpClient.send(
-                HttpRequest.newBuilder(URI.create(url))
-                        .header("Authorization", "Bearer " + token)
+                AuthenticatedTestCluster.ci(URI.create(url))
                         .header("Content-Type", "application/json")
                         .POST(HttpRequest.BodyPublishers.ofString(DistributionJson.toJson(payload)))
                         .build(),

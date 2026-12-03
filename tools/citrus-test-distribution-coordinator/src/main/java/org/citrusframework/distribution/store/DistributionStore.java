@@ -63,6 +63,11 @@ public interface DistributionStore extends AutoCloseable {
 
     void saveSession(BuildSessionRecord session, int requestedMaxPartitionSize, String historyScope, int maxRetries);
 
+    default void createOwnedSession(BuildSessionRecord session, int partitionSize, String historyScope, int maxRetries, String owner) {
+        throw new UnsupportedOperationException("Run ownership requires a transactional store");
+    }
+
+
     OptionalInt findSessionMaxRetries(String sessionId);
 
     default Optional<String> findSessionHistoryScope(String sessionId) {
