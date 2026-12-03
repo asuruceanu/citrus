@@ -2131,7 +2131,13 @@ tbody + .shard-group > tr:first-child > td,
 a.brand { color: var(--nav-text); text-decoration: none; }
 .account-shell { min-height: 100vh; }
 .sidebar-footer { padding: 10px 0 0; margin-top: 20px; }
-.sidebar-footer-text { padding: 8px 12px 0; font-size: 10.5px; }
+.sidebar-footer-text {
+  padding: 8px 12px 0;
+  color: var(--nav-muted);
+  font-size: 12px;
+  letter-spacing: .025em;
+}
+.sidebar-footer-text strong { color: #ffd38a; font-weight: 650; }
 .account-menu { display: grid; gap: 3px; }
 .account-menu a { text-decoration: none; }
 .sidebar-identity { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; padding: 0 12px 4px 41px; font-weight: 500; }

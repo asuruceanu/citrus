@@ -760,7 +760,7 @@ function renderSidebar(settingsPage) {
 
       <div class="sidebar-footer">
         ${accountMenu(client.account, settingsPage)}
-        <div class="sidebar-footer-text">Citrus Framework 5.3 · Apache-2.0</div>
+        <div class="sidebar-footer-text">Power By <strong>Citrus</strong></div>
       </div>
     </aside>
   `;

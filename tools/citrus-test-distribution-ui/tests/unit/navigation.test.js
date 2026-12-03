@@ -17,6 +17,7 @@ test('the workers dashboard opens directly from its hash', async () => {
   const help = document.querySelector('.sidebar-footer a[href="help/index.html"]');
   expect(help?.getAttribute('data-nav-label')).toBe('Help');
   expect(help?.target).toBe('_blank');
+  expect(document.querySelector('.sidebar-footer-text')?.textContent).toBe('Power By Citrus');
   expect(document.querySelector('.topbar .account-menu')).toBeNull();
   expect(document.querySelector('main')?.textContent).toMatch(/workers/i);
   const dialog = document.createElement('dialog');
