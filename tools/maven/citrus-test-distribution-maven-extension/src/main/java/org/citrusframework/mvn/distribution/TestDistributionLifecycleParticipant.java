@@ -31,6 +31,7 @@ import javax.inject.Singleton;
 
 import org.apache.maven.AbstractMavenLifecycleParticipant;
 import org.apache.maven.MavenExecutionException;
+import org.apache.maven.execution.MavenExecutionRequest;
 import org.apache.maven.execution.MavenSession;
 import org.apache.maven.project.MavenProject;
 import org.citrusframework.distribution.config.DistributionJson;
@@ -64,6 +65,11 @@ public class TestDistributionLifecycleParticipant extends AbstractMavenLifecycle
     public void afterProjectsRead(MavenSession session) throws MavenExecutionException {
         if (!isDistributionEnabled(session)) {
             return;
+        }
+
+        if (session.getRequest() != null && MavenExecutionRequest.REACTOR_FAIL_AT_END.equals(
+                session.getRequest().getReactorFailureBehavior()) && List.of("verify").equals(session.getGoals())) {
+            DeferredTestFailures.enable(session);
         }
 
         String coordinatorUrl = resolveProperty(session, DistributionSettings.COORDINATOR_URL_PROPERTY,

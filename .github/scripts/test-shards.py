@@ -23,8 +23,7 @@ after its top-level directory (endpoints/citrus-http -> endpoints). Two
 adjustments keep the shards comparable in size:
 
 - MERGED folds the small foundation directories into `core`.
-- SPLIT gives a module its own shard when it alone takes as long as the rest
-  of its directory.
+- SPLIT assigns selected modules to shards using measured reactor wall times.
 
 A new module is placed by the same rule, and a new top-level directory becomes
 a shard of its own. Aggregator (pom packaging) modules carry no tests and are
@@ -56,10 +55,16 @@ MERGED = {
     "catalog": "core",
 }
 
-# Camel's tests drive the Camel JBang CLI and take about as long as all other
-# endpoints together, so they get a runner of their own.
+# Camel occupies a shard by itself. Keep the Codegen reactor chain together
+# and move independent endpoint and connector modules into shorter shards.
 SPLIT = {
     "endpoints/citrus-camel": "camel",
+    "connectors/citrus-playwright": "runtime",
+    "endpoints/citrus-grpc": "runtime",
+    "endpoints/citrus-vertx": "core",
+    "tools/test-api-generator/citrus-openapi-codegen": "core",
+    "tools/test-api-generator/citrus-openapi-codegen-maven-plugin": "core",
+    "tools/test-api-generator/citrus-test-api-core": "core",
 }
 
 # Matrix order, from the foundation outwards; any other shard follows.

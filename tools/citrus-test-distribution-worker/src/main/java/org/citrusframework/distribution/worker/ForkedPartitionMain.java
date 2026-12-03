@@ -24,7 +24,6 @@ import java.io.Writer;
 import java.net.InetAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
@@ -32,7 +31,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
 
-import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.DistributionSettings.OutputCaptureMode;
 import org.citrusframework.distribution.config.ForkedJvmOptions;
@@ -48,7 +46,7 @@ import org.junit.platform.engine.CancellationToken;
 /**
  * Entry point of a forked partition JVM started by {@link ForkedPartitionRunner}.
  * <p>
- * Usage: {@code ForkedPartitionMain <request.json> <port>}. Connects to the worker on the loopback port,
+ * Usage: {@code ForkedPartitionMain <assignment.bin> <port>}. Connects to the worker on the loopback port,
  * authenticates with {@code HELLO <token>}, applies the partition's system properties, runs the work units with
  * {@link PartitionJUnitLauncher} streaming {@code EVENT <json>} lines, sends {@code RESULT <json>} and exits.
  * The working directory is the partition workspace, set by the parent.
@@ -89,12 +87,12 @@ public final class ForkedPartitionMain {
 
     public static void main(String[] args) throws IOException {
         if (args.length != 2) {
-            System.err.println("Usage: ForkedPartitionMain <request.json> <port>");
+            System.err.println("Usage: ForkedPartitionMain <assignment.bin> <port>");
             System.exit(2);
         }
         // Runs on every exit, including System.exit from a test: processes started by tests must not outlive us.
         Runtime.getRuntime().addShutdownHook(new Thread(ForkedPartitionMain::destroyDescendants, "citrus-dist-child-cleanup"));
-        ForkRequest request = DistributionJson.fromJson(Files.readString(Path.of(args[0])), ForkRequest.class);
+        ForkRequest request = ForkAssignmentFile.read(Path.of(args[0]));
         int exitCode = 0;
         ChildCapture capture = null;
         try (Socket socket = new Socket(InetAddress.getLoopbackAddress(), Integer.parseInt(args[1]));
@@ -110,13 +108,13 @@ public final class ForkedPartitionMain {
                         request.partitionId(), request.sessionId(), request.attempt(), request.workUnits(),
                         ClassLoader.getSystemClassLoader(), CancellationToken.create(), event -> {
                             events.incrementAndGet();
-                            sendQuietly(out, EVENT + DistributionJson.toJson(event));
+                            sendQuietly(out, EVENT + ForkEventJson.event(event));
                         }, capture.hooks());
                 // Complete the log before the result: the parent reads it once this JVM has exited.
                 capture.close();
                 // The parent may close its end as soon as it reads the result.
                 finishing = true;
-                send(out, RESULT + DistributionJson.toJson(
+                send(out, RESULT + ForkEventJson.result(
                         new ForkedExecutionSummary(summary.success(), summary.errorMessage(), events.get())));
             } finally {
                 // Before the socket closes on either path: from here on, System.exit and its hooks do the cleanup.

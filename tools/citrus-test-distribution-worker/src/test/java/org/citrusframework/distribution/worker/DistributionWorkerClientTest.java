@@ -42,6 +42,7 @@ import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpServer;
 import io.vertx.core.http.ServerWebSocket;
+import org.citrusframework.testsupport.PostgresTestDatabase;
 import org.citrusframework.distribution.coordinator.DistributionCoordinatorConfig;
 import org.citrusframework.distribution.coordinator.DistributionCoordinatorServer;
 import org.citrusframework.distribution.cache.BlobCacheDirectory;
@@ -461,7 +462,9 @@ class DistributionWorkerClientTest {
                 .port(0)
                 .authToken("worker-secret")
                 .cacheDir(tempDir.resolve("coordinator-cache"))
-                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("worker_it_" + System.nanoTime()) + ";shutdown=true")
+                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+                .jdbcUsername(PostgresTestDatabase.username())
+                .jdbcPassword(PostgresTestDatabase.password())
                 .build();
 
         try (DistributionCoordinatorServer coordinator = new DistributionCoordinatorServer(coordinatorConfig)) {
@@ -549,7 +552,9 @@ class DistributionWorkerClientTest {
                 .port(0)
                 .authToken("worker-secret")
                 .cacheDir(tempDir.resolve("coordinator-concurrent-cache"))
-                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("worker_concurrent_" + System.nanoTime()) + ";shutdown=true")
+                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+                .jdbcUsername(PostgresTestDatabase.username())
+                .jdbcPassword(PostgresTestDatabase.password())
                 .defaultMaxPartitionSize(1)
                 .build();
 
@@ -909,7 +914,9 @@ class DistributionWorkerClientTest {
                 .port(0)
                 .authToken("worker-secret")
                 .cacheDir(tempDir.resolve("coordinator-" + dbPrefix + "cache"))
-                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve(dbPrefix + System.nanoTime()) + ";shutdown=true")
+                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+                .jdbcUsername(PostgresTestDatabase.username())
+                .jdbcPassword(PostgresTestDatabase.password())
                 .build());
         coordinator.start();
         return coordinator;

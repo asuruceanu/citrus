@@ -23,8 +23,8 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.List;
-import java.util.UUID;
 
+import org.citrusframework.testsupport.PostgresTestDatabase;
 import org.citrusframework.distribution.store.UpsertStatement.Column;
 import org.citrusframework.distribution.store.UpsertStatement.Dialect;
 import org.junit.jupiter.api.Test;
@@ -42,7 +42,7 @@ class UpsertStatementTest {
     }
 
     private static Connection open() throws SQLException {
-        Connection conn = DriverManager.getConnection("jdbc:hsqldb:mem:upsert" + UUID.randomUUID(), "SA", "");
+        Connection conn = DriverManager.getConnection(PostgresTestDatabase.newDatabaseUrl(), PostgresTestDatabase.username(), PostgresTestDatabase.password());
         try (Statement stmt = conn.createStatement()) {
             stmt.execute("CREATE TABLE t (id VARCHAR(64) PRIMARY KEY, host VARCHAR(255), n INT)");
         }
@@ -50,7 +50,7 @@ class UpsertStatementTest {
     }
 
     private static void upsert(Connection conn, boolean keepN, String id, String host, Integer n) throws SQLException {
-        try (PreparedStatement ps = conn.prepareStatement(UpsertStatement.sql(Dialect.HSQLDB, "t", KEYS, values(keepN)))) {
+        try (PreparedStatement ps = conn.prepareStatement(UpsertStatement.sql(Dialect.POSTGRESQL, "t", KEYS, values(keepN)))) {
             ps.setString(1, id);
             ps.setString(2, host);
             ps.setObject(3, n);
@@ -104,11 +104,8 @@ class UpsertStatementTest {
     @Test
     void dialectFromUrl() {
         assertThat(Dialect.of("jdbc:postgresql://x/y")).isEqualTo(Dialect.POSTGRESQL);
-        assertThat(Dialect.of("jdbc:hsqldb:mem:a")).isEqualTo(Dialect.HSQLDB);
-        assertThat(Dialect.of("jdbc:hsqldb:file:/a")).isEqualTo(Dialect.HSQLDB);
         assertThat(Dialect.of("JDBC:PostgreSQL://x/y")).isEqualTo(Dialect.POSTGRESQL);
-        assertThat(Dialect.of("jdbc:HSQLDB:mem:a")).isEqualTo(Dialect.HSQLDB);
         assertThatThrownBy(() -> Dialect.of("jdbc:mysql://x")).isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("jdbc:hsqldb:").hasMessageContaining("jdbc:postgresql:");
+                .hasMessageContaining("jdbc:postgresql:");
     }
 }

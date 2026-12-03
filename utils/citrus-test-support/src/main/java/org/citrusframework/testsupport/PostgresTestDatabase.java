@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package org.citrusframework.distribution.store;
+package org.citrusframework.testsupport;
 
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -26,7 +26,7 @@ import org.testcontainers.DockerClientFactory;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
 /**
- * One PostgreSQL container shared by all coordinator tests of the JVM. It stops through a shutdown hook (and
+ * One PostgreSQL container shared by the tests of one JVM. It stops through a shutdown hook (and
  * Testcontainers' Ryuk), so a test class that finishes first does not stop it under another one.
  */
 public final class PostgresTestDatabase {
@@ -53,7 +53,7 @@ public final class PostgresTestDatabase {
         return true;
     }
 
-    /** Creates an empty database and returns its JDBC URL. Requires {@link #start()} to have returned true. */
+    /** Creates an empty database and returns its JDBC URL. Starts the container on first use. */
     public static String newDatabaseUrl() {
         PostgreSQLContainer container = requireStarted();
         String name = "dist_" + DATABASES.incrementAndGet();
@@ -76,8 +76,8 @@ public final class PostgresTestDatabase {
     }
 
     private static synchronized PostgreSQLContainer requireStarted() {
-        if (postgres == null) {
-            throw new IllegalStateException("PostgresTestDatabase.start() has not returned true");
+        if (!start()) {
+            throw new IllegalStateException("Docker is required for PostgreSQL-backed tests");
         }
         return postgres;
     }

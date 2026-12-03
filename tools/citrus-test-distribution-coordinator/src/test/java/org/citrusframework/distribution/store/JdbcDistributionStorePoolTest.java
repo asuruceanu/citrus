@@ -27,6 +27,9 @@ import java.util.concurrent.TimeUnit;
 import org.citrusframework.distribution.model.CoordinatorEvent;
 import org.junit.jupiter.api.Test;
 
+import static org.citrusframework.testsupport.PostgresTestDatabase.newDatabaseUrl;
+import static org.citrusframework.testsupport.PostgresTestDatabase.username;
+import static org.citrusframework.testsupport.PostgresTestDatabase.password;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -36,7 +39,7 @@ class JdbcDistributionStorePoolTest {
 
     @Test
     void shouldBoundTheDefaultPool() {
-        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:pool_defaults", "SA", "")) {
+        try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             var dataSource = store.dataSource();
             assertThat(dataSource.getMaxTotal()).isEqualTo(ConnectionPoolSettings.DEFAULT_MAX_TOTAL);
             // Idle connections above maxIdle would be closed on return, losing their statement caches.
@@ -52,7 +55,7 @@ class JdbcDistributionStorePoolTest {
     @Test
     void shouldApplyConfiguredPoolSettings() {
         var settings = new ConnectionPoolSettings(5, 2, Duration.ofSeconds(3));
-        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:pool_custom", "SA", "", settings)) {
+        try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password(), settings)) {
             var dataSource = store.dataSource();
             assertThat(dataSource.getMaxTotal()).isEqualTo(5);
             assertThat(dataSource.getMaxIdle()).isEqualTo(5);
@@ -80,7 +83,7 @@ class JdbcDistributionStorePoolTest {
     @Test
     void shouldFailWithStoreUnavailableWhenAReplayHoldsTheOnlyConnection() throws Exception {
         var settings = new ConnectionPoolSettings(1, 0, SHORT_WAIT);
-        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:pool_replay_" + System.nanoTime(), "SA", "", settings)) {
+        try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password(), settings)) {
             store.initialize();
             store.appendEvent(new CoordinatorEvent(0, "session.created", "s1", null, null, 1L, Map.of()));
             var replaying = new CountDownLatch(1);
@@ -114,7 +117,7 @@ class JdbcDistributionStorePoolTest {
     @Test
     void shouldReportEveryStoreCallThatCannotGetAConnection() throws Exception {
         var settings = new ConnectionPoolSettings(2, 0, SHORT_WAIT);
-        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:pool_hold_" + System.nanoTime(), "SA", "", settings)) {
+        try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password(), settings)) {
             store.initialize();
             try (var held = ConnectionHold.all(store)) {
                 assertThatThrownBy(() -> store.listSessions(10)).isInstanceOf(StoreUnavailableException.class);
@@ -131,7 +134,7 @@ class JdbcDistributionStorePoolTest {
     @Test
     void shouldKeepMinIdleConnectionsOpen() throws Exception {
         var settings = new ConnectionPoolSettings(4, 3, SHORT_WAIT);
-        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:pool_min_idle_" + System.nanoTime(), "SA", "", settings)) {
+        try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password(), settings)) {
             store.initialize();
             var dataSource = store.dataSource();
             // The pool opens minIdle connections when it starts...
@@ -158,7 +161,7 @@ class JdbcDistributionStorePoolTest {
     @Test
     void shouldFailFastWhileThePoolStaysExhausted() throws Exception {
         var settings = new ConnectionPoolSettings(1, 0, Duration.ofSeconds(3));
-        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:pool_fast_fail_" + System.nanoTime(), "SA", "", settings)) {
+        try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password(), settings)) {
             store.initialize();
             try (var held = ConnectionHold.all(store)) {
                 assertThatThrownBy(store::listWorkers).isInstanceOf(StoreUnavailableException.class);

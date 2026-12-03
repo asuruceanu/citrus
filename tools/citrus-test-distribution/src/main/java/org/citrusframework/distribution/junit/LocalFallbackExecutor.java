@@ -259,6 +259,9 @@ public final class LocalFallbackExecutor {
                 @Override
                 public void executionStarted(TestIdentifier testIdentifier) {
                     if (testIdentifier.isTest()) {
+                        if (resultSink instanceof LocalResultDelivery delivery) {
+                            delivery.traceStart(testIdentifier.getUniqueId(), resolver.apply(plan, testIdentifier).key());
+                        }
                         endpointCollector.startTest();
                         outputTee.testStarted(testIdentifier.getUniqueId());
                         testStartTimes.put(testIdentifier.getUniqueId(), System.currentTimeMillis());

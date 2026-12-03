@@ -794,6 +794,9 @@ pre,
 }
 
 .speedup-badge {
+  border: 0;
+  font-family: inherit;
+  cursor: help;
   font-size: 11.5px;
   font-weight: 700;
   padding: 2px 8px;
@@ -801,6 +804,27 @@ pre,
   background: var(--citrus-orange-soft);
   color: var(--citrus-orange-deep);
 }
+
+.speedup-tip {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  box-sizing: border-box;
+  width: min(19rem, calc(100vw - 16px));
+  padding: 12px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-card);
+  color: var(--text-secondary);
+  box-shadow: var(--shadow-md);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.45;
+  letter-spacing: normal;
+  white-space: normal;
+}
+.speedup-tip strong, .speedup-tip span { display: block; color: var(--text-primary); }
+.speedup-tip span { margin: 4px 0; font-variant-numeric: tabular-nums; }
 
 .tag {
   display: inline-flex;

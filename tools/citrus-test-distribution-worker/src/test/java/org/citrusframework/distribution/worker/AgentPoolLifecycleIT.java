@@ -29,6 +29,7 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
+import org.citrusframework.testsupport.PostgresTestDatabase;
 import org.citrusframework.distribution.cache.ClasspathPackager;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
@@ -73,7 +74,9 @@ class AgentPoolLifecycleIT {
     @Test
     void routesWorkToAuthenticatedPoolsAndRecordsUsageUntilKeyRevocation() throws Exception {
         var config = DistributionCoordinatorConfig.builder().host("127.0.0.1").port(0)
-                .jdbcUrl("jdbc:hsqldb:file:" + tempDir.resolve("db") + ";shutdown=true")
+                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+                .jdbcUsername(PostgresTestDatabase.username())
+                .jdbcPassword(PostgresTestDatabase.password())
                 .cacheDir(tempDir.resolve("coordinator-cache")).requireAgentPool(true).usageSampleIntervalMs(100).build();
         try (var coordinator = new DistributionCoordinatorServer(config)) {
             coordinator.start();

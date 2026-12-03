@@ -51,7 +51,7 @@ public final class ConnectionHold implements AutoCloseable {
             try {
                 connection.close();
             } catch (SQLException ignored) {
-                // Returning a connection to the pool does not fail for HSQLDB.
+                // Best-effort cleanup after releasing the held connection.
             }
         }
         connections.clear();

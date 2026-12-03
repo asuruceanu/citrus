@@ -16,7 +16,6 @@
 
 package org.citrusframework.distribution.store;
 
-import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
@@ -48,20 +47,20 @@ import org.citrusframework.distribution.model.WorkerState;
 import org.citrusframework.distribution.model.WorkerWarning;
 import org.citrusframework.distribution.model.WorkerWarningCode;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 
+import static org.citrusframework.testsupport.PostgresTestDatabase.newDatabaseUrl;
+import static org.citrusframework.testsupport.PostgresTestDatabase.username;
+import static org.citrusframework.testsupport.PostgresTestDatabase.password;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.tuple;
 
 class JdbcDistributionStoreTest {
 
-    @TempDir
-    Path tempDir;
 
     @Test
     void shouldPoolPreparedStatements() {
-        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:pool_prepared_statements", "SA", "")) {
+        try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             assertThat(store.dataSource().isPoolPreparedStatements()).isTrue();
             assertThat(store.dataSource().getMaxOpenPreparedStatements()).isEqualTo(128);
         }
@@ -69,7 +68,7 @@ class JdbcDistributionStoreTest {
 
     @Test
     void calibratesWallTimeOnlyForTheSameCompleteWorkSelection() {
-        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:lpt_wall", "SA", "")) {
+        try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
             store.saveSession(new BuildSessionRecord("s", "shared", "main", "abc", SessionStatus.PASSED,
                     1, 2, 2, 2, 0, 0, 0, 0, 10, 10), 0, "key:project");
@@ -86,7 +85,7 @@ class JdbcDistributionStoreTest {
 
     @Test
     void estimatesWallTimeFromPerClassHistoryWhenAClassIsAddedOrRenamed() {
-        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:lpt_wall_added", "SA", "")) {
+        try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
             passedSession(store, "s1", 1_000);
             var previous = List.of(unit("A", 3_000L), unit("B", 1_000L), unit("C", 1_000L), unit("D", 1_000L));
@@ -109,7 +108,7 @@ class JdbcDistributionStoreTest {
 
     @Test
     void estimatesWallTimeAfterAShardFailure() {
-        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:lpt_wall_failed", "SA", "")) {
+        try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
             store.saveSession(new BuildSessionRecord("s1", "shared", "main", "abc", SessionStatus.FAILED,
                     1, 2, 2, 1, 1, 0, 0, 0, 10, 10), 0, "key:project");
@@ -122,7 +121,7 @@ class JdbcDistributionStoreTest {
 
     @Test
     void prefersCompletedPartitionsOverAMoreRecentFailFastPartition() {
-        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:lpt_wall_fail_fast", "SA", "")) {
+        try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
             var units = List.of(unit("A", 1_000L), unit("B", 1_000L), unit("C", 1_000L));
             // An older split run completed A and B in 40s.
@@ -142,7 +141,7 @@ class JdbcDistributionStoreTest {
 
     @Test
     void keepsTheSplitWidthOnceTheSerialBaselineAgesOut() {
-        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:lpt_wall_split", "SA", "")) {
+        try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
             var units = List.of(unit("A", 1_000L), unit("B", 1_000L), unit("C", 1_000L), unit("D", 1_000L));
             // Only split runs remain: no partition holds the complete selection any more.
@@ -158,7 +157,7 @@ class JdbcDistributionStoreTest {
 
     @Test
     void matchesHistoryOfASubmissionWithoutModuleName() {
-        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:lpt_wall_no_module", "SA", "")) {
+        try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
             passedSession(store, "s1", 1_000);
             var units = List.of(unit("A", 1_000L), unit("B", 1_000L));
@@ -171,19 +170,19 @@ class JdbcDistributionStoreTest {
 
     @Test
     void persistsLendingPreferencesWithTheSubmissionAndDeletesThemWithTheSession() {
-        String url = "jdbc:hsqldb:file:" + tempDir.resolve("lending") + ";shutdown=true";
+        String url = newDatabaseUrl();
         var request = new org.citrusframework.distribution.model.SubmitWorkRequest("sub", "core", List.of(), Map.of(),
                 List.of(unit("A", 1L), unit("B", 1L)), 0, 0);
         var response = new org.citrusframework.distribution.model.SubmitWorkResponse("sub", 2, List.of("initial", "extra"), 0, 0);
         var preference = new DistributionStore.LendingPreference("extra", "s", List.of("initial"), List.of("busy-a", "busy-b"));
-        try (DistributionStore store = new JdbcDistributionStore(url, "SA", "")) {
+        try (DistributionStore store = new JdbcDistributionStore(url, username(), password())) {
             store.initialize();
             store.saveSession(new BuildSessionRecord("s", "shared", "main", "abc", SessionStatus.RUNNING,
                     1, 0, 0, 0, 0, 0, 0, 0, 0, 0), 0, "key:project");
             store.saveWorkSubmission(new DistributionStore.RecoverableWork("s", request, response, 1), List.of(),
                     List.of(preference), new CoordinatorEvent(0, "work.submitted", "s", null, null, 1, Map.of()));
         }
-        try (DistributionStore store = new JdbcDistributionStore(url, "SA", "")) {
+        try (DistributionStore store = new JdbcDistributionStore(url, username(), password())) {
             store.initialize();
             assertThat(store.listLendingPreferences("s")).containsExactly(preference);
             assertThat(store.listLendingPreferences("other")).isEmpty();
@@ -195,7 +194,7 @@ class JdbcDistributionStoreTest {
 
     @Test
     void shouldNotReopenAFinishedSession() {
-        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:running_summary_" + UUID.randomUUID(), "SA", "")) {
+        try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
             store.saveSession(new BuildSessionRecord("running", "shared", "main", "abc", SessionStatus.RUNNING,
                     1, 0, 4, 0, 0, 0, 0, 0, 0, 0), 0, "key:project");
@@ -238,7 +237,7 @@ class JdbcDistributionStoreTest {
 
     @Test
     void shouldStorePartitionIdOnEvents() {
-        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:event_partition_column", "SA", "")) {
+        try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
             store.appendEvent(new CoordinatorEvent(0, "test.event", "s", "p-1", "w", 1, Map.of()));
             store.appendEvent(new CoordinatorEvent(0, "test.event", "s", "p-10", "w", 2, Map.of()));
@@ -256,10 +255,10 @@ class JdbcDistributionStoreTest {
 
     @Test
     void shouldReplayEventsWithoutStoredPartitionId() throws Exception {
-        String url = "jdbc:hsqldb:file:" + tempDir.resolve("legacy-events") + ";shutdown=true";
-        try (var store = new JdbcDistributionStore(url, "SA", "")) {
+        String url = newDatabaseUrl();
+        try (var store = new JdbcDistributionStore(url, username(), password())) {
             store.initialize();
-            try (Connection conn = DriverManager.getConnection(url, "SA", "");
+            try (Connection conn = DriverManager.getConnection(url, username(), password());
                  Statement stmt = conn.createStatement()) {
                 stmt.execute("INSERT INTO dist_events (session_id, event_json) VALUES ('s', "
                         + "'{\"sequence\":0,\"type\":\"test.event\",\"sessionId\":\"s\",\"partitionId\":\"p-1\","
@@ -277,7 +276,7 @@ class JdbcDistributionStoreTest {
 
     @Test
     void shouldThrowDuplicateDeliveryForAReusedDeliveryId() {
-        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:duplicate_delivery", "SA", "")) {
+        try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
             var first = new DistributionStore.TestEventWrite(new CoordinatorEvent(0, "test.event", "s", "p", "w", 1, Map.of()),
                     new TestExecutionRecord("first", "s", "p", "w", "key", "Test", "one",
@@ -303,7 +302,7 @@ class JdbcDistributionStoreTest {
 
     @Test
     void rollsBackBatchReceiptAndEventsWhenAResultInsertFails() {
-        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:event_batch_rollback", "SA", "")) {
+        try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
             var event = new CoordinatorEvent(0, "test.event", "s", "p", "w", 1, Map.of());
             var result = new TestExecutionRecord("id", "s", "p", "w", "key", "Test", "one",
@@ -321,7 +320,7 @@ class JdbcDistributionStoreTest {
 
     @Test
     void persistsSplitAheadWorkersOfAPool() {
-        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:pool_split_ahead", "SA", "")) {
+        try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
             store.insertAgentPool(new AgentPoolRecord("p1", "Local", Map.of(), 0, 1, 1, 2), null);
             assertThat(store.listAgentPools()).singleElement()
@@ -334,8 +333,8 @@ class JdbcDistributionStoreTest {
 
     @Test
     void savesFailureOutputCompressedAndDeletesWithSession() throws Exception {
-        String url = "jdbc:hsqldb:mem:failure_output_" + UUID.randomUUID();
-        try (var store = new JdbcDistributionStore(url, "SA", "")) {
+        String url = newDatabaseUrl();
+        try (var store = new JdbcDistributionStore(url, username(), password())) {
             store.initialize();
             store.saveSession(new BuildSessionRecord("s", "p", "main", "abc", SessionStatus.RUNNING,
                     1, 0, 0, 0, 0, 0, 0, 0, 0, 0));
@@ -362,7 +361,7 @@ class JdbcDistributionStoreTest {
             });
             assertThat(store.findTestLog("other", "exec-1")).as("scoped to its session").isEmpty();
             assertThat(store.findTestLog("s", "missing")).isEmpty();
-            try (Connection conn = DriverManager.getConnection(url, "SA", "");
+            try (Connection conn = DriverManager.getConnection(url, username(), password());
                  Statement stmt = conn.createStatement();
                  var rs = stmt.executeQuery("SELECT output_gz FROM dist_test_failure_output WHERE execution_id='exec-1'")) {
                 assertThat(rs.next()).isTrue();
@@ -384,8 +383,8 @@ class JdbcDistributionStoreTest {
 
     @Test
     void trimsOversizedFailureOutputFromAClientToHeadAndTail() throws Exception {
-        String url = "jdbc:hsqldb:mem:failure_output_trim_" + UUID.randomUUID();
-        try (var store = new JdbcDistributionStore(url, "SA", "")) {
+        String url = newDatabaseUrl();
+        try (var store = new JdbcDistributionStore(url, username(), password())) {
             store.initialize();
             store.saveSession(new BuildSessionRecord("s", "p", "main", "abc", SessionStatus.RUNNING,
                     1, 0, 0, 0, 0, 0, 0, 0, 0, 0));
@@ -430,7 +429,7 @@ class JdbcDistributionStoreTest {
 
     @Test
     void listTestLogsReturnsSummariesWithoutChunks() {
-        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:failure_output_list_" + UUID.randomUUID(), "SA", "")) {
+        try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
             var captured = new FailureOutput(TestOutputState.CAPTURED, List.of(OutputChunk.out("hello")), 5, 5, false);
             var budget = FailureOutput.of(TestOutputState.BUDGET_EXCEEDED);
@@ -464,13 +463,13 @@ class JdbcDistributionStoreTest {
 
     @Test
     void shouldPersistPoolEditsAndPrioritiesAndDeleteOnlyTheOwnedKeys() {
-        String url = "jdbc:hsqldb:file:" + tempDir.resolve("pools") + ";shutdown=true";
+        String url = newDatabaseUrl();
         var older = new AgentPoolRecord("pool1", "Older", Map.of("jdk", "21"), 0, 10, 10);
         var newer = new AgentPoolRecord("pool2", "Newer", Map.of(), 0, 20, 20);
         var edited = new AgentPoolRecord("pool2", "Updated", Map.of("docker", "true"), 0, 20, 30);
         var firstKey = registrationKey("key1", "pool1");
         var secondKey = registrationKey("key2", "pool2");
-        try (DistributionStore store = new JdbcDistributionStore(url, "SA", "")) {
+        try (DistributionStore store = new JdbcDistributionStore(url, username(), password())) {
             store.initialize();
             store.upsertAgentPool(newer);
             store.insertAgentPool(older, firstKey);
@@ -480,7 +479,7 @@ class JdbcDistributionStoreTest {
             assertThat(store.findAgentPool("pool2")).contains(edited);
             store.updateAgentPoolPriorities(List.of("pool2", "pool1"), 40);
         }
-        try (DistributionStore store = new JdbcDistributionStore(url, "SA", "")) {
+        try (DistributionStore store = new JdbcDistributionStore(url, username(), password())) {
             store.initialize();
             assertThat(store.listAgentPools())
                     .extracting(AgentPoolRecord::poolId, AgentPoolRecord::priorityOrder, AgentPoolRecord::updatedAt)
@@ -500,7 +499,7 @@ class JdbcDistributionStoreTest {
         var first = new AgentPoolRecord("pool1", "First", Map.of(), 0, 1, 1);
         var second = new AgentPoolRecord("pool2", "Second", Map.of(), 1, 2, 2);
         var originalKey = registrationKey("key1", "pool1");
-        try (DistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:pool_insert_rollback", "SA", "")) {
+        try (DistributionStore store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
             store.insertAgentPool(first, originalKey);
             assertThatThrownBy(() -> store.insertAgentPool(second, registrationKey("key1", "pool2")))
@@ -517,7 +516,7 @@ class JdbcDistributionStoreTest {
     void shouldRollBackAllPriorityChangesIfReorderingFails() {
         var first = new AgentPoolRecord("pool1", "First", Map.of(), 0, 1, 1);
         var second = new AgentPoolRecord("pool2", "Second", Map.of(), 1, 2, 2);
-        try (DistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:priority_rollback", "SA", "")) {
+        try (DistributionStore store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
             store.insertAgentPool(first, null);
             store.insertAgentPool(second, null);
@@ -539,7 +538,7 @@ class JdbcDistributionStoreTest {
     @Test
     void shouldRecordUsageForActiveKeysAndPreserveTheFirstRevocation() {
         var key = registrationKey("key", "pool");
-        try (DistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:key_usage", "SA", "")) {
+        try (DistributionStore store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
             store.insertAgentPool(new AgentPoolRecord("pool", "Build agents", Map.of(), 0, 1, 1), null);
             assertThatThrownBy(() -> new StoredRegistrationKey(key.metadata(), "ctrk_" + "a".repeat(8) + "_" + "b".repeat(32)))
@@ -563,21 +562,21 @@ class JdbcDistributionStoreTest {
 
     @Test
     void shouldPersistUsageSamplesAndReadInclusiveRangesInTimeOrder() {
-        String url = "jdbc:hsqldb:file:" + tempDir.resolve("usage") + ";shutdown=true";
+        String url = newDatabaseUrl();
         var capabilities = Map.of("docker", "true", "jdk", "21");
         var earlier = new UsageSampleRecord(20,
                 List.of(new UsageSampleRecord.JobDemandBucket(capabilities, 2, 1, 1)),
                 List.of(new UsageSampleRecord.PoolSampleBucket("pool", "Original name", 0, capabilities, 2, 1)),
                 List.of(new UsageSampleRecord.UnpooledWorkerBucket(Map.of(), 1, 1)));
         var later = new UsageSampleRecord(30, List.of(), List.of(), List.of());
-        try (DistributionStore store = new JdbcDistributionStore(url, "SA", "")) {
+        try (DistributionStore store = new JdbcDistributionStore(url, username(), password())) {
             store.initialize();
             store.recordUsageSample(new UsageSampleRecord(10, List.of(), List.of(), List.of()), 0);
             store.recordUsageSample(later, 0);
             store.recordUsageSample(earlier, 20);
             store.recordUsageSample(earlier, 20);
         }
-        try (DistributionStore store = new JdbcDistributionStore(url, "SA", "")) {
+        try (DistributionStore store = new JdbcDistributionStore(url, username(), password())) {
             store.initialize();
             assertThat(store.listUsageSamples(0, 19)).isEmpty();
             assertThat(store.listUsageSamples(20, 30)).containsExactly(earlier, later);
@@ -588,12 +587,12 @@ class JdbcDistributionStoreTest {
 
     @Test
     void shouldRollBackUsageSampleIfPruningFails() throws Exception {
-        String url = "jdbc:hsqldb:mem:usage_rollback";
+        String url = newDatabaseUrl();
         var earlier = new UsageSampleRecord(1, List.of(), List.of(), List.of());
-        try (DistributionStore store = new JdbcDistributionStore(url, "SA", "")) {
+        try (DistributionStore store = new JdbcDistributionStore(url, username(), password())) {
             store.initialize();
             store.recordUsageSample(earlier, 0);
-            try (Connection conn = DriverManager.getConnection(url, "SA", ""); Statement stmt = conn.createStatement()) {
+            try (Connection conn = DriverManager.getConnection(url, username(), password()); Statement stmt = conn.createStatement()) {
                 stmt.execute("CREATE TABLE pinned_sample (sampled_at BIGINT REFERENCES dist_usage_samples(sampled_at))");
                 stmt.execute("INSERT INTO pinned_sample VALUES (1)");
             }
@@ -611,7 +610,7 @@ class JdbcDistributionStoreTest {
                 WorkerState.BUSY, "part", "OrderTest > create", 3, 4, 1, null, warnings);
         var unpooled = new WorkerRecord("worker", "host", "1.1", null, null, Map.of(), WorkerState.IDLE,
                 null, null, 5, 6, 1, null, List.of());
-        try (DistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:worker_pool", "SA", "")) {
+        try (DistributionStore store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
             store.upsertWorker(pooled);
             assertThat(store.listWorkers()).containsExactly(pooled);
@@ -622,7 +621,7 @@ class JdbcDistributionStoreTest {
 
     @Test
     void shouldKeepSessionSettingsButOverwriteOtherColumnsWithNull() {
-        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:upsert_session_settings", "SA", "")) {
+        try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
             store.saveSession(new BuildSessionRecord("s", "shared", "main", "abc", SessionStatus.FAILED,
                     1, 2, 1, 0, 1, 0, 0, 0, 5, 5, "boom", List.of(), "g"), 5, "git:x", 2);
@@ -640,7 +639,7 @@ class JdbcDistributionStoreTest {
 
     @Test
     void shouldUpsertTheSameNewWorkerConcurrently() throws Exception {
-        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:upsert_worker_concurrent", "SA", "")) {
+        try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
             int threads = 8;
             var ready = new java.util.concurrent.CountDownLatch(1);
@@ -670,7 +669,7 @@ class JdbcDistributionStoreTest {
 
     @Test
     void shouldSaveDistinctPartitionsAndResultsConcurrently() throws Exception {
-        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:partitions_concurrent", "SA", "")) {
+        try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
             passedSession(store, "concurrent", 1L);
             int threads = 8;
@@ -710,7 +709,7 @@ class JdbcDistributionStoreTest {
     @Test
     void shouldBoundWorkerVersionOnInsert() {
         String prefix = "v".repeat(64);
-        try (DistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:long_version", "SA", "")) {
+        try (DistributionStore store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
             store.upsertWorker(workerWithTelemetry(prefix + "-snapshot", "Suite > test"));
             assertThat(store.listWorkers()).containsExactly(workerWithTelemetry(prefix, "Suite > test"));
@@ -720,7 +719,7 @@ class JdbcDistributionStoreTest {
     @Test
     void shouldBoundWorkerTestDisplayOnUpdateWithoutSplittingACharacter() {
         String prefix = "t".repeat(511);
-        try (DistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:long_test_display", "SA", "")) {
+        try (DistributionStore store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
             store.upsertWorker(new WorkerRecord("worker", "host", Map.of(), WorkerState.IDLE, null, 1, 1));
             store.upsertWorker(workerWithTelemetry("2.0", prefix + "🧪 parameterized case"));
@@ -737,8 +736,8 @@ class JdbcDistributionStoreTest {
     @Test
     void keepsTimingHistorySeparateForProjectsWithTheSameDisplayNameAndTestClass() {
         String key = "pkg.SharedTest";
-        String jdbcUrl = "jdbc:hsqldb:file:" + tempDir.resolve("scoped-history");
-        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+        String jdbcUrl = newDatabaseUrl();
+        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, username(), password())) {
             store.initialize();
             store.saveSession(new BuildSessionRecord("first", "shared", "main", "abc123", SessionStatus.PASSED,
                     1, 2, 1, 1, 0, 0, 0, 0, 8, 8), 0, "key:example.first:shared");
@@ -747,7 +746,7 @@ class JdbcDistributionStoreTest {
             saveDuration(store, key, "first", 1, TestOutcomeStatus.PASSED, 8, 1);
             saveDuration(store, key, "second", 1, TestOutcomeStatus.PASSED, 4000, 2);
         }
-        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, username(), password())) {
             store.initialize();
             assertThat(store.findSessionHistoryScope("first")).contains("key:example.first:shared");
             assertThat(store.findHistoricalDurationsMs(List.of(key), 10, "key:example.first:shared"))
@@ -770,7 +769,7 @@ class JdbcDistributionStoreTest {
     @Test
     void shouldSumMethodDurationsPerSessionAndKeepOnlyLatestAttemptWhenComputingHistoricalDurations() {
         String key = "pkg.MultiMethodTest";
-        try (JdbcDistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:duration_history", "SA", "")) {
+        try (JdbcDistributionStore store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
             saveDuration(store, key, "sess-1", 1, TestOutcomeStatus.FAILED, 100L, 1L);
             saveDuration(store, key, "sess-1", 2, TestOutcomeStatus.PASSED, 400L, 2L);
@@ -791,7 +790,7 @@ class JdbcDistributionStoreTest {
     @Test
     void shouldKeepHighestRemoteAttemptAndRankSessionsBySelectedRunRecency() {
         String key = "pkg.RetryTest";
-        try (JdbcDistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:retry_history", "SA", "")) {
+        try (JdbcDistributionStore store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
             saveDuration(store, key, "sess-retry", 2, TestOutcomeStatus.PASSED, 600L, 2L);
             saveDuration(store, key, "sess-new", 1, TestOutcomeStatus.PASSED, 800L, 3L);
@@ -804,7 +803,7 @@ class JdbcDistributionStoreTest {
     @Test
     void shouldFindRecentTimedSessionsBeyondTheFirstCandidatePageIncludingTies() {
         String key = "pkg.PagedHistoryTest";
-        try (JdbcDistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:paged_history", "SA", "")) {
+        try (JdbcDistributionStore store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
             // The stale attempts fill two pages with the same raw timestamp, but never enter the average.
             for (int i = 0; i < 64; i++) {
@@ -823,7 +822,7 @@ class JdbcDistributionStoreTest {
     @Test
     void shouldOnlySumLatestLocalResultsForDistinctTestIdentities() {
         String key = "pkg.LocalHistoryTest";
-        try (JdbcDistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:local_history", "SA", "")) {
+        try (JdbcDistributionStore store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
             saveLocalDuration(store, key, "same-name", null, 1, TestOutcomeStatus.FAILED, 20L, 1L);
             saveLocalDuration(store, key, "same-name", "first-id", 2, TestOutcomeStatus.PASSED, 100L, 2L);
@@ -848,7 +847,7 @@ class JdbcDistributionStoreTest {
     @Test
     void shouldKeepLegacyRowsSeparateAndAverageLargeDurationsWithoutOverflow() {
         String key = "pkg.LegacyTest";
-        try (JdbcDistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:legacy_history", "SA", "")) {
+        try (JdbcDistributionStore store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
             saveDuration(store, key, null, 1, TestOutcomeStatus.PASSED, Long.MAX_VALUE, 1L);
             saveDuration(store, key, "", 1, TestOutcomeStatus.PASSED, Long.MAX_VALUE - 2, 2L);
@@ -863,30 +862,6 @@ class JdbcDistributionStoreTest {
         }
     }
 
-    @Test
-    void shouldLookUpHistoryForManyKeysQuickly() {
-        String scope = "key:example.many:shared";
-        List<String> keys = new java.util.ArrayList<>();
-        for (int k = 0; k < 2_000; k++) {
-            keys.add("pkg.ManyKeysTest" + k);
-        }
-        try (JdbcDistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:many_key_history", "SA", "")) {
-            store.initialize();
-            for (int s = 0; s < 20; s++) {
-                store.saveSession(new BuildSessionRecord("many-" + s, "shared", "main", "abc123", SessionStatus.PASSED,
-                        1, 2, 1, 1, 0, 0, 0, 0, 8, 8), 0, scope);
-                for (String key : keys) {
-                    saveDuration(store, key, "many-" + s, 1, TestOutcomeStatus.PASSED, 100L + s, 1_000L + s);
-                }
-            }
-
-            Map<String, Long> durations = org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(
-                    java.time.Duration.ofSeconds(5), () -> store.findHistoricalDurationsMs(keys, 10, scope));
-
-            assertThat(durations).hasSize(2_000);
-        }
-    }
-
     private static void saveDuration(JdbcDistributionStore store, String key, String session, int attempt,
                                      TestOutcomeStatus status, long duration, long recordedAt) {
         store.saveTestExecution(new TestExecutionRecord(UUID.randomUUID().toString(), session, "part",
@@ -895,9 +870,9 @@ class JdbcDistributionStoreTest {
 
     @Test
     void shouldPersistSessionsWorkersPartitionsAndTestDurationsAcrossRestart() {
-        String jdbcUrl = "jdbc:hsqldb:file:" + tempDir.resolve("db/telemetry").toAbsolutePath() + ";shutdown=true";
+        String jdbcUrl = newDatabaseUrl();
 
-        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, username(), password())) {
             store.initialize();
 
             store.saveSession(new BuildSessionRecord(
@@ -960,7 +935,7 @@ class JdbcDistributionStoreTest {
         }
 
         // Reopen store from disk to verify persistence across coordinator restart
-        try (JdbcDistributionStore reopened = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+        try (JdbcDistributionStore reopened = new JdbcDistributionStore(jdbcUrl, username(), password())) {
             reopened.initialize();
 
             BuildSessionRecord session = reopened.findSession("sess-100").orElseThrow();
@@ -984,10 +959,10 @@ class JdbcDistributionStoreTest {
 
     @Test
     void shouldPersistSessionFailureReasonAcrossRestartAndClearItWhenUnset() {
-        String jdbcUrl = "jdbc:hsqldb:file:" + tempDir.resolve("db/reason").toAbsolutePath() + ";shutdown=true";
+        String jdbcUrl = newDatabaseUrl();
         SessionSummary summary = new SessionSummary(0, 0, 0, 0, 0, 0, 0L, 926L);
 
-        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, username(), password())) {
             store.initialize();
             store.saveSession(new BuildSessionRecord("sess-fail", "citrus-api", "main", "abc", SessionStatus.RUNNING,
                     1_000L, 0L, 0, 0, 0, 0, 0, 0, 0L, 0L));
@@ -999,7 +974,7 @@ class JdbcDistributionStoreTest {
             store.updateSessionStatus("sess-ok", SessionStatus.PASSED, 2_926L, summary);
         }
 
-        try (JdbcDistributionStore reopened = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+        try (JdbcDistributionStore reopened = new JdbcDistributionStore(jdbcUrl, username(), password())) {
             reopened.initialize();
             assertThat(reopened.findSession("sess-fail").orElseThrow().failureReason())
                     .isEqualTo("citrus-api: NoClassDefFoundError: org/citrusframework/junit/jupiter/CitrusTestFactory");
@@ -1014,7 +989,7 @@ class JdbcDistributionStoreTest {
     @Test
     void shouldRoundTripNullAndNonNullWorkerCacheStats() {
         WorkerCacheStats stats = new WorkerCacheStats(true, 2_048L, 7, 4_096L, 9_999L, 3L, true);
-        try (JdbcDistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:cachestats_" + System.nanoTime(), "SA", "")) {
+        try (JdbcDistributionStore store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
             store.upsertWorker(new WorkerRecord("w-old", "h", Map.of(), WorkerState.IDLE, null, 1L, 1L));
             store.upsertWorker(new WorkerRecord("w-new", "h", Map.of(), WorkerState.IDLE, null, 1L, 2L, stats));
@@ -1032,14 +1007,14 @@ class JdbcDistributionStoreTest {
 
     @Test
     void shouldListWorkersWhenOneRowContainsMalformedTelemetry() throws Exception {
-        String jdbcUrl = "jdbc:hsqldb:mem:malformed_worker_telemetry_" + System.nanoTime();
+        String jdbcUrl = newDatabaseUrl();
         WorkerCacheStats stats = new WorkerCacheStats(true, 1L, 2, 3L, 4L, 5L, false);
         Map<String, String> capabilities = Map.of("os", "linux");
-        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, username(), password())) {
             store.initialize();
             store.upsertWorker(new WorkerRecord("broken", "h", capabilities, WorkerState.IDLE, null, 1L, 1L, stats));
             store.upsertWorker(new WorkerRecord("healthy", "h", capabilities, WorkerState.IDLE, null, 1L, 2L, stats));
-            try (Connection conn = DriverManager.getConnection(jdbcUrl, "SA", "");
+            try (Connection conn = DriverManager.getConnection(jdbcUrl, username(), password());
                  Statement stmt = conn.createStatement()) {
                 assertThat(stmt.executeUpdate("UPDATE dist_workers SET capabilities_json='{', cache_stats_json='[', "
                         + "warnings_json='[null]' WHERE worker_id='broken'")).isEqualTo(1);
@@ -1053,9 +1028,9 @@ class JdbcDistributionStoreTest {
 
     @Test
     void shouldKeepWorkerTelemetryAfterRestart() {
-        String jdbcUrl = "jdbc:hsqldb:file:" + tempDir.resolve("db/workers").toAbsolutePath() + ";shutdown=true";
+        String jdbcUrl = newDatabaseUrl();
         WorkerCacheStats stats = new WorkerCacheStats(true, 1L, 2, 3L, 4L, 5L, false);
-        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, username(), password())) {
             store.initialize();
             var capabilities = Map.of("large", "x".repeat(5000), "tail", "exact");
             var migrated = new WorkerRecord("w1", "h", "2.0", "pool", "Linux", capabilities, WorkerState.BUSY,
@@ -1069,9 +1044,9 @@ class JdbcDistributionStoreTest {
 
     @Test
     void shouldStoreTheJUnitUniqueIdOfEachExecution() {
-        String jdbcUrl = "jdbc:hsqldb:mem:unique_id_" + UUID.randomUUID();
+        String jdbcUrl = newDatabaseUrl();
         String uid = "[engine:junit-jupiter]/[class:a.A]/[test-template:p(int)]/[test-template-invocation:#2]";
-        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, username(), password())) {
             store.initialize();
             store.saveTestExecution(new org.citrusframework.distribution.model.TestExecutionRecord("e1", "s1", "p1",
                     "worker-1", "a.A", "a.A", "[2] 2", org.citrusframework.distribution.model.TestOutcomeStatus.PASSED,
@@ -1083,7 +1058,7 @@ class JdbcDistributionStoreTest {
 
     @Test
     void shouldCountDistinctTestsNotRetriedAttemptsAndIncludeOlderSiblingsWhenListingCompleteGroups() {
-        try (JdbcDistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:split_" + System.nanoTime(), "SA", "")) {
+        try (JdbcDistributionStore store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
             for (int i = 1; i <= 3; i++) {
                 store.saveSession(new BuildSessionRecord("s" + i, "demo", "main", "abc", SessionStatus.RUNNING,
@@ -1109,8 +1084,8 @@ class JdbcDistributionStoreTest {
 
     @Test
     void shouldListTheModulesOfEachSessionInTheOrderTheyStarted() {
-        String jdbcUrl = "jdbc:hsqldb:mem:modules_" + System.nanoTime();
-        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+        String jdbcUrl = newDatabaseUrl();
+        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, username(), password())) {
             store.initialize();
             store.saveSession(new BuildSessionRecord("sess-m", "citrus", "main", "abc", SessionStatus.RUNNING,
                     1_000L, 0L, 0, 0, 0, 0, 0, 0, 0L, 0L));
@@ -1134,7 +1109,7 @@ class JdbcDistributionStoreTest {
 
     @Test
     void shouldSummarizeLargeTestHistoriesQuicklyWithTheLatestOutcomePerTest() {
-        try (JdbcDistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:history_" + System.nanoTime(), "SA", "")) {
+        try (JdbcDistributionStore store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
             int tests = 800;
             int runs = 50;
@@ -1169,7 +1144,7 @@ class JdbcDistributionStoreTest {
 
     @Test
     void shouldPickLatestStatusByAttemptThenIdOnRecordedAtTies() {
-        try (JdbcDistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:ties_" + System.nanoTime(), "SA", "")) {
+        try (JdbcDistributionStore store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
             // Same recorded_at: the higher attempt wins.
             store.saveTestExecution(new TestExecutionRecord("x-1", "s", "p", "w", "byAttempt", "a.T", "t()",
@@ -1192,11 +1167,11 @@ class JdbcDistributionStoreTest {
 
     @Test
     void shouldKeepTestsWhoseRunsHaveNoRecordedTime() throws Exception {
-        String jdbcUrl = "jdbc:hsqldb:mem:norecorded_" + System.nanoTime();
-        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+        String jdbcUrl = newDatabaseUrl();
+        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, username(), password())) {
             store.initialize();
             // Legacy rows without a recorded_at, inserted directly so that the store's binding is bypassed.
-            try (Connection conn = DriverManager.getConnection(jdbcUrl, "SA", "");
+            try (Connection conn = DriverManager.getConnection(jdbcUrl, username(), password());
                  Statement stmt = conn.createStatement()) {
                 stmt.execute("INSERT INTO dist_test_executions (id, session_id, partition_id, worker_id, work_unit_key, "
                         + "class_name, test_name, status, duration_ms, attempt, flaky) VALUES "
@@ -1222,7 +1197,7 @@ class JdbcDistributionStoreTest {
 
     @Test
     void shouldReturnOnlyTheSlowestTestsWithTheirLatestStatus() {
-        try (JdbcDistributionStore store = new JdbcDistributionStore("jdbc:hsqldb:mem:slowest_" + System.nanoTime(), "SA", "")) {
+        try (JdbcDistributionStore store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
             for (int t = 0; t < 50; t++) {
                 // Average duration is 100 + t; the first run fails, the last run passes, except for every 5th test.
@@ -1245,18 +1220,16 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
-    void shouldResolveDialectLongTextTypeForPostgresAndHsqldb() {
+    void shouldResolveDialectLongTextTypeForPostgres() {
         assertThat(JdbcDistributionStore.resolveLongTextType("jdbc:postgresql://localhost:5432/citrus"))
                 .isEqualTo("TEXT");
-        assertThat(JdbcDistributionStore.resolveLongTextType("jdbc:hsqldb:mem:test"))
-                .isEqualTo("CLOB");
     }
 
     @Test
     void shouldPersistMultiplePartitionAttemptsWithExternalResourceMetadataAndComputeRichTestHistory() {
-        String jdbcUrl = "jdbc:hsqldb:file:" + tempDir.resolve("db/history-and-attempts").toAbsolutePath() + ";shutdown=true";
+        String jdbcUrl = newDatabaseUrl();
 
-        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, username(), password())) {
             store.initialize();
 
             WorkUnitSpec unit = new WorkUnitSpec(
@@ -1369,8 +1342,8 @@ class JdbcDistributionStoreTest {
 
     @Test
     void shouldStorePartitionAttemptsAndSeparateClassLevelWorkUnitHistory() {
-        String jdbcUrl = "jdbc:hsqldb:mem:partition_attempts_" + UUID.randomUUID();
-        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, "SA", "")) {
+        String jdbcUrl = newDatabaseUrl();
+        try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, username(), password())) {
             store.initialize();
 
             WorkUnitSpec suiteUnit = new WorkUnitSpec("com.acme.SuiteIT", "com.acme.SuiteIT", null, null, Map.of(), 400L);

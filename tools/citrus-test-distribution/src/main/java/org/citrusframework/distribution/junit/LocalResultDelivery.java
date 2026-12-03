@@ -21,6 +21,7 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -48,6 +49,43 @@ public final class LocalResultDelivery implements Consumer<WorkerTestEventPayloa
         String execution = System.getProperty(DistributionSettings.MAVEN_TEST_EXECUTION_PROPERTY, System.getProperty("user.dir"));
         this.journal = sessionId == null || sessionId.isBlank() ? null : new ResultJournal(
                 sessionDirectory(client, sessionId).resolve(key(workerId + "\n" + execution)));
+    }
+
+    @jdk.jfr.Name("org.citrusframework.LocalTestStart")
+    @jdk.jfr.Label("Local JUnit test started")
+    @jdk.jfr.StackTrace(false)
+    static final class LocalTestStart extends jdk.jfr.Event {
+        String sessionId;
+        String uniqueId;
+        String workUnitKey;
+    }
+
+    private final String auditDirectory = System.getenv("CITRUS_DIST_LOCAL_START_AUDIT_DIR");
+    private Path auditFile;
+
+    private synchronized void auditStart(String uniqueId, String workUnitKey) {
+        try {
+            if (auditFile == null) {
+                auditFile = Files.createTempFile(Path.of(auditDirectory), "local-", ".jsonl");
+            }
+            Files.writeString(auditFile, DistributionJson.toJson(Map.of("sessionId", sessionId, "uniqueId", uniqueId,
+                    "workUnitKey", workUnitKey == null ? "" : workUnitKey)) + System.lineSeparator(), StandardOpenOption.APPEND);
+        } catch (IOException e) {
+            throw new UncheckedIOException("Cannot record local test start", e);
+        }
+    }
+
+    void traceStart(String uniqueId, String workUnitKey) {
+        if (auditDirectory != null && !auditDirectory.isBlank() && sessionId != null) {
+            auditStart(uniqueId, workUnitKey);
+        }
+        LocalTestStart start = new LocalTestStart();
+        if (start.isEnabled()) {
+            start.sessionId = sessionId;
+            start.uniqueId = uniqueId;
+            start.workUnitKey = workUnitKey;
+            start.commit();
+        }
     }
 
     @Override

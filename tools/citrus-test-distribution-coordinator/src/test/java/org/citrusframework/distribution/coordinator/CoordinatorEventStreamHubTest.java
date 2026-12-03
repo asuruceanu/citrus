@@ -31,6 +31,7 @@ import java.util.concurrent.locks.LockSupport;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.http.HttpServerResponse;
+import org.citrusframework.testsupport.PostgresTestDatabase;
 import org.citrusframework.distribution.store.DistributionStore;
 import org.citrusframework.distribution.store.JdbcDistributionStore;
 import org.junit.jupiter.api.AfterEach;
@@ -51,7 +52,7 @@ class CoordinatorEventStreamHubTest {
 
     @BeforeEach
     void setUp() {
-        store = new JdbcDistributionStore("jdbc:hsqldb:mem:event_hub_" + System.nanoTime(), "SA", "");
+        store = new JdbcDistributionStore(PostgresTestDatabase.newDatabaseUrl(), PostgresTestDatabase.username(), PostgresTestDatabase.password());
         store.initialize();
     }
 

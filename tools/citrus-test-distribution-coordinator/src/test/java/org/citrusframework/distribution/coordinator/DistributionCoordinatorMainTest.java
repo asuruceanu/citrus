@@ -23,6 +23,7 @@ import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.Map;
 
+import org.citrusframework.testsupport.PostgresTestDatabase;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -81,7 +82,8 @@ class DistributionCoordinatorMainTest {
         var output = new ByteArrayOutputStream();
         int exit = DistributionCoordinatorMain.run(new String[]{
                 "--port", "0",
-                "--jdbc-url", "jdbc:hsqldb:file:" + tempDir.resolve("db") + ";shutdown=true",
+                "--jdbc-url", PostgresTestDatabase.newDatabaseUrl() + "?user=" + PostgresTestDatabase.username()
+                        + "&password=" + PostgresTestDatabase.password(),
                 "--cache-dir", tempDir.resolve("cache").toString(),
                 "--duration-seconds", "1"}, new PrintStream(output, true, StandardCharsets.UTF_8));
 

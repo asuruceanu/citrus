@@ -163,9 +163,6 @@ public final class PartitionJUnitLauncher {
             resetCitrusExtensionIfPresent(testClassLoader);
             List<WorkUnitSpec> regular = new ArrayList<>();
             List<WorkUnitSpec> dynamic = new ArrayList<>();
-            for (WorkUnitSpec unit : workUnits) {
-                (unit.dynamicSourceName() != null && !unit.dynamicSourceName().isBlank() ? dynamic : regular).add(unit);
-            }
             Set<String> reported = java.util.concurrent.ConcurrentHashMap.newKeySet();
             // A test class missing from the partition fails the partition, but only after every other unit has run.
             Set<String> missingClasses = new LinkedHashSet<>();
@@ -174,12 +171,11 @@ public final class PartitionJUnitLauncher {
                 try {
                     Class.forName(unit.className(), false, testClassLoader);
                     loadable.add(unit);
+                    (unit.dynamicSourceName() != null && !unit.dynamicSourceName().isBlank() ? dynamic : regular).add(unit);
                 } catch (ClassNotFoundException e) {
                     missingClasses.add(unit.className());
                 }
             }
-            regular.retainAll(loadable);
-            dynamic.retainAll(loadable);
             if (!regular.isEmpty() && !isCancelled(cancellationToken)) {
                 executeTogether(partitionId, sessionId, attempt, regular, testClassLoader, endpointCollector,
                         cancellationToken, eventSink, reported, outputHooks);

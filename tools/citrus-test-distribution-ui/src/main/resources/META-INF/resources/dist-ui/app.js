@@ -1105,6 +1105,32 @@ function renderRunGroup(group, showActions) {
   </tr>`;
 }
 
+function renderSpeedupBadge(session, detail = false) {
+  const { serialDurationMs, wallDurationMs } = session;
+  if (!(serialDurationMs > 0 && wallDurationMs > 0)) return null;
+  const ratio = (serialDurationMs / wallDurationMs).toFixed(1);
+  const id = 'speedup-' + session.sessionId;
+  const tip = html`<span id=${id} class="speedup-tip" role="tooltip" popover="manual">
+    <strong>Estimated test speedup</strong>
+    <span>${formatDuration(serialDurationMs)} of test time ÷ ${formatDuration(wallDurationMs)} elapsed</span>
+    About ${ratio} seconds of test time per second of elapsed time, counting tests that ran together.
+  </span>`;
+  function show(event) {
+    const badge = event.currentTarget.getBoundingClientRect();
+    tip.showPopover();
+    const box = tip.getBoundingClientRect();
+    tip.style.left = Math.max(8, Math.min(badge.left, innerWidth - box.width - 8)) + 'px';
+    tip.style.top = (badge.top >= box.height + 8 ? badge.top - box.height - 6 : badge.bottom + 6) + 'px';
+  }
+  return html`<span><button type="button" class="speedup-badge" aria-describedby=${id}
+    aria-label=${ratio + ' times estimated test speedup'} data-focus-id=${id + '-badge'}
+    onMouseEnter=${show} onFocus=${show} onMouseLeave=${e => { if (!e.currentTarget.matches(':focus')) tip.hidePopover(); }}
+    onBlur=${() => tip.hidePopover()} onClick=${e => { e.stopPropagation(); show(e); }}
+    onKeyDown=${e => { if (e.key === 'Escape') tip.hidePopover(); }}>
+    ${ratio}x${detail ? ' speedup' : ''}
+  </button>${tip}</span>`;
+}
+
 function renderSessionsTable(rows, showActions = false) {
   if (!rows || rows.length === 0) {
     return html`<div class="empty-state">No matching build sessions found.</div>`;
@@ -1133,9 +1159,6 @@ function renderSessionsTable(rows, showActions = false) {
             const failPct = Math.round(((s.failedTests || 0) / total) * 100);
             const skipPct = Math.max(0, 100 - passPct - failPct);
             const cachePct = s.totalBlobs > 0 ? `${Math.round((s.cachedBlobs / s.totalBlobs) * 100)}%` : '—';
-            const speedup = (s.serialDurationMs > 0 && s.wallDurationMs > 0)
-              ? `${(s.serialDurationMs / s.wallDurationMs).toFixed(1)}x`
-              : null;
             const wallLabel = s.wallDurationMs > 0
               ? formatDuration(s.wallDurationMs)
               : (s.status === 'RUNNING' ? `live · ${formatDuration(Math.max(0, Date.now() - s.startedAt))}` : '—');
@@ -1175,7 +1198,7 @@ function renderSessionsTable(rows, showActions = false) {
                 <td class="mono">${cachePct}</td>
                 <td>
                   <span class="mono">${wallLabel}</span>
-                  ${speedup ? html` <span class="speedup-badge">${speedup}</span>` : null}
+                  ${renderSpeedupBadge(s)}
                 </td>
                 <td style="color:var(--text-muted);font-size:12.5px">${formatAgo(s.startedAt)}</td>
                 ${showActions ? html`<td>${s.status !== 'RUNNING' ? deleteRecordButton('session', s.sessionId) : null}</td>` : null}
@@ -1649,15 +1672,16 @@ function collectPartitionFailures(partitions) {
 }
 
 function testIdentity(t) {
-  return `${t.workUnitKey || t.className || ''}#${t.className || ''}#${t.testName || ''}`;
+  const unit = t.workUnitKey || t.className || '';
+  return t.uniqueId ? JSON.stringify([unit, t.uniqueId]) : JSON.stringify([unit, t.className, t.testName]);
 }
 
-// Retried attempts record one execution each: count distinct tests per location and report the retries apart.
+// Parameterized invocations can share a display name. Their JUnit IDs distinguish them.
 function countTestExecutions(tests) {
   const local = new Set();
   const workers = new Set();
   for (const t of tests) (t.partitionId === 'local' ? local : workers).add(testIdentity(t));
-  return { local: local.size, workers: workers.size, retries: tests.length - local.size - workers.size };
+  return { local: local.size, workers: workers.size };
 }
 
 function collectLatestTestFailures(tests) {
@@ -1895,9 +1919,6 @@ function renderSessionDetail() {
     tests.filter(t => t.flaky).map(t => `${t.className || ''}#${t.testName || ''}`)
   ).size;
   const cachePct = session.totalBlobs > 0 ? Math.round((session.cachedBlobs / session.totalBlobs) * 100) : 0;
-  const speedup = (session.serialDurationMs > 0 && session.wallDurationMs > 0)
-    ? `${(session.serialDurationMs / session.wallDurationMs).toFixed(1)}x`
-    : '—';
   const wallValue = session.wallDurationMs > 0
     ? formatDuration(session.wallDurationMs)
     : (session.status === 'RUNNING' ? `Live · ${formatDuration(Math.max(0, Date.now() - session.startedAt))}` : '—');
@@ -1929,7 +1950,7 @@ function renderSessionDetail() {
           <h1 class="page-title">
             <span class="mono">${session.sessionId}</span>
             ${statusBadge(session.status)}
-            ${speedup !== '—' ? html`<span class="speedup-badge">${speedup} speedup</span>` : null}
+            ${renderSpeedupBadge(session, true)}
           </h1>
           <p class="page-subtitle">
             Project <strong>${session.projectName || 'citrus'}</strong>
@@ -1980,7 +2001,6 @@ function renderSessionDetail() {
           <div class="execution-counts">
             <span><strong>${localCount.toLocaleString()}</strong> local (Maven host)</span>
             <span><strong>${executionCounts.workers.toLocaleString()}</strong> on workers</span>
-            ${executionCounts.retries > 0 ? html`<span><strong>+${executionCounts.retries.toLocaleString()}</strong> retried attempt${executionCounts.retries === 1 ? '' : 's'}</span>` : null}
           </div>
         </div>
         <div class="kpi-card accent-rose">
