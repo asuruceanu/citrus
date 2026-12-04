@@ -59,6 +59,7 @@ public class GrpcServer extends AbstractServer {
     private Server server;
     private MessageQueue inboundQueue;
     private boolean testDriven;
+    private boolean dynamicPort;
     private String correlationKeyName;
 
     public GrpcServer() {
@@ -128,6 +129,11 @@ public class GrpcServer extends AbstractServer {
             adapterExecutor = createAdapterExecutor();
         }
 
+        if (dynamicPort) {
+            // the initial start requested an OS-assigned port - request a fresh one on restart
+            configuration.setPort(0);
+        }
+
         ServerBuilder<?> builder = configuration.isTls()
                 ? Grpc.newServerBuilderForPort(configuration.getPort(),
                         GrpcTlsSupport.serverCredentials(configuration.getCertificateChain(), configuration.getPrivateKey()))
@@ -141,6 +147,12 @@ public class GrpcServer extends AbstractServer {
         } catch (java.io.IOException e) {
             throw new org.citrusframework.exceptions.CitrusRuntimeException(
                     String.format("Failed to start gRPC server on port %d", configuration.getPort()), e);
+        }
+
+        if (configuration.getPort() == 0) {
+            // the OS has assigned the actual port - expose it for late binding in tests
+            dynamicPort = true;
+            configuration.setPort(this.server.getPort());
         }
 
         LOG.info("Started gRPC server on port {}", configuration.getPort());

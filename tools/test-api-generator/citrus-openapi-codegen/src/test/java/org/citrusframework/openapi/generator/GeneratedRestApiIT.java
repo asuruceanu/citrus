@@ -36,6 +36,7 @@ import org.citrusframework.http.server.HttpServer;
 import org.citrusframework.http.server.HttpServerBuilder;
 import org.citrusframework.junit.jupiter.spring.CitrusSpringExtension;
 import org.citrusframework.message.Message;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.citrusframework.api.openapi.AutoFillType;
 import org.citrusframework.openapi.actions.OpenApiClientRequestActionBuilder;
 import org.citrusframework.openapi.generator.GeneratedRestApiIT.Config;
@@ -141,9 +142,10 @@ class GeneratedRestApiIT {
          * Main http client for accessing the main http server.
          */
         @Bean(name = {"petstore.endpoint", "extpetstore.endpoint"})
-        public HttpClient applicationServiceClient(@Qualifier("httpServer") HttpServer server) {
+        public HttpClient applicationServiceClient(@Qualifier("httpServer") HttpServer httpServer) {
+            httpServer.initialize();
             return new HttpClientBuilder()
-                .requestUrl("http://localhost:%d".formatted(server.getPort()))
+                .requestUrl("http://localhost:%d".formatted(httpServer.getPort()))
                 .handleCookies(true)
                 .build();
         }
@@ -152,9 +154,10 @@ class GeneratedRestApiIT {
          * Http client accessing "other" server, see configuration of other server bean below.
          */
         @Bean
-        public HttpClient otherApplicationServiceClient(@Qualifier("otherHttpServer") HttpServer server) {
+        public HttpClient otherApplicationServiceClient(@Qualifier("otherHttpServer") HttpServer otherHttpServer) {
+            otherHttpServer.initialize();
             return new HttpClientBuilder()
-                .requestUrl("http://localhost:%d".formatted(server.getPort()))
+                .requestUrl("http://localhost:%d".formatted(otherHttpServer.getPort()))
                 .build();
         }
 
@@ -213,11 +216,13 @@ class GeneratedRestApiIT {
          * used to access to port for explicit endpoint configuration tests.
          */
         @Bean
-        public GlobalVariables globalVariables(@Qualifier("httpServer") HttpServer server,
-                                               @Qualifier("otherHttpServer") HttpServer otherServer) {
+        public GlobalVariables globalVariables(@Qualifier("httpServer") HttpServer httpServer,
+                                                @Qualifier("otherHttpServer") HttpServer otherHttpServer) {
+            httpServer.initialize();
+            otherHttpServer.initialize();
             return new GlobalVariables.Builder()
-                .variable("petstoreApplicationPort", server.getPort())
-                .variable("otherPetstoreApplicationPort", otherServer.getPort()).build();
+                .variable("petstoreApplicationPort", httpServer.getPort())
+                .variable("otherPetstoreApplicationPort", otherHttpServer.getPort()).build();
         }
 
         @Bean
@@ -609,7 +614,7 @@ class GeneratedRestApiIT {
                             .isInstanceOf(TestCaseFailedException.class)
                             .hasCauseInstanceOf(ValidationException.class)
                             .hasMessageContaining(
-                                "ERROR - Instance type (string) does not match any allowed primitive type (allowed: [\"integer\"]): []");
+                                "ERROR - string found, integer expected: []");
                     }
 
                     @Test
@@ -2387,7 +2392,7 @@ class GeneratedRestApiIT {
                     OK);
                 assertThatThrownBy(() -> runner.when(getPetByIdResponseActionBuilder)).isInstanceOf(
                         TestCaseFailedException.class)
-                    .hasMessageContaining("Object has missing required properties ([\"name\"]): []")
+                    .hasMessageContaining("ERROR - required property 'name' not found: []")
                     .hasCauseInstanceOf(ValidationException.class);
             }
         }
