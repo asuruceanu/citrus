@@ -1842,6 +1842,25 @@ tbody tr.clickable-row:hover {
   font-weight: 600;
 }
 
+.provisioning-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+  align-items: start;
+  gap: 16px 24px;
+  min-width: 0;
+  border: 0;
+  padding: 0;
+  margin: 0;
+}
+.provisioning-fields legend {
+  padding: 0 0 12px;
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.provisioning-fields .dashboard-label, .provisioning-fields .search-input { width: 100%; }
+.provisioning-fields small { color: var(--text-secondary); font-weight: 400; }
+.provisioning-fields .field-error { color: var(--rose); }
+
 .dashboard-label .search-input,
 .dashboard-actions .search-input {
   min-width: 0;
@@ -2164,4 +2183,14 @@ a.brand { color: var(--nav-text); text-decoration: none; }
 .account-message:not(:empty) { border-left: 3px solid var(--citrus-orange); padding: 10px 12px; }
 @media (max-width: 720px) {
   .account-main { padding: 20px 14px; }
+}
+
+.ctd-origin {
+  display: inline-flex;
+  align-items: center;
+  gap: .3rem;
+  vertical-align: middle;
+  margin-inline-start: .4rem;
+  font-size: .78em;
+  color: var(--text-muted);
 }
