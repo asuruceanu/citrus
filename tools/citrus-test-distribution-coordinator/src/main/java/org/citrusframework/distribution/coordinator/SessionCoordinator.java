@@ -545,7 +545,7 @@ public final class SessionCoordinator {
                 scheduled.size(),
                 partitionIds,
                 request.cachedBlobs(),
-                request.uploadedBlobs()
+                request.uploadedBlobs(), 0L, now()
         );
         List<DistributionStore.LendingPreference> lendingPreferences = runtimes.stream()
                 .filter(runtime -> runtime.loan != null)

@@ -650,7 +650,7 @@ class TestDistributionMavenExtensionTest {
         return child.getValue();
     }
 
-    private MavenProject createSampleProject(String artifactId, Path dir) {
+    MavenProject createSampleProject(String artifactId, Path dir) {
         MavenProject project = new MavenProject();
         project.setGroupId("org.citrusframework");
         project.setArtifactId(artifactId);
@@ -673,7 +673,7 @@ class TestDistributionMavenExtensionTest {
         return project;
     }
 
-    private MavenSession mockSession(List<MavenProject> projects, Properties userProps) {
+    MavenSession mockSession(List<MavenProject> projects, Properties userProps) {
         return mockSessionWithExceptions(projects, userProps, List.of());
     }
 

@@ -662,7 +662,8 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
     private void handleSessionEvents(RoutingContext ctx) {
         String sessionId = ctx.pathParam("sessionId");
         long afterSeq = resolveAfterSequence(ctx);
-        subscribeOffEventLoop(ctx, () -> eventHub.subscribeSession(sessionId, afterSeq, ctx.response()));
+        boolean replayOnly = "true".equals(ctx.request().getParam("replayOnly"));
+        subscribeOffEventLoop(ctx, () -> eventHub.subscribeSession(sessionId, afterSeq, ctx.response(), replayOnly));
     }
 
     private void handleGlobalEvents(RoutingContext ctx) {
