@@ -765,7 +765,7 @@ function renderSidebar(settingsPage) {
 
       <div class="sidebar-footer">
         ${accountMenu(client.account, settingsPage)}
-        <div class="sidebar-footer-text">Power By <strong>Citrus</strong></div>
+        <div class="sidebar-footer-text">Powered by <strong>Citrus™</strong></div>
       </div>
     </aside>
   `;

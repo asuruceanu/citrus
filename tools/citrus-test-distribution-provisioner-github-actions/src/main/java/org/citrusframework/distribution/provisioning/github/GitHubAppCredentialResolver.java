@@ -47,7 +47,7 @@ final class GitHubAppCredentialResolver {
         this.api = api;
     }
 
-    record Access(String token, long repositoryId) {
+    record Access(String token, long repositoryId, boolean canCancel) {
         @Override public String toString() { return "GitHub installation access"; }
     }
 
@@ -60,6 +60,15 @@ final class GitHubAppCredentialResolver {
     }
 
     Access resolve(Map<String, String> settings, Consumer<CheckStage> start) throws IOException {
+        return resolve(settings, start, true, true);
+    }
+
+    Access observe(Map<String, String> settings, boolean cancel) throws IOException {
+        return resolve(settings, stage -> {}, false, cancel);
+    }
+
+    private Access resolve(Map<String, String> settings, Consumer<CheckStage> start, boolean requireWrite,
+                           boolean preferWrite) throws IOException {
         start.accept(CheckStage.CREDENTIAL_REFERENCE);
         String alias = settings.get("credentialRef");
         if (catalogue == null || alias == null || !alias.matches("[a-zA-Z0-9_-]{1,80}")) {
@@ -80,11 +89,13 @@ final class GitHubAppCredentialResolver {
         start.accept(CheckStage.EXECUTION_PERMISSION);
         String grant = actual.path("permissions").path("actions").asString("");
         if (grant.isEmpty()) throw new GrantError("Actions write grant unverified");
-        if (!"write".equals(grant)) throw new GrantError("Actions write permission required");
+        if (!"write".equals(grant) && (requireWrite || !"read".equals(grant))) throw new GrantError("Actions write permission required");
+        String requested = preferWrite && "write".equals(grant) ? "write" : "read";
         var exchange = api.call("POST", "/app/installations/" + installation + "/access_tokens", jwt,
-                Map.of("repositories", List.of(repo.substring(repo.indexOf('/') + 1)), "permissions", Map.of("actions", "write")))
+                Map.of("repositories", List.of(repo.substring(repo.indexOf('/') + 1)), "permissions", Map.of("actions", requested)))
                 .require(201);
-        if (!"write".equals(exchange.path("permissions").path("actions").asString(""))) {
+        String effective = exchange.path("permissions").path("actions").asString("");
+        if (!"write".equals(effective) && !("read".equals(requested) && "read".equals(effective))) {
             throw new GrantError("Effective Actions write grant unverified");
         }
         String token = exchange.path("token").asString("");
@@ -96,7 +107,7 @@ final class GitHubAppCredentialResolver {
                 || !Long.toString(id).equals(settings.getOrDefault("repositoryId", Long.toString(id)))) {
             throw new IOException("Repository identity mismatch");
         }
-        return new Access(token, id);
+        return new Access(token, id, "write".equals(requested) && "write".equals(effective));
     }
 
     private static String sign(long app, Path key) throws IOException {

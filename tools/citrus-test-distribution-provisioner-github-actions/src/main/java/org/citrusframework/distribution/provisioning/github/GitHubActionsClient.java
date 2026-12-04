@@ -39,8 +39,12 @@ final class GitHubActionsClient {
         this.origin = origin;
     }
 
-    static final class RetryableFailure extends IOException {
+    static class RetryableFailure extends IOException {
         RetryableFailure(String message, Throwable cause) { super(message, cause); }
+    }
+
+    static final class RetryWindowActive extends RetryableFailure {
+        RetryWindowActive() { super("GitHub retry window is active", null); }
     }
 
     record Reply(int status, JsonNode body, boolean throttled) {
@@ -65,7 +69,7 @@ final class GitHubActionsClient {
     }
 
     Reply call(String method, String path, String bearer, Object payload) throws IOException {
-        if (Instant.now().toEpochMilli() < retryAt.get()) throw new RetryableFailure("GitHub retry window is active", null);
+        if (Instant.now().toEpochMilli() < retryAt.get()) throw new RetryWindowActive();
         if (!path.startsWith("/") || path.startsWith("//")) throw new IllegalArgumentException("Invalid API path");
         var builder = HttpRequest.newBuilder(origin.resolve(path)).timeout(Duration.ofSeconds(15))
                 .header("Accept", "application/vnd.github+json")

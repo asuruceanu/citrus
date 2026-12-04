@@ -121,7 +121,10 @@ class GitHubActionsProvisionerTest {
             assertThat(unconfirmed.state()).isEqualTo(WorkerReservation.State.QUEUED);
             assertThat(unconfirmed.reason()).isNull();
             grant.set("read");
-            assertThat(provider.lookup(lost).state()).isEqualTo(WorkerReservation.State.UNKNOWN);
+            assertThat(provider.release(lost).state()).isEqualTo(WorkerReservation.State.QUEUED);
+            assertThat(cancellation).hasValue(2);
+            runState.set("completed");
+            assertThat(provider.lookup(lost).state()).isEqualTo(WorkerReservation.State.TERMINAL);
             grant.set("write");
             var rotated = java.security.KeyPairGenerator.getInstance("RSA").generateKeyPair();
             signingKey.set(rotated.getPublic());

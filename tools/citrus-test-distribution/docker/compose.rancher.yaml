@@ -2,8 +2,21 @@
 services:
   coordinator:
     ports: !reset []
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        if [ -z "$${CITRUS_DIST_PUBLIC_ORIGIN:-}" ]; then
+          port=$${CTD_HTTPS_PORT##*:}
+          CITRUS_DIST_PUBLIC_ORIGIN="https://$$CTD_PUBLIC_HOST"
+          case "$$port" in 443|0) ;; *) CITRUS_DIST_PUBLIC_ORIGIN="$$CITRUS_DIST_PUBLIC_ORIGIN:$$port" ;; esac
+          export CITRUS_DIST_PUBLIC_ORIGIN
+        fi
+        exec java -jar /opt/citrus/coordinator/citrus-test-distribution-coordinator.jar "$$@"
+      - coordinator
     environment:
-      CITRUS_DIST_PUBLIC_ORIGIN: ${CITRUS_DIST_PUBLIC_ORIGIN:-https://${CTD_PUBLIC_HOST:-ctd.citrus.org}}
+      CTD_PUBLIC_HOST: ${CTD_PUBLIC_HOST:-ctd.citrus.org}
+      CTD_HTTPS_PORT: ${CTD_HTTPS_PORT:-443}
       CITRUS_DIST_GITHUB_APP_CATALOGUE: /run/ctd-github/catalogue.json
       CITRUS_DIST_POOL_USE_GRANTS: ${CITRUS_DIST_POOL_USE_GRANTS:-}
     volumes:

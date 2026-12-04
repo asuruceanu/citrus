@@ -37,6 +37,10 @@ export async function mount(root, {api}) {
           try {
             await api(url + '/reservations/' + encodeURIComponent(slot.id) + '/reconcile', 'POST', {});
             delete history.dataset.complete;
+            if (history.dataset.loading) {
+              history.dataset.reload = 'true';
+              return;
+            }
             await operationHistory(entry, details);
           } catch (error) { message(root, error.message); }
         }}>Reconcile</button>` : ''}</p>`));
@@ -72,7 +76,14 @@ export async function mount(root, {api}) {
           IDENTITY_UNVERIFIED:'Check the workflow ref and run identity.'})[firstFailure.diagnostic] || 'Inspect the first failed step and its source.';
         details.querySelector('.first-failure').textContent = 'First failure · ' + firstFailure.step + ' · ' + hint;
       }
-    } catch (error) { message(root, error.message); } finally { delete history.dataset.loading; }
+    } catch (error) { message(root, error.message); } finally {
+      delete history.dataset.loading;
+      if (history.dataset.reload) {
+        delete history.dataset.reload;
+        delete history.dataset.complete;
+        await operationHistory(entry, details);
+      }
+    }
   }
   async function refresh() {
     const current = ++version;

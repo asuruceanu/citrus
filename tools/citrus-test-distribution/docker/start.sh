@@ -36,14 +36,6 @@ compose() {
 }
 
 if "$rancher"; then
-    if [ -z "${CITRUS_DIST_PUBLIC_ORIGIN:-}" ]; then
-        public_port=${CTD_HTTPS_PORT:-443}
-        public_port=${public_port##*:}
-        case "$public_port" in
-            443|0) ;;
-            *) export CITRUS_DIST_PUBLIC_ORIGIN="https://${CTD_PUBLIC_HOST:-ctd.citrus.org}:$public_port" ;;
-        esac
-    fi
     compose stop caddy
     compose --profile independent-workers stop worker pool-init
     compose up --detach --build --wait postgres coordinator
@@ -51,12 +43,13 @@ if "$rancher"; then
     compose wait local-admin
     compose exec -T coordinator curl --fail --silent --cacert /tls/ca.pem https://coordinator:8765/internal/setup-ready
     compose up --detach --no-deps caddy
-    public_origin="https://${CTD_PUBLIC_HOST:-ctd.citrus.org}"
-    case "${CTD_HTTPS_PORT:-443}" in
-        443) ;;
-        *:*) port=$(compose port caddy 443); public_origin="$public_origin:${port##*:}" ;;
-        *) public_origin="$public_origin:$CTD_HTTPS_PORT" ;;
-    esac
+    public_origin=$(compose exec -T coordinator printenv CITRUS_DIST_PUBLIC_ORIGIN)
+    if [ -z "$public_origin" ]; then
+        public_origin="https://$(compose exec -T caddy printenv CTD_PUBLIC_HOST)"
+        address=$(compose port caddy 443)
+        port=${address##*:}
+        [ "$port" = 443 ] || public_origin="$public_origin:$port"
+    fi
     printf 'Citrus dashboard: %s/ui/index.html#overview\n' "$public_origin"
     exit 0
 fi

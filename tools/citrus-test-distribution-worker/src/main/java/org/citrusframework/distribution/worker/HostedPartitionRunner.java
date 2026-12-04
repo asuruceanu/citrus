@@ -134,16 +134,9 @@ final class HostedPartitionRunner implements PartitionRunner {
         } catch (Exception e) {
             return new PartitionExecutionResult(false, "Hosted partition failed: " + e.getClass().getSimpleName());
         } finally {
-            if (process != null && process.isAlive()) {
-                try {
-                    new ProcessBuilder("docker", "rm", "-f", name).redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                            .redirectError(ProcessBuilder.Redirect.DISCARD).start().waitFor(10, TimeUnit.SECONDS);
-                } catch (IOException ignored) {
-                    // The engine may already be unavailable.
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-                process.destroyForcibly();
+            if (process != null && (process.isAlive() || process.exitValue() != 0)) {
+                process.destroyForcibly().onExit().join();
+                removeContainer(name);
             }
             if (root != null) {
                 try (var paths = Files.walk(root)) {
@@ -152,6 +145,37 @@ final class HostedPartitionRunner implements PartitionRunner {
                     System.getLogger(HostedPartitionRunner.class.getName()).log(System.Logger.Level.WARNING, "Could not remove partition exchange");
                 }
             }
+        }
+    }
+
+    // Keep the slot occupied until the engine acknowledges removal (also succeeds for an absent container).
+    private static void removeContainer(String name) {
+        boolean interrupted = Thread.interrupted();
+        try {
+            while (true) {
+                Process removal = null;
+                try {
+                    removal = new ProcessBuilder("docker", "rm", "-f", name)
+                            .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                            .redirectError(ProcessBuilder.Redirect.DISCARD).start();
+                    if (removal.waitFor(10, TimeUnit.SECONDS) && removal.exitValue() == 0) return;
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                } catch (IOException unavailable) {
+                    // Retry when the engine or CLI becomes available again.
+                } finally {
+                    if (removal != null && removal.isAlive()) removal.destroyForcibly().onExit().join();
+                }
+                System.getLogger(HostedPartitionRunner.class.getName()).log(System.Logger.Level.WARNING,
+                        "Could not confirm removal of " + name + ", retrying");
+                try {
+                    TimeUnit.SECONDS.sleep(5);
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt();
         }
     }
 

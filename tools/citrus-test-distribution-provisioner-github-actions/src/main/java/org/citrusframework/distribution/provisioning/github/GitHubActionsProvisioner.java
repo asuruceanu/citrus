@@ -151,6 +151,9 @@ public final class GitHubActionsProvisioner implements WorkerProvisioner {
                 return new Result(State.ABSENT, null, "Dispatch rejected (HTTP " + response.status() + ")", Instant.now(),
                         WorkerReservation.Diagnostic.DISPATCH_REJECTED);
             }
+        } catch (GitHubActionsClient.RetryWindowActive beforeSend) {
+            return new Result(State.UNKNOWN, null, "Retry window active before dispatch", Instant.now(),
+                    WorkerReservation.Diagnostic.RETRY_BEFORE_DISPATCH);
         } catch (IOException | RuntimeException uncertain) {
             // The request may already have reached the workflow.
         }
@@ -166,7 +169,7 @@ public final class GitHubActionsProvisioner implements WorkerProvisioner {
         String handle = lookup.handle();
         try {
             if (!fields(settings).isEmpty() || !settings.containsKey("repositoryId")) return result(State.UNKNOWN, handle, "Invalid saved binding");
-            var access = credentials.resolve(settings);
+            var access = credentials.observe(settings, cancel);
             String token = access.token();
             String runs = "/repos/" + settings.get("repository") + "/actions/runs/";
             if (handle == null) {
@@ -184,7 +187,7 @@ public final class GitHubActionsProvisioner implements WorkerProvisioner {
                 case "queued", "pending", "waiting", "requested" -> State.QUEUED;
                 default -> State.UNKNOWN;
             };
-            if (cancel && state != State.TERMINAL) {
+            if (cancel && access.canCancel() && state != State.TERMINAL) {
                 try {
                     api.call("POST", runs + handle + "/cancel", token, null).require(202);
                 } catch (IOException | RuntimeException failure) {
