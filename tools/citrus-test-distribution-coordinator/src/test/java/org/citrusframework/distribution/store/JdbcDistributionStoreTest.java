@@ -19,6 +19,7 @@ package org.citrusframework.distribution.store;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -46,6 +47,7 @@ import org.citrusframework.distribution.model.WorkerRecord;
 import org.citrusframework.distribution.model.WorkerState;
 import org.citrusframework.distribution.model.WorkerWarning;
 import org.citrusframework.distribution.model.WorkerWarningCode;
+import org.citrusframework.distribution.provisioning.WorkerReservation;
 import org.junit.jupiter.api.Test;
 
 import static org.citrusframework.testsupport.PostgresTestDatabase.newDatabaseUrl;
@@ -57,6 +59,128 @@ import static org.assertj.core.api.Assertions.tuple;
 
 class JdbcDistributionStoreTest {
 
+
+    @Test
+    void upgradesVersionSevenRecordsOnHsql() throws Exception {
+        verifyOldRows("jdbc:hsqldb:mem:version_seven", "SA", "");
+    }
+
+    static void verifyOldRows(String url, String username, String password) throws Exception {
+        try (var store = new JdbcDistributionStore(url, username, password)) {
+            boolean pg = url.startsWith("jdbc:postgresql:");
+            org.flywaydb.core.Flyway.configure().dataSource(store.dataSource()).target("7")
+                    .table("dist_schema_history").locations("classpath:org/citrusframework/distribution/migration")
+                    .placeholders(Map.of("longTextType", JdbcDistributionStore.resolveLongTextType(url),
+                            "failureOutputType", JdbcDistributionStore.resolveBinaryType(url), "postgresOnly", pg ? "" : "-- "))
+                    .load().migrate();
+            try (var conn = store.connection()) {
+                JdbcAccountStore.update(conn, "INSERT INTO dist_sessions(session_id,status) VALUES ('legacy','PASSED')");
+                JdbcAccountStore.update(conn, """
+                        INSERT INTO dist_agent_pools(pool_id,display_name,capabilities_json,priority_order,created_at,updated_at)
+                        VALUES ('old-pool','Existing pool','{}',1,1,1)
+                        """);
+                JdbcAccountStore.update(conn, "INSERT INTO dist_usage_samples VALUES (?,?)", 10L, """
+                        {"sampledAt":10,"activeJobs":[{"activePartitions":1}],"pools":[{"poolId":"old-pool"}]}
+                        """);
+            }
+            store.initialize();
+            assertThat(store.findSession("legacy").orElseThrow().submissionOrigin()).isNull();
+            assertThat(store.findAgentPool("old-pool").orElseThrow().provisioningRevision()).isNull();
+            var sample = store.listUsageSamples(1, 20).getFirst();
+            assertThat(sample.activeJobs().getFirst().selectedPoolId()).isNull();
+            assertThat(sample.pools().getFirst().eligibleForUnbound()).isNull();
+            assertThat(store.workerReservations().outstanding()).isEmpty();
+        }
+    }
+
+    @Test
+    void limitsReservationsAndRecordsAdmissionsAtomicallyOnHsql() throws Exception {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:worker_reservations", "SA", "")) {
+            store.initialize();
+            verifyWorkerReservations(store);
+        }
+    }
+
+    static void verifyWorkerReservations(JdbcDistributionStore store) throws Exception {
+        var reservations = store.workerReservations();
+        store.upsertAgentPool(new AgentPoolRecord(
+                "pool", "On demand", Map.of(), 1, 1, 1));
+        var settings = Map.of("credential", "test-alias");
+        long revision = reservations.configure("pool", 0, new JdbcWorkerReservationStore.Configuration(
+                "fixture", "linux", 1, Map.of("os", "linux"), settings, 1, 600_000));
+        assertThat(revision).isEqualTo(1);
+        for (String id : List.of("a", "b")) {
+            store.saveSession(new BuildSessionRecord(id, id, "main", "abc", SessionStatus.RUNNING,
+                    1, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+            reservations.bindSession(id, "pool", revision, "launcher", "verifier", 1000, 1);
+            store.provisioningAudit().open(id, "pool", id, "launcher", "DEMAND", 1);
+        }
+        var gate = new java.util.concurrent.CountDownLatch(1);
+        try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var a = executor.submit(() -> {
+                gate.await();
+                return reservations.reserve("r-a", "a", "a", "ACCEPTED", Map.of(), 2);
+            });
+            var b = executor.submit(() -> {
+                gate.await();
+                return reservations.reserve("r-b", "b", "b", "ACCEPTED", Map.of(), 2);
+            });
+            gate.countDown();
+            assertThat(List.of(a.get(), b.get())).containsExactlyInAnyOrder(true, false);
+        }
+        var occupied = reservations.outstanding();
+        assertThat(occupied).hasSize(1);
+        var first = occupied.getFirst();
+        String session = first.reservation().sessionId();
+        String id = first.reservation().reservationId();
+        assertThat(first.reservation().settings()).isEqualTo(settings);
+        assertThat(reservations.reserve(id, session, session, "ACCEPTED", Map.of(), 3)).isTrue();
+        assertThat(store.provisioningAudit().events(session, 0, 20)).hasSize(1);
+        assertThat(reservations.claimDispatch(id, 4)).isTrue();
+        assertThat(reservations.claimDispatch(id, 5)).isFalse();
+        assertThat(reservations.outstanding().getFirst().dispatchClaimed()).isTrue();
+
+        // Expansion admits the other session on its original configuration revision.
+        reservations.configure("pool", revision, new JdbcWorkerReservationStore.Configuration(
+                "fixture", "large", 2, Map.of("os", "linux"), Map.of("credential", "rotated"), 12, 600_000));
+        String other = session.equals("a") ? "b" : "a";
+        assertThatThrownBy(() -> reservations.reserve("rolled-back", other, "missing-operation", "ACCEPTED", Map.of(), 6))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(reservations.outstanding()).hasSize(1);
+        // Force an audit insert failure after the business insert. The slot must roll back with it.
+        store.transact("seed duplicate event ID", conn -> {
+            JdbcProvisioningAuditStore.append(conn, new JdbcProvisioningAuditStore.Event(0, "conflict/RESERVED", other,
+                    null, null, 1, JdbcProvisioningAuditStore.Source.COORDINATOR, JdbcProvisioningAuditStore.Step.RESERVED,
+                    JdbcProvisioningAuditStore.Outcome.FAILED, null, 6));
+            return null;
+        });
+        assertThatThrownBy(() -> reservations.reserve("conflict", other, other, "ACCEPTED", Map.of(), 6))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(reservations.outstanding()).hasSize(1);
+        for (int i = 1; i < 12; i++) {
+            assertThat(reservations.reserve("extra-" + i, other, other, "ACCEPTED", Map.of(), 6)).isTrue();
+        }
+        assertThat(reservations.reserve("over-cap", other, other, "ACCEPTED", Map.of(), 6)).isFalse();
+        assertThat(reservations.outstanding()).hasSize(12).allSatisfy(item ->
+                assertThat(item.reservation().configurationRevision()).isEqualTo(revision));
+
+        var receipt = new WorkerReservation.Result(WorkerReservation.State.QUEUED, "job-1", "", Instant.ofEpochMilli(9));
+        reservations.observe(id, "seen-queued", receipt);
+        reservations.observe(id, "seen-queued", receipt);
+        assertThat(store.provisioningAudit().events(session, 0, 20)).hasSize(3);
+        assertThat(reservations.requestRelease(id, 10)).isTrue();
+        assertThat(reservations.requestRelease(id, 11)).isFalse();
+        assertThat(reservations.outstanding()).filteredOn(slot -> slot.reservation().reservationId().equals(id))
+                .singleElement().satisfies(slot -> {
+                    assertThat(slot.handle()).isEqualTo("job-1");
+                    assertThat(slot.releaseRequested()).isTrue();
+                });
+        assertThat(reservations.reserve("still-full", other, other, "ACCEPTED", Map.of(), 12)).isFalse();
+        reservations.observe(id, "confirmed-done",
+                new WorkerReservation.Result(WorkerReservation.State.TERMINAL, "job-1", "", Instant.ofEpochMilli(13)));
+        assertThat(reservations.reserve("replacement", other, other, "ACCEPTED", Map.of(), 14)).isTrue();
+
+    }
 
     @Test
     void shouldPoolPreparedStatements() {

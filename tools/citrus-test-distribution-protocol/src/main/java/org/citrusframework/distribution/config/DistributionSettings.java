@@ -54,6 +54,8 @@ public final class DistributionSettings {
     public static final String ROLE_WORKER = "worker";
     public static final String ROLE_COORDINATOR = "coordinator";
 
+    public static final String POOL_ID_PROPERTY = "citrus.test.distribution.poolId";
+    public static final String PREWARM_PROPERTY = "citrus.test.distribution.prewarm";
     public static final String RESUME_SESSION_ID_PROPERTY = "citrus.test.distribution.resumeSessionId";
     public static final String MAVEN_TEST_EXECUTION_PROPERTY = "citrus.test.distribution.mavenTestExecution";
     public static final String SESSION_ID_PROPERTY = "citrus.test.distribution.sessionId";

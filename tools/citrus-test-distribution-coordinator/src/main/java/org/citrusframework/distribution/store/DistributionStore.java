@@ -51,6 +51,10 @@ public interface DistributionStore extends AutoCloseable {
 
     void initialize();
 
+    JdbcWorkerReservationStore workerReservations();
+
+    JdbcProvisioningAuditStore provisioningAudit();
+
     void saveSession(BuildSessionRecord session);
 
     /** Saves the session and its requested partition size. A non-positive size requests coordinator-managed sizing. */

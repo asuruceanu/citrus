@@ -37,8 +37,19 @@ public record WorkerRecord(
         WorkerCacheStats cacheStats,
         List<WorkerWarning> warnings,
         int connectedSlots,
-        List<String> activePartitionIds
+        List<String> activePartitionIds,
+        String origin
 ) {
+
+    public WorkerRecord(String workerId, String host, String version, String poolId, String poolDisplayName,
+                        Map<String, String> capabilities, WorkerState state, String activePartitionId,
+                        String activeTestDisplay, long stateUpdatedAt, long lastHeartbeatAt, long registeredAt,
+                        WorkerCacheStats cacheStats, List<WorkerWarning> warnings, int connectedSlots,
+                        List<String> activePartitionIds) {
+        this(workerId, host, version, poolId, poolDisplayName, capabilities, state, activePartitionId,
+                activeTestDisplay, stateUpdatedAt, lastHeartbeatAt, registeredAt, cacheStats, warnings,
+                connectedSlots, activePartitionIds, null);
+    }
 
     public WorkerRecord {
         capabilities = capabilities == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(capabilities));
@@ -65,7 +76,7 @@ public record WorkerRecord(
     public WorkerRecord withSlots(int count, List<String> partitions) {
         return new WorkerRecord(workerId, host, version, poolId, poolDisplayName, capabilities, state,
                 activePartitionId, activeTestDisplay, stateUpdatedAt, lastHeartbeatAt, registeredAt,
-                cacheStats, warnings, count, partitions);
+                cacheStats, warnings, count, partitions, origin);
     }
 
     public WorkerRecord(String workerId, String host, Map<String, String> capabilities, WorkerState state,

@@ -78,6 +78,19 @@ class JdbcDistributionStorePostgresIT {
     }
 
     @Test
+    void upgradesVersionSevenRecordsOnPostgres() throws Exception {
+        JdbcDistributionStoreTest.verifyOldRows(PostgresTestDatabase.newDatabaseUrl(),
+                PostgresTestDatabase.username(), PostgresTestDatabase.password());
+    }
+
+    @Test
+    void limitsReservationsAndRecordsAdmissionsAtomicallyOnPostgres() throws Exception {
+        try (var store = open(PostgresTestDatabase.newDatabaseUrl())) {
+            JdbcDistributionStoreTest.verifyWorkerReservations(store);
+        }
+    }
+
+    @Test
     void savesFailureOutputAsByteaAndDeletesItWithTheSession() {
         String url = PostgresTestDatabase.newDatabaseUrl();
         try (var store = open(url)) {

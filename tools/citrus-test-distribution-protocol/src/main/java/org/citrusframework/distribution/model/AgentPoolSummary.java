@@ -29,8 +29,17 @@ public record AgentPoolSummary(
         int activeKeyCount,
         long createdAt,
         long updatedAt,
-        int splitAheadWorkers
+        int splitAheadWorkers,
+        Long provisioningRevision,
+        Integer maxConcurrentWorkers
 ) {
+
+    public AgentPoolSummary(String poolId, String displayName, Map<String, String> capabilities, int priorityOrder,
+                            int connectedWorkers, int busyWorkers, int idleWorkers, int activeKeyCount,
+                            long createdAt, long updatedAt, int splitAheadWorkers) {
+        this(poolId, displayName, capabilities, priorityOrder, connectedWorkers, busyWorkers, idleWorkers,
+                activeKeyCount, createdAt, updatedAt, splitAheadWorkers, null, null);
+    }
 
     public AgentPoolSummary {
         capabilities = capabilities == null ? Map.of() : Map.copyOf(capabilities);

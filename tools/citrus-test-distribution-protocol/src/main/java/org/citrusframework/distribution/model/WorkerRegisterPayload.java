@@ -28,8 +28,24 @@ public record WorkerRegisterPayload(
         String registrationKey,
         Map<String, String> capabilities,
         WorkerCacheStats cacheStats,
-        boolean overflowSlot
+        boolean overflowSlot,
+        String origin,
+        String reservationId,
+        String sessionId,
+        String registrationCredential,
+        String reconnectVerifier
 ) {
+
+    public WorkerRegisterPayload(String workerId, String host, String version, String poolId, String registrationKey,
+                                 Map<String, String> capabilities, WorkerCacheStats cacheStats, boolean overflowSlot) {
+        this(workerId, host, version, poolId, registrationKey, capabilities, cacheStats, overflowSlot, null, null,
+                null, null, null);
+    }
+
+    @Override
+    public String toString() {
+        return "WorkerRegisterPayload[workerId=" + workerId + ", poolId=" + poolId + ", reservationId=" + reservationId + "]";
+    }
 
     public WorkerRegisterPayload {
         capabilities = capabilities == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(capabilities));

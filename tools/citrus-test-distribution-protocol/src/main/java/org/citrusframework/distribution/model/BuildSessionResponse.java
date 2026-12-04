@@ -18,6 +18,11 @@ package org.citrusframework.distribution.model;
 
 public record BuildSessionResponse(
         String sessionId,
-        SessionStatus status
+        SessionStatus status,
+        ManagedSessionReceipt placement
 ) {
+
+    public BuildSessionResponse(String sessionId, SessionStatus status) {
+        this(sessionId, status, null);
+    }
 }

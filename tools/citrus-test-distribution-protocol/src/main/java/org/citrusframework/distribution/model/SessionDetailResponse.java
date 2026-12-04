@@ -23,8 +23,16 @@ public record SessionDetailResponse(
         List<String> changedFiles,
         List<PartitionRecord> partitions,
         List<TestExecutionRecord> tests,
-        List<WorkspaceChange> workspaceChanges
+        List<WorkspaceChange> workspaceChanges,
+        ManagedSessionReceipt placement
 ) {
+
+    public SessionDetailResponse(BuildSessionRecord session, List<String> changedFiles,
+                                 List<PartitionRecord> partitions, List<TestExecutionRecord> tests,
+                                 List<WorkspaceChange> workspaceChanges) {
+        this(session, changedFiles, partitions, tests, workspaceChanges, null);
+    }
+
     public SessionDetailResponse(BuildSessionRecord session, List<String> changedFiles, List<PartitionRecord> partitions,
                                  List<TestExecutionRecord> tests) {
         this(session, changedFiles, partitions, tests, List.of());
