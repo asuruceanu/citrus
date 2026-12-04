@@ -42,7 +42,7 @@ final class SharedBaseInputs {
     }
 
     static synchronized InputPreparation materialize(Path root, String sessionId, List<ArtifactRef> entries,
-            WorkerFileCache cache, CoordinatorBlobClient blobs, Path privateInputs) throws IOException, InterruptedException {
+            WorkerFileCache cache, PartitionBlobs blobs, Path privateInputs) throws IOException, InterruptedException {
         long requested = System.currentTimeMillis();
         Files.createDirectories(root);
         try (var channel = FileChannel.open(root.resolve("lock"), StandardOpenOption.WRITE, StandardOpenOption.CREATE);

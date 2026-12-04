@@ -418,7 +418,7 @@ public class DistributedLauncher implements Launcher {
         try {
             if (session == null) throw new IOException("A managed pool requires a Maven reactor session");
             client.useForkOwner();
-            var placement = client.getSessionDetail(session).placement();
+            var placement = client.getPlacement(session);
             if (placement == null || !pool.equals(placement.poolId())) throw new IOException("Coordinator did not acknowledge selected pool");
         } catch (IOException e) {
             throw new IllegalStateException("Cannot confirm strict placement on " + pool, e);

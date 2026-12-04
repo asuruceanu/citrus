@@ -1102,7 +1102,7 @@ class ForkedPartitionRunnerTest {
     /**
      * Builds an assignment whose classpath (test classes plus the JUnit Jupiter jars) is already in the worker cache.
      */
-    private static PartitionAssignPayload assignment(BlobCacheDirectory cache, Map<String, String> props,
+    static PartitionAssignPayload assignment(BlobCacheDirectory cache, Map<String, String> props,
                                                      List<WorkspaceFileSet> inputs, List<String> outputs,
                                                      WorkUnitSpec... units) throws Exception {
         List<ArtifactRef> classpath = new ArrayList<>();
@@ -1121,7 +1121,7 @@ class ForkedPartitionRunnerTest {
                 inputs, outputs, !inputs.isEmpty() || !outputs.isEmpty());
     }
 
-    private static WorkUnitSpec unit(Class<?> fixture, String method) {
+    static WorkUnitSpec unit(Class<?> fixture, String method) {
         return new WorkUnitSpec(fixture.getName() + "#" + method, fixture.getName(), method, null, Map.of(), 0L);
     }
 

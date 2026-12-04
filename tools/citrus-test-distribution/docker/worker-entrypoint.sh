@@ -36,6 +36,13 @@ if [ "${CITRUS_DIST_COMPOSE_WORKER:-}" = true ]; then
     export CITRUS_DIST_WORKER_ID="worker-$replica"
 fi
 
+if [ -n "${CITRUS_DIST_HOSTED_BOOTSTRAP:-}" ]; then
+    [[ -r "$CITRUS_DIST_HOSTED_BOOTSTRAP" && "${CITRUS_DIST_WORKER_MAX_SLOTS:-1}" == 1 ]] || {
+        echo 'Hosted supervisor requires its private bootstrap and exactly one slot' >&2
+        exit 2
+    }
+fi
+
 read -r -a java_opts <<< "${CITRUS_DIST_WORKER_JAVA_OPTS:-}"
 if [ -n "${CITRUS_DIST_CA_FILE:-}" ]; then
     trust_dir=$(mktemp -d)

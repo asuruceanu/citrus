@@ -1,0 +1,199 @@
+/*
+ * Copyright the original author or authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.citrusframework.distribution.coordinator;
+
+import java.net.URI;
+import java.net.URLClassLoader;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.net.http.WebSocket;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+
+import org.citrusframework.distribution.cache.ClasspathPackager;
+import org.citrusframework.distribution.config.DistributionJson;
+import org.citrusframework.distribution.model.*;
+import org.citrusframework.distribution.store.JdbcDistributionStore;
+import org.citrusframework.distribution.store.JdbcWorkerReservationStore;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class ProvisionedWorkerRegistrationIT {
+    @TempDir Path root;
+
+    @Test
+    void bindsRunAndPoolThenResumesTheSameWorkerAfterRestart() throws Exception {
+        var services = Files.createDirectories(root.resolve("META-INF/services"));
+        Files.writeString(services.resolve("org.citrusframework.distribution.provisioning.WorkerProvisioner"), FakeWorkerProvisioner.class.getName());
+        var config = AuthenticatedTestCluster.configuration().port(0).clock(() -> 1000L).cacheDir(root.resolve("blobs"))
+                .jdbcUrl("jdbc:hsqldb:file:" + root.resolve("database") + ";shutdown=true")
+                .poolUseGrants(Map.of("pool", Set.of("launcher"))).build();
+        var key = AgentPoolRegistry.issueKey("pool", "", 1);
+        var other = AgentPoolRegistry.issueKey("other", "", 1);
+        String keyId = key.stored().metadata().keyId();
+        try (var db = new JdbcDistributionStore(config.jdbcUrl(), config.jdbcUsername(), config.jdbcPassword())) {
+            db.initialize();
+            db.insertAgentPool(new AgentPoolRecord("pool", "Managed", Map.of(), 1, 1, 1), key.stored(),
+                    new JdbcWorkerReservationStore.Configuration("fake", "small", 1, Map.of("os","linux"),
+                            Map.of("registrationKeyId", keyId), 1, 600_000));
+            db.insertAgentPool(new AgentPoolRecord("other", "Independent", Map.of(), 2, 1, 1), other.stored());
+        }
+        ClassLoader parent = Thread.currentThread().getContextClassLoader();
+        try (var providers = new URLClassLoader(new java.net.URL[]{root.toUri().toURL()}, parent)) {
+            Thread.currentThread().setContextClassLoader(providers);
+            var continuity = RegistrationKeyCrypto.generateSecret();
+            WorkerRegisterPayload registration;
+            try (var server = new DistributionCoordinatorServer(config)) {
+                server.start();
+                var request = new CreateSessionRequest("project", "main","abc",List.of(),1,1,List.of(),"project",null,"pool",true,"local");
+                var coordinator = server.coordinator();
+                assertThatThrownBy(() -> coordinator.createSession(request, "other-launcher", "1".repeat(43)))
+                        .isInstanceOf(org.citrusframework.distribution.store.JdbcBrowserSessionStore.Forbidden.class);
+                String session = coordinator.createSession(request, "launcher", "1".repeat(43)).sessionId();
+                coordinator.provisioning.reconcile();
+                var slot = server.store().workerReservations().outstanding().getFirst();
+                String id = slot.reservation().reservationId();
+                String proof = "test-identity-" + slot.handle();
+                assertThat(exchange(server, id, other, proof).statusCode()).isEqualTo(403);
+                assertThat(exchange(server, id, key, "wrong-run").statusCode()).isEqualTo(403);
+                var receipt = exchange(server,id,key,proof);
+                assertThat(receipt.statusCode()).isEqualTo(200);
+                var body = DistributionJson.mapper().readTree(receipt.body());
+                assertThat(body.path("sessionId").asString()).isEqualTo(session);
+                registration = new WorkerRegisterPayload("w", "host", "1", "pool", null, Map.of("os","linux"), null, false,
+                        "local", id, session, body.path("registrationCredential").asString(), continuity.sha256Hex());
+                var ack = frame(server,key,WorkerWsMessage.WORKER_REGISTER,registration);
+                assertThat(ack.type()).isEqualTo(WorkerWsMessage.WORKER_REGISTERED);
+                assertThat(ack.payload().get("generation")).isEqualTo(1);
+                assertThat(frame(server,key,WorkerWsMessage.WORKER_REGISTER,registration).type()).isEqualTo(WorkerWsMessage.WORKER_REJECTED);
+                assertThat(exchange(server,id,key,proof).statusCode()).isEqualTo(403);
+                assertThat(server.store().provisioningAudit().events(slot.operationId(), 0, 100))
+                        .extracting(e -> e.step().name()).containsSubsequence("HANDSHAKE_RECEIVED", "IDENTITY_REJECTED",
+                                "IDENTITY_VERIFIED", "REGISTERED", "REGISTRATION_REJECTED");
+            }
+            try (var server = new DistributionCoordinatorServer(config)) {
+                server.start();
+                var resume = new WorkerReconnectPayload("w",registration.sessionId(),registration.reservationId(),continuity.secretKey());
+                var replay = Map.of("resume",resume,"registration",registration);
+                var ack = frame(server,key,WorkerWsMessage.WORKER_RECONNECT,replay);
+                assertThat(ack.type()).isEqualTo(WorkerWsMessage.WORKER_REGISTERED);
+                assertThat(ack.payload().get("generation")).isEqualTo(2);
+                server.store().workerReservations().requestRelease(registration.reservationId(), 1001);
+                assertThat(frame(server,key,WorkerWsMessage.WORKER_RECONNECT,replay).type()).isEqualTo(WorkerWsMessage.WORKER_REJECTED);
+            }
+        } finally {
+            Thread.currentThread().setContextClassLoader(parent);
+        }
+    }
+
+    @Test
+    @org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named = "CTD_TEST_WORKER_IMAGE", matches = ".+")
+    void packagedSupervisorRedeemsOneRegistrationInACleanContainer() throws Exception {
+        var services = Files.createDirectories(root.resolve("META-INF/services"));
+        Files.writeString(services.resolve("org.citrusframework.distribution.provisioning.WorkerProvisioner"), FakeWorkerProvisioner.class.getName());
+        var config = AuthenticatedTestCluster.configuration().port(0).cacheDir(root.resolve("cache"))
+                .jdbcUrl("jdbc:hsqldb:file:" + root.resolve("database") + ";shutdown=true")
+                .poolUseGrants(Map.of("pool", Set.of("launcher"))).build();
+        var key = AgentPoolRegistry.issueKey("pool", "", System.currentTimeMillis());
+        String keyId = key.stored().metadata().keyId();
+        ClassLoader parent = Thread.currentThread().getContextClassLoader();
+        try (var providers = new URLClassLoader(new java.net.URL[]{root.toUri().toURL()}, parent)) {
+            Thread.currentThread().setContextClassLoader(providers);
+            try (var db = new JdbcDistributionStore(config.jdbcUrl(), config.jdbcUsername(), config.jdbcPassword())) {
+                db.initialize();
+                db.insertAgentPool(new AgentPoolRecord("pool", "Packaged", Map.of(), 1, 1, 1), key.stored(),
+                        new JdbcWorkerReservationStore.Configuration("fake", "small", 1, Map.of("os", "linux"),
+                                Map.of("registrationKeyId", keyId), 1, 600_000));
+                try (var server = new DistributionCoordinatorServer(config)) {
+                    server.start();
+                    var request = new CreateSessionRequest("packaged", "main", "abc", List.of(), 1, 1, List.of(), "packaged", null, "pool", true, "local");
+                    String session = server.coordinator().createSession(request, "launcher", "1".repeat(43)).sessionId();
+                    server.coordinator().provisioning.reconcile();
+                    var slot = db.workerReservations().outstanding().getFirst();
+                    String id = slot.reservation().reservationId();
+                    var receipt = exchange(server, id, key, "test-identity-" + slot.handle());
+                    assertThat(receipt.statusCode()).isEqualTo(200);
+                    String image = System.getenv("CTD_TEST_WORKER_IMAGE");
+                    Path bootstrap = root.resolve("bootstrap.json");
+                    Files.writeString(bootstrap, DistributionJson.toJson(Map.of("sessionId", session, "reservationId", id,
+                            "registrationCredential", DistributionJson.mapper().readTree(receipt.body()).path("registrationCredential").asString(),
+                            "poolId", "pool", "keyId", keyId, "poolSecret", key.generated().secretKey(),
+                            "reconnectSecret", RegistrationKeyCrypto.generateSecret().secretKey(), "exchange", "/tmp/exchange", "image", image)));
+                    String name = "ctd-supervisor-test-" + id;
+                    var args = new java.util.ArrayList<>(List.of("docker", "run", "--rm", "--pull=never", "--name", name));
+                    if (System.getProperty("os.name").equals("Linux")) args.addAll(List.of("--add-host", "host.docker.internal:host-gateway"));
+                    args.addAll(List.of("-v", config.tlsCertificate() + ":/tmp/ca.pem:ro", "-v", bootstrap + ":/tmp/bootstrap.json:ro",
+                            "-e", "CITRUS_DIST_CA_FILE=/tmp/ca.pem", "-e", "CITRUS_DIST_HOSTED_BOOTSTRAP=/tmp/bootstrap.json",
+                            "-e", "CITRUS_DIST_COORDINATOR_URL=https://host.docker.internal:" + URI.create(server.baseUrl()).getPort(), image));
+                    var process = new ProcessBuilder(args).redirectErrorStream(true).redirectOutput(root.resolve("worker.log").toFile()).start();
+                    try {
+                        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(40);
+                        while (process.isAlive() && System.nanoTime() < end && db.workerReservations().outstanding().getFirst().registeredAt() == null) {
+                            Thread.sleep(100);
+                        }
+                        assertThat(db.workerReservations().outstanding()).singleElement().satisfies(s -> {
+                            assertThat(s.registeredAt()).as("packaged worker registration").isNotNull();
+                            assertThat(s.reservation().sessionId()).isEqualTo(session);
+                        });
+                    } finally {
+                        new ProcessBuilder("docker", "rm", "-f", name).redirectErrorStream(true)
+                                .redirectOutput(ProcessBuilder.Redirect.DISCARD).start().waitFor(15, TimeUnit.SECONDS);
+                        process.destroyForcibly();
+                    }
+                }
+            }
+        } finally {
+            Thread.currentThread().setContextClassLoader(parent);
+        }
+    }
+
+    private HttpResponse<String> exchange(DistributionCoordinatorServer server, String id, AgentPoolRegistry.IssuedKey key,
+                                          String assertion) throws Exception {
+        var meta = key.stored().metadata();
+        var request = HttpRequest.newBuilder(URI.create(server.baseUrl()+"/api/v1/worker-reservations/"+id+"/identity"))
+                .header("X-CTD-Pool-Id",meta.poolId()).header("X-CTD-Registration-Key-Id",meta.keyId())
+                .header("Authorization","Bearer "+key.generated().secretKey()).POST(HttpRequest.BodyPublishers.ofString(assertion)).build();
+        return AuthenticatedTestCluster.http.send(request, HttpResponse.BodyHandlers.ofString());
+    }
+
+    private WorkerWsMessage frame(DistributionCoordinatorServer server, AgentPoolRegistry.IssuedKey key, String type, Object payload) throws Exception {
+        var received = new LinkedBlockingQueue<String>();
+        var meta = key.stored().metadata();
+        var ws = AuthenticatedTestCluster.http.newWebSocketBuilder().header("X-CTD-Pool-Id",meta.poolId())
+                .header("X-CTD-Registration-Key-Id",meta.keyId()).header("Authorization","Bearer "+key.generated().secretKey())
+                .buildAsync(URI.create(server.baseUrl().replace("https:","wss:")+"/ws/v1/worker"), new WebSocket.Listener() {
+                    @Override public CompletionStage<?> onText(WebSocket socket, CharSequence data, boolean last) {
+                        received.add(data.toString()); socket.request(1); return null;
+                    }
+                }).get(5,TimeUnit.SECONDS);
+        try {
+            ws.sendText(DistributionJson.toJson(Map.of("type",type,"payload",payload)),true).join();
+            return DistributionJson.fromJson(received.poll(5,TimeUnit.SECONDS),WorkerWsMessage.class);
+        } finally {
+            ws.abort();
+        }
+    }
+}

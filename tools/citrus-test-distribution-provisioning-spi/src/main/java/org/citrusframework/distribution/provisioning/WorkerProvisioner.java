@@ -41,6 +41,38 @@ public interface WorkerProvisioner {
      */
     WorkerReservation.Result request(WorkerReservation reservation);
 
+    enum CheckStage { CREDENTIAL_REFERENCE, AUTHENTICATION, DESTINATION, EXECUTION_PERMISSION, EXECUTION_DEFINITION }
+    enum CheckOutcome { PASSED, FAILED, UNVERIFIED, SKIPPED }
+    record Check(CheckStage stage, CheckOutcome outcome) {}
+    record ValidationReport(List<ProviderDescriptor.ValidationError> errors, List<Check> checks) {
+        public ValidationReport {
+            errors = List.copyOf(errors);
+            checks = List.copyOf(checks);
+        }
+    }
+
+    /** Optional evidence for a read-only check. Stages carry no credential values or provider response bodies. */
+    default ValidationReport checkConfiguration(Map<String, String> settings) {
+        return new ValidationReport(validate(settings), List.of());
+    }
+
+    /** Whether dispatch requires an active registration key bound to the reservation's pool. */
+    default boolean requiresPoolRegistrationKey() {
+        return false;
+    }
+
+    /** Captures resolved, nonsecret identities in the immutable configuration revision. */
+    default Map<String, String> snapshot(Map<String, String> settings) {
+        return Map.copyOf(settings);
+    }
+
+    /** Checks a short-lived workload assertion against the original reservation and positively correlated run. */
+    default java.util.Optional<Identity> verifyIdentity(WorkerReservation.Lookup lookup, String assertion) {
+        return java.util.Optional.empty();
+    }
+
+    record Identity(String handle, String attempt, java.time.Instant expiresAt) {}
+
     /** Observes the original reservation and returns its recovered handle when known. */
     WorkerReservation.Result lookup(WorkerReservation.Lookup lookup);
 

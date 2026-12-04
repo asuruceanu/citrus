@@ -1450,9 +1450,7 @@ public class JdbcDistributionStore implements DistributionStore {
                                    List<LendingPreference> lendingPreferences, CoordinatorEvent event) {
         String sql = "INSERT INTO dist_work_submissions (session_id, submission_id, response_json, recorded_at, "
                 + "request_json, max_retries) VALUES (?, ?, ?, ?, ?, ?)";
-        try (Connection conn = connection();
-             PreparedStatement ps = conn.prepareStatement(sql)) {
-            conn.setAutoCommit(false);
+        return workerReservations.withStartupEvents("persist assignment instructions for " + work.sessionId(), (conn, events) -> {
             try (var session = conn.prepareStatement("SELECT status FROM dist_sessions WHERE session_id=? FOR UPDATE")) {
                 session.setString(1, work.sessionId());
                 try (var rows = session.executeQuery()) {
@@ -1462,24 +1460,23 @@ public class JdbcDistributionStore implements DistributionStore {
                 }
             }
             JdbcWorkerReservationStore.accept(conn, work.sessionId(), work.response().submissionId(), partitions,
-                    event.timestamp(), Boolean.TRUE.equals(event.data().get("eligibleWorker")));
+                    event.timestamp(), Boolean.TRUE.equals(event.data().get("eligibleWorker")), events);
             long sequence = insertEvent(conn, event, null);
-            ps.setString(1, work.sessionId());
-            ps.setString(2, work.response().submissionId());
-            ps.setString(3, DistributionJson.toJson(work.response().withAfterSequence(sequence)));
-            ps.setLong(4, System.currentTimeMillis());
-            ps.setString(5, DistributionJson.toJson(work.request()));
-            ps.setInt(6, work.maxRetries());
-            ps.executeUpdate();
+            try (var ps = conn.prepareStatement(sql)) {
+                ps.setString(1, work.sessionId());
+                ps.setString(2, work.response().submissionId());
+                ps.setString(3, DistributionJson.toJson(work.response().withAfterSequence(sequence)));
+                ps.setLong(4, System.currentTimeMillis());
+                ps.setString(5, DistributionJson.toJson(work.request()));
+                ps.setInt(6, work.maxRetries());
+                ps.executeUpdate();
+            }
             for (PartitionRecord partition : partitions) {
                 savePartition(conn, partition);
             }
             saveLendingPreferences(conn, lendingPreferences);
-            conn.commit();
             return sequence;
-        } catch (SQLException e) {
-            throw new IllegalStateException("Failed to persist assignment instructions for " + work.sessionId(), e);
-        }
+        });
     }
 
     private static void saveLendingPreferences(Connection conn, List<LendingPreference> preferences) throws SQLException {
@@ -1591,6 +1588,7 @@ public class JdbcDistributionStore implements DistributionStore {
                 savePartition(conn, partition);
             }
             long sequence = insertEvent(conn, event, deliveryId);
+            JdbcProvisioningAuditStore.partitionTransition(conn, event, sequence);
             conn.commit();
             return sequence;
         } catch (SQLException e) {

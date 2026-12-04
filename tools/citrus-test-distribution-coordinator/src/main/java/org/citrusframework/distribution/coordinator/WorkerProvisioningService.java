@@ -97,19 +97,28 @@ final class WorkerProvisioningService {
         }
         List<Slot> existing = ledger.outstanding();
         // Lookup or cancel previously sent jobs before sizing the next round.
-        existing.stream().filter(Slot::dispatchClaimed).forEach(slot -> observe(slot, now));
+        existing.stream().filter(Slot::dispatchClaimed).filter(slot -> now >= slot.nextRetryAt()).forEach(slot -> observe(slot, now));
         allocate(demands, live, now);
         for (Slot slot : ledger.outstanding()) {
             if (slot.dispatchClaimed() || !live.containsKey(slot.reservation().sessionId())) continue;
+            WorkerProvisioner provider;
             try {
-                providers.apply(slot.providerId());
+                provider = providers.apply(slot.providerId());
             } catch (IllegalStateException unavailable) {
                 continue;
             }
-            if (ledger.claimDispatch(slot.reservation().reservationId(), now)) {
+            if (ledger.claimDispatch(slot, provider.requiresPoolRegistrationKey(), now)) {
                 observe(slot, now);
             }
         }
+    }
+
+    synchronized void reconcileReservation(String id, String actor) {
+        var slot = ledger.outstanding().stream().filter(s -> s.reservation().reservationId().equals(id))
+                .findFirst().orElseThrow(() -> new java.util.NoSuchElementException("Unknown outstanding reservation"));
+        long now = clock.getAsLong();
+        ledger.recordReconciliation(slot, actor, now);
+        if (slot.dispatchClaimed()) observe(slot, now);
     }
 
     private void observe(Slot slot, long now) {
@@ -117,7 +126,7 @@ final class WorkerProvisioningService {
         WorkerReservation.Result observation;
         try {
             var provider = providers.apply(slot.providerId());
-            if (slot.releaseRequested()) {
+            if (slot.releaseRequested() && !slot.cancellationAccepted()) {
                 observation = provider.release(lookup);
             } else if (slot.dispatchClaimed()) {
                 observation = provider.lookup(lookup);
@@ -135,14 +144,16 @@ final class WorkerProvisioningService {
     private void allocate(List<Demand> demands, Map<String, Placement> sessions, long now) {
         // An existing slot belongs to one build. Adopt it against that build's highest-priority demand first.
         var slots = ledger.outstanding();
-        Map<String, Integer> reusable = new HashMap<>();
-        slots.stream().filter(s -> !s.releaseRequested()).forEach(s -> reusable.merge(s.reservation().sessionId(), 1, Integer::sum));
+        Map<String, java.util.Deque<Slot>> reusable = new HashMap<>();
+        slots.stream().filter(s -> !s.releaseRequested()).forEach(s ->
+                reusable.computeIfAbsent(s.reservation().sessionId(), key -> new java.util.ArrayDeque<>()).add(s));
         var pending = new ArrayList<Demand>();
         demands.sort(Comparator.comparingInt((Demand d) -> priority(d.tier())).thenComparingLong(Demand::since)
                 .thenComparing(Demand::session).thenComparing(Demand::operation));
         for (Demand demand : demands) {
-            int adopted = Math.min(demand.count(), reusable.getOrDefault(demand.session(), 0));
-            reusable.merge(demand.session(), -adopted, Integer::sum);
+            var available = reusable.get(demand.session());
+            int adopted = available == null ? 0 : Math.min(demand.count(), available.size());
+            for (int n = 0; n < adopted; n++) ledger.linkReused(available.removeFirst(), demand.operation(), now);
             if (demand.count() > adopted) {
                 pending.add(new Demand(demand.session(), demand.operation(), demand.tier(), demand.count() - adopted,
                         demand.since(), demand.requirements()));
@@ -150,6 +161,12 @@ final class WorkerProvisioningService {
         }
         for (String tier : List.of("ACCEPTED", "ESTIMATED", "PREWARM")) {
             var round = new ArrayList<>(pending.stream().filter(d -> d.tier().equals(tier)).toList());
+            if (round.isEmpty()) continue;
+            var last = ledger.lastAdmissions(tier);
+            round.sort(Comparator.comparingLong((Demand d) -> Math.max(d.since(), last.getOrDefault(d.session(), 0L)))
+                    .thenComparing(d -> last.containsKey(d.session())).thenComparingLong(Demand::since)
+                    .thenComparing(Demand::session).thenComparing(Demand::operation));
+            var blocked = new HashMap<String, Integer>();
             while (!round.isEmpty()) {
                 var next = new ArrayList<Demand>();
                 var visited = new java.util.HashSet<String>();
@@ -163,24 +180,27 @@ final class WorkerProvisioningService {
                             next.add(new Demand(d.session(), d.operation(), tier, d.count() - 1, d.since(), d.requirements()));
                         }
                     } else if ("ACCEPTED".equals(tier)) {
-                        reclaim(sessions.get(d.session()).receipt().poolId(), demands, now);
+                        blocked.merge(sessions.get(d.session()).receipt().poolId(), d.count(), Math::addExact);
                     }
                 }
                 round = next;
             }
+            blocked.forEach((pool, count) -> reclaim(pool, count, demands, now));
         }
     }
 
-    private void reclaim(String poolId, List<Demand> demands, long now) {
+    private void reclaim(String poolId, int count, List<Demand> demands, long now) {
         var slots = ledger.outstanding().stream().filter(s -> poolId.equals(s.reservation().poolId())).toList();
-        if (slots.stream().anyMatch(Slot::releaseRequested)) {
-            return;
-        }
-        slots.stream().filter(s -> priority(s.tier()) > 0)
+        long needed = count - slots.stream().filter(Slot::releaseRequested).count();
+        if (needed <= 0) return;
+        var candidates = slots.stream().filter(s -> !s.releaseRequested() && priority(s.tier()) > 0)
                 .filter(s -> demands.stream().noneMatch(d -> d.session().equals(s.reservation().sessionId()) && priority(d.tier()) == 0))
                 .sorted(Comparator.comparingInt((Slot s) -> priority(s.tier())).thenComparingLong(Slot::createdAt)
                         .reversed().thenComparing(s -> s.reservation().reservationId()))
-                .findFirst().ifPresent(s -> ledger.reclaimSpeculative(s.reservation().reservationId(), now));
+                .toList();
+        for (var candidate : candidates) {
+            if (ledger.reclaimSpeculative(candidate.reservation().reservationId(), now) && --needed == 0) break;
+        }
     }
 
     private static int priority(String tier) {

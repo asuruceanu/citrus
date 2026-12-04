@@ -168,7 +168,10 @@
             <goals><goal>test-jar</goal></goals>
             <configuration>
               <outputDirectory>${project.build.directory}</outputDirectory>
-              <includes><include>**/AuthenticatedTestCluster*.class</include></includes>
+              <includes>
+                <include>**/AuthenticatedTestCluster*.class</include>
+                <include>**/FakeWorkerProvisioner.class</include>
+              </includes>
             </configuration>
           </execution>
         </executions>

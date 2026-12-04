@@ -42,6 +42,20 @@ public final class DistributionWorkerConfig {
 
     private static final String DEFAULT_VERSION = resolveVersion();
 
+    record Hosted(String reservationId, String sessionId, String registrationCredential, String reconnectSecret,
+                  String poolId, String keyId, String poolSecret, String image, Path exchange) {
+        Hosted {
+            if (java.util.stream.Stream.of(reservationId, sessionId, registrationCredential, reconnectSecret, poolId,
+                    keyId, poolSecret, image).anyMatch(v -> v == null || v.isBlank()) || exchange == null || !exchange.isAbsolute()) {
+                throw new IllegalArgumentException("Incomplete hosted worker bootstrap");
+            }
+        }
+        @Override public String toString() { return "Hosted worker bootstrap"; }
+    }
+
+    private final Hosted hosted;
+    Hosted hosted() { return hosted; }
+
     private final String workerId;
     private final String hostName;
     private final String coordinatorUrl;
@@ -63,6 +77,7 @@ public final class DistributionWorkerConfig {
     private final WorkerCwdCheckMode cwdCheckMode;
 
     private DistributionWorkerConfig(Builder builder) {
+        this.hosted = builder.hosted;
         this.hostName = builder.hostName;
         this.coordinatorUrl = builder.coordinatorUrl;
         this.poolId = builder.poolId;
@@ -86,7 +101,9 @@ public final class DistributionWorkerConfig {
         caps.putIfAbsent(QuarkusWorkspace.CAPABILITY, "true");
         caps.putIfAbsent(ForkedJvmOptions.CAPABILITY, "true");
         caps.putIfAbsent(ForkedJvmOptions.LAYOUT_CAPABILITY, "true");
-        this.capabilities = Collections.unmodifiableMap(caps);
+        this.capabilities = hosted == null ? Collections.unmodifiableMap(caps) : Map.of("os", "linux", "jdk",
+                Integer.toString(Runtime.version().feature()), DistributionSettings.WORKSPACE_CAPABILITY_KEY, "true",
+                ForkedJvmOptions.CAPABILITY, "true", ForkedJvmOptions.LAYOUT_CAPABILITY, "true");
         this.heartbeatIntervalMs = builder.heartbeatIntervalMs;
         this.reconnectDelayMs = builder.reconnectDelayMs;
         this.blobReadIdleTimeout = builder.blobReadIdleTimeout;
@@ -230,6 +247,7 @@ public final class DistributionWorkerConfig {
     }
 
     public static final class Builder {
+        private Hosted hosted;
         private String workerId;
         private String hostName = resolveHostName();
         private String coordinatorUrl = normalizeCoordinatorBaseUrl(DistributionSettings.getCoordinatorUrl());
@@ -260,6 +278,19 @@ public final class DistributionWorkerConfig {
             poolId = DistributionSettings.resolveWorkerPool(properties, environment);
             registrationKeyId = DistributionSettings.resolveWorkerRegistrationKeyId(properties, environment);
             registrationKey = DistributionSettings.resolveWorkerRegistrationKey(properties, environment);
+            String bootstrap = environment.get("CITRUS_DIST_HOSTED_BOOTSTRAP");
+            if (bootstrap != null) {
+                try {
+                    hosted = org.citrusframework.distribution.config.DistributionJson.fromJson(
+                            java.nio.file.Files.readString(Path.of(bootstrap)), Hosted.class);
+                    workerId = "worker-" + hosted.reservationId();
+                    poolId = hosted.poolId();
+                    registrationKeyId = hosted.keyId();
+                    registrationKey = hosted.poolSecret();
+                } catch (Exception invalid) {
+                    throw new IllegalArgumentException("Cannot read hosted worker bootstrap");
+                }
+            }
             capabilities = DistributionSettings.detectHostCapabilities(
                     DistributionSettings.resolveWorkerCapabilitiesCsv(properties, environment));
         }

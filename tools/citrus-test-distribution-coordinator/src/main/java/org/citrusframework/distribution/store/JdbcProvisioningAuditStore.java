@@ -21,6 +21,8 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 
+import org.citrusframework.distribution.provisioning.WorkerProvisioner.ValidationReport;
+
 import static org.citrusframework.distribution.store.JdbcAccountStore.update;
 
 /** Append-only observations. Business writers append on the connection that commits their transition. */
@@ -28,8 +30,8 @@ public final class JdbcProvisioningAuditStore {
 
     public enum Source { COORDINATOR, PROVIDER, MAVEN, ADMINISTRATOR }
     public enum Outcome { PASSED, FAILED, WAITING, SKIPPED }
-    public enum Step { RESERVED, DISPATCH_CLAIMED, PROVIDER_OBSERVED, RELEASE_REQUESTED, REGISTERED, REUSED, CONFIGURATION_CHECK }
-    public enum Diagnostic { UNKNOWN_DISPATCH, ACCESS_DENIED, REGISTRATION_TIMEOUT, CAPACITY_UNAVAILABLE }
+    public enum Step { CAPACITY_WAIT, SPECULATIVE_RECLAIM, RESERVED, DISPATCH_CLAIMED, PROVIDER_OBSERVED, RELEASE_REQUESTED, HANDSHAKE_RECEIVED, IDENTITY_REJECTED, IDENTITY_VERIFIED, REGISTRATION_REJECTED, REGISTERED, REUSED, DEMAND_RECEIVED, WORK_ACCEPTED, STARTUP_FAILED, PROVIDER_QUEUED, PROVIDER_ACTIVE, CANCELLATION_ACCEPTED, RELEASE_CONFIRMED, RECONCILE_REQUESTED, FIRST_ASSIGNMENT, WORKER_LOST, PARTITION_RETRY, CREDENTIAL_REFERENCE, AUTHENTICATION, DESTINATION, EXECUTION_PERMISSION, EXECUTION_DEFINITION, CONFIGURATION_CHECK }
+    public enum Diagnostic { UNKNOWN_DISPATCH, ACCESS_DENIED, IDENTITY_UNVERIFIED, DISPATCH_REJECTED, CANCELLATION_ACCEPTED, REGISTRATION_TIMEOUT, CAPACITY_UNAVAILABLE }
 
     public record Event(long sequence, String eventId, String operationId, String reservationId,
                         String relatedOperationId, int attempt, Source source, Step step,
@@ -63,24 +65,75 @@ public final class JdbcProvisioningAuditStore {
     }
 
 
+    /** Attribute scheduler evidence to the admitted worker that owned the completed attempt. */
+    static void partitionTransition(Connection conn, org.citrusframework.distribution.model.CoordinatorEvent event,
+                                    long sequence) throws SQLException {
+        Step step = switch (event.type()) {
+            case "partition.assigned" -> Step.FIRST_ASSIGNMENT;
+            case "partition.requeued" -> Step.PARTITION_RETRY;
+            case "partition.lost" -> Step.WORKER_LOST;
+            default -> null;
+        };
+        if (step == null || event.workerId() == null) return;
+        try (var stmt = conn.prepareStatement("""
+                SELECT reservation_id,operation_id FROM dist_worker_reservations
+                WHERE session_id=? AND worker_id=? AND registered_at IS NOT NULL
+                ORDER BY registered_at DESC FETCH FIRST 1 ROW ONLY
+                """)) {
+            stmt.setString(1, event.sessionId());
+            stmt.setString(2, event.workerId());
+            try (var rows = stmt.executeQuery()) {
+                if (!rows.next()) return;
+                String id = rows.getString(1);
+                String key = step == Step.FIRST_ASSIGNMENT ? id + "/first-assignment" : "partition-event/" + sequence;
+                if (step == Step.FIRST_ASSIGNMENT) {
+                    try (var check = conn.prepareStatement("SELECT event_id FROM dist_provisioning_events WHERE event_id=?")) {
+                        check.setString(1, key);
+                        try (var seen = check.executeQuery()) { if (seen.next()) return; }
+                    }
+                }
+                int attempt = event.data().get("attempt") instanceof Number n ? n.intValue() :
+                        event.data().get("nextAttempt") instanceof Number next ? next.intValue() : 1;
+                append(conn, new Event(0, key, rows.getString(2), id, null, Math.max(1, attempt), Source.COORDINATOR, step,
+                        step == Step.WORKER_LOST ? Outcome.FAILED : Outcome.PASSED, null, event.timestamp()));
+            }
+        }
+    }
+
     public record Operation(String id, String poolId, String sessionId, String initiator, String kind,
                             long createdAt, long requested, long registered) {
     }
 
-    public void validation(String pool, String actor, boolean passed, long now) {
+    public String beginValidation(String pool, String actor, long now) {
+        String operation = java.util.UUID.randomUUID().toString();
+        open(operation, pool == null ? "draft" : pool, null, actor, "VALIDATE", now);
+        return operation;
+    }
+
+    public void validation(String operation, ValidationReport report, long now) {
         store.transact("audit configuration check", conn -> {
-            String operation = java.util.UUID.randomUUID().toString();
-            update(conn, """
-                    INSERT INTO dist_provisioning_operations(operation_id,pool_id,session_id,initiator,operation_kind,created_at)
-                    VALUES (?,?,NULL,?,'VALIDATE',?)
-                    """, operation, pool == null ? "draft" : pool, actor, now);
+            for (var check : report.checks()) {
+                Outcome outcome = switch (check.outcome()) {
+                    case PASSED -> Outcome.PASSED;
+                    case FAILED -> Outcome.FAILED;
+                    case SKIPPED -> Outcome.SKIPPED;
+                    case UNVERIFIED -> Outcome.WAITING;
+                };
+                append(conn, new Event(0, operation + "/" + check.stage(), operation, null, null, 1, Source.PROVIDER,
+                        Step.valueOf(check.stage().name()), outcome,
+                        outcome == Outcome.WAITING ? Diagnostic.IDENTITY_UNVERIFIED : null, now));
+            }
             append(conn, new Event(0, operation, operation, null, null, 1, Source.ADMINISTRATOR, Step.CONFIGURATION_CHECK,
-                    passed ? Outcome.PASSED : Outcome.FAILED, null, now));
+                    report.errors().isEmpty() ? Outcome.PASSED : Outcome.FAILED, null, now));
             return null;
         });
     }
 
     public List<Operation> operations(String pool, String session, String outcome, int offset, int limit) {
+        return operations(pool, session, outcome, null, offset, limit);
+    }
+
+    public List<Operation> operations(String pool, String session, String outcome, String request, int offset, int limit) {
         if (offset < 0 || limit < 1 || limit > 1000) throw new IllegalArgumentException("Invalid audit page");
         StringBuilder sql = new StringBuilder("""
                 SELECT o.*, (SELECT COUNT(*) FROM dist_worker_reservations r WHERE r.operation_id=o.operation_id) AS requested,
@@ -88,6 +141,7 @@ public final class JdbcProvisioningAuditStore {
                 FROM dist_provisioning_operations o WHERE 1=1
                 """);
         List<String> filter = new ArrayList<>();
+        if (request != null) { sql.append(" AND o.operation_id=?"); filter.add(request); }
         if (pool != null) { sql.append(" AND o.pool_id=?"); filter.add(pool); }
         if (session != null) { sql.append(" AND o.session_id=?"); filter.add(session); }
         if (outcome != null) {
@@ -108,6 +162,32 @@ public final class JdbcProvisioningAuditStore {
                             rows.getLong("created_at"), rows.getLong("requested"), rows.getLong("registered")));
                 }
                 return List.copyOf(operations);
+            }
+        });
+    }
+
+    public record ReservationDetail(String id, String previousReservationId, String workerId, String handle,
+                                    String state, long createdAt, Long observedAt, Long nextRetryAt, Long firstInconclusiveAt, Long terminatedAt) {}
+
+    public List<ReservationDetail> reservations(String operation) {
+        return store.transact("read operation reservations", conn -> {
+            try (var stmt = conn.prepareStatement("""
+                    SELECT r.* FROM dist_worker_reservations r WHERE r.operation_id=? OR EXISTS (
+                        SELECT 1 FROM dist_provisioning_events e WHERE e.reservation_id=r.reservation_id
+                        AND (e.operation_id=? OR e.related_operation_id=?))
+                    ORDER BY r.created_at,r.reservation_id
+                    """)) {
+                stmt.setString(1, operation);
+                stmt.setString(2, operation);
+                stmt.setString(3, operation);
+                try (var rows = stmt.executeQuery()) {
+                    var reservations = new ArrayList<ReservationDetail>();
+                    while (rows.next()) reservations.add(new ReservationDetail(rows.getString("reservation_id"),
+                            rows.getString("previous_reservation_id"), rows.getString("worker_id"), rows.getString("provider_handle"),
+                            rows.getString("provider_state"), rows.getLong("created_at"), (Long) rows.getObject("last_observed_at"),
+                            (Long) rows.getObject("next_retry_at"), (Long) rows.getObject("first_inconclusive_at"), (Long) rows.getObject("terminated_at")));
+                    return List.copyOf(reservations);
+                }
             }
         });
     }

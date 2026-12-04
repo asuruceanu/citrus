@@ -62,6 +62,13 @@ public final class FakeWorkerProvisioner implements WorkerProvisioner {
     }
 
     @Override
+    public java.util.Optional<Identity> verifyIdentity(WorkerReservation.Lookup lookup, String assertion) {
+        return lookup.handle() != null && ("test-identity-" + lookup.handle()).equals(assertion)
+                ? java.util.Optional.of(new Identity(lookup.handle(), "1", Instant.ofEpochMilli(Long.MAX_VALUE)))
+                : java.util.Optional.empty();
+    }
+
+    @Override
     public WorkerReservation.Result release(WorkerReservation.Lookup lookup) {
         return lookup(lookup);
     }

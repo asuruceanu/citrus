@@ -102,6 +102,7 @@ public final class CoordinatorEventStreamHub {
      */
     CoordinatorEventStreamHub(DistributionStore store, Duration replayWait) {
         this.store = store;
+        if (store.workerReservations() != null) store.workerReservations().onStartupEvent(this, this::broadcastEvent);
         this.replayWait = replayWait;
     }
 

@@ -111,6 +111,24 @@ class HistoricalUsageAggregatorTest {
         assertThat(usage.pools().getFirst().points().getLast().desired()).isEqualTo(2);
     }
 
+    @Test
+    void preservesPinnedDemandAndExclusiveCapacityAcrossColdAndHiddenPools() {
+        var pinned = new JobDemandBucket(JDK, 1, 0, 1, List.of("pinned"), "a");
+        var shared = new JobDemandBucket(JDK, 1, 0, 1, List.of("shared"));
+        var a = new PoolSampleBucket("a", "Actions", 0, JDK, 1, 0, false, false);
+        var b = new PoolSampleBucket("b", "Local", 1, JDK, 1, 0, false, true);
+        var offline = new PoolSampleBucket("b", "Local", 1, JDK, 0, 0, false, true);
+        assertDesired(query(List.of(pinned, shared), List.of(a, b)), 2, 1, 1);
+        assertDesired(query(List.of(shared), List.of(a, b)), 1, 0, 1);
+        assertDesired(query(List.of(shared), List.of(a, offline)), 1, 0, 1);
+        var onlyExclusive = query(List.of(shared), List.of(a));
+        assertThat(onlyExclusive.series().getLast().desired()).isOne();
+        assertThat(onlyExclusive.pools().getFirst().points().getLast().desired()).isZero();
+        var hidden = query(List.of(pinned), List.of(b));
+        assertThat(hidden.series().getLast().desired()).isOne();
+        assertThat(hidden.pools().getFirst().points().getLast().desired()).isZero();
+    }
+
     private static JobDemandBucket job(Map<String, String> caps, int demand) {
         return new JobDemandBucket(caps, 1, Math.min(2, demand), Math.max(0, demand - 2));
     }

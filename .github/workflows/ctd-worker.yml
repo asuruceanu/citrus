@@ -1,0 +1,111 @@
+name: CTD worker
+run-name: CTD worker ${{ inputs.reservation }}
+on:
+  workflow_dispatch:
+    inputs:
+      reservation:
+        description: Coordinator reservation ID
+        type: string
+        required: true
+      pool:
+        description: Stable CTD pool ID
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  validate:
+    if: github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Validate reservation and pool identifiers
+        env:
+          RESERVATION: ${{ inputs.reservation }}
+          POOL: ${{ inputs.pool }}
+        run: |
+          [[ "$RESERVATION" =~ ^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$ ]]
+          [[ "$POOL" =~ ^[a-z0-9]{8}$ ]]
+
+  worker:
+    needs: validate
+    environment: ctd-${{ inputs.pool }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      packages: read
+      id-token: write
+    env:
+      RESERVATION: ${{ inputs.reservation }}
+      POOL: ${{ inputs.pool }}
+      CTD_ORIGIN: ${{ vars.CTD_COORDINATOR_ORIGIN }}
+      WORKER_DIGEST: ${{ vars.CTD_WORKER_DIGEST }}
+    steps:
+      - name: Pull the approved immutable worker image
+        env:
+          PACKAGE_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ "$WORKER_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/ctd-worker@$WORKER_DIGEST"
+          DOCKER_CONFIG=$(mktemp -d)
+          export DOCKER_CONFIG
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$PACKAGE_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker pull "$image"
+          printf 'CTD_IMAGE=%s\n' "$image" >> "$GITHUB_ENV"
+      - name: Exchange the workflow identity for one registration
+        env:
+          POOL_KEY: ${{ secrets.CTD_POOL_KEY }}
+        shell: python
+        run: |
+          import json, os, pathlib, secrets, time, urllib.error, urllib.parse, urllib.request
+          env = os.environ
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+          client = urllib.request.build_opener(NoRedirect())
+          origin = urllib.parse.urlsplit(env["CTD_ORIGIN"])
+          if origin.scheme != "https" or not origin.hostname or origin.username or origin.password or origin.path not in ("", "/") or origin.query or origin.fragment:
+              raise SystemExit("Invalid coordinator origin")
+          key = json.loads(env["POOL_KEY"])
+          pool, reservation = env["POOL"], env["RESERVATION"]
+          if key["poolId"] != pool:
+              raise SystemExit("Environment registration key belongs to a different pool")
+          audience = urllib.parse.quote("urn:ctd:reservation:" + reservation, safe="")
+          identity = urllib.request.Request(env["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&audience=" + audience,
+              headers={"Authorization": "Bearer " + env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]})
+          with client.open(identity, timeout=15) as response:
+              assertion = json.load(response)["value"]
+          request = urllib.request.Request(env["CTD_ORIGIN"].rstrip("/") + "/api/v1/worker-reservations/" + reservation + "/identity",
+              data=assertion.encode(), headers={"Authorization": "Bearer " + key["secret"], "X-CTD-Pool-Id": pool,
+              "X-CTD-Registration-Key-Id": key["keyId"], "Content-Type": "text/plain"})
+          for attempt in range(12):
+              try:
+                  with client.open(request, timeout=15) as response:
+                      receipt = json.load(response)
+                  break
+              except urllib.error.HTTPError as error:
+                  if error.code not in (403, 503) or attempt == 11:
+                      raise SystemExit("Worker identity exchange failed (HTTP %d)" % error.code)
+                  time.sleep(5)
+          os.umask(0o077)
+          root = pathlib.Path(env["RUNNER_TEMP"]) / "ctd-supervisor"
+          root.mkdir()
+          exchange = root / "exchange"
+          exchange.mkdir()
+          (root / "bootstrap.json").write_text(json.dumps(dict(receipt, reservationId=reservation, poolId=pool,
+              poolSecret=key["secret"], keyId=key["keyId"], reconnectSecret=secrets.token_urlsafe(32),
+              image=env["CTD_IMAGE"], exchange=str(exchange))))
+      - name: Run the packaged supervisor
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/ctd-supervisor"
+          trap 'sudo rm -rf -- "$root"' EXIT
+          sudo chown -R 10001:10001 "$root"
+          docker run --rm --pull=never --init --group-add "$(stat -c %g /var/run/docker.sock)" \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$root/bootstrap.json:/run/ctd/bootstrap.json:ro" -v "$root/exchange:$root/exchange" \
+            -e CITRUS_DIST_HOSTED_BOOTSTRAP=/run/ctd/bootstrap.json \
+            -e CITRUS_DIST_COORDINATOR_URL="$CTD_ORIGIN" -e CITRUS_DIST_WORKER_MAX_SLOTS=1 "$CTD_IMAGE"

@@ -56,7 +56,7 @@ public final class JdbcWorkerReservationStore {
     }
 
     public record Slot(WorkerReservation reservation, String providerId, String operationId, String handle,
-                       WorkerReservation.State providerState, boolean dispatchClaimed, boolean releaseRequested, String tier, long createdAt, Long registeredAt) {
+                       WorkerReservation.State providerState, boolean dispatchClaimed, boolean releaseRequested, String tier, long createdAt, Long registeredAt, long nextRetryAt, boolean cancellationAccepted) {
     }
 
     private static final TypeReference<Map<String, String>> REQUIREMENTS = new TypeReference<>() {};
@@ -66,6 +66,28 @@ public final class JdbcWorkerReservationStore {
         this.store = store;
     }
 
+
+    private record Publisher(Object lock, java.util.function.Consumer<CoordinatorEvent> publish) {}
+    private volatile Publisher publisher = new Publisher(this, event -> {});
+
+    /** Share the stream's commit-order lock with transactions that append startup transitions. */
+    public void onStartupEvent(Object lock, java.util.function.Consumer<CoordinatorEvent> publish) {
+        publisher = new Publisher(lock, publish);
+    }
+
+    interface StartupTransaction<T> {
+        T execute(Connection conn, List<CoordinatorEvent> events) throws SQLException;
+    }
+
+    <T> T withStartupEvents(String operation, StartupTransaction<T> transaction) {
+        Publisher target = publisher;
+        synchronized (target.lock()) {
+            var events = new ArrayList<CoordinatorEvent>();
+            T result = store.transact(operation, conn -> transaction.execute(conn, events));
+            events.forEach(target.publish());
+            return result;
+        }
+    }
 
     public record Placement(String sessionId, String launcherId, long leaseUntil, boolean closed,
                             Configuration config, ManagedSessionReceipt receipt) {
@@ -151,7 +173,8 @@ public final class JdbcWorkerReservationStore {
     public boolean renew(String sessionId, String launcher, String verifier, long generation, long now, long leaseMs) {
         return store.transact("renew session ownership", conn -> update(conn, """
                 UPDATE dist_session_placement SET lease_until=? WHERE session_id=? AND launcher_id=? AND ownership_verifier=?
-                    AND ownership_generation=? AND lease_until>? AND NOT admission_closed
+                    AND ownership_generation=? AND lease_until>? AND EXISTS
+                    (SELECT 1 FROM dist_sessions s WHERE s.session_id=dist_session_placement.session_id AND s.status='RUNNING')
                 """, now + leaseMs, sessionId, launcher, verifier, generation, now) == 1);
     }
 
@@ -230,6 +253,9 @@ public final class JdbcWorkerReservationStore {
                     INSERT INTO dist_provisioning_operations(operation_id,pool_id,session_id,initiator,operation_kind,created_at)
                     VALUES (?,?,?,?,?,?)
                     """, id, placement.receipt().poolId(), placement.sessionId(), placement.launcherId(), kind, now);
+            JdbcProvisioningAuditStore.append(conn, new JdbcProvisioningAuditStore.Event(0, UUID.randomUUID().toString(), id,
+                    null, null, 1, JdbcProvisioningAuditStore.Source.MAVEN, JdbcProvisioningAuditStore.Step.DEMAND_RECEIVED,
+                    JdbcProvisioningAuditStore.Outcome.PASSED, null, now));
         }
         return id;
     }
@@ -284,7 +310,7 @@ public final class JdbcWorkerReservationStore {
 
     /** Invoked with the locked session row, in the submission and partition transaction. */
     static void accept(Connection conn, String session, String submission, List<PartitionRecord> partitions,
-                       long now, boolean eligibleWorker) throws SQLException {
+                       long now, boolean eligibleWorker, List<CoordinatorEvent> events) throws SQLException {
         Placement p = placement(conn, session);
         if (p == null || partitions.isEmpty()) {
             return;
@@ -310,20 +336,23 @@ public final class JdbcWorkerReservationStore {
                     UPDATE dist_worker_demand SET state='ACCEPTED',groups_json=?,accepted_at=? WHERE session_id=? AND submission_id=?
                     """, DistributionJson.toJson(demand), now, session, submission);
         }
-        ensureOperation(conn, p, "DEMAND", submission, now);
+        String operation = ensureOperation(conn, p, "DEMAND", submission, now);
+        event(conn, operation, null, JdbcProvisioningAuditStore.Step.WORK_ACCEPTED, now);
         if (p.receipt().startupState() == WorkerStartupState.NOT_STARTED) {
             var state = eligibleWorker ? WorkerStartupState.READY : WorkerStartupState.WAITING;
             update(conn, """
                     UPDATE dist_session_placement SET first_submission_at=?,registration_deadline=?,startup_changed_at=?,
                         startup_state=? WHERE session_id=?
                     """, now, now + p.config().registrationTimeoutMs(), now, state.name(), session);
-            startupEvent(conn, session, state, now);
+            startupEvent(conn, events, session, state, now);
         }
     }
 
-    private static void startupEvent(Connection conn, String session, WorkerStartupState state, long now) throws SQLException {
-        JdbcDistributionStore.insertEvent(conn, new CoordinatorEvent(0, CoordinatorEvent.WORKER_STARTUP, session,
-                null, null, now, Map.of("startupState", state.name())), null);
+    private static void startupEvent(Connection conn, List<CoordinatorEvent> events, String session, WorkerStartupState state, long now) throws SQLException {
+        var data = Map.<String, Object>of("startupState", state.name());
+        long sequence = JdbcDistributionStore.insertEvent(conn, new CoordinatorEvent(0, CoordinatorEvent.WORKER_STARTUP,
+                session, null, null, now, data), null);
+        events.add(new CoordinatorEvent(sequence, CoordinatorEvent.WORKER_STARTUP, session, null, null, now, data));
     }
 
     public List<Placement> sessions() {
@@ -340,7 +369,7 @@ public final class JdbcWorkerReservationStore {
     }
 
     public boolean expire(String session, long now, long grace) {
-        return store.transact("expire managed session", conn -> {
+        return withStartupEvents("expire managed session", (conn, events) -> {
             lockSession(conn, session);
             Placement p = placement(conn, session);
             if (p == null || p.closed()) {
@@ -355,12 +384,56 @@ public final class JdbcWorkerReservationStore {
                     UPDATE dist_session_placement SET admission_closed=TRUE,startup_state='FAILED',startup_changed_at=?,
                         failure_reason=? WHERE session_id=?
                     """, now, reason, session);
-            startupEvent(conn, session, WorkerStartupState.FAILED, now);
+            try (var stmt = conn.prepareStatement("SELECT operation_id FROM dist_provisioning_operations WHERE session_id=?")) {
+                stmt.setString(1, session);
+                try (var rows = stmt.executeQuery()) {
+                    while (rows.next()) JdbcProvisioningAuditStore.append(conn, new JdbcProvisioningAuditStore.Event(0,
+                            UUID.randomUUID().toString(), rows.getString(1), null, null, 1, JdbcProvisioningAuditStore.Source.COORDINATOR,
+                            JdbcProvisioningAuditStore.Step.STARTUP_FAILED, JdbcProvisioningAuditStore.Outcome.FAILED,
+                            startupExpired ? JdbcProvisioningAuditStore.Diagnostic.REGISTRATION_TIMEOUT : null, now));
+                }
+            }
+            startupEvent(conn, events, session, WorkerStartupState.FAILED, now);
             return true;
         });
     }
 
     public record Demand(String session, String operation, String tier, int count, long since, Map<String, String> requirements) {
+    }
+
+    /** Persist round-robin position across sweeps and coordinator restarts. */
+    public Map<String, Long> lastAdmissions(String tier) {
+        return store.transact("read last admissions by session", conn -> {
+            try (var stmt = conn.prepareStatement("""
+                    SELECT r.session_id,MAX(r.created_at) FROM dist_worker_reservations r
+                    JOIN dist_session_placement p ON p.session_id=r.session_id
+                    WHERE r.demand_tier=? AND NOT p.admission_closed GROUP BY r.session_id
+                    """)) {
+                stmt.setString(1, tier);
+                var last = new java.util.HashMap<String, Long>();
+                try (var rows = stmt.executeQuery()) {
+                    while (rows.next()) last.put(rows.getString(1), rows.getLong(2));
+                }
+                return last;
+            }
+        });
+    }
+
+    /** Includes closed admission so a restart after expiry can finish the abandoned build. */
+    public List<String> abandoned(long cutoff) {
+        return store.transact("find abandoned builds", conn -> {
+            try (var stmt = conn.prepareStatement("""
+                    SELECT p.session_id FROM dist_session_placement p JOIN dist_sessions s ON s.session_id=p.session_id
+                    WHERE s.status='RUNNING' AND p.admission_closed AND p.lease_until<=?
+                    """)) {
+                stmt.setLong(1, cutoff);
+                try (var rows = stmt.executeQuery()) {
+                    var sessions = new ArrayList<String>();
+                    while (rows.next()) sessions.add(rows.getString(1));
+                    return List.copyOf(sessions);
+                }
+            }
+        });
     }
 
     public List<Demand> demand(Placement placement, long now) {
@@ -450,19 +523,59 @@ public final class JdbcWorkerReservationStore {
                         (SELECT COUNT(*) FROM dist_worker_reservations r WHERE r.pool_id=p.pool_id AND r.terminated_at IS NULL)
                     """, reservationId, DistributionJson.toJson(requirements), tier, now, operationId, sessionId);
             if (admitted == 1) {
+                String predecessor = value(conn, """
+                        SELECT r.reservation_id FROM dist_worker_reservations r
+                        WHERE r.session_id=? AND r.terminated_at IS NOT NULL AND r.cancel_requested_at IS NULL
+                        AND r.operation_id=? AND NOT EXISTS (SELECT 1 FROM dist_worker_reservations successor
+                            WHERE successor.previous_reservation_id=r.reservation_id)
+                        ORDER BY r.terminated_at DESC,r.reservation_id FETCH FIRST 1 ROW ONLY
+                        """, sessionId, operationId);
+                if (predecessor != null) {
+                    update(conn, "UPDATE dist_worker_reservations SET previous_reservation_id=? WHERE reservation_id=?",
+                            predecessor, reservationId);
+                }
                 if ("PREWARM".equals(tier)) {
                     update(conn, "UPDATE dist_session_placement SET prewarm_reservation_id=? WHERE session_id=?",
                             reservationId, sessionId);
                 }
                 event(conn, operationId, reservationId, JdbcProvisioningAuditStore.Step.RESERVED, now);
+            } else {
+                String key = operationId + "/capacity-wait";
+                if (value(conn, "SELECT event_id FROM dist_provisioning_events WHERE event_id=?", key) == null
+                        && value(conn, """
+                                SELECT pool_id FROM dist_agent_pools p WHERE pool_id=? AND max_concurrent_workers <=
+                                    (SELECT COUNT(*) FROM dist_worker_reservations r WHERE r.pool_id=p.pool_id AND r.terminated_at IS NULL)
+                                """, pool) != null) {
+                    JdbcProvisioningAuditStore.append(conn, new JdbcProvisioningAuditStore.Event(0, key, operationId,
+                            null, null, 1, JdbcProvisioningAuditStore.Source.COORDINATOR, JdbcProvisioningAuditStore.Step.CAPACITY_WAIT,
+                            JdbcProvisioningAuditStore.Outcome.WAITING, JdbcProvisioningAuditStore.Diagnostic.CAPACITY_UNAVAILABLE, now));
+                }
             }
             return admitted == 1;
         });
     }
 
-    /** Claim before the external call. A restart reconciles a previously claimed send. */
-
     public record Admission(String providerId, long generation) {
+    }
+
+    /** Attribute HTTP handshake evidence only after the pool key and reservation binding match. */
+    public void handshake(String reservationId, boolean rejected, long now) {
+        store.transact("record worker identity handshake", conn -> {
+            String operation = lockReservation(conn, reservationId);
+            evidenceOnce(conn, operation, reservationId, rejected ? JdbcProvisioningAuditStore.Step.IDENTITY_REJECTED
+                    : JdbcProvisioningAuditStore.Step.HANDSHAKE_RECEIVED, rejected, now);
+            return null;
+        });
+    }
+
+    private static void evidenceOnce(Connection conn, String operation, String id, JdbcProvisioningAuditStore.Step step,
+                                     boolean rejected, long now) throws SQLException {
+        String key = id + "/" + step;
+        if (value(conn, "SELECT event_id FROM dist_provisioning_events WHERE event_id=?", key) == null) {
+            JdbcProvisioningAuditStore.append(conn, new JdbcProvisioningAuditStore.Event(0, key, operation, id, null, 1,
+                    JdbcProvisioningAuditStore.Source.COORDINATOR, step, rejected ? JdbcProvisioningAuditStore.Outcome.FAILED
+                    : JdbcProvisioningAuditStore.Outcome.PASSED, rejected ? JdbcProvisioningAuditStore.Diagnostic.IDENTITY_UNVERIFIED : null, now));
+        }
     }
 
     /** Called only after the provider verified the external run and attempt. Stores only a digest. */
@@ -474,19 +587,21 @@ public final class JdbcWorkerReservationStore {
             lockSession(conn, session);
             Placement p = placement(conn, session);
             if (p == null || p.closed() || waitingExpired(p, now) || expiresAt <= now) return false;
-            return update(conn, """
+            boolean authorized = update(conn, """
                     UPDATE dist_worker_reservations SET registration_verifier=?,registration_expires_at=?,provider_attempt=?
                     WHERE reservation_id=? AND pool_id=? AND provider_handle=? AND registered_at IS NULL
                     AND cancel_requested_at IS NULL AND terminated_at IS NULL AND dispatch_claimed_at IS NOT NULL
                     AND (provider_attempt IS NULL OR provider_attempt=?)
                     """, credentialVerifier, expiresAt, attempt, id, pool, handle, attempt) == 1;
+            if (authorized) evidenceOnce(conn, lockReservation(conn, id), id, JdbcProvisioningAuditStore.Step.IDENTITY_VERIFIED, false, now);
+            return authorized;
         });
     }
 
     public Admission register(String pool, org.citrusframework.distribution.model.WorkerRegisterPayload worker, long now) {
         if (worker.sessionId() == null || worker.workerId() == null || worker.registrationCredential() == null
                 || worker.reconnectVerifier() == null || !worker.reconnectVerifier().matches("[0-9a-f]{64}")) return null;
-        return store.transact("redeem worker registration", conn -> {
+        return withStartupEvents("redeem worker registration", (conn, events) -> {
             lockSession(conn, worker.sessionId());
             Placement p = placement(conn, worker.sessionId());
             if (p == null || p.closed() || !pool.equals(p.receipt().poolId()) || waitingExpired(p, now)) return null;
@@ -498,29 +613,65 @@ public final class JdbcWorkerReservationStore {
                         AND terminated_at IS NULL AND cancel_requested_at IS NULL
                     """, now, worker.reconnectVerifier(), worker.workerId(), worker.reservationId(), worker.sessionId(), pool,
                     org.citrusframework.distribution.auth.SessionService.digest(worker.registrationCredential()), now);
-            if (redeemed == 0) return null;
+            String operation = value(conn, "SELECT operation_id FROM dist_worker_reservations WHERE reservation_id=? AND session_id=? AND pool_id=?",
+                    worker.reservationId(), worker.sessionId(), pool);
+            if (redeemed == 0) {
+                if (operation != null) evidenceOnce(conn, operation, worker.reservationId(), JdbcProvisioningAuditStore.Step.REGISTRATION_REJECTED, true, now);
+                return null;
+            }
             if (!CapabilityMatcher.matches(p.config().capabilities(), worker.capabilities())) {
+                evidenceOnce(conn, operation, worker.reservationId(), JdbcProvisioningAuditStore.Step.REGISTRATION_REJECTED, true, now);
                 update(conn, "UPDATE dist_worker_pool_revisions SET suspended=TRUE WHERE pool_id=? AND revision=?",
                         pool, p.receipt().configurationRevision());
                 update(conn, """
-                        UPDATE dist_worker_reservations SET cancel_requested_at=?,reconnect_verifier=NULL
+                        UPDATE dist_worker_reservations SET cancel_requested_at=?,reconnect_verifier=NULL,registered_at=NULL
                         WHERE reservation_id=?
                         """, now, worker.reservationId());
-                update(conn, """
-                        UPDATE dist_session_placement SET admission_closed=TRUE,startup_state='FAILED',startup_changed_at=?,
-                        failure_reason='UNSATISFIABLE_POOL_CAPABILITIES' WHERE pool_id=? AND configuration_revision=? AND NOT admission_closed
-                        """, now, pool, p.receipt().configurationRevision());
-                startupEvent(conn, worker.sessionId(), WorkerStartupState.FAILED, now);
+                var affected = new ArrayList<String>();
+                try (var stmt = conn.prepareStatement("""
+                        SELECT session_id FROM dist_session_placement WHERE pool_id=? AND configuration_revision=?
+                        AND NOT admission_closed ORDER BY session_id FOR UPDATE
+                        """)) {
+                    stmt.setString(1, pool);
+                    stmt.setLong(2, p.receipt().configurationRevision());
+                    try (var rows = stmt.executeQuery()) {
+                        while (rows.next()) affected.add(rows.getString(1));
+                    }
+                }
+                for (String session : affected) {
+                    update(conn, """
+                            UPDATE dist_session_placement SET admission_closed=TRUE,startup_state='FAILED',startup_changed_at=?,
+                            failure_reason='UNSATISFIABLE_POOL_CAPABILITIES' WHERE session_id=?
+                            """, now, session);
+                    startupEvent(conn, events, session, WorkerStartupState.FAILED, now);
+                }
                 return null;
             }
             if (p.receipt().startupState() == WorkerStartupState.WAITING) {
                 update(conn, "UPDATE dist_session_placement SET startup_state='READY',startup_changed_at=? WHERE session_id=?",
                         now, worker.sessionId());
-                startupEvent(conn, worker.sessionId(), WorkerStartupState.READY, now);
+                startupEvent(conn, events, worker.sessionId(), WorkerStartupState.READY, now);
             }
-            String op = value(conn, "SELECT operation_id FROM dist_worker_reservations WHERE reservation_id=?", worker.reservationId());
-            event(conn, op, worker.reservationId(), JdbcProvisioningAuditStore.Step.REGISTERED, now);
+            event(conn, operation, worker.reservationId(), JdbcProvisioningAuditStore.Step.REGISTERED, now);
             return new Admission(p.config().providerId(), 1);
+        });
+    }
+
+    public Admission reconnect(String pool, org.citrusframework.distribution.model.WorkerRegisterPayload worker,
+                               String verifier, long now) {
+        return store.transact("resume authenticated worker", conn -> {
+            lockSession(conn, worker.sessionId());
+            Placement p = placement(conn, worker.sessionId());
+            if (p == null || p.closed() || waitingExpired(p, now) || !pool.equals(p.receipt().poolId())
+                    || !CapabilityMatcher.matches(p.config().capabilities(), worker.capabilities())) return null;
+            int changed = update(conn, """
+                    UPDATE dist_worker_reservations SET connection_generation=connection_generation+1
+                    WHERE reservation_id=? AND session_id=? AND pool_id=? AND worker_id=? AND reconnect_verifier=?
+                    AND registered_at IS NOT NULL AND terminated_at IS NULL AND cancel_requested_at IS NULL
+                    """, worker.reservationId(), worker.sessionId(), pool, worker.workerId(), verifier);
+            if (changed == 0) return null;
+            return new Admission(p.config().providerId(), Long.parseLong(value(conn,
+                    "SELECT connection_generation FROM dist_worker_reservations WHERE reservation_id=?", worker.reservationId())));
         });
     }
 
@@ -533,11 +684,34 @@ public final class JdbcWorkerReservationStore {
                 """, reservation, session, worker, generation) != null);
     }
 
+    public boolean claimDispatch(Slot slot, boolean keyRequired, long now) {
+        String key = slot.reservation().settings().get("registrationKeyId");
+        if ((keyRequired && (key == null || key.isBlank())) || key != null && store.findRegistrationKey(key).filter(k -> k.metadata().revokedAt() == null
+                && slot.reservation().poolId().equals(k.metadata().poolId())).isEmpty()) {
+            withStartupEvents("reject revoked worker pool binding", (conn, events) -> {
+                String session = slot.reservation().sessionId();
+                lockSession(conn, session);
+                int changed = update(conn, """
+                        UPDATE dist_session_placement SET admission_closed=TRUE,startup_state='FAILED',startup_changed_at=?,
+                            failure_reason='POOL_KEY_UNAVAILABLE' WHERE session_id=? AND NOT admission_closed
+                        """, now, session);
+                if (changed == 1) startupEvent(conn, events, session, WorkerStartupState.FAILED, now);
+                return null;
+            });
+            requestRelease(slot.reservation().reservationId(), now);
+            return false;
+        }
+        return claimDispatch(slot.reservation().reservationId(), now);
+    }
+
     public boolean claimDispatch(String reservationId, long now) {
         return store.transact("claim worker dispatch", conn -> {
             int claimed = update(conn, """
                     UPDATE dist_worker_reservations SET dispatch_claimed_at=? WHERE reservation_id=?
                     AND dispatch_claimed_at IS NULL AND terminated_at IS NULL AND cancel_requested_at IS NULL
+                    AND EXISTS (SELECT 1 FROM dist_session_placement p JOIN dist_worker_pool_revisions c
+                        ON c.pool_id=p.pool_id AND c.revision=p.configuration_revision
+                        WHERE p.session_id=dist_worker_reservations.session_id AND NOT p.admission_closed AND NOT c.suspended)
                     """, now, reservationId);
             if (claimed == 1) {
                 String operation = value(conn, "SELECT operation_id FROM dist_worker_reservations WHERE reservation_id=?", reservationId);
@@ -555,13 +729,15 @@ public final class JdbcWorkerReservationStore {
             lockSession(conn, session);
             String operation = lockReservation(conn, reservationId);
             int changed = update(conn, """
-                    UPDATE dist_worker_reservations SET cancel_requested_at=?,
+                    UPDATE dist_worker_reservations SET cancel_requested_at=?,next_retry_at=NULL,reconnect_verifier=NULL,registration_verifier=NULL,
                         terminated_at=CASE WHEN dispatch_claimed_at IS NULL THEN CAST(? AS BIGINT) ELSE terminated_at END
                     WHERE reservation_id=? AND demand_tier IN ('ESTIMATED','PREWARM') AND cancel_requested_at IS NULL
                         AND terminated_at IS NULL AND NOT EXISTS (
                             SELECT 1 FROM dist_partitions p WHERE p.session_id=? AND p.state IN ('PENDING','ASSIGNED','RUNNING'))
-                    """, now, now, reservationId, session);
+                        AND NOT EXISTS (SELECT 1 FROM dist_provisioning_events WHERE reservation_id=? AND step_code='FIRST_ASSIGNMENT')
+                    """, now, now, reservationId, session, reservationId);
             if (changed == 1) {
+                event(conn, operation, reservationId, JdbcProvisioningAuditStore.Step.SPECULATIVE_RECLAIM, now);
                 event(conn, operation, reservationId, JdbcProvisioningAuditStore.Step.RELEASE_REQUESTED, now);
             }
             return changed == 1;
@@ -572,7 +748,7 @@ public final class JdbcWorkerReservationStore {
         return store.transact("request worker release", conn -> {
             String operation = lockReservation(conn, reservationId);
             int changed = update(conn, """
-                    UPDATE dist_worker_reservations SET cancel_requested_at=?,
+                    UPDATE dist_worker_reservations SET cancel_requested_at=?,next_retry_at=NULL,reconnect_verifier=NULL,registration_verifier=NULL,
                         terminated_at=CASE WHEN dispatch_claimed_at IS NULL THEN CAST(? AS BIGINT) ELSE terminated_at END,
                         provider_state=CASE WHEN dispatch_claimed_at IS NULL THEN 'ABSENT' ELSE provider_state END
                     WHERE reservation_id=? AND cancel_requested_at IS NULL AND terminated_at IS NULL
@@ -585,28 +761,53 @@ public final class JdbcWorkerReservationStore {
     }
 
     public void observe(String reservationId, String eventId, WorkerReservation.Result result) {
-        store.transact("record provider observation", conn -> {
+        withStartupEvents("record provider observation", (conn, events) -> {
             String operation = lockReservation(conn, reservationId);
             if (value(conn, "SELECT event_id FROM dist_provisioning_events WHERE event_id=?", eventId) != null) {
                 return null;
             }
             long observed = result.lastObservedAt().toEpochMilli();
             boolean terminal = result.state() == WorkerReservation.State.TERMINAL || result.state() == WorkerReservation.State.ABSENT;
+            String firstUnknown = value(conn, "SELECT first_inconclusive_at FROM dist_worker_reservations WHERE reservation_id=?", reservationId);
+            boolean unknown = result.state() == WorkerReservation.State.UNKNOWN;
+            long retryDelay = unknown && firstUnknown != null
+                    ? Math.clamp(observed - Long.parseLong(firstUnknown), 5_000L, 120_000L) : 5_000L;
             int changed = update(conn, """
                     UPDATE dist_worker_reservations SET provider_state=?,provider_handle=COALESCE(?,provider_handle),
-                        last_observed_at=?,terminated_at=?,first_inconclusive_at=CASE WHEN ?='UNKNOWN'
+                        last_observed_at=?,terminated_at=?,next_retry_at=?,first_inconclusive_at=CASE WHEN ?='UNKNOWN'
                             THEN COALESCE(first_inconclusive_at,CAST(? AS BIGINT)) ELSE NULL END
                     WHERE reservation_id=? AND terminated_at IS NULL AND dispatch_claimed_at IS NOT NULL
                         AND (last_observed_at IS NULL OR last_observed_at<=?)
-                    """, result.state().name(), result.handle(), observed, terminal ? observed : null, result.state().name(),
+                    """, result.state().name(), result.handle(), observed, terminal ? observed : null, observed + retryDelay, result.state().name(),
                     observed, reservationId, observed);
             if (changed == 1) {
-                boolean unknown = result.state() == WorkerReservation.State.UNKNOWN;
-                var outcome = unknown ? JdbcProvisioningAuditStore.Outcome.WAITING : JdbcProvisioningAuditStore.Outcome.PASSED;
+                if (result.state() == WorkerReservation.State.ABSENT) {
+                    String session = value(conn, "SELECT session_id FROM dist_worker_reservations WHERE reservation_id=?", reservationId);
+                    if (update(conn, """
+                            UPDATE dist_session_placement SET admission_closed=TRUE,startup_state='FAILED',startup_changed_at=?,
+                                failure_reason='PROVIDER_DISPATCH_REJECTED' WHERE session_id=? AND NOT admission_closed
+                            """, observed, session) == 1) startupEvent(conn, events, session, WorkerStartupState.FAILED, observed);
+                }
+                if (result.reason() == WorkerReservation.Diagnostic.CANCELLATION_ACCEPTED) {
+                    String acknowledgement = reservationId + "/cancel-accepted";
+                    if (value(conn, "SELECT event_id FROM dist_provisioning_events WHERE event_id=?", acknowledgement) == null) {
+                        JdbcProvisioningAuditStore.append(conn, new JdbcProvisioningAuditStore.Event(0, acknowledgement, operation,
+                                reservationId, null, 1, JdbcProvisioningAuditStore.Source.PROVIDER, JdbcProvisioningAuditStore.Step.CANCELLATION_ACCEPTED,
+                                JdbcProvisioningAuditStore.Outcome.PASSED, null, observed));
+                    }
+                }
+                var outcome = result.state() == WorkerReservation.State.ABSENT ? JdbcProvisioningAuditStore.Outcome.FAILED
+                        : unknown ? JdbcProvisioningAuditStore.Outcome.WAITING : JdbcProvisioningAuditStore.Outcome.PASSED;
                 JdbcProvisioningAuditStore.append(conn, new JdbcProvisioningAuditStore.Event(0, eventId, operation,
                         reservationId, null, 1, JdbcProvisioningAuditStore.Source.PROVIDER,
-                        JdbcProvisioningAuditStore.Step.PROVIDER_OBSERVED, outcome,
-                        unknown ? JdbcProvisioningAuditStore.Diagnostic.UNKNOWN_DISPATCH : null, observed));
+                        switch (result.state()) {
+                            case QUEUED -> JdbcProvisioningAuditStore.Step.PROVIDER_QUEUED;
+                            case ACTIVE -> JdbcProvisioningAuditStore.Step.PROVIDER_ACTIVE;
+                            case TERMINAL -> JdbcProvisioningAuditStore.Step.RELEASE_CONFIRMED;
+                            default -> JdbcProvisioningAuditStore.Step.PROVIDER_OBSERVED;
+                        }, outcome,
+                        result.reason() != null ? JdbcProvisioningAuditStore.Diagnostic.valueOf(result.reason().name()) :
+                                unknown ? JdbcProvisioningAuditStore.Diagnostic.UNKNOWN_DISPATCH : null, observed));
             }
             return null;
         });
@@ -621,10 +822,44 @@ public final class JdbcWorkerReservationStore {
         return operation;
     }
 
+    public void linkReused(Slot slot, String borrowingOperation, long now) {
+        if (slot.operationId().equals(borrowingOperation)) return;
+        store.transact("link reused worker capacity", conn -> {
+            String reservation = slot.reservation().reservationId();
+            String owner = lockReservation(conn, reservation);
+            String event = UUID.nameUUIDFromBytes(("reuse:" + reservation + ":" + borrowingOperation)
+                    .getBytes(StandardCharsets.UTF_8)).toString();
+            if (value(conn, "SELECT event_id FROM dist_provisioning_events WHERE event_id=?", event) == null) {
+                JdbcProvisioningAuditStore.append(conn, new JdbcProvisioningAuditStore.Event(0, event, owner, reservation,
+                        borrowingOperation, 1, JdbcProvisioningAuditStore.Source.COORDINATOR, JdbcProvisioningAuditStore.Step.REUSED,
+                        JdbcProvisioningAuditStore.Outcome.PASSED, null, now));
+            }
+            return null;
+        });
+    }
+
+    public void recordReconciliation(Slot slot, String actor, long now) {
+        store.transact("audit requested reconciliation", conn -> {
+            var reservation = slot.reservation();
+            String owner = lockReservation(conn, reservation.reservationId());
+            String operation = UUID.randomUUID().toString();
+            update(conn, """
+                    INSERT INTO dist_provisioning_operations(operation_id,pool_id,session_id,initiator,operation_kind,created_at)
+                    VALUES (?,?,?,?,'RECONCILE',?)
+                    """, operation, reservation.poolId(), reservation.sessionId(), actor, now);
+            JdbcProvisioningAuditStore.append(conn, new JdbcProvisioningAuditStore.Event(0, operation, operation,
+                    reservation.reservationId(), owner, 1, JdbcProvisioningAuditStore.Source.ADMINISTRATOR,
+                    JdbcProvisioningAuditStore.Step.RECONCILE_REQUESTED, JdbcProvisioningAuditStore.Outcome.PASSED, null, now));
+            return null;
+        });
+    }
+
     public List<Slot> outstanding() {
         return store.transact("recover outstanding worker reservations", conn -> {
             try (var stmt = conn.prepareStatement("""
-                    SELECT r.*, c.configuration_json FROM dist_worker_reservations r JOIN dist_worker_pool_revisions c
+                    SELECT r.*, c.configuration_json, EXISTS (SELECT 1 FROM dist_provisioning_events e
+                        WHERE e.event_id = r.reservation_id || '/cancel-accepted') AS cancellation_accepted
+                    FROM dist_worker_reservations r JOIN dist_worker_pool_revisions c
                     ON c.pool_id=r.pool_id AND c.revision=r.configuration_revision
                     WHERE r.terminated_at IS NULL ORDER BY r.created_at,r.reservation_id
                     """); var rows = stmt.executeQuery()) {
@@ -637,7 +872,7 @@ public final class JdbcWorkerReservationStore {
                     slots.add(new Slot(reservation, rows.getString("provider_id"), rows.getString("operation_id"),
                             rows.getString("provider_handle"), WorkerReservation.State.valueOf(rows.getString("provider_state")),
                             rows.getObject("dispatch_claimed_at") != null, rows.getObject("cancel_requested_at") != null, rows.getString("demand_tier"),
-                            rows.getLong("created_at"), (Long) rows.getObject("registered_at")));
+                            rows.getLong("created_at"), (Long) rows.getObject("registered_at"), rows.getLong("next_retry_at"), rows.getBoolean("cancellation_accepted")));
                 }
                 return List.copyOf(slots);
             }
@@ -646,7 +881,7 @@ public final class JdbcWorkerReservationStore {
 
     private static void event(Connection conn, String operation, String reservation, JdbcProvisioningAuditStore.Step step,
                               long now) throws SQLException {
-        JdbcProvisioningAuditStore.append(conn, new JdbcProvisioningAuditStore.Event(0, reservation + "/" + step,
+        JdbcProvisioningAuditStore.append(conn, new JdbcProvisioningAuditStore.Event(0, (reservation == null ? operation : reservation) + "/" + step,
                 operation, reservation, null, 1, JdbcProvisioningAuditStore.Source.COORDINATOR, step,
                 JdbcProvisioningAuditStore.Outcome.PASSED, null, now));
     }

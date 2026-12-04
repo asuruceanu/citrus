@@ -49,12 +49,19 @@ public record WorkerReservation(String reservationId, String sessionId, String p
      * A provider observation. The opaque handle may be null. A diagnostic is safe for the
      * audit log and must omit credentials, raw responses and sensitive settings.
      */
-    public record Result(State state, String handle, String diagnostic, Instant lastObservedAt) {
+    public record Result(State state, String handle, String diagnostic, Instant lastObservedAt, Diagnostic reason) {
+        public Result(State state, String handle, String diagnostic, Instant lastObservedAt) {
+            this(state, handle, diagnostic, lastObservedAt, null);
+        }
+
         public Result {
             Objects.requireNonNull(state, "state");
             Objects.requireNonNull(lastObservedAt, "lastObservedAt");
         }
     }
+
+    /** Stable, nonsecret evidence codes for audit and recovery. */
+    public enum Diagnostic { ACCESS_DENIED, IDENTITY_UNVERIFIED, DISPATCH_REJECTED, CANCELLATION_ACCEPTED }
 
     public enum State {
         QUEUED,

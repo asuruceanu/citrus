@@ -46,6 +46,7 @@ import org.citrusframework.distribution.model.CompleteSessionRequest;
 import org.citrusframework.distribution.model.CreateSessionRequest;
 import org.citrusframework.distribution.model.HistoricalDurationsRequest;
 import org.citrusframework.distribution.model.HistoricalDurationsResponse;
+import org.citrusframework.distribution.model.ManagedSessionReceipt;
 import org.citrusframework.distribution.model.MissingDigestsRequest;
 import org.citrusframework.distribution.model.MissingDigestsResponse;
 import org.citrusframework.distribution.model.ReportLocalTestsRequest;
@@ -136,9 +137,28 @@ public class CoordinatorHttpClient {
         return DistributionJson.fromJson(response.body(), SessionDetailResponse.class);
     }
 
+    ManagedSessionReceipt getPlacement(String id) throws IOException, InterruptedException {
+        if (!id.matches("sess-[A-Za-z0-9-]+")) throw new IllegalArgumentException("Invalid distribution session ID");
+        long deadline = deadlineAfter(optionalRequestTimeout.toMillis());
+        var reply = sendBefore(requestBuilder("/api/v1/sessions/" + id + "/placement", deadline).GET().build(), deadline);
+        if (reply.statusCode() == 401 || reply.statusCode() == 403) throw new CredentialRejected("Coordinator denied placement access");
+        ensureSuccess(reply, "get placement");
+        return DistributionJson.fromJson(reply.body(), ManagedSessionReceipt.class);
+    }
+
     long awaitWorkerStartup(String id, String pool, long acceptedAt, long executionMs) throws IOException, InterruptedException {
+        long retryUntil = System.currentTimeMillis() + optionalRequestTimeout.toMillis();
         while (true) {
-            var placement = getSessionDetail(id).placement();
+            ManagedSessionReceipt placement;
+            try {
+                placement = getPlacement(id);
+            } catch (CredentialRejected denied) {
+                throw denied;
+            } catch (IOException transientFailure) {
+                if (System.currentTimeMillis() >= retryUntil) throw transientFailure;
+                Thread.sleep(200);
+                continue;
+            }
             if (placement == null || !pool.equals(placement.poolId())) throw new IOException("Strict worker placement was lost");
             switch (placement.startupState()) {
                 case READY -> {
@@ -153,7 +173,16 @@ public class CoordinatorHttpClient {
                 }
                 default -> throw new IOException("Coordinator did not record acceptance of remote work");
             }
-            Thread.sleep(500);
+            retryUntil = placement.registrationDeadline() + optionalRequestTimeout.toMillis();
+            long wait = Math.clamp(placement.registrationDeadline() - System.currentTimeMillis(), 100L, 5_000L);
+            try {
+                streamSessionEvents(id, placement.eventHighWaterMark(), wait,
+                        event -> CoordinatorEvent.WORKER_STARTUP.equals(event.type()));
+            } catch (CredentialRejected denied) {
+                throw denied;
+            } catch (IOException disconnected) {
+                // A new snapshot includes transitions committed across a disconnect or timeout.
+            }
         }
     }
 
@@ -333,6 +362,9 @@ public class CoordinatorHttpClient {
         HttpResponse<String> resp;
         try {
             resp = sendJsonPostWithDeadline(path, request);
+            if (ownerGeneration > 0 && request.submissionId() != null && resp.statusCode() >= 500) {
+                throw new IOException("Uncertain submission response");
+            }
         } catch (IOException lostReply) {
             if (ownerGeneration == 0 || request.submissionId() == null || lostReply instanceof CredentialRejected) throw lostReply;
             resp = sendJsonPostWithDeadline(path, request);

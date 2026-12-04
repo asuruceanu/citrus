@@ -129,8 +129,13 @@ final class HistoricalUsageAggregator {
 
     private static Map<String, Integer> allocate(List<JobDemandBucket> jobs, List<PoolSampleBucket> pools) {
         List<Demand> demands = new ArrayList<>();
+        Map<String, Integer> desired = new HashMap<>();
         for (JobDemandBucket job : jobs) {
-            List<PoolSampleBucket> compatible = pools.stream().filter(p -> !p.deleted())
+            if (job.selectedPoolId() != null) {
+                desired.merge(job.selectedPoolId(), job.activePartitions() + job.pendingPartitions(), Integer::sum);
+                continue;
+            }
+            List<PoolSampleBucket> compatible = pools.stream().filter(p -> !p.deleted() && !Boolean.FALSE.equals(p.eligibleForUnbound()))
                     .filter(p -> CapabilityMatcher.matches(job.requiredCapabilities(), p.capabilities())).toList();
             if (!compatible.isEmpty()) {
                 demands.add(new Demand(job, compatible, new TreeMap<>(job.requiredCapabilities()).toString()));
@@ -138,9 +143,8 @@ final class HistoricalUsageAggregator {
         }
         demands.sort(Comparator.comparingInt((Demand d) -> d.compatible().size()).thenComparing(Demand::requirements));
         Map<String, Integer> capacity = new HashMap<>();
-        Map<String, Integer> desired = new HashMap<>();
         for (PoolSampleBucket pool : pools) {
-            capacity.put(pool.poolId(), pool.connected());
+            capacity.put(pool.poolId(), Math.max(0, pool.connected() - desired.getOrDefault(pool.poolId(), 0)));
         }
         for (Demand demand : demands) {
             int remaining = demand.job().activePartitions() + demand.job().pendingPartitions();

@@ -16,7 +16,6 @@
 
 package org.citrusframework.distribution.coordinator;
 
-import java.util.List;
 import java.util.Map;
 
 import io.vertx.ext.web.Router;
@@ -25,7 +24,6 @@ import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.model.BuildSessionResponse;
 import org.citrusframework.distribution.model.SessionStatus;
 import org.citrusframework.distribution.model.WorkerDemandRequest;
-import org.citrusframework.distribution.provisioning.ProviderDescriptor;
 import org.citrusframework.distribution.store.JdbcAccountStore;
 import org.citrusframework.distribution.store.JdbcBrowserSessionStore;
 import org.citrusframework.distribution.store.JdbcWorkerReservationStore.Configuration;
@@ -42,6 +40,8 @@ record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoo
 
     void mount(Router router) {
         String sessions = "/api/v1/sessions/:sessionId";
+        router.get(sessions + "/placement").handler(ctx -> http.respond(ctx, 200,
+                () -> coordinator.provisioning.receipt(ctx.pathParam("sessionId"))));
         router.post(sessions + "/resume").handler(ctx -> http.respond(ctx, 200, () -> {
             var request = DistributionJson.fromJson(ctx.body().asString(), Resume.class);
             String session = ctx.pathParam("sessionId");
@@ -89,6 +89,11 @@ record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoo
             }
         }));
 
+        router.post("/api/v1/provisioning/audit/reservations/:id/reconcile").handler(ctx -> http.respond(ctx, 200, () -> {
+            coordinator.provisioning.reconcileReservation(ctx.pathParam("id"), http.identity(ctx).owner());
+            return Map.of("reconciled", true);
+        }));
+
         String pool = "/api/v1/agent-pools/:poolId/provisioning";
         router.get("/api/v1/provisioning/providers").handler(ctx -> http.respond(ctx, 200, coordinator.providers::descriptors));
         router.get(pool).handler(ctx -> http.respond(ctx, 200, () -> {
@@ -111,12 +116,15 @@ record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoo
         }));
     }
 
-    private List<ProviderDescriptor.ValidationError> validate(RoutingContext ctx) {
+    private Object validate(RoutingContext ctx) {
         if (http.identity(ctx).machine()) throw new JdbcBrowserSessionStore.Forbidden();
         var binding = DistributionJson.fromJson(ctx.body().asString(), Binding.class);
-        var errors = coordinator.providers.require(binding.providerId()).validate(binding.settings());
-        coordinator.store().provisioningAudit().validation(ctx.pathParam("poolId"), http.identity(ctx).owner(), errors.isEmpty(), now());
-        return errors;
+        var provider = coordinator.providers.require(binding.providerId());
+        var audit = coordinator.store().provisioningAudit();
+        String operation = audit.beginValidation(ctx.pathParam("poolId"), http.identity(ctx).owner(), now());
+        var report = provider.checkConfiguration(binding.settings());
+        audit.validation(operation, report, now());
+        return "true".equals(ctx.request().getParam("details")) ? report : report.errors();
     }
 
     static Configuration configuration(WorkerProvisionerRegistry providers, Binding binding) {
@@ -127,7 +135,7 @@ record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoo
         var errors = provider.validate(binding.settings());
         if (!errors.isEmpty()) throw new IllegalArgumentException("Invalid provider settings: " + errors);
         return new Configuration(descriptor.id(), binding.runnerProfile(), profile.version(), profile.capabilities(),
-                binding.settings(), binding.maxConcurrentWorkers(), binding.registrationTimeoutMs() == null ? 600_000 : binding.registrationTimeoutMs());
+                provider.snapshot(binding.settings()), binding.maxConcurrentWorkers(), binding.registrationTimeoutMs() == null ? 600_000 : binding.registrationTimeoutMs());
     }
 
     private long now() {

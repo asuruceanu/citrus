@@ -55,7 +55,7 @@ class WorkerProvisioningServiceTest {
             assertThat(prewarm.handle()).isNull();
             // Restart with no in-memory request or handle.
             service = service(database);
-            provider.now++;
+            provider.now += 5_000;
             service.reconcile();
             assertThat(database.workerReservations().outstanding().getFirst().handle()).isNotNull();
             assertThat(provider.dispatches).isEqualTo(1);
@@ -72,7 +72,12 @@ class WorkerProvisioningServiceTest {
             service.reconcile();
             service.reconcile();
             assertThat(provider.dispatches).isEqualTo(2);
-            assertThat(database.workerReservations().outstanding().getFirst().reservation().sessionId()).isEqualTo("b");
+            var replacement = database.workerReservations().outstanding().getFirst();
+            assertThat(replacement.reservation().sessionId()).isEqualTo("b");
+            assertThat(database.provisioningAudit().events(replacement.operationId(), 0, 100))
+                    .extracting(e -> e.step().name()).containsSubsequence("CAPACITY_WAIT", "RESERVED");
+            assertThat(database.provisioningAudit().events(prewarm.operationId(), 0, 100))
+                    .extracting(e -> e.step().name()).containsSubsequence("SPECULATIVE_RECLAIM", "RELEASE_REQUESTED");
         }
     }
 
@@ -126,6 +131,60 @@ class WorkerProvisioningServiceTest {
                     .receipt().ownershipGeneration()).isEqualTo(2);
             assertThatThrownBy(() -> ledger.verifyOwner("a", "launcher", "verifier", 1, 1_000_002))
                     .isInstanceOf(org.citrusframework.distribution.store.JdbcBrowserSessionStore.Forbidden.class);
+        }
+    }
+
+    @Test
+    void recordsBorrowedCapacityOnceAndAuditsOperatorReconciliation() {
+        try (var db = database()) {
+            var service = service(db);
+            service.prewarm("a");
+            service.reconcile();
+            var slot = db.workerReservations().outstanding().getFirst();
+            submit(db, "a", "module", demand());
+            service.reconcile();
+            service.reconcile();
+            service.reconcileReservation(slot.reservation().reservationId(), "operator");
+            var audit = db.provisioningAudit();
+            assertThat(audit.events(slot.operationId(), 0, 100))
+                    .filteredOn(e -> e.step().name().equals("REUSED")).hasSize(1);
+            var module = audit.operations("pool", "a", null, 0, 100).stream()
+                    .filter(o -> o.kind().equals("DEMAND")).findFirst().orElseThrow();
+            assertThat(module.requested()).isZero();
+            assertThat(audit.events(module.id(), 0, 100)).anyMatch(e -> e.step().name().equals("REUSED"));
+            assertThat(audit.operations("pool", "a", null, 0, 100)).anyMatch(o -> o.initiator().equals("operator"));
+            assertThat(provider.dispatches).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void admitsAtNineMinutesFiftyNineSecondsAndRejectsAtTheStartupDeadline() {
+        for (long elapsed : List.of(599_000L, 600_000L)) {
+            try (var db = database()) {
+                var service = service(db);
+                provider.now = 100;
+                submit(db, "a", "tests", demand());
+                service.reconcile();
+                var ledger = db.workerReservations();
+                var slot = ledger.outstanding().getFirst();
+                String id = slot.reservation().reservationId();
+                String verifier = org.citrusframework.distribution.auth.SessionService.digest("secret");
+                assertThat(ledger.authorizeRegistration(id, "pool", slot.handle(), "1", verifier, 1_000_000, 100)).isTrue();
+                var payload = new org.citrusframework.distribution.model.WorkerRegisterPayload("w", "host", "v", "pool",
+                        null, Map.of("os", "linux"), null, false, null, id, "a", "secret", "a".repeat(64));
+                provider.now += elapsed;
+                var admission = ledger.register("pool", payload, provider.now);
+                service.reconcile();
+                if (elapsed < 600_000) {
+                    assertThat(admission).isNotNull();
+                    assertThat(service.receipt("a").startupState()).isEqualTo(WorkerStartupState.READY);
+                    assertThat(service.receipt("a").startupChangedAt()).isEqualTo(599_100L);
+                } else {
+                    assertThat(admission).isNull();
+                    assertThat(service.receipt("a").failureReason()).isEqualTo("WORKER_START_TIMEOUT");
+                    assertThat(ledger.renew("a", "launcher", "verifier", 1, provider.now, 1_000_000)).isTrue();
+                }
+            }
         }
     }
 

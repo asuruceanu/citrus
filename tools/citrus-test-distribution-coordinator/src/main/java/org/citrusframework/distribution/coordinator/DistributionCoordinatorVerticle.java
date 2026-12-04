@@ -177,6 +177,10 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         // Mount WebSocket upgrade route BEFORE BodyHandler so HTTP upgrade stream is untouched
         router.get("/ws/v1/worker").handler(this::handleWorkerWebSocket);
 
+        router.post("/api/v1/worker-reservations/:reservationId/identity")
+                .handler(BodyHandler.create().setHandleFileUploads(false).setBodyLimit(32768))
+                .handler(this::exchangeWorkerIdentity);
+
         if (accountRoutes != null) {
             accountRoutes.mount(router);
         }
@@ -271,7 +275,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                     leaseTimerId = vertx.setPeriodic(5_000L, id -> leaseSweep =
                             runMaintenance(leaseSweep, coordinator::sweepExpiredLeases, "Lease sweep"));
                     provisioningTimerId = vertx.setPeriodic(2_000L, id -> provisioningSweep =
-                            runMaintenance(provisioningSweep, coordinator.provisioning::reconcile, "Worker provisioning"));
+                            runMaintenance(provisioningSweep, coordinator::reconcileProvisioning, "Worker provisioning"));
                     usageTimerId = vertx.setPeriodic(config.usageSampleIntervalMs(), id -> sampleUsage());
                 })
                 .<Void>mapEmpty()
@@ -503,7 +507,9 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
     void verifyOwner(RoutingContext ctx) {
         String session = ctx.pathParam("sessionId");
         var ledger = coordinator.store().workerReservations();
-        if (ledger.placement(session) == null) return;
+        var placement = ledger.placement(session);
+        if (placement == null) return;
+        config.poolUsePolicy().require(placement.receipt().poolId(), identity(ctx).owner());
         String owner = SessionCoordinator.ownerVerifier(ctx.request().getHeader("X-CTD-Owner"));
         long generation;
         try {
@@ -552,8 +558,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
             var inputs = new ArrayList<String>();
             if (req.classpathArtifacts() != null) req.classpathArtifacts().forEach(ref -> inputs.add(ref.sha256()));
             req.inputArtifacts().forEach(file -> inputs.add(file.artifact().sha256()));
-            return coordinator.submitWork(sessionId, req, () -> {
-                verifyOwner(ctx);
+            return coordinator.submitWork(sessionId, req, () -> verifyOwner(ctx), () -> {
                 if (caller.machine()) {
                     access.staging.requireReady(caller.bearerHash(), sessionId, inputs, blobCache::contains);
                 } else if (!inputs.isEmpty()) {
@@ -923,6 +928,22 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                 .onFailure(err -> writeError(ctx, err));
     }
 
+    private void exchangeWorkerIdentity(RoutingContext ctx) {
+        var request = ctx.request();
+        String authorization = request.getHeader("Authorization");
+        if (!request.isSSL() || authorization == null || !authorization.startsWith("Bearer ") || request.query() != null) {
+            writeJson(ctx, 401, Map.of("error", "Worker authentication required"));
+            return;
+        }
+        ctx.response().putHeader("Cache-Control", "no-store");
+        respond(ctx, 200, () -> {
+            var binding = coordinator.verifyWorkerUpgrade(request.getHeader("X-CTD-Pool-Id"),
+                    request.getHeader("X-CTD-Registration-Key-Id"), authorization.substring(7))
+                    .orElseThrow(JdbcBrowserSessionStore.Unauthorized::new);
+            return coordinator.exchangeWorkerIdentity(binding, ctx.pathParam("reservationId"), ctx.body().asString());
+        });
+    }
+
     private void handleWorkerWebSocket(RoutingContext ctx) {
         String auth = ctx.request().getHeader("Authorization");
         if (!ctx.request().isSSL() || auth == null || !auth.startsWith("Bearer ") || ctx.request().query() != null) {
@@ -959,6 +980,14 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                         if (!transport.closing) {
                             coordinator.registerBoundWorker(connectionId, binding, reg, transport::send, transport::closeRejected);
                         }
+                    }
+                } else if (WorkerWsMessage.WORKER_RECONNECT.equals(msg.type()) && !transport.registered) {
+                    var reg = DistributionJson.convert(msg.payload().get("registration"), WorkerRegisterPayload.class);
+                    var reconnect = DistributionJson.convert(msg.payload().get("resume"),
+                            org.citrusframework.distribution.model.WorkerReconnectPayload.class);
+                    synchronized (coordinator) {
+                        if (!transport.closing) coordinator.reconnectBoundWorker(connectionId, binding, reg, reconnect,
+                                transport::send, transport::closeRejected);
                     }
                 } else if (!transport.registered) {
                     transport.closeRejected();
