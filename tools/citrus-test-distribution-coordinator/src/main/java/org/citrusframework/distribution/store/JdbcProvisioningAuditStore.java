@@ -28,7 +28,7 @@ public final class JdbcProvisioningAuditStore {
 
     public enum Source { COORDINATOR, PROVIDER, MAVEN, ADMINISTRATOR }
     public enum Outcome { PASSED, FAILED, WAITING, SKIPPED }
-    public enum Step { RESERVED, DISPATCH_CLAIMED, PROVIDER_OBSERVED, RELEASE_REQUESTED, REGISTERED, REUSED }
+    public enum Step { RESERVED, DISPATCH_CLAIMED, PROVIDER_OBSERVED, RELEASE_REQUESTED, REGISTERED, REUSED, CONFIGURATION_CHECK }
     public enum Diagnostic { UNKNOWN_DISPATCH, ACCESS_DENIED, REGISTRATION_TIMEOUT, CAPACITY_UNAVAILABLE }
 
     public record Event(long sequence, String eventId, String operationId, String reservationId,
@@ -60,6 +60,56 @@ public final class JdbcProvisioningAuditStore {
                 """, event.eventId(), event.operationId(), event.reservationId(), event.relatedOperationId(),
                 event.attempt(), event.source().name(), event.step().name(), event.outcome().name(),
                 event.diagnostic() == null ? null : event.diagnostic().name(), event.occurredAt());
+    }
+
+
+    public record Operation(String id, String poolId, String sessionId, String initiator, String kind,
+                            long createdAt, long requested, long registered) {
+    }
+
+    public void validation(String pool, String actor, boolean passed, long now) {
+        store.transact("audit configuration check", conn -> {
+            String operation = java.util.UUID.randomUUID().toString();
+            update(conn, """
+                    INSERT INTO dist_provisioning_operations(operation_id,pool_id,session_id,initiator,operation_kind,created_at)
+                    VALUES (?,?,NULL,?,'VALIDATE',?)
+                    """, operation, pool == null ? "draft" : pool, actor, now);
+            append(conn, new Event(0, operation, operation, null, null, 1, Source.ADMINISTRATOR, Step.CONFIGURATION_CHECK,
+                    passed ? Outcome.PASSED : Outcome.FAILED, null, now));
+            return null;
+        });
+    }
+
+    public List<Operation> operations(String pool, String session, String outcome, int offset, int limit) {
+        if (offset < 0 || limit < 1 || limit > 1000) throw new IllegalArgumentException("Invalid audit page");
+        StringBuilder sql = new StringBuilder("""
+                SELECT o.*, (SELECT COUNT(*) FROM dist_worker_reservations r WHERE r.operation_id=o.operation_id) AS requested,
+                  (SELECT COUNT(*) FROM dist_worker_reservations r WHERE r.operation_id=o.operation_id AND r.registered_at IS NOT NULL) AS registered
+                FROM dist_provisioning_operations o WHERE 1=1
+                """);
+        List<String> filter = new ArrayList<>();
+        if (pool != null) { sql.append(" AND o.pool_id=?"); filter.add(pool); }
+        if (session != null) { sql.append(" AND o.session_id=?"); filter.add(session); }
+        if (outcome != null) {
+            sql.append(" AND EXISTS (SELECT 1 FROM dist_provisioning_events e WHERE e.operation_id=o.operation_id AND e.outcome=?)");
+            filter.add(Outcome.valueOf(outcome).name());
+        }
+        sql.append(" ORDER BY o.created_at DESC,o.operation_id OFFSET ? ROWS FETCH NEXT ? ROWS ONLY");
+        return store.transact("read provisioning operations", conn -> {
+            try (var stmt = conn.prepareStatement(sql.toString())) {
+                int i = 1;
+                for (String parameter : filter) stmt.setString(i++, parameter);
+                stmt.setInt(i++, offset);
+                stmt.setInt(i, limit);
+                var operations = new ArrayList<Operation>();
+                try (var rows = stmt.executeQuery()) {
+                    while (rows.next()) operations.add(new Operation(rows.getString("operation_id"), rows.getString("pool_id"),
+                            rows.getString("session_id"), rows.getString("initiator"), rows.getString("operation_kind"),
+                            rows.getLong("created_at"), rows.getLong("requested"), rows.getLong("registered")));
+                }
+                return List.copyOf(operations);
+            }
+        });
     }
 
     public List<Event> events(String operationId, long afterSequence, int limit) {

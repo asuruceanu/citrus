@@ -440,6 +440,20 @@ public class JdbcDistributionStore implements DistributionStore {
         });
     }
 
+    @Override
+    public void createManagedSession(BuildSessionRecord session, int partitionSize, String historyScope, int maxRetries,
+                                     String owner, SessionBinding binding) {
+        inTransaction("create managed session", conn -> {
+            writeSession(conn, session, partitionSize, historyScope, maxRetries);
+            JdbcAccountStore.update(conn, "INSERT INTO dist_run_owners (session_id,client_id) VALUES (?,?)", session.sessionId(), owner);
+            JdbcWorkerReservationStore.bindSession(conn, session.sessionId(), binding.poolId(), binding.revision(), owner,
+                    binding.ownershipVerifier(), binding.leaseUntil(), session.startedAt());
+            if (binding.prewarm()) {
+                JdbcWorkerReservationStore.prewarm(conn, session.sessionId(), session.startedAt());
+            }
+        });
+    }
+
     private void writeSession(Connection conn, BuildSessionRecord s, Integer requestedMaxPartitionSize, String historyScope,
                               Integer maxRetries) throws SQLException {
         try (PreparedStatement ps = conn.prepareStatement(upsertSessionSql)) {
@@ -550,6 +564,7 @@ public class JdbcDistributionStore implements DistributionStore {
         try (Connection conn = connection()) {
             conn.setAutoCommit(false);
             updateSessionStatus(conn, event.sessionId(), status, event.timestamp(), summary, failureReason);
+            JdbcAccountStore.update(conn, "UPDATE dist_session_placement SET admission_closed=TRUE WHERE session_id=?", event.sessionId());
             long sequence = insertEvent(conn, event, null);
             conn.commit();
             return sequence;
@@ -750,7 +765,7 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     @Override
-    public synchronized void insertAgentPool(AgentPoolRecord pool, StoredRegistrationKey initialKey) {
+    public synchronized void insertAgentPool(AgentPoolRecord pool, StoredRegistrationKey initialKey, JdbcWorkerReservationStore.Configuration binding) {
         if (initialKey != null && !pool.poolId().equals(initialKey.metadata().poolId())) {
             throw new IllegalArgumentException("Initial registration key belongs to a different pool");
         }
@@ -760,6 +775,7 @@ public class JdbcDistributionStore implements DistributionStore {
                 throw new JdbcAccountStore.Conflict("Pool name reserved for a provisioner");
             }
             insertPool(conn, pool);
+            if (binding != null) JdbcWorkerReservationStore.configure(conn, pool.poolId(), 0, binding);
             if (initialKey != null) {
                 insertRegistrationKey(conn, initialKey);
             }
@@ -1445,6 +1461,8 @@ public class JdbcDistributionStore implements DistributionStore {
                     }
                 }
             }
+            JdbcWorkerReservationStore.accept(conn, work.sessionId(), work.response().submissionId(), partitions,
+                    event.timestamp(), Boolean.TRUE.equals(event.data().get("eligibleWorker")));
             long sequence = insertEvent(conn, event, null);
             ps.setString(1, work.sessionId());
             ps.setString(2, work.response().submissionId());
@@ -1580,7 +1598,7 @@ public class JdbcDistributionStore implements DistributionStore {
         }
     }
 
-    private static long insertEvent(Connection conn, CoordinatorEvent event, String deliveryId) throws SQLException {
+    static long insertEvent(Connection conn, CoordinatorEvent event, String deliveryId) throws SQLException {
         String sql = "INSERT INTO dist_events (session_id, event_json, delivery_id, partition_id, is_assignment) VALUES (?, ?, ?, ?, ?)";
         try (PreparedStatement ps = conn.prepareStatement(sql, new String[] {"sequence_id"})) {
             ps.setString(1, event.sessionId());
