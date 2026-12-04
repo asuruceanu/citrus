@@ -150,10 +150,20 @@ public class DistributedLauncher implements Launcher {
             return;
         }
 
+        String selectedPool = System.getProperty(DistributionSettings.POOL_ID_PROPERTY);
+        boolean managed = selectedPool != null && !selectedPool.isBlank();
         if (extracted.remoteUnits().isEmpty()) {
             String sharedSessionId = System.getProperty(DistributionSettings.SESSION_ID_PROPERTY);
-            var delivery = new LocalResultDelivery(new CoordinatorHttpClient(DistributionSettings.getCoordinatorUrl(),
-                    DistributionSettings.ciClientId(), DistributionSettings.ciClientSecret(), DistributionSettings.getConnectTimeoutMs()), sharedSessionId, "local-host");
+            var localClient = new CoordinatorHttpClient(DistributionSettings.getCoordinatorUrl(),
+                    DistributionSettings.ciClientId(), DistributionSettings.ciClientSecret(), DistributionSettings.getConnectTimeoutMs());
+            if (managed) {
+                try {
+                    localClient.useForkOwner();
+                } catch (IOException | IllegalArgumentException e) {
+                    LOG.log(System.Logger.Level.WARNING, "Owner credentials unavailable for local result delivery", e);
+                }
+            }
+            var delivery = new LocalResultDelivery(localClient, sharedSessionId, "local-host");
             delivery.flush();
             LocalFallbackExecutor.executeLocally(delegate, extracted.localUnits(),
                     combineListeners(callListeners).toArray(TestExecutionListener[]::new), delivery);
@@ -166,13 +176,14 @@ public class DistributedLauncher implements Launcher {
         List<String> testJvmOptions = ForkedJvmOptions.capture();
 
         String coordinatorUrl = DistributionSettings.getCoordinatorUrl();
-        boolean fallbackLocal = DistributionSettings.isFallbackLocal();
+        boolean fallbackLocal = !managed && DistributionSettings.isFallbackLocal();
         String externalSessionId = System.getProperty(DistributionSettings.SESSION_ID_PROPERTY);
         boolean ownsSession = externalSessionId == null || externalSessionId.isBlank();
 
         CoordinatorHttpClient client = new CoordinatorHttpClient(
                 coordinatorUrl, DistributionSettings.ciClientId(), DistributionSettings.ciClientSecret(), DistributionSettings.getConnectTimeoutMs());
 
+        if (managed) configureManagedClient(client, externalSessionId, selectedPool);
         Path rootName = workspace.hostBaseDir().getFileName();
         String configuredProjectName = System.getProperty(DistributionSettings.PROJECT_NAME_PROPERTY);
         String projectName = configuredProjectName == null || configuredProjectName.isBlank()
@@ -182,7 +193,7 @@ public class DistributedLauncher implements Launcher {
             projectKey = "workspace:" + ClasspathPackager.sha256Hex(
                     workspace.hostBaseDir().toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
         }
-        boolean bypassRemote = shouldBypassRemoteDistribution(extracted, workspace, client,
+        boolean bypassRemote = !managed && shouldBypassRemoteDistribution(extracted, workspace, client,
                 DistributionSettings.historyScope(projectKey, projectName));
         if (Thread.currentThread().isInterrupted()) {
             throw new IllegalStateException("Citrus Test Distribution interrupted before test execution");
@@ -278,34 +289,46 @@ public class DistributedLauncher implements Launcher {
                 uploadable.putIfAbsent(input.artifact().sha256(), new ClasspathPackager.PackagedArtifact(
                         input.artifact(), workspace.cache().resolveBlobPath(input.artifact().sha256()), null));
             }
-            List<String> allDigests = List.copyOf(uploadable.keySet());
-            List<String> missing = client.findMissingDigests(sessionId, allDigests);
-            Set<String> missingSet = new HashSet<>(missing);
-
-            for (String sha : missing) {
-                ClasspathPackager.PackagedArtifact artifact = uploadable.get(sha);
-                if (artifact != null) {
-                    client.uploadArtifact(sessionId, artifact);
-                }
-            }
-
-            int uploadedCount = missingSet.size();
-            int cachedCount = Math.max(0, allDigests.size() - uploadedCount);
             String moduleName = System.getProperty(DistributionSettings.MODULE_NAME_PROPERTY, "default");
+            String submission = submissionId(ownsSession ? null : sessionId, moduleName, remoteUnits);
+            SubmitWorkResponse submitted;
+            try (var notice = managed ? new DiscoveryNotice(client, sessionId, java.util.UUID.randomUUID().toString()) : null) {
+                if (notice != null) notice.start(remoteUnits, workspace.outputPaths().isEmpty());
+                List<String> allDigests = List.copyOf(uploadable.keySet());
+                List<String> missing = client.findMissingDigests(sessionId, allDigests);
+                Set<String> missingSet = new HashSet<>(missing);
 
-            SubmitWorkResponse submitted = client.submitWork(sessionId, new SubmitWorkRequest(
-                    submissionId(ownsSession ? null : sessionId, moduleName, remoteUnits),
-                    moduleName,
-                    packaged.artifacts(),
-                    properties,
-                    remoteUnits,
-                    cachedCount,
-                    uploadedCount,
-                    inputs,
-                    workspace.outputPaths(),
-                    workspace.forkWorkspace() || requireFork,
-                    workspace.partitionPolicy(),
-                    workspace.workingDirectory()));
+                for (String sha : missing) {
+                    ClasspathPackager.PackagedArtifact artifact = uploadable.get(sha);
+                    if (artifact != null) {
+                        client.uploadArtifact(sessionId, artifact);
+                    }
+                }
+
+                int uploadedCount = missingSet.size();
+                int cachedCount = Math.max(0, allDigests.size() - uploadedCount);
+                submitted = client.submitWork(sessionId, new SubmitWorkRequest(
+                        submission,
+                        moduleName,
+                        packaged.artifacts(),
+                        properties,
+                        remoteUnits,
+                        cachedCount,
+                        uploadedCount,
+                        inputs,
+                        workspace.outputPaths(),
+                        workspace.forkWorkspace() || requireFork,
+                        workspace.partitionPolicy(),
+                        workspace.workingDirectory(), notice == null ? null : notice.submission));
+            } catch (IOException | RuntimeException rejection) {
+                if (managed && !extracted.localUnits().isEmpty()) {
+                    var delivery = new LocalResultDelivery(client, sessionId, "local-host");
+                    LocalFallbackExecutor.executeLocally(delegate, extracted.localUnits(),
+                            allListeners.toArray(TestExecutionListener[]::new), delivery);
+                    delivery.flush();
+                }
+                throw rejection;
+            }
 
             Set<String> submittedPartitions = Set.copyOf(submitted.partitionIds());
             Set<String> pendingPartitions = new HashSet<>(submitted.partitionIds());
@@ -323,6 +346,7 @@ public class DistributedLauncher implements Launcher {
                     ? new ArrayList<>() : null;
             try {
                 notifyTestPlanExecutionStarted(allListeners, testPlan);
+                Throwable executionFailure = null;
                 try {
                     var localDelivery = new LocalResultDelivery(client, sessionId, "local-host");
                     localDelivery.flush();
@@ -334,8 +358,9 @@ public class DistributedLauncher implements Launcher {
                         String streamSessionId = sessionId;
                         client.streamSessionEvents(
                                 sessionId,
-                                submitted.afterSequence(),
-                                DistributionSettings.getSessionTimeoutMs(),
+                                managed ? 0L : submitted.afterSequence(),
+                                managed ? client.awaitWorkerStartup(sessionId, selectedPool, java.util.Objects.requireNonNull(submitted.acceptedAt()),
+                                        DistributionSettings.getSessionTimeoutMs()) : DistributionSettings.getSessionTimeoutMs(),
                                 event -> handleCoordinatorEvent(event, replayer, reportWriter, submittedPartitions,
                                         pendingPartitions, lostUnits, unitsByKey, outcomes, client, streamSessionId, retainedLogs));
                     }
@@ -351,13 +376,20 @@ public class DistributedLauncher implements Launcher {
                         replayer.localUnitsDone(keysOf(lostUnits));
                         fallbackDelivery.flush();
                     }
+                } catch (Exception | Error failure) {
+                    executionFailure = failure;
+                    throw failure;
                 } finally {
                     replayer.finishStartedContainers();
                     notifyTestPlanExecutionFinished(allListeners, testPlan);
-                }
-
-                if (retainedLogs != null) {
-                    reportWriter.writeReports(Path.of(reportDirProp));
+                    if (retainedLogs != null) {
+                        try {
+                            reportWriter.writeReports(Path.of(reportDirProp));
+                        } catch (IOException | RuntimeException reportFailure) {
+                            if (executionFailure == null) throw reportFailure;
+                            executionFailure.addSuppressed(reportFailure);
+                        }
+                    }
                 }
 
                 RuntimeException outputFailure = outcomes.finish();
@@ -393,6 +425,64 @@ public class DistributedLauncher implements Launcher {
                 completeOwnedSessionOnFailure(client, sessionId, localStats, lostStats, e);
             }
             throw new IllegalStateException("Distributed test execution failed for session " + sessionId, e);
+        }
+    }
+
+    private static void configureManagedClient(CoordinatorHttpClient client, String session, String pool) {
+        try {
+            if (session == null) throw new IOException("A managed pool requires a Maven reactor session");
+            client.useForkOwner();
+            var placement = client.getPlacement(session);
+            if (placement == null || !pool.equals(placement.poolId())) throw new IOException("Coordinator did not acknowledge selected pool");
+        } catch (IOException e) {
+            throw new IllegalStateException("Cannot confirm strict placement on " + pool, e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while confirming worker placement", e);
+        }
+    }
+
+    private static final class DiscoveryNotice implements AutoCloseable {
+        private final CoordinatorHttpClient client;
+        private final String session;
+        private final String submission;
+        private java.util.concurrent.ScheduledExecutorService renewals;
+
+        DiscoveryNotice(CoordinatorHttpClient client, String session, String submission) {
+            this.client = client;
+            this.session = session;
+            this.submission = submission;
+        }
+
+        void start(List<WorkUnitSpec> units, boolean independentOutputs) throws IOException, InterruptedException {
+            Map<Map<String, String>, Integer> groups = new LinkedHashMap<>();
+            units.forEach(unit -> groups.merge(unit.requiredCapabilities(), 1, Integer::sum));
+            int size = DistributionSettings.findConfiguredMaxPartitionSize().orElse(1);
+            var estimate = new org.citrusframework.distribution.model.WorkerDemandRequest(groups.entrySet().stream()
+                    .map(e -> new org.citrusframework.distribution.model.WorkerDemandRequest.Group(e.getKey(),
+                            independentOutputs ? Math.ceilDiv(e.getValue(), size) : 1)).toList());
+            client.demand(session, submission, estimate);
+            renewals = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(
+                    Thread.ofPlatform().daemon().name("ctd-demand-renewal").factory());
+            renewals.scheduleWithFixedDelay(() -> {
+                try {
+                    client.demand(session, submission, estimate);
+                } catch (Exception e) {
+                    LOG.log(System.Logger.Level.WARNING, "Worker demand renewal failed for {0}", session);
+                }
+            }, 30, 30, java.util.concurrent.TimeUnit.SECONDS);
+        }
+
+        @Override
+        public void close() {
+            if (renewals != null) renewals.shutdownNow();
+            try {
+                client.demand(session, submission, null);
+            } catch (IOException e) {
+                LOG.log(System.Logger.Level.WARNING, "Could not withdraw worker demand for {0}", session);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 

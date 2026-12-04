@@ -70,10 +70,16 @@ final class AccountRoutes {
         mountCredentials(router);
         mountProvisioners(router);
         mountProviders(router);
+        router.get("/internal/setup-ready").handler(ctx -> ctx.vertx().executeBlocking(accounts::isSetup, false)
+                .onSuccess(initialized -> ctx.response().setStatusCode(initialized ? 204 : 503).end())
+                .onFailure(unavailable -> ctx.response().setStatusCode(503).end()));
         router.get("/api/setup/status").handler(ctx -> respond(ctx, accounts::isSetup));
         router.get("/api/auth/info").handler(ctx -> respond(ctx, () -> Map.of(
                 "registration", Map.of("enabled", accounts.registrationEnabled()), "github", Map.of("enabled", providers.read().available()))));
-        router.post("/api/setup/admin").handler(AccountRoutes::requireJson);
+        router.post("/api/setup/admin").handler(ctx -> {
+            if ("1".equals(ctx.request().getHeader("X-CTD-Public-Proxy"))) ctx.response().setStatusCode(403).end();
+            else ctx.next();
+        }).handler(AccountRoutes::requireJson);
         jsonBody(router.post("/api/setup/admin")).handler(ctx -> respond(ctx, () -> register(ctx.body().asString(), true)));
         router.post("/api/register").handler(AccountRoutes::requireJson);
         jsonBody(router.post("/api/register")).handler(ctx -> {

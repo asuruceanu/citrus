@@ -16,18 +16,43 @@
 
 set -eu
 
-if [ "$#" -ne 0 ]; then
-    printf 'Usage: %s\n' "${0##*/}" >&2
-    exit 2
-fi
+rancher=false
+case "$#:${1:-}" in
+    0:) ;;
+    1:--rancher) rancher=true ;;
+    *) printf 'Usage: %s [--rancher]\n' "${0##*/}" >&2; exit 2 ;;
+esac
 
 script_dir=$(CDPATH= cd "$(dirname "$0")" && pwd -P)
 cd "$script_dir"
 project_name=${COMPOSE_PROJECT_NAME:-citrus-test-distribution}
 
 compose() {
-    docker compose --project-name "$project_name" --file "$script_dir/compose.yaml" "$@"
+    if "$rancher"; then
+        docker compose --project-name "$project_name" -f "$script_dir/compose.yaml" -f "$script_dir/compose.rancher.yaml" "$@"
+    else
+        docker compose --project-name "$project_name" -f "$script_dir/compose.yaml" "$@"
+    fi
 }
+
+if "$rancher"; then
+    compose stop caddy
+    compose --profile independent-workers stop worker pool-init
+    compose up --detach --build --wait postgres coordinator
+    compose up --detach --no-deps --force-recreate local-admin
+    compose wait local-admin
+    compose exec -T coordinator curl --fail --silent --cacert /tls/ca.pem https://coordinator:8765/internal/setup-ready
+    compose up --detach --no-deps caddy
+    public_origin=$(compose exec -T coordinator printenv CITRUS_DIST_PUBLIC_ORIGIN)
+    if [ -z "$public_origin" ]; then
+        public_origin="https://$(compose exec -T caddy printenv CTD_PUBLIC_HOST)"
+        address=$(compose port caddy 443)
+        port=${address##*:}
+        [ "$port" = 443 ] || public_origin="$public_origin:$port"
+    fi
+    printf 'Citrus dashboard: %s/ui/index.html#overview\n' "$public_origin"
+    exit 0
+fi
 
 # The socket belongs to the Docker engine host, which may be a Linux VM.
 if [ -z "${CITRUS_DIST_DOCKER_GID:-}" ]; then

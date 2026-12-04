@@ -35,6 +35,17 @@
 
   <dependencies>
     <dependency>
+      <groupId>org.citrusframework</groupId>
+      <artifactId>citrus-test-distribution-provisioning-spi</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>org.citrusframework</groupId>
+      <artifactId>citrus-test-distribution-provisioner-github-actions</artifactId>
+      <version>${project.version}</version>
+      <scope>runtime</scope>
+    </dependency>
+    <dependency>
       <groupId>io.vertx</groupId>
       <artifactId>vertx-auth-oauth2</artifactId>
       <version>${vertx.version}</version>
@@ -157,7 +168,10 @@
             <goals><goal>test-jar</goal></goals>
             <configuration>
               <outputDirectory>${project.build.directory}</outputDirectory>
-              <includes><include>**/AuthenticatedTestCluster*.class</include></includes>
+              <includes>
+                <include>**/AuthenticatedTestCluster*.class</include>
+                <include>**/FakeWorkerProvisioner.class</include>
+              </includes>
             </configuration>
           </execution>
         </executions>

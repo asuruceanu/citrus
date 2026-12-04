@@ -51,6 +51,10 @@ public interface DistributionStore extends AutoCloseable {
 
     void initialize();
 
+    JdbcWorkerReservationStore workerReservations();
+
+    JdbcProvisioningAuditStore provisioningAudit();
+
     void saveSession(BuildSessionRecord session);
 
     /** Saves the session and its requested partition size. A non-positive size requests coordinator-managed sizing. */
@@ -68,6 +72,16 @@ public interface DistributionStore extends AutoCloseable {
         throw new UnsupportedOperationException("Run ownership requires a transactional store");
     }
 
+
+    record SessionBinding(String poolId, long revision, String ownershipVerifier, long leaseUntil, boolean prewarm) {
+        @Override
+        public String toString() {
+            return "SessionBinding[poolId=" + poolId + ", revision=" + revision + "]";
+        }
+    }
+
+    void createManagedSession(BuildSessionRecord session, int partitionSize, String historyScope, int maxRetries,
+                              String owner, SessionBinding binding);
 
     OptionalInt findSessionMaxRetries(String sessionId);
 
@@ -126,7 +140,11 @@ public interface DistributionStore extends AutoCloseable {
     void upsertAgentPool(AgentPoolRecord pool);
 
     /** Creates the pool together with its optional initial key. */
-    void insertAgentPool(AgentPoolRecord pool, StoredRegistrationKey initialKey);
+    default void insertAgentPool(AgentPoolRecord pool, StoredRegistrationKey initialKey) {
+        insertAgentPool(pool, initialKey, null);
+    }
+
+    void insertAgentPool(AgentPoolRecord pool, StoredRegistrationKey initialKey, JdbcWorkerReservationStore.Configuration binding);
 
     Optional<AgentPoolRecord> findAgentPool(String poolId);
 

@@ -31,6 +31,30 @@ The launcher prints the published dashboard URL. The default is [https://127.0.0
 
 If setup was interrupted after the coordinator created the administrator, the next launch can verify your login even if the initial API credential file is missing. The coordinator stores only a hash of the secret. Sign in, open **Account → API credentials**, revoke the **Default API Credential** whose secret was lost, and create a replacement if you need API access. Copy its secret when it is shown.
 
+## Rancher Desktop with GitHub Actions workers
+
+Use Compose 2.24.4 or later. Configure DNS and forward ports 80 and 443 for `ctd.citrus.org` to Caddy on the Mac. Set `CTD_PUBLIC_HOST` to use another hostname. Supply the private coordinator certificate for the DNS name `coordinator`, its key and CA using the TLS settings below.
+
+Mount the GitHub App credentials by setting `CTD_GITHUB_CREDENTIAL_DIR` to an operator-owned directory readable by the coordinator. Its `catalogue.json` maps a dashboard alias to an App installation and a signing key in the same directory. For example:
+
+```json
+{"ci-workers":{"appId":12345,"installationId":67890,"signingKey":"ci-workers.pem"}}
+```
+
+Grant the installation Actions write access in the repository containing the protected worker workflow. Start the coordinator from this directory:
+
+```sh
+./start.sh --rancher
+```
+
+The script merges `compose.yaml` and `compose.rancher.yaml`. The override resets the coordinator's published ports. Caddy is the sole public service and trusts the private coordinator CA. The script initializes the first administrator over private TLS and verifies database-backed readiness before starting Caddy. Public onboarding is blocked, including while the proxy is already running and the database is uninitialized. The default dashboard is https://ctd.citrus.org/ui/index.html#overview. This profile uses on-demand workers. The independent worker and pool initializer belong to a separate Compose profile.
+
+Keep the same Compose project and retain the `postgres-data`, `coordinator-data`, `local-admin-data`, `caddy-data` and `caddy-config` volumes when recreating containers. To inspect the merged configuration, run `docker compose -f compose.yaml -f compose.rancher.yaml config`. To repeat the private bootstrap and persistence checks with isolated local containers, set `CTD_TEST_COORDINATOR_IMAGE` to the locally built coordinator image and run `python3 tests/rancher-bootstrap.py`.
+
+Create an on-demand pool in the dashboard using the credential alias and a protected workflow ref. Configure `CITRUS_DIST_POOL_USE_GRANTS` as a JSON map from pool ID to allowed launcher client IDs, for example `{"abcd1234":["build-client-id"]}`, and recreate the coordinator with the same Compose files. Publish the reviewed worker image using the separate image publication workflow. In the worker repository, protect the environment `ctd-<poolId>` and restrict it to the trusted ref. Set its `CTD_WORKER_DIGEST` variable to the published `sha256:…` digest and `CTD_COORDINATOR_ORIGIN` to the public HTTPS origin.
+
+From a private operator client issue a registration key for this pool. Install its three fields in the protected environment secret `CTD_POOL_KEY` as a single JSON object with keys `poolId`, `keyId` and `secret`. Save only the expected key ID in the pool configuration. For rotation, stage the new key, update the environment secret and binding, then retire the prior key after its jobs drain. Keep old App aliases available until every reservation using their revisions is terminal. If a job's state cannot be verified, restore the original alias's access to the repository and workflow. The reservation occupies capacity until the coordinator can verify the outcome.
+
 ## Coordinator
 
 The coordinator receives test submissions from host Maven builds, schedules partitions on the workers,

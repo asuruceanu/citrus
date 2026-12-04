@@ -142,7 +142,7 @@ class DistributionUiResourcesTest {
                     .contains("session-modules")
                     .contains("<title>")
                     .contains("fitBarLabel")
-                    .contains("class=\"waterfall-worker-label\"", "<title>${workerLabel}</title>",
+                    .contains("class=\"waterfall-worker-label\"", "<title>${laneLabel}</title>",
                             "${fitWorkerLaneLabel(workerLabel)}")
                     .contains("partitionTiming")
                     .contains("function paginate(")

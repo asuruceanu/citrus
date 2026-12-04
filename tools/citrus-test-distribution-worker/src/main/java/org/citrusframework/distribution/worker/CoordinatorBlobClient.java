@@ -62,7 +62,7 @@ import org.slf4j.LoggerFactory;
  * download that fails verification is retried once. Reads time out after a period without data, and temporary files
  * are removed on every outcome.
  */
-final class CoordinatorBlobClient implements AutoCloseable {
+final class CoordinatorBlobClient implements AutoCloseable, PartitionBlobs {
 
     private static final Logger LOG = LoggerFactory.getLogger(CoordinatorBlobClient.class);
 
@@ -111,7 +111,8 @@ final class CoordinatorBlobClient implements AutoCloseable {
      * @throws IOException if the declared size exceeds {@link ClasspathPackager#MAX_BLOB_BYTES}, or the blob cannot be
      *                     downloaded, stored or verified
      */
-    Path ensureCached(ArtifactRef artifact) throws IOException, InterruptedException {
+    @Override
+    public Path ensureCached(ArtifactRef artifact) throws IOException, InterruptedException {
         return ensureCached(artifact.sha256(), artifact.sizeBytes());
     }
 
@@ -151,7 +152,8 @@ final class CoordinatorBlobClient implements AutoCloseable {
     /**
      * Uploads the cached blobs among {@code digests} that the coordinator does not have yet.
      */
-    void uploadMissing(List<String> digests) throws IOException, InterruptedException {
+    @Override
+    public void uploadMissing(List<String> digests) throws IOException, InterruptedException {
         if (digests.isEmpty()) {
             return;
         }
@@ -187,7 +189,8 @@ final class CoordinatorBlobClient implements AutoCloseable {
      *
      * @throws IOException when the coordinator does not answer 200/201 in time
      */
-    ArtifactRef uploadTestLog(String sessionId, Path file) throws IOException, InterruptedException {
+    @Override
+    public ArtifactRef uploadTestLog(String sessionId, Path file) throws IOException, InterruptedException {
         String sha256 = ClasspathPackager.sha256Hex(file);
         long size = Files.size(file);
         HttpRequest put = request("/api/v1/sessions/" + URLEncoder.encode(sessionId, StandardCharsets.UTF_8)

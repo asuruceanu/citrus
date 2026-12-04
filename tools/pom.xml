@@ -25,6 +25,8 @@
     <module>agent</module>
     <module>citrus-test-distribution-protocol</module>
     <module>citrus-test-distribution-ui</module>
+    <module>citrus-test-distribution-provisioning-spi</module>
+    <module>citrus-test-distribution-provisioner-github-actions</module>
     <module>citrus-test-distribution-coordinator</module>
     <module>citrus-test-distribution-worker</module>
     <module>citrus-test-distribution</module>

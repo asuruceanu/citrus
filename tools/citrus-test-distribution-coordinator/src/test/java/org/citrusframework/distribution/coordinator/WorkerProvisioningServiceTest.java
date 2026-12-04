@@ -1,0 +1,248 @@
+/*
+ * Copyright the original author or authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.citrusframework.distribution.coordinator;
+
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+
+import org.citrusframework.distribution.model.AgentPoolRecord;
+import org.citrusframework.distribution.model.BuildSessionRecord;
+import org.citrusframework.distribution.model.CoordinatorEvent;
+import org.citrusframework.distribution.model.PartitionRecord;
+import org.citrusframework.distribution.model.PartitionState;
+import org.citrusframework.distribution.model.SessionStatus;
+import org.citrusframework.distribution.model.SubmitWorkRequest;
+import org.citrusframework.distribution.model.SubmitWorkResponse;
+import org.citrusframework.distribution.model.WorkerDemandRequest;
+import org.citrusframework.distribution.model.WorkerStartupState;
+import org.citrusframework.distribution.provisioning.WorkerReservation;
+import org.citrusframework.distribution.store.DistributionStore;
+import org.citrusframework.distribution.store.JdbcDistributionStore;
+import org.citrusframework.distribution.store.JdbcWorkerReservationStore;
+import org.junit.jupiter.api.Test;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class WorkerProvisioningServiceTest {
+    private final FakeWorkerProvisioner provider = new FakeWorkerProvisioner();
+
+    @Test
+    void reclaimsPrewarmForAcceptedWorkOnlyAfterConfirmedTermination() {
+        try (var database = database()) {
+            var service = service(database);
+            provider.loseNextReply = true;
+            service.prewarm("a");
+            service.reconcile();
+            assertThat(provider.dispatches).isEqualTo(1);
+            var prewarm = database.workerReservations().outstanding().getFirst();
+            assertThat(prewarm.handle()).isNull();
+            // Restart with no in-memory request or handle.
+            service = service(database);
+            provider.now += 5_000;
+            service.reconcile();
+            assertThat(database.workerReservations().outstanding().getFirst().handle()).isNotNull();
+            assertThat(provider.dispatches).isEqualTo(1);
+
+            service.notice("b", "tests", demand());
+            service.reconcile();
+            assertThat(database.workerReservations().outstanding().getFirst().releaseRequested()).isFalse();
+            submit(database, "b", "tests", demand());
+            service.reconcile();
+            assertThat(database.workerReservations().outstanding().getFirst().releaseRequested()).isTrue();
+            assertThat(provider.dispatches).isEqualTo(1);
+            provider.jobs.put(prewarm.reservation().reservationId(), WorkerReservation.State.TERMINAL);
+            provider.now++;
+            service.reconcile();
+            service.reconcile();
+            assertThat(provider.dispatches).isEqualTo(2);
+            var replacement = database.workerReservations().outstanding().getFirst();
+            assertThat(replacement.reservation().sessionId()).isEqualTo("b");
+            assertThat(database.provisioningAudit().events(replacement.operationId(), 0, 100))
+                    .extracting(e -> e.step().name()).containsSubsequence("CAPACITY_WAIT", "RESERVED");
+            assertThat(database.provisioningAudit().events(prewarm.operationId(), 0, 100))
+                    .extracting(e -> e.step().name()).containsSubsequence("SPECULATIVE_RECLAIM", "RELEASE_REQUESTED");
+        }
+    }
+
+    @Test
+    void expiresOnceAtDeadlineAndRejectsAnIncompatibleModuleBeforeAcceptance() {
+        try (var database = database()) {
+            var service = service(database);
+            var incompatible = new WorkerDemandRequest(List.of(new WorkerDemandRequest.Group(Map.of("os", "windows"), 1)));
+            assertThatThrownBy(() -> submit(database, "a", "invalid", incompatible))
+                    .hasMessageContaining("UNSATISFIABLE_POOL_CAPABILITIES").hasMessageContaining("windows");
+            assertThat(service.receipt("a").startupState()).isEqualTo(WorkerStartupState.NOT_STARTED);
+            provider.now = 100;
+            submit(database, "a", "first", demand());
+            provider.now = 599_999;
+            submit(database, "a", "second", demand());
+            assertThat(service.receipt("a").registrationDeadline()).isEqualTo(600_100L);
+            service.reconcile();
+            provider.now = 600_100;
+            service.reconcile();
+            assertThat(service.receipt("a").startupState()).isEqualTo(WorkerStartupState.FAILED);
+            assertThat(service.receipt("a").failureReason()).isEqualTo("WORKER_START_TIMEOUT");
+            assertThat(database.workerReservations().outstanding()).allMatch(JdbcWorkerReservationStore.Slot::releaseRequested);
+        }
+    }
+
+
+    @Test
+    void withdrawalTombstonePreventsLateAcceptanceAndReleasesTheSlot() {
+        try (var database = database()) {
+            var service = service(database);
+            service.notice("a", "upload", demand());
+            service.reconcile();
+            database.workerReservations().withdraw("a", "upload", ++provider.now);
+            service.notice("a", "upload", demand());
+            service.reconcile();
+            assertThat(database.workerReservations().outstanding().getFirst().releaseRequested()).isTrue();
+            assertThatThrownBy(() -> submit(database, "a", "upload", demand())).hasMessageContaining("withdrawn");
+            assertThat(service.receipt("a").startupState()).isEqualTo(WorkerStartupState.NOT_STARTED);
+        }
+    }
+
+    @Test
+    void retriesTheSameReservationAfterTransientCredentialFailure() {
+        try (var database = database()) {
+            var service = service(database);
+            service.prewarm("a");
+            provider.retryCredentials = true;
+            service.reconcile();
+            var original = database.workerReservations().outstanding().getFirst();
+            assertThat(original.dispatchClaimed()).isFalse();
+            service.reconcile();
+            assertThat(provider.dispatches).isZero();
+            provider.now += 5_000;
+            service.reconcile();
+            var retried = database.workerReservations().outstanding().getFirst();
+            assertThat(retried.reservation()).isEqualTo(original.reservation());
+            assertThat(retried.handle()).isNotNull();
+            assertThat(provider.dispatches).isOne();
+        }
+    }
+
+    @Test
+    void transfersExpiredOwnershipAndFencesThePreviousLauncher() {
+        try (var database = database()) {
+            var ledger = database.workerReservations();
+            assertThatThrownBy(() -> ledger.resume("a", "launcher", "second", "pool", "a", "abc", 999_999, 10, 100))
+                    .hasMessageContaining("live owner");
+            assertThat(ledger.resume("a", "launcher", "second", null, "a", "abc", 1_000_000, 10, 100)
+                    .receipt().ownershipGeneration()).isEqualTo(2);
+            assertThat(ledger.resume("a", "launcher", "second", null, "a", "abc", 1_000_001, 10, 100)
+                    .receipt().ownershipGeneration()).isEqualTo(2);
+            assertThatThrownBy(() -> ledger.verifyOwner("a", "launcher", "verifier", 1, 1_000_002))
+                    .isInstanceOf(org.citrusframework.distribution.store.JdbcBrowserSessionStore.Forbidden.class);
+        }
+    }
+
+    @Test
+    void recordsBorrowedCapacityOnceAndAuditsOperatorReconciliation() {
+        try (var db = database()) {
+            var service = service(db);
+            service.prewarm("a");
+            service.reconcile();
+            var slot = db.workerReservations().outstanding().getFirst();
+            submit(db, "a", "module", demand());
+            service.reconcile();
+            service.reconcile();
+            service.reconcileReservation(slot.reservation().reservationId(), "operator");
+            var audit = db.provisioningAudit();
+            assertThat(audit.events(slot.operationId(), 0, 100))
+                    .filteredOn(e -> e.step().name().equals("REUSED")).hasSize(1);
+            var module = audit.operations("pool", "a", null, 0, 100).stream()
+                    .filter(o -> o.kind().equals("DEMAND")).findFirst().orElseThrow();
+            assertThat(module.requested()).isZero();
+            assertThat(audit.events(module.id(), 0, 100)).anyMatch(e -> e.step().name().equals("REUSED"));
+            assertThat(audit.operations("pool", "a", null, 0, 100)).anyMatch(o -> o.initiator().equals("operator"));
+            assertThat(provider.dispatches).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void admitsAtNineMinutesFiftyNineSecondsAndRejectsAtTheStartupDeadline() {
+        for (long elapsed : List.of(599_000L, 600_000L)) {
+            try (var db = database()) {
+                var service = service(db);
+                provider.now = 100;
+                submit(db, "a", "tests", demand());
+                service.reconcile();
+                var ledger = db.workerReservations();
+                var slot = ledger.outstanding().getFirst();
+                String id = slot.reservation().reservationId();
+                String verifier = org.citrusframework.distribution.auth.SessionService.digest("secret");
+                assertThat(ledger.authorizeRegistration(id, "pool", slot.handle(), "1", verifier, 1_000_000, 100)).isTrue();
+                var payload = new org.citrusframework.distribution.model.WorkerRegisterPayload("w", "host", "v", "pool",
+                        null, Map.of("os", "linux"), null, false, null, id, "a", "secret", "a".repeat(64));
+                provider.now += elapsed;
+                var admission = ledger.register("pool", payload, provider.now);
+                service.reconcile();
+                if (elapsed < 600_000) {
+                    assertThat(admission).isNotNull();
+                    assertThat(service.receipt("a").startupState()).isEqualTo(WorkerStartupState.READY);
+                    assertThat(service.receipt("a").startupChangedAt()).isEqualTo(599_100L);
+                } else {
+                    assertThat(admission).isNull();
+                    assertThat(service.receipt("a").failureReason()).isEqualTo("WORKER_START_TIMEOUT");
+                    assertThat(ledger.renew("a", "launcher", "verifier", 1, provider.now, 1_000_000)).isTrue();
+                }
+            }
+        }
+    }
+
+    private void submit(JdbcDistributionStore db, String session, String submission, WorkerDemandRequest demand) {
+        var partitions = new java.util.ArrayList<PartitionRecord>();
+        for (var group : demand.groups()) {
+            for (int i = 0; i < group.parallelBatches(); i++) {
+                partitions.add(new PartitionRecord(UUID.randomUUID().toString(), session, null, PartitionState.PENDING,
+                        0, 100, 0, 0, group.requirements(), List.of()));
+            }
+        }
+        var req = new SubmitWorkRequest(submission, "module", List.of(), Map.of(), List.of(), 0, 0);
+        var receipt = new SubmitWorkResponse(submission, partitions.size(), partitions.stream().map(PartitionRecord::partitionId).toList(), 0, 0);
+        var event = new CoordinatorEvent(0, "work.submitted", session, null, null, provider.now, Map.of());
+        db.saveWorkSubmission(new DistributionStore.RecoverableWork(session, req, receipt, 0), partitions, event);
+    }
+
+    private WorkerProvisioningService service(JdbcDistributionStore database) {
+        return new WorkerProvisioningService(database.workerReservations(), id -> provider,
+                new PoolUsePolicy(Map.of("pool", Set.of("launcher"))), () -> provider.now, 60_000);
+    }
+
+    private static WorkerDemandRequest demand() {
+        return new WorkerDemandRequest(List.of(new WorkerDemandRequest.Group(Map.of("os", "linux"), 1)));
+    }
+
+    private static JdbcDistributionStore database() {
+        var database = new JdbcDistributionStore("jdbc:hsqldb:mem:" + UUID.randomUUID(), "SA", "");
+        database.initialize();
+        database.upsertAgentPool(new AgentPoolRecord("pool", "Workers", Map.of(), 1, 1, 1));
+        var ledger = database.workerReservations();
+        ledger.configure("pool", 0, new JdbcWorkerReservationStore.Configuration("fake", "small", 1,
+                Map.of("os", "linux"), Map.of(), 1, 600_000));
+        for (String session : List.of("a", "b")) {
+            database.saveSession(new BuildSessionRecord(session, session, "main", "abc", SessionStatus.RUNNING,
+                    1, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+            ledger.bindSession(session, "pool", 1, "launcher", "verifier", 1_000_000, 1);
+        }
+        return database;
+    }
+}

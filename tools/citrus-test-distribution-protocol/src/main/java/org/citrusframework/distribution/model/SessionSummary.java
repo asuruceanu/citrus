@@ -24,6 +24,13 @@ public record SessionSummary(
         int totalBlobs,
         int cachedBlobs,
         long serialDurationMs,
-        long wallDurationMs
+        long wallDurationMs,
+        String startupFailureReason
 ) {
+
+    public SessionSummary(int totalTests, int passedTests, int failedTests, int skippedTests, int totalBlobs,
+                          int cachedBlobs, long serialDurationMs, long wallDurationMs) {
+        this(totalTests, passedTests, failedTests, skippedTests, totalBlobs, cachedBlobs, serialDurationMs,
+                wallDurationMs, null);
+    }
 }

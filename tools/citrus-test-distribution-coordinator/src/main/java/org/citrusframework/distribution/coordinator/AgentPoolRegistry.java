@@ -75,7 +75,7 @@ final class AgentPoolRegistry {
         int headroom = splitAheadWorkers == null ? previous.splitAheadWorkers() : splitAheadWorkers;
         validateSplitAhead(headroom);
         var updated = new AgentPoolRecord(previous.poolId(), name.trim(), capabilities, previous.priorityOrder(),
-                previous.createdAt(), now, headroom);
+                previous.createdAt(), now, headroom, previous.provisioningRevision(), previous.maxConcurrentWorkers());
         store.upsertAgentPool(updated);
         pools.put(updated.poolId(), updated);
         return updated;

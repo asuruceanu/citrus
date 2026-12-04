@@ -164,7 +164,7 @@ final class ForkedPartitionRunner implements PartitionRunner {
     private final Object forkStartMonitor = new Object();
     private volatile boolean stopping;
     private final WorkerFileCache sharedCache;
-    private final CoordinatorBlobClient sharedBlobs;
+    private final PartitionBlobs sharedBlobs;
     private final long handshakeTimeoutMs;
     private final BiConsumer<PartitionAssignPayload, InputPreparation> inputsReady;
     /** Whether the coordinator accepts test log blobs; asked when a partition's log is ready to upload. */
@@ -173,7 +173,7 @@ final class ForkedPartitionRunner implements PartitionRunner {
     /**
      * Runs partitions against the worker's shared cache and blob client, both owned by the caller.
      */
-    ForkedPartitionRunner(DistributionWorkerConfig config, WorkerFileCache cache, CoordinatorBlobClient blobs) {
+    ForkedPartitionRunner(DistributionWorkerConfig config, WorkerFileCache cache, PartitionBlobs blobs) {
         this(config, cache, blobs, (assignment, preparation) -> {});
     }
 
@@ -190,7 +190,7 @@ final class ForkedPartitionRunner implements PartitionRunner {
         this(config, null, null, (assignment, preparation) -> {}, testOutputAccepted);
     }
 
-    ForkedPartitionRunner(DistributionWorkerConfig config, WorkerFileCache cache, CoordinatorBlobClient blobs,
+    ForkedPartitionRunner(DistributionWorkerConfig config, WorkerFileCache cache, PartitionBlobs blobs,
                           BiConsumer<PartitionAssignPayload, InputPreparation> inputsReady) {
         this(config, cache, blobs, inputsReady, () -> true);
     }
@@ -200,7 +200,7 @@ final class ForkedPartitionRunner implements PartitionRunner {
      *                           time the partition's log is deleted without any request, so an older coordinator never
      *                           receives a PUT it does not know
      */
-    ForkedPartitionRunner(DistributionWorkerConfig config, WorkerFileCache cache, CoordinatorBlobClient blobs,
+    ForkedPartitionRunner(DistributionWorkerConfig config, WorkerFileCache cache, PartitionBlobs blobs,
                           BiConsumer<PartitionAssignPayload, InputPreparation> inputsReady,
                           BooleanSupplier testOutputAccepted) {
         this.config = Objects.requireNonNull(config, "config");
@@ -244,7 +244,7 @@ final class ForkedPartitionRunner implements PartitionRunner {
                                                                      CancellationToken cancellationToken,
                                                                      Consumer<WorkerTestEventPayload> eventSink,
                                                                      WorkerFileCache cache,
-                                                                     CoordinatorBlobClient blobs) {
+                                                                     PartitionBlobs blobs) {
         ActiveFork fork = new ActiveFork();
         Lock startLock = JVM_FORK_START_FENCE.readLock();
         startLock.lock();
@@ -499,7 +499,7 @@ final class ForkedPartitionRunner implements PartitionRunner {
      * (nothing printed, capture off), the coordinator does not accept test logs ({@code accepted} is {@code false}: no
      * request is made) or the upload fails: a log problem never fails the partition.
      */
-    private static ArtifactRef uploadTestLog(CoordinatorBlobClient blobs, PartitionAssignPayload assignment,
+    private static ArtifactRef uploadTestLog(PartitionBlobs blobs, PartitionAssignPayload assignment,
                                              Path testLog, boolean accepted) {
         if (testLog == null) {
             return null;

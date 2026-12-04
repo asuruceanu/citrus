@@ -24,8 +24,14 @@ public record SubmitWorkResponse(
         List<String> partitionIds,
         int cachedBlobs,
         int uploadedBlobs,
-        Long afterSequence
+        Long afterSequence,
+        Long acceptedAt
 ) {
+    public SubmitWorkResponse(String submissionId, int partitionsCreated, List<String> partitionIds,
+                              int cachedBlobs, int uploadedBlobs, Long afterSequence) {
+        this(submissionId, partitionsCreated, partitionIds, cachedBlobs, uploadedBlobs, afterSequence, null);
+    }
+
     public SubmitWorkResponse {
         // Older coordinators and stored submission receipts have no stream cursor.
         afterSequence = afterSequence == null ? 0L : afterSequence;
@@ -37,6 +43,6 @@ public record SubmitWorkResponse(
     }
 
     public SubmitWorkResponse withAfterSequence(long sequence) {
-        return new SubmitWorkResponse(submissionId, partitionsCreated, partitionIds, cachedBlobs, uploadedBlobs, sequence);
+        return new SubmitWorkResponse(submissionId, partitionsCreated, partitionIds, cachedBlobs, uploadedBlobs, sequence, acceptedAt);
     }
 }

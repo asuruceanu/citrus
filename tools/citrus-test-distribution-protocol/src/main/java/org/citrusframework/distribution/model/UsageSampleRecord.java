@@ -39,8 +39,14 @@ public record UsageSampleRecord(
             int activeSessions,
             int activePartitions,
             int pendingPartitions,
-            List<String> activeSessionIds
+            List<String> activeSessionIds,
+            String selectedPoolId
     ) {
+
+        public JobDemandBucket(Map<String, String> requiredCapabilities, int activeSessions, int activePartitions,
+                               int pendingPartitions, List<String> activeSessionIds) {
+            this(requiredCapabilities, activeSessions, activePartitions, pendingPartitions, activeSessionIds, null);
+        }
 
         public JobDemandBucket {
             activeSessionIds = activeSessionIds == null ? List.of() : List.copyOf(activeSessionIds);
@@ -60,8 +66,14 @@ public record UsageSampleRecord(
             Map<String, String> capabilities,
             int connected,
             int utilized,
-            boolean deleted
+            boolean deleted,
+            Boolean eligibleForUnbound
     ) {
+
+        public PoolSampleBucket(String poolId, String displayName, int priorityOrder,
+                                Map<String, String> capabilities, int connected, int utilized, boolean deleted) {
+            this(poolId, displayName, priorityOrder, capabilities, connected, utilized, deleted, null);
+        }
 
         public PoolSampleBucket {
             capabilities = capabilities == null ? Map.of() : Map.copyOf(capabilities);

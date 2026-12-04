@@ -40,7 +40,7 @@ public final class AuthenticatedTestCluster {
             Path p12 = dir.resolve("keys.p12");
             var gen = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "keytool").toString(),
                     "-genkeypair", "-alias", "server", "-keyalg", "RSA", "-storetype", "PKCS12", "-keystore",
-                    p12.toString(), "-storepass", pass, "-dname", "CN=localhost", "-ext", "SAN=IP:127.0.0.1,DNS:localhost").start();
+                    p12.toString(), "-storepass", pass, "-dname", "CN=localhost", "-ext", "SAN=IP:127.0.0.1,DNS:localhost,DNS:host.docker.internal").start();
             if (gen.waitFor() != 0) throw new IllegalStateException("Test certificate generation failed");
             var store = KeyStore.getInstance(p12.toFile(),pass.toCharArray());
             Files.delete(p12);

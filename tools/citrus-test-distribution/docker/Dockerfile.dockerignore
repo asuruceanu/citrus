@@ -28,3 +28,5 @@
 **/tls
 **/*.key
 **/*.p12
+**/github-apps
+**/*.pem

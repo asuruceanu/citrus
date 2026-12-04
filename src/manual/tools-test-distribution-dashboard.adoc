@@ -118,6 +118,16 @@ On the pool detail page, save mandatory capabilities and split-ahead headroom. A
 [.ctd-guide-shot]
 image::ctd/pool-detail.png[Linux pool detail with its editable settings and registration key controls,link={imagesdir}/ctd/pool-detail.png]
 
+An Administrator can choose *On demand* in *Create Pool*, select an installed provider, and configure its runner profile, repository settings, concurrency limit and registration timeout. Use the connection check before saving. The GitHub Actions credential reference names a private operator-managed credential. After creating the pool, issue its registration key privately, install it in the pool's protected workflow environment and record the key ID in the pool settings.
+
+.The provisioning card displays the settings supplied by the selected provider.
+[.ctd-guide-shot]
+image::ctd/provisioned-pool.png[Pool provisioning settings and runner profile,link={imagesdir}/ctd/provisioned-pool.png]
+
+Build Sessions shows where Maven submitted the build. Workers and the session waterfall show where each worker or assignment attempt ran. A workstation submission can have Actions attempts, including a retry on another worker. Older records can lack an origin.
+
+Administrators can open *Provisioning Audit* to look up requests by pool or session, compare requested and registered counts, and inspect the ordered observation and cleanup history. A queued run alone does not establish a quota problem.
+
 === Historical Usage
 
 Choose *1 hour*, *24 hours* or *7 days*. Compare *Connected* workers with *Utilized* workers and *Desired* capacity. If desired capacity exceeds the connected count, filter by a requirement such as `jdk=21` to see which part of the fleet was under pressure. Point at a chart bucket or use the arrow keys to inspect it.

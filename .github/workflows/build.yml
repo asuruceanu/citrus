@@ -257,6 +257,11 @@ jobs:
 
           jbang --version
           jbang jdk install 21 "$JAVA_HOME_21_X64"
+      - name: Prepare the reactor JBang CLI for connector tests
+        if: contains(matrix.modules, 'citrus-jbang-connector')
+        run: |
+          ./mvnw -B -ntp -pl tools/jbang -am install -DskipTests -Dmaven.javadoc.skip=true -Dmaven.source.skip=true
+          echo "CITRUS_JBANG_APP=$GITHUB_WORKSPACE/tools/jbang/src/main/java/main/CitrusJBang.java" >> "$GITHUB_ENV"
       - name: Test ${{ matrix.shard }}
         # No --also-make: upstream modules come from the artifacts installed
         # by `compile`. --fail-at-end keeps testing the rest of the shard after

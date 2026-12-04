@@ -27,8 +27,19 @@ public record CreateSessionRequest(
         int maxRetries,
         List<WorkspaceChange> workspaceChanges,
         String projectKey,
-        String runGroup
+        String runGroup,
+        String poolId,
+        Boolean prewarm,
+        String submissionOrigin
 ) {
+
+    public CreateSessionRequest(String projectName, String gitBranch, String gitCommit, List<String> changedFiles,
+                                int maxPartitionSize, int maxRetries, List<WorkspaceChange> workspaceChanges,
+                                String projectKey, String runGroup) {
+        this(projectName, gitBranch, gitCommit, changedFiles, maxPartitionSize, maxRetries, workspaceChanges,
+                projectKey, runGroup, null, null, null);
+    }
+
     public CreateSessionRequest {
         runGroup = runGroup == null || runGroup.isBlank() ? null : runGroup.strip();
         if (runGroup != null && runGroup.length() > 255) {

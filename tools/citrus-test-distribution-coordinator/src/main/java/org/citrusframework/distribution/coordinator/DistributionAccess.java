@@ -89,13 +89,14 @@ final class DistributionAccess {
                 throw new JdbcBrowserSessionStore.Forbidden();
             }
             String operation = parts.length == 5 ? "" : parts[5];
-            if (method.equals("GET") && (operation.isEmpty() || operation.equals("events") || operation.startsWith("test-logs") || operation.startsWith("test-log-blobs/")
+            if (method.equals("GET") && (operation.isEmpty() || operation.equals("placement") || operation.equals("events") || operation.startsWith("test-logs") || operation.startsWith("test-log-blobs/")
                     || operation.startsWith("partitions/") || operation.startsWith("output-blobs/"))) {
                 require(caller, "runs.read");
             } else if (method.equals("DELETE") && operation.startsWith("test-log-blobs/")) {
                 require(caller, "runs.submit");
-            } else if (method.equals("POST") && Set.of("work","local-tests","complete","abort","cache/missing").contains(operation)
-                    || method.equals("PUT") && operation.startsWith("cache/blobs/")) {
+            } else if (method.equals("POST") && Set.of("work","local-tests","complete","abort","cache/missing","resume","lease").contains(operation)
+                    || method.equals("PUT") && operation.startsWith("cache/blobs/")
+                    || (method.equals("PUT") || method.equals("DELETE")) && operation.startsWith("worker-demand/")) {
                 require(caller, "runs.submit");
             } else {
                 throw new JdbcBrowserSessionStore.Forbidden();
@@ -114,6 +115,11 @@ final class DistributionAccess {
         if (path.startsWith("/api/v1/cache/") || path.contains("/cache/") || path.contains("/test-log-blobs/") && method.equals("PUT")) {
             throw new JdbcBrowserSessionStore.Forbidden();
         }
+        if (path.startsWith("/api/v1/provisioning/audit") || path.endsWith("/provisioning/validate")
+                || path.endsWith("/provisioning") && !method.equals("GET") || path.equals("/api/v1/provisioning/providers")) {
+            return "providers.manage";
+        }
+        if (path.matches("/api/v1/sessions/[^/]+/(resume|lease|worker-demand/.*)")) throw new JdbcBrowserSessionStore.Forbidden();
         if (path.startsWith("/api/v1/agent-pools")) {
             if (path.contains("/keys")) return "pools.keys";
             if (method.equals("DELETE")) return "pools.delete";

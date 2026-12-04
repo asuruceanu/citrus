@@ -102,6 +102,7 @@ public final class CoordinatorEventStreamHub {
      */
     CoordinatorEventStreamHub(DistributionStore store, Duration replayWait) {
         this.store = store;
+        if (store.workerReservations() != null) store.workerReservations().onStartupEvent(this, this::broadcastEvent);
         this.replayWait = replayWait;
     }
 
@@ -167,7 +168,7 @@ public final class CoordinatorEventStreamHub {
     synchronized long publishSubmission(RecoverableWork work, List<PartitionRecord> partitions,
                                         List<DistributionStore.LendingPreference> lendingPreferences,
                                         Map<String, Object> data) {
-        long timestamp = System.currentTimeMillis();
+        long timestamp = work.response().acceptedAt() == null ? System.currentTimeMillis() : work.response().acceptedAt();
         var event = new CoordinatorEvent(0, "work.submitted", work.sessionId(), null, null, timestamp, data);
         long sequence = store.saveWorkSubmission(work, partitions, lendingPreferences, event);
         broadcastEvent(new CoordinatorEvent(sequence, event.type(), event.sessionId(), null, null, timestamp, data));
@@ -222,6 +223,10 @@ public final class CoordinatorEventStreamHub {
      * Blocks while replaying from the store, so call it off the event loop. Publishers are not held up meanwhile.
      */
     public void subscribeSession(String sessionId, long afterSequence, HttpServerResponse response) {
+        subscribeSession(sessionId, afterSequence, response, false);
+    }
+
+    void subscribeSession(String sessionId, long afterSequence, HttpServerResponse response, boolean replayOnly) {
         prepareSseHeaders(response);
         var subscriber = new SseSubscriber(response, afterSequence, true, "session", slowClientDisconnects::increment,
                 replayWait);
@@ -229,7 +234,7 @@ public final class CoordinatorEventStreamHub {
         response.closeHandler(v -> removeSessionSubscriber(sessionId, subscriber));
         response.exceptionHandler(err -> removeSessionSubscriber(sessionId, subscriber));
         synchronized (this) {
-            sessionSubscribers.compute(sessionId, (id, subs) -> {
+            if (!replayOnly) sessionSubscribers.compute(sessionId, (id, subs) -> {
                 Set<SseSubscriber> registered = subs == null ? new CopyOnWriteArraySet<>() : subs;
                 registered.add(subscriber);
                 return registered;
@@ -239,7 +244,7 @@ public final class CoordinatorEventStreamHub {
             store.replayEvents(sessionId, afterSequence, 0, subscriber::replayed);
             subscriber.goLive();
             if (!subscriber.closed()
-                    && store.findSession(sessionId).map(record -> record.status() != SessionStatus.RUNNING).orElse(false)) {
+                    && (replayOnly || store.findSession(sessionId).map(record -> record.status() != SessionStatus.RUNNING).orElse(false))) {
                 // The status and its completion event commit together, and the event is broadcast before the hub
                 // lock is released. Taking the lock once makes sure that event has reached this subscriber.
                 synchronized (this) {

@@ -22,6 +22,7 @@ public record WorkerWsMessage(
         String type,
         Map<String, Object> payload
 ) {
+    public static final String WORKER_RECONNECT = "worker.reconnect";
     public static final String WORKER_REGISTER = "worker.register";
     public static final String WORKER_REGISTERED = "worker.registered";
     public static final String WORKER_REJECTED = "worker.rejected";

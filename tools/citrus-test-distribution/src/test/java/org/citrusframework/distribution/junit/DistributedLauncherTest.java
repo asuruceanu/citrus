@@ -469,10 +469,10 @@ class DistributedLauncherTest {
         assertThat(settings.forkWorkspace()).as("declaring inputs implies a forked JVM").isTrue();
     }
 
-    private record Outcome(int passed, int failed) {
+    record Outcome(int passed, int failed) {
     }
 
-    private static Outcome run(Class<?>... fixtures) {
+    static Outcome run(Class<?>... fixtures) {
         AtomicInteger passed = new AtomicInteger();
         AtomicInteger failed = new AtomicInteger();
         DistributedLauncher distributed = new DistributedLauncher(LauncherFactory.create());

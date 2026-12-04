@@ -1,3 +1,4 @@
+import { installTestProvisioner } from './worker-provisioning.fixture';
 import { it as base } from '@serenity-js/playwright-test';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -11,10 +12,12 @@ import { controlledGitHub } from './github.fixture';
 type Coordinator = {url:string, admin:{email:string,password:string}, member:{email:string,password:string},
   github:Awaited<ReturnType<typeof controlledGitHub>>, advance:(ms:number)=>Promise<void>,restart:()=>Promise<void>};
 
-export const it = base.extend<{coordinator:Coordinator,registrationClosedAtStartup:boolean}>({
+export const it = base.extend<{coordinator:Coordinator,registrationClosedAtStartup:boolean, workerProvisioning:boolean}>({
   registrationClosedAtStartup: [false, {option:true}],
-  coordinator: async ({registrationClosedAtStartup},use,info) => {
+  workerProvisioning: [false, {option:true}],
+  coordinator: async ({registrationClosedAtStartup,workerProvisioning},use,info) => {
     const directory = await mkdtemp(path.join(tmpdir(),'ctd-browser-'));
+    if (workerProvisioning) await installTestProvisioner(directory);
     const target = path.resolve('../citrus-test-distribution-coordinator/target');
     const github = await controlledGitHub();
     const key='base64:'+randomBytes(32).toString('base64');
@@ -33,7 +36,7 @@ export const it = base.extend<{coordinator:Coordinator,registrationClosedAtStart
     }
     async function start(first = false) {
       stopping = false;
-      child=spawn('java',['-cp',target+'/test-classes'+path.delimiter+target+'/lib/*',
+      child=spawn('java',['-cp',directory+path.delimiter+target+'/test-classes'+path.delimiter+target+'/lib/*',
         'org.citrusframework.distribution.coordinator.BrowserTestLauncher',directory,String(now),github.url,String(first && registrationClosedAtStartup)],
         {env:{...process.env,CITRUS_DIST_ENCRYPTION_KEY:key}});
       const ready=wait('READY');

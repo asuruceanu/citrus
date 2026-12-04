@@ -94,6 +94,8 @@ public final class DistributionWorkerClient implements AutoCloseable {
     private volatile CoordinatorBlobClient blobClient;
     private volatile IsolatedPartitionRunner inProcessRunner;
     private volatile ForkedPartitionRunner forkedRunner;
+    private HostedPartitionRunner hostedRunner;
+    private boolean registrationSent;
 
     public DistributionWorkerClient(DistributionWorkerConfig config) {
         this.config = config;
@@ -156,8 +158,12 @@ public final class DistributionWorkerClient implements AutoCloseable {
         }
         WorkerFileCache cache = WorkerFileCache.open(config.cacheDir(), config.cacheCleanup(),
                 config.cacheFreeSpaceBufferBytes());
+        CoordinatorBlobClient blobs = null;
         try {
-            CoordinatorBlobClient blobs = new CoordinatorBlobClient(config, cache);
+            blobs = new CoordinatorBlobClient(config, cache);
+            if (config.hosted() != null) {
+                hostedRunner = new HostedPartitionRunner(config.hosted().exchange(), config.hosted().image(), cache, blobs);
+            }
             inProcessRunner = new IsolatedPartitionRunner(config, cache, blobs);
             forkedRunner = new ForkedPartitionRunner(config, cache, blobs, (assignment, preparation) ->
                     sendMessageSafe(WorkerWsMessage.PARTITION_INPUTS_READY, Map.of(
@@ -169,6 +175,7 @@ public final class DistributionWorkerClient implements AutoCloseable {
             blobClient = blobs;
             workerCache = cache;
         } catch (RuntimeException | Error e) {
+            if (blobs != null) blobs.close();
             cache.close();
             throw e;
         }
@@ -363,10 +370,21 @@ public final class DistributionWorkerClient implements AutoCloseable {
         activeWebSocket.set(ws);
         Map<String, String> caps = new LinkedHashMap<>(config.capabilities());
         caps.put("citrus-worker", "true");
+        var hosted = config.hosted();
         WorkerRegisterPayload register = new WorkerRegisterPayload(config.workerId(), config.hostName(),
                 config.version(), config.poolId(), null, caps, cacheStats(),
-                Boolean.getBoolean("citrus.test.distribution.worker.overflowSlot"));
-        sendMessageSafe(WorkerWsMessage.WORKER_REGISTER, DistributionJson.convert(register, Map.class));
+                Boolean.getBoolean("citrus.test.distribution.worker.overflowSlot"), hosted == null && "true".equals(System.getenv("CITRUS_DIST_COMPOSE_WORKER")) ? "local" : null,
+                hosted == null ? null : hosted.reservationId(), hosted == null ? null : hosted.sessionId(),
+                hosted == null ? null : hosted.registrationCredential(), hosted == null ? null :
+                org.citrusframework.distribution.cache.ClasspathPackager.sha256Hex(hosted.reconnectSecret().getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        if (hosted != null && registrationSent) {
+            var resume = new org.citrusframework.distribution.model.WorkerReconnectPayload(config.workerId(), hosted.sessionId(),
+                    hosted.reservationId(), hosted.reconnectSecret());
+            sendMessageSafe(WorkerWsMessage.WORKER_RECONNECT, Map.of("registration", register, "resume", resume));
+        } else {
+            sendMessageSafe(WorkerWsMessage.WORKER_REGISTER, DistributionJson.convert(register, Map.class));
+        }
+        registrationSent = true;
         ws.request(1);
     }
 
@@ -541,7 +559,7 @@ public final class DistributionWorkerClient implements AutoCloseable {
                 }
                 ActiveAssignmentTracker.Assignment assignment = assignments.start(assign.partitionId(), assign.attempt());
                 CancellationToken token = assignment.token();
-                PartitionRunner runner = requiresFork(config, assign) ? forkedRunner : inProcessRunner;
+                PartitionRunner runner = hostedRunner != null ? hostedRunner : requiresFork(config, assign) ? forkedRunner : inProcessRunner;
                 if (runner == null) {
                     LOG.warn("Worker {} rejects partition {}: not started", config.workerId(), assign.partitionId());
                     assignments.finish(assignment);

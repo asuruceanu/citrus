@@ -55,7 +55,9 @@ final class UsageSampleBuilder {
     private final Map<String, AgentPoolRecord> all = new LinkedHashMap<>();
     private final Map<String, Workers> pooled = new HashMap<>();
     private final Map<Map<String, String>, Workers> unpooled = new HashMap<>();
-    private final Map<Map<String, String>, Demand> jobs = new HashMap<>();
+    private record Placement(String poolId, Map<String, String> capabilities) {}
+
+    private final Map<Placement, Demand> jobs = new HashMap<>();
 
     UsageSampleBuilder(List<AgentPoolRecord> currentPools) {
         currentPools.forEach(p -> current.put(p.poolId(), p));
@@ -71,12 +73,12 @@ final class UsageSampleBuilder {
         }
     }
 
-    void addPartition(PartitionRecord partition) {
+    void addPartition(PartitionRecord partition, String selectedPoolId) {
         boolean pending = partition.state() == PartitionState.PENDING;
         if (!pending && partition.state() != PartitionState.ASSIGNED && partition.state() != PartitionState.RUNNING) {
             return;
         }
-        var demand = jobs.computeIfAbsent(partition.requiredCapabilities(), key -> new Demand());
+        var demand = jobs.computeIfAbsent(new Placement(selectedPoolId, partition.requiredCapabilities()), key -> new Demand());
         demand.sessions.add(partition.sessionId());
         if (pending) {
             demand.pending++;
@@ -91,11 +93,11 @@ final class UsageSampleBuilder {
             var counts = pooled.get(p.poolId());
             poolBuckets.add(new PoolSampleBucket(p.poolId(), p.displayName(), p.priorityOrder(), p.capabilities(),
                     counts == null ? 0 : counts.connected, counts == null ? 0 : counts.utilized,
-                    !current.containsKey(p.poolId())));
+                    !current.containsKey(p.poolId()), p.provisioningRevision() == null));
         }
         List<JobDemandBucket> jobBuckets = new ArrayList<>();
-        jobs.forEach((caps, d) -> jobBuckets.add(new JobDemandBucket(caps, d.sessions.size(), d.active, d.pending,
-                List.copyOf(d.sessions))));
+        jobs.forEach((placement, d) -> jobBuckets.add(new JobDemandBucket(placement.capabilities(), d.sessions.size(),
+                d.active, d.pending, List.copyOf(d.sessions), placement.poolId())));
         List<UnpooledWorkerBucket> unpooledBuckets = new ArrayList<>();
         unpooled.forEach((caps, counts) -> unpooledBuckets.add(new UnpooledWorkerBucket(caps, counts.connected, counts.utilized)));
         return new UsageSampleRecord(now, jobBuckets, poolBuckets, unpooledBuckets);

@@ -14,14 +14,16 @@ import * as users from '../admin/users.js';
 import * as provisioners from '../admin/provisioner-credentials.js';
 import * as providers from '../admin/providers.js';
 
-const screens = {setup,login,register,recovery,logout,profile,'change-password':password,'api-credentials':credentials,users,providers,provisioners};
+import * as provisioningAudit from '../admin/provisioning-audit.js';
+
+const screens = {setup,login,register,recovery,logout,profile,'change-password':password,'api-credentials':credentials,users,providers,provisioners,'provisioning-audit':provisioningAudit};
 const publicScreens = new Set(['login','setup','register','recovery','resume']);
 export function dashboardPermissions(account) {
   const roles = account?.authorities || [];
   const admin = roles.includes('ROLE_ADMIN');
   return {admin, manage:admin || roles.includes('ROLE_MAINTAINER')};
 }
-const adminPages = ['users', 'providers', 'provisioners'];
+const adminPages = ['users', 'providers', 'provisioners', 'provisioning-audit'];
 
 export function accountMenu(account, path) {
   if (!account) return null;
@@ -53,7 +55,7 @@ function settingsNavigation(account, path) {
   const administrative = adminPages.includes(path);
   if (administrative && !dashboardPermissions(account).admin) return null;
   const links = administrative
-    ? [['users','Users'], ['providers','Authentication Providers'], ['provisioners','Pool credentials']]
+    ? [['users','Users'], ['providers','Authentication Providers'], ['provisioners','Pool credentials'], ['provisioning-audit','Provisioning audit']]
     : [['profile','Profile'], ...(account.canChangePassword ? [['change-password','Change password']] : []),
        ['api-credentials','API credentials'], ['logout','Sign out']];
   return html`<nav class="section-nav" aria-label=${administrative ? 'Administration pages' : 'Account pages'}>
@@ -113,7 +115,7 @@ export function startNavigation(startDashboard, stopDashboard, settingsShell, pu
     } else {
       root.replaceChildren(html`<div class="account-shell" data-public="yes">${publicHeader()}${panel}</div>`);
     }
-    if (['users','providers','provisioners'].includes(path) && !client.account.authorities.includes('ROLE_ADMIN')) {
+    if (adminPages.includes(path) && !client.account.authorities.includes('ROLE_ADMIN')) {
       layout(panel,'Access denied',html`<a href="#overview">Return to dashboard</a>`); return;
     }
     if (path === 'resume') {

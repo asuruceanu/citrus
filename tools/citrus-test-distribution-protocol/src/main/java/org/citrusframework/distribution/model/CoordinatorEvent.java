@@ -27,4 +27,5 @@ public record CoordinatorEvent(
         long timestamp,
         Map<String, Object> data
 ) {
+    public static final String WORKER_STARTUP = "worker.startup";
 }

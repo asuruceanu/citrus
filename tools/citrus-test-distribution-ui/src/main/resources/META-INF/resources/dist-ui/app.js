@@ -12,6 +12,8 @@ import { client } from './auth/client.js';
 import { startNavigation, accountMenu, dashboardPermissions } from './auth/navigation.js';
 import { html } from './vendor/htm-mini.js';
 import { openPicker } from './search-picker.js';
+import { draftBinding, editor as provisioningEditor } from './provisioning/settings.js';
+import { originLabel, originIcon, originIndicator } from './provisioning/origins.js';
 import { renderUsageChart } from './usage-chart.js';
 
 const STORAGE_LOG_WRAP_KEY = 'citrus.dist.logWrap';
@@ -53,6 +55,8 @@ const state = {
   poolDetail: null,
   poolDetailError: '',
   poolDraft: null,
+  providerCatalogue: [],
+  provisioning: null,
   poolKeyDescription: '',
   poolKeyTouched: new Set(),
   poolMutationError: '',
@@ -253,6 +257,7 @@ function changeView(view, poolId = null) {
   if (state.view === 'pools' || view === 'pools') {
     poolViewSeq++;
     state.selectedPoolId = poolId;
+    state.provisioning = null;
     state.poolDetail = null;
     state.poolDetailError = '';
     state.poolDraft = null;
@@ -760,7 +765,7 @@ function renderSidebar(settingsPage) {
 
       <div class="sidebar-footer">
         ${accountMenu(client.account, settingsPage)}
-        <div class="sidebar-footer-text">Power By <strong>Citrus</strong></div>
+        <div class="sidebar-footer-text">Powered by <strong>Citrus™</strong></div>
       </div>
     </aside>
   `;
@@ -802,7 +807,7 @@ function renderPoolHealth({ name, workers, deleted }) {
   const active = online.reduce((sum, w) => sum + (w.activePartitionIds?.length ?? Number(Boolean(w.activePartitionId))), 0);
   return html`<li class="pool-health-row">
     <div class="pool-health-heading">
-      <span class="pool-health-symbol" aria-hidden="true">▦</span><strong>${name}</strong>
+      ${originIndicator(workers.map(w => w.origin), 'Workers', true)}<strong>${name}</strong>
     </div>
     ${workers.length ? html`<div class="pool-health-metrics">
       <div>
@@ -1095,7 +1100,7 @@ function renderRunGroup(group, showActions) {
   return html`<tr class="shard-group-row">
     <td>
       <strong>Sharded build</strong>
-      <div class="shard-group-id mono">${group.runGroup}</div>
+      <div class="shard-group-id mono">${group.runGroup}</div>${originIndicator(shards.map(s => s.submissionOrigin), 'Maven submission')}
       <button class="btn btn-sm" type="button" data-focus-id=${'run-group-' + group.runGroup}
         aria-label=${action + ' shards for ' + group.runGroup}
         aria-expanded=${String(expanded)} onClick=${() => {
@@ -1185,6 +1190,7 @@ function renderSessionsTable(rows, showActions = false) {
                     <div class="mono" style="font-weight:700;color:var(--citrus-orange-deep)">${s.sessionId}</div>
                     <div style="font-size:11.5px;color:var(--text-muted)">${s.projectName || 'citrus'}</div>
                   `}
+                  ${originIndicator([s.submissionOrigin], 'Maven submission')}
                   ${Array.isArray(s.modules) && s.modules.length > 0 ? html`
                     <div class="session-modules" title=${s.modules.join('\n')}>${modulesLabel(s)}</div>
                   ` : null}
@@ -1462,13 +1468,14 @@ function renderWaterfallSvg(session, partitions, modules, selectedModule) {
   // Group partitions by worker swimlane
   const lanes = new Map();
   for (const p of partitions) {
-    const laneKey = p.workerId || null;
+    const laneKey = p.workerId ? JSON.stringify([p.workerId, p.workerOrigin || null]) : null;
     if (!lanes.has(laneKey)) lanes.set(laneKey, []);
     lanes.get(laneKey).push(p);
   }
 
   const laneEntries = [];
-  for (const [workerId, parts] of lanes) {
+  for (const parts of lanes.values()) {
+    const {workerId, workerOrigin} = parts[0];
     if (!workerId) {
       laneEntries.push({ workerId, parts });
       continue;
@@ -1495,11 +1502,11 @@ function renderWaterfallSvg(session, partitions, modules, selectedModule) {
       interval.partitionCount++;
       preparations.set(key, interval);
     }
-    if (preparations.size) laneEntries.push({ workerId, parts: [], preparations: [...preparations.values()] });
+    if (preparations.size) laneEntries.push({ workerId, workerOrigin, parts: [], preparations: [...preparations.values()] });
     const liveWorker = session.status === 'RUNNING' && state.workers.find(worker => worker.workerId === workerId);
     const labelSlots = tracks.length > 1 || liveWorker?.connectedSlots > 1;
-    tracks.forEach((parts, index) => laneEntries.push({ workerId, parts, slot: labelSlots ? index + 1 : null }));
-    if (untimed.length) laneEntries.push({ workerId, parts: untimed, untimed: true });
+    tracks.forEach((parts, index) => laneEntries.push({ workerId, workerOrigin, parts, slot: labelSlots ? index + 1 : null }));
+    if (untimed.length) laneEntries.push({ workerId, workerOrigin, parts: untimed, untimed: true });
   }
   const notes = [];
   if (laneEntries.some(lane => lane.slot)) {
@@ -1587,18 +1594,18 @@ function renderWaterfallSvg(session, partitions, modules, selectedModule) {
             `;
           })}
 
-          ${laneEntries.map(({ workerId, parts: laneParts, slot, preparations, untimed }, idx) => {
+          ${laneEntries.map(({ workerId, workerOrigin, parts: laneParts, slot, preparations, untimed }, idx) => {
             const y = headerHeight + idx * rowHeight;
             const workerLabel = workerId || 'Unassigned';
-            const first = idx === 0 || laneEntries[idx - 1].workerId !== workerId;
+            const first = idx === 0 || laneEntries[idx - 1].workerId !== workerId || laneEntries[idx - 1].workerOrigin !== workerOrigin;
             const slotLabel = preparations ? 'Inputs' : slot ? `Slot ${slot}` : untimed ? 'Untimed' : '';
-            const laneLabel = [workerLabel, slotLabel].filter(Boolean).join(' · ');
+            const laneLabel = [workerLabel, slotLabel, workerId ? 'Worker origin · ' + originLabel([workerOrigin]) : ''].filter(Boolean).join(' · ');
             return html`
               <g>
                 <rect x="4" y=${y + 3} width=${svgWidth - 8} height=${rowHeight - 6} rx="6" fill="#94a3b8" fill-opacity="0.07" pointer-events="none" />
-                <g class="waterfall-worker-label" role="img" aria-label=${laneLabel}>
-                  <title>${workerLabel}</title>
-                  ${first || !slotLabel ? html`<text x="14" y=${y + 26} font-size="12" font-weight="600" fill="currentColor"
+                <g class="waterfall-worker-label" role="img" tabindex="0" aria-label=${laneLabel}><title>${laneLabel}</title>
+                  ${workerId && (first || !slotLabel) ? originIcon(originLabel([workerOrigin]), 12, y + 13) : null}
+                  ${first || !slotLabel ? html`<text x=${workerId ? 34 : 14} y=${y + 26} font-size="12" font-weight="600" fill="currentColor"
                     clip-path="url(#waterfall-worker-label-clip)">${fitWorkerLaneLabel(workerLabel)}</text>` : null}
                   ${slotLabel ? html`
                     <rect class="waterfall-slot-chip" x=${labelWidth - 65} y=${y + 12} width="55" height="22" rx="7" />
@@ -1878,7 +1885,7 @@ function renderPartitionBreakdown(sessionId, partitions) {
                     }}>${p.partitionId}</button>
                     ${p.moduleName ? html`<div class="mono" style="font-size:11px;color:var(--text-muted)">${p.moduleName}</div>` : null}
                   </td>
-                  <td class="mono">${p.workerId || 'pending'}</td>
+                  <td class="mono">${p.workerId ? originIndicator([p.workerOrigin], 'Assignment origin', true) : null} ${p.workerId || 'pending'}</td>
                   <td>
                     ${statusBadge(p.state)}
                     ${p.errorMessage ? html`<div style="font-size:11px;color:var(--rose-text);margin-top:3px;max-width:260px">${p.errorMessage}</div>` : null}
@@ -2358,15 +2365,15 @@ function renderWorkerRow(w, now) {
     <tbody>
       <tr class="worker-summary">
         <td>
-          <button class="worker-disclosure" type="button" title=${w.workerId}
-            data-focus-id=${detailId + '-toggle'} aria-label=${'Details for ' + w.workerId}
+          <button class="worker-disclosure" type="button" title=${w.workerId + ' · Worker origin · ' + originLabel([w.origin])}
+            data-focus-id=${detailId + '-toggle'} aria-label=${'Details for ' + w.workerId + ' · Worker origin · ' + originLabel([w.origin])}
             aria-expanded=${String(expanded)} aria-controls=${expanded ? detailId : null}
             onClick=${() => {
               if (expanded) state.expandedWorkers.delete(w.workerId);
               else state.expandedWorkers.add(w.workerId);
               renderApp();
             }}>
-            <span class="worker-chevron" aria-hidden="true">›</span><span class="worker-name mono">${w.workerId}</span>
+            <span class="worker-chevron" aria-hidden="true">›</span>${originIcon(originLabel([w.origin]))}<span class="worker-name mono">${w.workerId}</span>
           </button>
         </td>
         <td>${statusBadge(w.state)}
@@ -2388,7 +2395,7 @@ function renderWorkerRow(w, now) {
       ${expanded ? html`<tr id=${detailId} class="worker-detail"><td colspan="4">
         <div class="worker-detail-grid">
           <div>
-            <div><strong>Worker ID</strong> <span class="mono">${w.workerId}</span></div>
+            <div><strong>Worker ID</strong> <span class="mono">${w.workerId}</span> ${originIndicator([w.origin], 'Worker origin')}</div>
             <div><strong>Hostname</strong> <span class="mono">${w.host || '—'}</span></div>
             <div><strong>Version</strong> <span class="mono">${w.version || '—'}</span></div>
             <div class="worker-mobile-activity">${renderWorkerStatus(w, now)} · Last heartbeat ${formatAgo(w.lastHeartbeatAt)}
@@ -2547,12 +2554,19 @@ async function loadPools() {
         state.poolListError = `Could not load worker pools (${err.message}).`;
       }
     });
-    const detail = poolId ? apiGet(poolPath(poolId)).then(result => {
+    const detail = poolId ? apiGet(poolPath(poolId)).then(async result => {
       if (!isCurrentDetail()) return;
       state.poolDetail = result;
       state.poolDetailError = '';
       // Live updates must leave the user's unsaved changes alone.
       if (!state.poolDraft?.edited) state.poolDraft = newPoolDraft(result.pool);
+      if (result.pool.provisioningRevision != null && !state.provisioning?.edited) {
+        const saved = await apiGet(poolPath(poolId) + '/provisioning');
+        const catalogue = permissions().admin ? await apiGet('/api/v1/provisioning/providers') : [];
+        if (!isCurrentDetail() || state.provisioning?.edited) return;
+        state.providerCatalogue = catalogue;
+        state.provisioning = {saved, binding:draftBinding(catalogue.find(p => p.id === saved.configuration?.providerId), saved)};
+      }
     }).catch(err => {
       if (!isCurrentDetail() || err.message === 'Unauthorized') return;
       if (err.status === 404) {
@@ -2681,6 +2695,10 @@ function saveAgentPool(e) {
   if (!commitCapabilityChips(draft.capabilities)) {
     renderApp();
     document.getElementById('pool-capabilities')?.focus();
+    return;
+  }
+  if (!poolId && draft.mode === 'on-demand') {
+    beginProvisioning(draft);
     return;
   }
   const headroom = Number(draft.splitAheadWorkers);
@@ -2815,6 +2833,10 @@ function renderAgentPoolTable() {
                   <button class="btn btn-sm" aria-label=${`Copy ID for ${pool.displayName}`}
                     onClick=${e => copyDashboardText(pool.poolId, e.currentTarget.previousElementSibling)}>Copy ID</button>
                 </div>
+                ${pool.provisioningRevision != null ? html`<details><summary>Maven settings</summary>
+                  <code class="mono">${'-Dcitrus.test.distribution.poolId=' + pool.poolId}</code>
+                  <button class="btn btn-sm" onClick=${e => copyDashboardText(e.currentTarget.previousElementSibling.textContent,
+                    e.currentTarget.previousElementSibling)}>Copy Maven setting</button></details>` : null}
               </td>
               <td>${pool.connectedWorkers} connected<br/><small class="muted">${pool.busyWorkers} busy · ${pool.idleWorkers} idle</small></td>
               <td>${pool.splitAheadWorkers ?? 0}</td>
@@ -2835,10 +2857,75 @@ function renderAgentPoolTable() {
   `;
 }
 
+async function beginProvisioning(draft) {
+  try {
+    const catalogue = await apiGet('/api/v1/provisioning/providers');
+    if (state.poolDraft !== draft) return;
+    if (!catalogue.length) throw new Error('No worker providers are installed.');
+    state.providerCatalogue = catalogue;
+    state.provisioning ||= {binding:draftBinding(catalogue[0])};
+    draft.configure = true;
+  } catch (error) { state.poolMutationError = error.message; }
+  renderApp();
+}
+
+function provisioningCard() {
+  const current = state.provisioning;
+  const poolId = state.selectedPoolId;
+  if (!current) {
+    if (!poolId || !state.poolDetail || state.poolDetail.pool.provisioningRevision != null) return null;
+    return html`<section class="card"><div class="card-header"><h2 class="card-title">Worker provisioning</h2></div>
+      <div class="card-body">Independently managed</div></section>`;
+  }
+  if (!permissions().admin) {
+    const saved = current.saved;
+    return html`<section class="card"><div class="card-header"><h2>Worker provisioning</h2></div>
+      <div class="card-body"><p>${saved.providerId} · On demand</p>
+      <p>Maximum ${saved.maxConcurrentWorkers} workers · Registration timeout ${saved.registrationTimeoutMs / 60000} min</p>
+      <p>An administrator can update provisioning settings.</p></div></section>`;
+  }
+  async function submit(save) {
+    if (current.busy) return;
+    current.busy = true;
+    current.edited = true;
+    renderApp();
+    try {
+      const binding = current.binding;
+      const path = poolId ? poolPath(poolId) + '/provisioning/validate' : '/api/v1/provisioning/validate';
+      const report = await apiPost(path + '?details=true', binding);
+      if (state.provisioning !== current) return;
+      const errors = report.errors;
+      current.checks = report.checks;
+      current.errors = Object.fromEntries(errors.map(e => [e.fieldKey, e.message]));
+      current.feedback = errors.length ? 'Check the highlighted settings.' :
+        (binding.providerId === 'github-actions' ? 'Workflow readable · Actions write granted · dispatch untested.' : 'Configuration verified.');
+      if (errors.length || !save) return;
+      if (poolId) {
+        await apiPut(poolPath(poolId) + '/provisioning', binding);
+        current.edited = false;
+        await loadPools();
+      } else {
+        const draft = state.poolDraft;
+        const visit = poolViewSeq;
+        await apiPost(AGENT_POOLS_API, {displayName:draft.displayName.trim(), capabilities:draft.capabilities.chips,
+          splitAheadWorkers:Number(draft.splitAheadWorkers), provisioning:binding});
+        if (!isCurrentPoolVisit(visit) || state.poolDraft !== draft || state.provisioning !== current) return;
+        state.poolDraft = null;
+        state.provisioning = null;
+        await loadPools();
+      }
+    } catch (e) { current.feedback = e.message; }
+    finally { current.busy = false; if (state.view === 'pools') renderApp(); }
+  }
+  return provisioningEditor(current, state.providerCatalogue, renderApp, () => submit(false), () => submit(true),
+    poolId ? null : () => { state.poolDraft.configure = false; renderApp(); });
+}
+
 function renderAgentPoolForm() {
   const busy = state.poolMutationInFlight;
   const draft = state.poolDraft;
   const pool = state.poolDetail?.pool;
+  if (!pool && draft.configure) return provisioningCard();
   return html`
     <section class="card">
       <div class="card-header">
@@ -2851,6 +2938,11 @@ function renderAgentPoolForm() {
             value=${draft.displayName} disabled=${busy}
             onInput=${e => { draft.displayName = e.target.value; draft.edited = true; }} />
         </label>
+        ${!pool && permissions().admin ? html`<label class="dashboard-label">Worker provisioning
+          <select onChange=${e => { draft.mode = e.target.value; renderApp(); }}>
+            <option value="independent" selected=${draft.mode !== 'on-demand'}>Independently managed</option>
+            <option value="on-demand" selected=${draft.mode === 'on-demand'}>On demand</option>
+          </select></label>` : null}
         <label class="dashboard-label">Split-ahead headroom
           <input class="search-input" data-focus-id="pool-split-ahead" type="number" name="splitAheadWorkers"
             min="0" max="100" step="1" value=${draft.splitAheadWorkers} disabled=${busy}
@@ -2863,8 +2955,8 @@ function renderAgentPoolForm() {
           onInput: () => { draft.edited = true; }, onChange: () => { draft.edited = true; }
         })}
         <div class="dashboard-actions">
-          <button class="btn btn-primary" type="submit" disabled=${busy}>Save</button>
-          ${permissions().admin ? html`<button class="btn" type="submit" value="generate" disabled=${busy}>Save and generate registration key</button>` : null}
+          <button class="btn btn-primary" type="submit" disabled=${busy}>${!pool && draft.mode === 'on-demand' ? 'Next' : 'Save'}</button>
+          ${permissions().admin && draft.mode !== 'on-demand' ? html`<button class="btn" type="submit" value="generate" disabled=${busy}>Save and generate registration key</button>` : null}
           ${pool && permissions().admin
             ? html`<button class="btn btn-danger" type="button" disabled=${busy} onClick=${() => deleteAgentPool(pool)}>Delete</button>`
             : html`<button class="btn" type="button" disabled=${busy}
@@ -2977,13 +3069,14 @@ function renderAgentPools() {
         ${permissions().admin ? html`<a class="btn" href="#provisioners">Issue provisioner credential</a>` : null}
         ${poolId ? html`<button class="btn" onClick=${() => setView('pools')}>All Worker Pools</button>` : permissions().manage ? html`
           <button class="btn btn-primary" disabled=${state.poolDraft !== null || state.poolMutationInFlight}
-            onClick=${() => { state.poolDraft = newPoolDraft(); state.poolMutationError = ''; renderApp(); }}>Create Pool</button>` : null}
+            onClick=${() => { state.poolDraft = newPoolDraft(); state.provisioning = null; state.poolMutationError = ''; renderApp(); }}>Create Pool</button>` : null}
       </div>
       ${error ? html`<div class="alert-banner alert-banner-rose" role="alert">${error}</div>` : null}
       ${poolId ? renderPoolSecret(poolId) : null}
       ${permissions().manage && state.poolDraft && (!poolId || pool) ? renderAgentPoolForm() : null}
       ${pool ? (permissions().admin ? renderRegistrationKeys() : null) : (!poolId ? renderAgentPoolTable() : (!state.poolDetailError
         ? html`<div class="card"><div class="empty-state" role="status">Loading worker pool…</div></div>` : null))}
+      ${pool ? provisioningCard() : null}
     </div>
   `;
 }

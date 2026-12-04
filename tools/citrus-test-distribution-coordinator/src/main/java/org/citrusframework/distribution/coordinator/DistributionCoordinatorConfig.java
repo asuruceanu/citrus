@@ -57,6 +57,9 @@ public final class DistributionCoordinatorConfig {
     private final long usageSampleIntervalMs;
     private final long usageRetentionMs;
     private final LongSupplier clock;
+    private final PoolUsePolicy poolUsePolicy;
+    private final long sessionLeaseMs;
+    private final long sessionAbandonmentGraceMs;
 
     private DistributionCoordinatorConfig(Builder builder) {
         if ((builder.tlsCertificate == null) != (builder.tlsPrivateKey == null)) {
@@ -84,6 +87,12 @@ public final class DistributionCoordinatorConfig {
         this.usageSampleIntervalMs = builder.usageSampleIntervalMs;
         this.usageRetentionMs = builder.usageRetentionMs;
         this.clock = builder.clock;
+        this.poolUsePolicy = builder.poolUsePolicy;
+        this.sessionLeaseMs = builder.sessionLeaseMs;
+        this.sessionAbandonmentGraceMs = builder.sessionAbandonmentGraceMs;
+        if (sessionLeaseMs < 1 || sessionAbandonmentGraceMs < 1) {
+            throw new IllegalArgumentException("Session lease and abandonment grace must be positive");
+        }
     }
 
     public static Builder builder() {
@@ -192,7 +201,30 @@ public final class DistributionCoordinatorConfig {
         return clock;
     }
 
+    PoolUsePolicy poolUsePolicy() {
+        return poolUsePolicy;
+    }
+
+    long sessionLeaseMs() {
+        return sessionLeaseMs;
+    }
+
+    long sessionAbandonmentGraceMs() {
+        return sessionAbandonmentGraceMs;
+    }
+
     public static final class Builder {
+        private PoolUsePolicy poolUsePolicy = PoolUsePolicy.configured();
+        private long sessionLeaseMs = DistributionSettings.getLong("citrus.test.distribution.coordinator.sessionLeaseMs",
+                "CITRUS_DIST_SESSION_LEASE_MS", 90_000L);
+        private long sessionAbandonmentGraceMs = DistributionSettings.getLong("citrus.test.distribution.coordinator.sessionAbandonmentGraceMs",
+                "CITRUS_DIST_SESSION_ABANDONMENT_GRACE_MS", 300_000L);
+
+        public Builder poolUseGrants(java.util.Map<String, java.util.Set<String>> grants) {
+            poolUsePolicy = new PoolUsePolicy(grants);
+            return this;
+        }
+
         private String host = "0.0.0.0";
         private int port = 8084;
         private Path cacheDir = Path.of(System.getProperty("user.home"), ".citrus", "dist-coordinator-cache");

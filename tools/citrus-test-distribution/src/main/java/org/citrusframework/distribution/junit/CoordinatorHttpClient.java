@@ -46,6 +46,7 @@ import org.citrusframework.distribution.model.CompleteSessionRequest;
 import org.citrusframework.distribution.model.CreateSessionRequest;
 import org.citrusframework.distribution.model.HistoricalDurationsRequest;
 import org.citrusframework.distribution.model.HistoricalDurationsResponse;
+import org.citrusframework.distribution.model.ManagedSessionReceipt;
 import org.citrusframework.distribution.model.MissingDigestsRequest;
 import org.citrusframework.distribution.model.MissingDigestsResponse;
 import org.citrusframework.distribution.model.ReportLocalTestsRequest;
@@ -68,6 +69,24 @@ public class CoordinatorHttpClient {
     private final String clientSecret;
     private final java.util.concurrent.locks.ReentrantLock exchangeLock = new java.util.concurrent.locks.ReentrantLock();
     private String bearer;
+    private String ownerToken;
+    private volatile long ownerGeneration;
+
+    /** The local file keeps owner authority out of Maven reports and uploaded test settings. */
+    public static final String OWNER_FILE_PROPERTY = "citrus.test.distribution.ownerFile";
+    public static final String OWNER_GENERATION_PROPERTY = "citrus.test.distribution.ownerGeneration";
+
+    public void owner(String token, long generation) {
+        ownerToken = token;
+        ownerGeneration = generation;
+    }
+
+    public void useForkOwner() throws IOException {
+        String file = System.getProperty(OWNER_FILE_PROPERTY);
+        if (file == null) throw new IOException("Missing Maven ownership credential for selected worker pool");
+        owner(java.nio.file.Files.readString(java.nio.file.Path.of(file)),
+                Long.parseLong(System.getProperty(OWNER_GENERATION_PROPERTY)));
+    }
     private long refreshAt;
     private final HttpClient httpClient;
     private final Duration optionalRequestTimeout;
@@ -105,13 +124,95 @@ public class CoordinatorHttpClient {
     }
 
     public BuildSessionRecord getSession(String sessionId) throws IOException, InterruptedException {
+        return getSessionDetail(sessionId).session();
+    }
+
+    public SessionDetailResponse getSessionDetail(String sessionId) throws IOException, InterruptedException {
         if (!sessionId.matches("sess-[A-Za-z0-9-]+")) {
             throw new IllegalArgumentException("Invalid distribution session ID");
         }
-        HttpResponse<String> response = httpClient.send(requestBuilder("/api/v1/sessions/" + sessionId).GET().build(),
-                HttpResponse.BodyHandlers.ofString());
+        long deadline = deadlineAfter(optionalRequestTimeout.toMillis());
+        HttpResponse<String> response = sendBefore(requestBuilder("/api/v1/sessions/" + sessionId, deadline).GET().build(), deadline);
         ensureSuccess(response, "getSession");
-        return DistributionJson.fromJson(response.body(), SessionDetailResponse.class).session();
+        return DistributionJson.fromJson(response.body(), SessionDetailResponse.class);
+    }
+
+    ManagedSessionReceipt getPlacement(String id) throws IOException, InterruptedException {
+        if (!id.matches("sess-[A-Za-z0-9-]+")) throw new IllegalArgumentException("Invalid distribution session ID");
+        long deadline = deadlineAfter(optionalRequestTimeout.toMillis());
+        var reply = sendBefore(requestBuilder("/api/v1/sessions/" + id + "/placement", deadline).GET().build(), deadline);
+        if (reply.statusCode() == 401 || reply.statusCode() == 403) throw new CredentialRejected("Coordinator denied placement access");
+        ensureSuccess(reply, "get placement");
+        return DistributionJson.fromJson(reply.body(), ManagedSessionReceipt.class);
+    }
+
+    long awaitWorkerStartup(String id, String pool, long acceptedAt, long executionMs) throws IOException, InterruptedException {
+        long retryUntil = System.currentTimeMillis() + optionalRequestTimeout.toMillis();
+        while (true) {
+            ManagedSessionReceipt placement;
+            try {
+                placement = getPlacement(id);
+            } catch (CredentialRejected denied) {
+                throw denied;
+            } catch (IOException transientFailure) {
+                if (System.currentTimeMillis() >= retryUntil) throw transientFailure;
+                Thread.sleep(200);
+                continue;
+            }
+            if (placement == null || !pool.equals(placement.poolId())) throw new IOException("Strict worker placement was lost");
+            switch (placement.startupState()) {
+                case READY -> {
+                    return Math.max(1, Math.max(acceptedAt, placement.startupChangedAt()) + executionMs - System.currentTimeMillis());
+                }
+                case FAILED -> throw new IOException("Distributed tests could not start on pool " + pool + ": " + placement.failureReason());
+                case WAITING -> {
+                    if (placement.registrationDeadline() == null ||
+                            System.currentTimeMillis() > placement.registrationDeadline() + optionalRequestTimeout.toMillis()) {
+                        throw new IOException("Distributed tests could not start on pool " + pool + ": registration deadline expired");
+                    }
+                }
+                default -> throw new IOException("Coordinator did not record acceptance of remote work");
+            }
+            retryUntil = placement.registrationDeadline() + optionalRequestTimeout.toMillis();
+            long wait = Math.clamp(placement.registrationDeadline() - System.currentTimeMillis(), 100L, 5_000L);
+            try {
+                streamSessionEvents(id, placement.eventHighWaterMark(), wait,
+                        event -> CoordinatorEvent.WORKER_STARTUP.equals(event.type()));
+            } catch (CredentialRejected denied) {
+                throw denied;
+            } catch (IOException disconnected) {
+                // A new snapshot includes transitions committed across a disconnect or timeout.
+            }
+        }
+    }
+
+    public BuildSessionResponse resume(String id, String project, String commit, String pool) throws IOException, InterruptedException {
+        var body = new java.util.LinkedHashMap<String, String>();
+        body.put("projectName", project);
+        body.put("gitCommit", commit);
+        body.put("poolId", pool);
+        var response = sendJsonPostWithDeadline("/api/v1/sessions/" + id + "/resume", body);
+        ensureSuccess(response, "claim managed session");
+        return DistributionJson.fromJson(response.body(), BuildSessionResponse.class);
+    }
+
+    public void renew(String id) throws IOException, InterruptedException {
+        ensureSuccess(sendJsonPostWithDeadline("/api/v1/sessions/" + id + "/lease", Map.of()), "renew session lease");
+    }
+
+    public void demand(String session, String id, org.citrusframework.distribution.model.WorkerDemandRequest request)
+            throws IOException, InterruptedException {
+        var path = "/api/v1/sessions/" + session + "/worker-demand/" + id;
+        var builder = requestBuilder(path).timeout(optionalRequestTimeout);
+        if (request == null) builder.DELETE();
+        else builder.header("Content-Type", "application/json").PUT(HttpRequest.BodyPublishers.ofString(DistributionJson.toJson(request)));
+        ensureSuccess(httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofString()), "update worker demand");
+    }
+
+    public static void confirmPlacement(BuildSessionResponse response, String pool) throws IOException {
+        if (response.placement() == null || !pool.equals(response.placement().poolId()) || response.placement().ownershipGeneration() < 1) {
+            throw new IOException("Coordinator did not acknowledge strict placement on worker pool " + pool);
+        }
     }
 
     public Optional<Map<String, Long>> findHistoricalDurations(List<String> workUnitKeys, int recentLimit) {
@@ -257,7 +358,17 @@ public class CoordinatorHttpClient {
 
     public SubmitWorkResponse submitWork(String sessionId, SubmitWorkRequest request)
             throws IOException, InterruptedException {
-        HttpResponse<String> resp = sendJsonPost("/api/v1/sessions/" + sessionId + "/work", request);
+        String path = "/api/v1/sessions/" + sessionId + "/work";
+        HttpResponse<String> resp;
+        try {
+            resp = sendJsonPostWithDeadline(path, request);
+            if (ownerGeneration > 0 && request.submissionId() != null && resp.statusCode() >= 500) {
+                throw new IOException("Uncertain submission response");
+            }
+        } catch (IOException lostReply) {
+            if (ownerGeneration == 0 || request.submissionId() == null || lostReply instanceof CredentialRejected) throw lostReply;
+            resp = sendJsonPostWithDeadline(path, request);
+        }
         ensureSuccess(resp, "submitWork");
         return DistributionJson.fromJson(resp.body(), SubmitWorkResponse.class);
     }
@@ -305,7 +416,7 @@ public class CoordinatorHttpClient {
                                     long timeoutMs,
                                     Predicate<CoordinatorEvent> shouldStop) throws IOException, InterruptedException {
         long lastSeq = initialAfterSeq;
-        long deadline = System.currentTimeMillis() + Math.max(2_000L, timeoutMs);
+        long deadline = System.currentTimeMillis() + Math.max(1L, timeoutMs);
 
         while (System.currentTimeMillis() < deadline) {
             long remainingMs = deadline - System.currentTimeMillis();
@@ -328,6 +439,16 @@ public class CoordinatorHttpClient {
                     }
                 }
                 ensureSuccess(resp, "streamSessionEvents");
+                Thread timeout = Thread.startVirtualThread(() -> {
+                    try {
+                        Thread.sleep(Math.max(1L, deadline - System.currentTimeMillis()));
+                        resp.body().close();
+                    } catch (InterruptedException done) {
+                        Thread.currentThread().interrupt();
+                    } catch (IOException ignored) {
+                        // A concurrent disconnect already closed the body.
+                    }
+                });
                 try (BufferedReader reader = new BufferedReader(
                         new InputStreamReader(resp.body(), StandardCharsets.UTF_8))) {
                     StringBuilder dataLines = new StringBuilder();
@@ -351,14 +472,26 @@ public class CoordinatorHttpClient {
                             }
                         }
                     }
+                } finally {
+                    timeout.interrupt();
                 }
             } catch (CredentialRejected e) {
                 throw e;
             } catch (IOException e) {
-                if (System.currentTimeMillis() >= deadline) {
-                    throw e;
-                }
+                if (System.currentTimeMillis() >= deadline) break;
                 Thread.sleep(200L);
+            }
+        }
+        if (ownerGeneration > 0) {
+            // A disconnect or slow local test can cross the deadline after results already committed.
+            long readDeadline = deadlineAfter(optionalRequestTimeout.toMillis());
+            var replay = sendBefore(requestBuilder("/api/v1/sessions/" + sessionId
+                    + "/events?replayOnly=true&afterSeq=" + lastSeq, readDeadline).GET().build(), readDeadline);
+            ensureSuccess(replay, "replay committed session results");
+            for (String line : replay.body().lines().filter(value -> value.startsWith("data:")).toList()) {
+                var event = DistributionJson.fromJson(line.substring(5).trim(), CoordinatorEvent.class);
+                if (event.sequence() > lastSeq && shouldStop.test(event)) return event.sequence();
+                lastSeq = Math.max(lastSeq, event.sequence());
             }
         }
         throw new IOException("Timed out waiting for distributed partitions in session " + sessionId);
@@ -405,6 +538,8 @@ public class CoordinatorHttpClient {
 
     private HttpRequest.Builder requestBuilder(String path, long deadline) throws IOException, InterruptedException {
         HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(baseUrl + path));
+        if (ownerToken != null) builder.header("X-CTD-Owner", ownerToken);
+        if (ownerGeneration > 0) builder.header("X-CTD-Owner-Generation", Long.toString(ownerGeneration));
         if (!exchangeLock.tryLock(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)) {
             throw new HttpTimeoutException("Timed out waiting for credential exchange");
         }

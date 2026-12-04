@@ -45,7 +45,6 @@ ENTRYPOINT ["java", "-jar", "/opt/citrus/coordinator/citrus-test-distribution-co
 FROM docker:29.9.2-cli AS docker-cli
 
 FROM runtime AS worker
-COPY --from=build /opt/citrus/worker/ /opt/citrus/worker/
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker-cli /usr/local/libexec/docker/cli-plugins/ /usr/local/libexec/docker/cli-plugins/
 USER root
@@ -62,5 +61,6 @@ ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 ENV PATH="/opt/jbang/bin:${PATH}"
 USER citrus
 ENV CITRUS_DIST_WORKER_CACHE_DIR=/var/lib/citrus/cache
+COPY --from=build /opt/citrus/worker/ /opt/citrus/worker/
 COPY --chmod=755 tools/citrus-test-distribution/docker/worker-entrypoint.sh /usr/local/bin/citrus-worker
 ENTRYPOINT ["/usr/local/bin/citrus-worker"]
