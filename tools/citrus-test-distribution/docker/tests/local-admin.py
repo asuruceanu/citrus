@@ -24,7 +24,8 @@ with tempfile.TemporaryDirectory() as temporary:
                CITRUS_DIST_CA_FILE=str(ca), CITRUS_DIST_JDBC_PASSWORD=secrets.token_hex(16),
                CITRUS_DIST_ENCRYPTION_KEY="base64:" + base64.b64encode(secrets.token_bytes(32)).decode())
     override = directory / "images.yaml"
-    override.write_text("services:\n  coordinator:\n    image: citrus-test-distribution-coordinator:latest\n")
+    coordinator_image = env.get("CTD_TEST_COORDINATOR_IMAGE", "citrus-test-distribution-coordinator:latest")
+    override.write_text(json.dumps({"services": {"coordinator": {"image": coordinator_image}}}))
     compose = ["docker", "compose", "-p", project, "-f", str(STACK / "compose.yaml"), "-f", str(override)]
 
     def run(*args):

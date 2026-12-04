@@ -142,6 +142,26 @@ Local bypass applies when the selection has no `@RemoteOnly` tests, remote capab
 For module-level workspace and isolation settings (`inputs`, `outputs`, `fork`, `partitionPolicy`, `skip`), see <<tools-test-distribution-external-resources>>.
 
 [[tools-test-distribution-docker-production]]
+=== Selecting an on-demand worker pool
+
+Use the stable pool ID from *Worker Pools*. The launcher credential needs submit permission and an operator grant for that pool.
+The Maven extension passes the selection to both Surefire and Failsafe in every module.
+
+[source,shell]
+----
+./mvnw verify -Dcitrus.test.distribution.enabled=true \
+  -Dcitrus.test.distribution.poolId=abcd1234
+----
+
+Remote partitions can run only on workers admitted for this build in the selected pool. Tests pinned with `@LocalOnly` still run on the Maven host and contribute their normal reports.
+An incompatible requirement fails before work is accepted. An all-local build requests no workers by default.
+Add `-Dcitrus.test.distribution.prewarm=true` to request one speculative worker during reactor startup.
+
+The first accepted remote submission starts the pool's registration clock (ten minutes by default).
+A worker ready before submission can start work immediately. A worker admitted just before the deadline still receives the full execution allowance for that submission.
+If registration expires, Maven reports an infrastructure failure and preserves results already produced locally.
+The Maven extension renews the session lease during the build. The coordinator defaults to a 90-second lease and a five-minute abandonment grace period, configurable with `CITRUS_DIST_SESSION_LEASE_MS` and `CITRUS_DIST_SESSION_ABANDONMENT_GRACE_MS`.
+
 == Docker Images for Production Deployments
 
 The Dockerfile provides separate `coordinator` and `worker` image targets for deployment with your own

@@ -76,6 +76,10 @@ def onboard():
         if error.code == 400:
             LOGIN.unlink()
         raise
+    with client.open(base + "/api/setup/status", timeout=15) as response:
+        if json.load(response) is not True:
+            raise SystemExit("Coordinator did not confirm private onboarding.")
+    verify_existing(client, base, login)
     print("First administrator onboarded.")
 
 

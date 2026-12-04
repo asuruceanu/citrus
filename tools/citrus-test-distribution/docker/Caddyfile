@@ -1,0 +1,21 @@
+(ctd_upstream) {
+	transport http {
+		tls_trust_pool file /tls/ca.pem
+	}
+}
+
+{$CTD_PUBLIC_HOST} {
+	route {
+		@private path /api/setup/admin /api/setup/admin/* /internal/*
+		respond @private 403
+		forward_auth https://coordinator:8765 {
+			uri /internal/setup-ready
+			import ctd_upstream
+		}
+		reverse_proxy https://coordinator:8765 {
+			import ctd_upstream
+			header_up X-CTD-Public-Proxy 1
+			flush_interval -1
+		}
+	}
+}
