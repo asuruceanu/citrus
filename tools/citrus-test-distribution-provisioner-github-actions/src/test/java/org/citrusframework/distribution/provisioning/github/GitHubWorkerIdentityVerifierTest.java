@@ -51,7 +51,7 @@ class GitHubWorkerIdentityVerifierTest {
         try {
             var verifier = new GitHubWorkerIdentityVerifier(URI.create("http://localhost:" + server.getAddress().getPort() + "/keys"),
                     Clock.fixed(Instant.ofEpochSecond(500), ZoneOffset.UTC));
-            var reservation = new WorkerReservation("reserve", "session", "pool", 3, Map.of("repository", "org/repo",
+            var reservation = new WorkerReservation("reserve", "session", "pool", 3, Map.of("repository", "Org/Repo",
                     "repositoryId", "7", "workflow", "ctd.yml", "ref", "main"), Map.of());
             var lookup = new WorkerReservation.Lookup(reservation, "42");
             var claims = Map.ofEntries(Map.entry("iss", "https://token.actions.githubusercontent.com"), Map.entry("aud", "urn:ctd:reservation:reserve"),

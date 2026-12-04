@@ -39,7 +39,11 @@ public record WorkerReservation(String reservationId, String sessionId, String p
     }
 
     /** Lookup and release use the same identity and original settings. The handle may still be unknown. */
-    public record Lookup(WorkerReservation reservation, String handle) {
+    public record Lookup(WorkerReservation reservation, String handle, Instant dispatchClaimedAt) {
+        public Lookup(WorkerReservation reservation, String handle) {
+            this(reservation, handle, null);
+        }
+
         public Lookup {
             Objects.requireNonNull(reservation, "reservation");
         }
@@ -61,7 +65,7 @@ public record WorkerReservation(String reservationId, String sessionId, String p
     }
 
     /** Stable, nonsecret evidence codes for audit and recovery. */
-    public enum Diagnostic { ACCESS_DENIED, IDENTITY_UNVERIFIED, DISPATCH_REJECTED, CANCELLATION_ACCEPTED }
+    public enum Diagnostic { RETRY_BEFORE_DISPATCH, ACCESS_DENIED, IDENTITY_UNVERIFIED, DISPATCH_REJECTED, CANCELLATION_ACCEPTED }
 
     public enum State {
         QUEUED,

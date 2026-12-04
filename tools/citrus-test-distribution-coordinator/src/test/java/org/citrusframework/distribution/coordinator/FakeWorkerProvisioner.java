@@ -31,6 +31,7 @@ public final class FakeWorkerProvisioner implements WorkerProvisioner {
     int dispatches;
     long now;
     boolean loseNextReply;
+    boolean retryCredentials;
 
     @Override
     public ProviderDescriptor descriptor() {
@@ -45,6 +46,11 @@ public final class FakeWorkerProvisioner implements WorkerProvisioner {
 
     @Override
     public WorkerReservation.Result request(WorkerReservation reservation) {
+        if (retryCredentials) {
+            retryCredentials = false;
+            return new WorkerReservation.Result(WorkerReservation.State.UNKNOWN, null, "", Instant.ofEpochMilli(now),
+                    WorkerReservation.Diagnostic.RETRY_BEFORE_DISPATCH);
+        }
         dispatches++;
         jobs.put(reservation.reservationId(), WorkerReservation.State.QUEUED);
         if (loseNextReply) {

@@ -2906,8 +2906,10 @@ function provisioningCard() {
         await loadPools();
       } else {
         const draft = state.poolDraft;
+        const visit = poolViewSeq;
         await apiPost(AGENT_POOLS_API, {displayName:draft.displayName.trim(), capabilities:draft.capabilities.chips,
           splitAheadWorkers:Number(draft.splitAheadWorkers), provisioning:binding});
+        if (!isCurrentPoolVisit(visit) || state.poolDraft !== draft || state.provisioning !== current) return;
         state.poolDraft = null;
         state.provisioning = null;
         await loadPools();

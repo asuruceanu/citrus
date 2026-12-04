@@ -117,8 +117,15 @@ final class HostedPartitionRunner implements PartitionRunner {
             }
             blobs.uploadMissing(result.outputArtifacts().stream().map(o -> o.artifact().sha256()).toList());
             if (result.testLogs() != null) {
-                var logs = blobs.uploadTestLog(assignment.sessionId(), exportedBlob(output, result.testLogs()));
-                return result.withTestOutput(logs, result.outputCapture());
+                Path log = exportedBlob(output, result.testLogs());
+                try {
+                    var logs = blobs.uploadTestLog(assignment.sessionId(), log);
+                    return result.withTestOutput(logs, result.outputCapture());
+                } catch (IOException uploadFailure) {
+                    System.getLogger(HostedPartitionRunner.class.getName()).log(System.Logger.Level.WARNING,
+                            "Could not upload test log for partition " + assignment.partitionId());
+                    return result.withTestOutput(null, result.outputCapture());
+                }
             }
             return result;
         } catch (InterruptedException e) {

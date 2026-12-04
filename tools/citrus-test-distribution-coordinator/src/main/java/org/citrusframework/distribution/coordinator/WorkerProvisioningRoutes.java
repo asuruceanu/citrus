@@ -58,7 +58,7 @@ record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoo
                 var resumed = ledger.resume(session, caller.owner(), SessionCoordinator.ownerVerifier(ctx.request().getHeader("X-CTD-Owner")),
                         request.poolId(), request.projectName(), request.gitCommit(), now(), config.sessionLeaseMs(),
                         config.sessionAbandonmentGraceMs());
-                return new BuildSessionResponse(session, SessionStatus.RUNNING, resumed.receipt());
+                return new BuildSessionResponse(session, SessionStatus.RUNNING, resumed.receipt(), config.sessionLeaseMs());
             }
         }));
         router.post(sessions + "/lease").handler(ctx -> http.respond(ctx, 200, () -> {

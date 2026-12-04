@@ -39,15 +39,33 @@ final class GitHubActionsClient {
         this.origin = origin;
     }
 
-    record Reply(int status, JsonNode body) {
+    static final class RetryableFailure extends IOException {
+        RetryableFailure(String message, Throwable cause) { super(message, cause); }
+    }
+
+    record Reply(int status, JsonNode body, boolean throttled) {
         JsonNode require(int expected) throws IOException {
+            if (throttled || status >= 500) throw new RetryableFailure("GitHub returned HTTP " + status, null);
             if (status != expected) throw new IOException("GitHub returned HTTP " + status);
             return body;
         }
     }
 
+    static HttpResponse<String> send(HttpClient client, HttpRequest request) throws IOException, InterruptedException {
+        var exchange = client.sendAsync(request, HttpResponse.BodyHandlers.ofString());
+        try {
+            return exchange.get(request.timeout().orElseThrow().toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.TimeoutException | java.util.concurrent.ExecutionException failure) {
+            exchange.cancel(true);
+            throw new RetryableFailure("GitHub request failed", failure);
+        } catch (InterruptedException interrupted) {
+            exchange.cancel(true);
+            throw interrupted;
+        }
+    }
+
     Reply call(String method, String path, String bearer, Object payload) throws IOException {
-        if (Instant.now().getEpochSecond() < retryAt.get()) throw new IOException("GitHub retry window is active");
+        if (Instant.now().toEpochMilli() < retryAt.get()) throw new RetryableFailure("GitHub retry window is active", null);
         if (!path.startsWith("/") || path.startsWith("//")) throw new IllegalArgumentException("Invalid API path");
         var builder = HttpRequest.newBuilder(origin.resolve(path)).timeout(Duration.ofSeconds(15))
                 .header("Accept", "application/vnd.github+json")
@@ -57,16 +75,23 @@ final class GitHubActionsClient {
         var request = builder.method(method, payload == null ? HttpRequest.BodyPublishers.noBody()
                 : HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(payload))).build();
         try {
-            var response = http.send(request, HttpResponse.BodyHandlers.ofString());
-            if (response.statusCode() == 403 || response.statusCode() == 429) {
+            var response = send(http, request);
+            boolean throttled = response.statusCode() == 429;
+            if (response.statusCode() == 403 || throttled) {
                 long retry = response.headers().firstValueAsLong("Retry-After").orElse(0);
                 long reset = response.headers().firstValue("X-RateLimit-Remaining").filter("0"::equals)
                         .map(v -> response.headers().firstValueAsLong("X-RateLimit-Reset").orElse(0)).orElse(0L);
-                retryAt.accumulateAndGet(Math.max(Instant.now().getEpochSecond() + retry, reset), Math::max);
+                Instant now = Instant.now();
+                throttled |= retry > 0 || reset > now.getEpochSecond() || response.body().contains("secondary rate limit");
+                if (throttled && retry <= 0 && reset <= now.getEpochSecond()) {
+                    retry = 60;
+                }
+                retryAt.accumulateAndGet(Math.max(now.plusSeconds(retry).toEpochMilli(),
+                        Instant.ofEpochSecond(reset).toEpochMilli()), Math::max);
             }
             var data = response.statusCode() >= 400 || response.body().isBlank()
                     ? JSON.createObjectNode() : JSON.readTree(response.body());
-            return new Reply(response.statusCode(), data);
+            return new Reply(response.statusCode(), data, throttled);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IOException("Interrupted while contacting GitHub", e);

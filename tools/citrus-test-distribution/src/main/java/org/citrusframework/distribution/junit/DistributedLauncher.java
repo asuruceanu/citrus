@@ -156,7 +156,13 @@ public class DistributedLauncher implements Launcher {
             String sharedSessionId = System.getProperty(DistributionSettings.SESSION_ID_PROPERTY);
             var localClient = new CoordinatorHttpClient(DistributionSettings.getCoordinatorUrl(),
                     DistributionSettings.ciClientId(), DistributionSettings.ciClientSecret(), DistributionSettings.getConnectTimeoutMs());
-            if (managed) configureManagedClient(localClient, sharedSessionId, selectedPool);
+            if (managed) {
+                try {
+                    localClient.useForkOwner();
+                } catch (IOException | IllegalArgumentException e) {
+                    LOG.log(System.Logger.Level.WARNING, "Owner credentials unavailable for local result delivery", e);
+                }
+            }
             var delivery = new LocalResultDelivery(localClient, sharedSessionId, "local-host");
             delivery.flush();
             LocalFallbackExecutor.executeLocally(delegate, extracted.localUnits(),
@@ -286,8 +292,8 @@ public class DistributedLauncher implements Launcher {
             String moduleName = System.getProperty(DistributionSettings.MODULE_NAME_PROPERTY, "default");
             String submission = submissionId(ownsSession ? null : sessionId, moduleName, remoteUnits);
             SubmitWorkResponse submitted;
-            try (var notice = managed ? new DiscoveryNotice(client, sessionId, submission, remoteUnits,
-                    workspace.outputPaths().isEmpty()) : null) {
+            try (var notice = managed ? new DiscoveryNotice(client, sessionId, java.util.UUID.randomUUID().toString()) : null) {
+                if (notice != null) notice.start(remoteUnits, workspace.outputPaths().isEmpty());
                 List<String> allDigests = List.copyOf(uploadable.keySet());
                 List<String> missing = client.findMissingDigests(sessionId, allDigests);
                 Set<String> missingSet = new HashSet<>(missing);
@@ -313,8 +319,7 @@ public class DistributedLauncher implements Launcher {
                         workspace.outputPaths(),
                         workspace.forkWorkspace() || requireFork,
                         workspace.partitionPolicy(),
-                        workspace.workingDirectory()));
-                if (notice != null) notice.accepted = true;
+                        workspace.workingDirectory(), notice == null ? null : notice.submission));
             } catch (IOException | RuntimeException rejection) {
                 if (managed && !extracted.localUnits().isEmpty()) {
                     var delivery = new LocalResultDelivery(client, sessionId, "local-host");
@@ -341,6 +346,7 @@ public class DistributedLauncher implements Launcher {
                     ? new ArrayList<>() : null;
             try {
                 notifyTestPlanExecutionStarted(allListeners, testPlan);
+                Throwable executionFailure = null;
                 try {
                     var localDelivery = new LocalResultDelivery(client, sessionId, "local-host");
                     localDelivery.flush();
@@ -370,11 +376,19 @@ public class DistributedLauncher implements Launcher {
                         replayer.localUnitsDone(keysOf(lostUnits));
                         fallbackDelivery.flush();
                     }
+                } catch (Exception | Error failure) {
+                    executionFailure = failure;
+                    throw failure;
                 } finally {
                     replayer.finishStartedContainers();
                     notifyTestPlanExecutionFinished(allListeners, testPlan);
                     if (retainedLogs != null) {
-                        reportWriter.writeReports(Path.of(reportDirProp));
+                        try {
+                            reportWriter.writeReports(Path.of(reportDirProp));
+                        } catch (IOException | RuntimeException reportFailure) {
+                            if (executionFailure == null) throw reportFailure;
+                            executionFailure.addSuppressed(reportFailure);
+                        }
                     }
                 }
 
@@ -432,14 +446,15 @@ public class DistributedLauncher implements Launcher {
         private final CoordinatorHttpClient client;
         private final String session;
         private final String submission;
-        private final java.util.concurrent.ScheduledExecutorService renewals;
-        private boolean accepted;
+        private java.util.concurrent.ScheduledExecutorService renewals;
 
-        DiscoveryNotice(CoordinatorHttpClient client, String session, String submission, List<WorkUnitSpec> units,
-                        boolean independentOutputs) throws IOException, InterruptedException {
+        DiscoveryNotice(CoordinatorHttpClient client, String session, String submission) {
             this.client = client;
             this.session = session;
             this.submission = submission;
+        }
+
+        void start(List<WorkUnitSpec> units, boolean independentOutputs) throws IOException, InterruptedException {
             Map<Map<String, String>, Integer> groups = new LinkedHashMap<>();
             units.forEach(unit -> groups.merge(unit.requiredCapabilities(), 1, Integer::sum));
             int size = DistributionSettings.findConfiguredMaxPartitionSize().orElse(1);
@@ -460,15 +475,13 @@ public class DistributedLauncher implements Launcher {
 
         @Override
         public void close() {
-            renewals.shutdownNow();
-            if (!accepted) {
-                try {
-                    client.demand(session, submission, null);
-                } catch (IOException e) {
-                    LOG.log(System.Logger.Level.WARNING, "Could not withdraw worker demand for {0}", session);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
+            if (renewals != null) renewals.shutdownNow();
+            try {
+                client.demand(session, submission, null);
+            } catch (IOException e) {
+                LOG.log(System.Logger.Level.WARNING, "Could not withdraw worker demand for {0}", session);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
             }
         }
     }

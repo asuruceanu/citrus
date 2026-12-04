@@ -130,6 +130,9 @@ public final class GitHubActionsProvisioner implements WorkerProvisioner {
         GitHubAppCredentialResolver.Access access;
         try {
             access = credentials.resolve(settings);
+        } catch (GitHubActionsClient.RetryableFailure retry) {
+            return new Result(State.UNKNOWN, null, "Retry credential lookup before dispatch", Instant.now(),
+                    WorkerReservation.Diagnostic.RETRY_BEFORE_DISPATCH);
         } catch (IOException | RuntimeException e) {
             return new Result(State.ABSENT, null, "Credential unavailable before dispatch", Instant.now(), WorkerReservation.Diagnostic.ACCESS_DENIED);
         }
@@ -139,6 +142,10 @@ public final class GitHubActionsProvisioner implements WorkerProvisioner {
             if (response.status() == 200 || response.status() == 204) {
                 long id = response.body().path("workflow_run_id").asLong(0);
                 return result(State.QUEUED, id > 0 ? Long.toString(id) : null, "Dispatch accepted");
+            }
+            if (response.throttled()) {
+                return new Result(State.UNKNOWN, null, "Dispatch rate limited", Instant.now(),
+                        WorkerReservation.Diagnostic.RETRY_BEFORE_DISPATCH);
             }
             if (List.of(400, 401, 403, 404, 422).contains(response.status())) {
                 return new Result(State.ABSENT, null, "Dispatch rejected (HTTP " + response.status() + ")", Instant.now(),
@@ -163,18 +170,8 @@ public final class GitHubActionsProvisioner implements WorkerProvisioner {
             String token = access.token();
             String runs = "/repos/" + settings.get("repository") + "/actions/runs/";
             if (handle == null) {
-                for (int page = 1; page <= 10; page++) {
-                    var entries = api.call("GET", workflow(settings) + "/runs?event=workflow_dispatch&branch="
-                            + settings.get("ref") + "&per_page=100&page=" + page, token, null).require(200).path("workflow_runs");
-                    for (var run : entries) {
-                        if (matches(run, reservation)) {
-                            if (handle != null) return result(State.UNKNOWN, null, "Ambiguous run correlation");
-                            handle = run.path("id").asString("");
-                        }
-                    }
-                    if (entries.size() < 100) break;
-                    if (page == 10) return result(State.UNKNOWN, null, "Run correlation search incomplete");
-                }
+                long start = lookup.dispatchClaimedAt() == null ? 0 : lookup.dispatchClaimedAt().minusSeconds(60).getEpochSecond();
+                handle = findRun(settings, token, reservation, start, Instant.now().plusSeconds(60).getEpochSecond(), 0);
             }
             if (handle == null || !handle.matches("[1-9][0-9]*")) return result(State.UNKNOWN, lookup.handle(), "Run not located");
             var run = api.call("GET", runs + handle, token, null).require(200);
@@ -188,7 +185,11 @@ public final class GitHubActionsProvisioner implements WorkerProvisioner {
                 default -> State.UNKNOWN;
             };
             if (cancel && state != State.TERMINAL) {
-                api.call("POST", runs + handle + "/cancel", token, null).require(202);
+                try {
+                    api.call("POST", runs + handle + "/cancel", token, null).require(202);
+                } catch (IOException | RuntimeException failure) {
+                    return result(state, handle, "Cancellation unconfirmed");
+                }
                 return new Result(state, handle, "Cancellation accepted", Instant.now(), WorkerReservation.Diagnostic.CANCELLATION_ACCEPTED);
             }
             return result(state, handle, "Workflow " + state.name().toLowerCase(java.util.Locale.ROOT));
@@ -199,11 +200,36 @@ public final class GitHubActionsProvisioner implements WorkerProvisioner {
         }
     }
 
+    private String findRun(Map<String, String> settings, String token, WorkerReservation reservation,
+                           long start, long end, int depth) throws IOException {
+        String query = workflow(settings) + "/runs?event=workflow_dispatch&branch=" + settings.get("ref");
+        if (start > 0) query += "&created=" + Instant.ofEpochSecond(start) + ".." + Instant.ofEpochSecond(end);
+        String handle = null;
+        for (int page = 1; page <= 10; page++) {
+            var entries = api.call("GET", query + "&per_page=100&page=" + page, token, null).require(200).path("workflow_runs");
+            for (var run : entries) {
+                if (matches(run, reservation)) {
+                    if (handle != null) throw new IOException("Ambiguous run correlation");
+                    handle = run.path("id").asString("");
+                }
+            }
+            if (entries.size() < 100) return handle;
+        }
+        if (start <= 0 || start >= end || depth >= 4) throw new IOException("Run correlation search incomplete");
+        long middle = start + (end - start) / 2;
+        String earlier = findRun(settings, token, reservation, start, middle, depth + 1);
+        String later = findRun(settings, token, reservation, middle + 1, end, depth + 1);
+        if (earlier != null && later != null) throw new IOException("Ambiguous run correlation");
+        return earlier == null ? later : earlier;
+    }
+
     private static boolean matches(JsonNode run, WorkerReservation r) {
+        String workflow = ".github/workflows/" + r.settings().get("workflow");
+        String path = run.path("path").asString("");
         return ("CTD worker " + r.reservationId()).equals(run.path("display_title").asString(""))
                 && "workflow_dispatch".equals(run.path("event").asString(""))
                 && r.settings().get("ref").equals(run.path("head_branch").asString(""))
-                && (".github/workflows/" + r.settings().get("workflow")).equals(run.path("path").asString(""))
+                && (workflow.equals(path) || (workflow + "@" + r.settings().get("ref")).equals(path))
                 && r.settings().get("repositoryId").equals(run.path("repository").path("id").asString(""));
     }
 

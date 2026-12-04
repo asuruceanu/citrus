@@ -158,8 +158,9 @@ public final class DistributionWorkerClient implements AutoCloseable {
         }
         WorkerFileCache cache = WorkerFileCache.open(config.cacheDir(), config.cacheCleanup(),
                 config.cacheFreeSpaceBufferBytes());
+        CoordinatorBlobClient blobs = null;
         try {
-            CoordinatorBlobClient blobs = new CoordinatorBlobClient(config, cache);
+            blobs = new CoordinatorBlobClient(config, cache);
             if (config.hosted() != null) {
                 hostedRunner = new HostedPartitionRunner(config.hosted().exchange(), config.hosted().image(), cache, blobs);
             }
@@ -174,6 +175,7 @@ public final class DistributionWorkerClient implements AutoCloseable {
             blobClient = blobs;
             workerCache = cache;
         } catch (RuntimeException | Error e) {
+            if (blobs != null) blobs.close();
             cache.close();
             throw e;
         }

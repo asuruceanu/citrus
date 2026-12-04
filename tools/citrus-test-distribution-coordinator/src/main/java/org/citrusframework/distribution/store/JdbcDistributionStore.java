@@ -837,14 +837,19 @@ public class JdbcDistributionStore implements DistributionStore {
 
     @Override
     public synchronized boolean deleteAgentPool(String poolId) {
-        // The foreign key cascades to every owned registration key in the same transaction.
-        String sql = "DELETE FROM dist_agent_pools WHERE pool_id=?";
-        try (Connection conn = connection(); PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setString(1, poolId);
-            return ps.executeUpdate() == 1;
-        } catch (SQLException e) {
-            throw new IllegalStateException("Failed to delete agent pool " + poolId, e);
-        }
+        return transact("delete agent pool", conn -> {
+            if (JdbcBrowserSessionStore.value(conn, "SELECT pool_id FROM dist_agent_pools WHERE pool_id=? FOR UPDATE", poolId) == null) {
+                return false;
+            }
+            if (JdbcBrowserSessionStore.value(conn, "SELECT p.session_id FROM dist_session_placement p JOIN dist_sessions s ON s.session_id=p.session_id WHERE p.pool_id=? AND s.status='RUNNING'", poolId) != null
+                    || JdbcBrowserSessionStore.value(conn, "SELECT reservation_id FROM dist_worker_reservations WHERE pool_id=? AND terminated_at IS NULL", poolId) != null) {
+                throw new JdbcAccountStore.Conflict("Pool still has an active session or worker reservation");
+            }
+            JdbcAccountStore.update(conn, "DELETE FROM dist_worker_reservations WHERE pool_id=?", poolId);
+            JdbcAccountStore.update(conn, "DELETE FROM dist_session_placement WHERE pool_id=?", poolId);
+            JdbcAccountStore.update(conn, "DELETE FROM dist_worker_pool_revisions WHERE pool_id=?", poolId);
+            return JdbcAccountStore.update(conn, "DELETE FROM dist_agent_pools WHERE pool_id=?", poolId) == 1;
+        });
     }
 
     @Override
@@ -1458,6 +1463,13 @@ public class JdbcDistributionStore implements DistributionStore {
                         throw new JdbcAccountStore.Conflict("Run is closed");
                     }
                 }
+            }
+            String discovery = work.request().discoveryId();
+            if (discovery != null && !discovery.equals(work.response().submissionId())) {
+                int consumed = JdbcAccountStore.update(conn, """
+                        UPDATE dist_worker_demand SET state='WITHDRAWN' WHERE session_id=? AND submission_id=? AND state='ESTIMATED'
+                        """, work.sessionId(), discovery);
+                if (consumed == 0) throw new JdbcAccountStore.Conflict("Discovery estimate missing or withdrawn");
             }
             JdbcWorkerReservationStore.accept(conn, work.sessionId(), work.response().submissionId(), partitions,
                     event.timestamp(), Boolean.TRUE.equals(event.data().get("eligibleWorker")), events);

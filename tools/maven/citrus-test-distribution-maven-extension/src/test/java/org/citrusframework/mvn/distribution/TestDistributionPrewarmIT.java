@@ -73,18 +73,21 @@ class TestDistributionPrewarmIT {
             var session = fixture.mockSession(List.of(project), properties);
             var participant = new TestDistributionLifecycleParticipant();
             participant.afterProjectsRead(session);
-            assertThat(creation.get().prewarm()).isTrue();
-            assertThat(creation.get().poolId()).isEqualTo("pool-selected");
             Path key = null;
-            for (var plugin : project.getBuild().getPlugins()) {
-                var settings = ((Xpp3Dom) plugin.getConfiguration()).getChild("systemPropertyVariables");
-                assertThat(settings.getChild(DistributionSettings.POOL_ID_PROPERTY).getValue()).isEqualTo("pool-selected");
-                assertThat(settings.getChild(DistributionSettings.FALLBACK_LOCAL_PROPERTY).getValue()).isEqualTo("false");
-                key = Path.of(settings.getChild(CoordinatorHttpClient.OWNER_FILE_PROPERTY).getValue());
-                assertThat(Files.readString(key)).hasSizeGreaterThanOrEqualTo(40).isEqualTo(owner.get());
-                assertThat(settings.toString()).doesNotContain(owner.get());
+            try {
+                assertThat(creation.get().prewarm()).isTrue();
+                assertThat(creation.get().poolId()).isEqualTo("pool-selected");
+                for (var plugin : project.getBuild().getPlugins()) {
+                    var settings = ((Xpp3Dom) plugin.getConfiguration()).getChild("systemPropertyVariables");
+                    assertThat(settings.getChild(DistributionSettings.POOL_ID_PROPERTY).getValue()).isEqualTo("pool-selected");
+                    assertThat(settings.getChild(DistributionSettings.FALLBACK_LOCAL_PROPERTY).getValue()).isEqualTo("false");
+                    key = Path.of(settings.getChild(CoordinatorHttpClient.OWNER_FILE_PROPERTY).getValue());
+                    assertThat(Files.readString(key)).hasSizeGreaterThanOrEqualTo(40).isEqualTo(owner.get());
+                    assertThat(settings.toString()).doesNotContain(owner.get());
+                }
+            } finally {
+                participant.afterSessionEnd(session);
             }
-            participant.afterSessionEnd(session);
             assertThat(key).doesNotExist();
             assertThat(generation.get()).isEqualTo("3");
             receipt.set("{\"sessionId\":\"sess-legacy\",\"status\":\"RUNNING\"}");

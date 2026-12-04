@@ -578,7 +578,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                     : new CompleteSessionRequest(0, 0, 0, 0L);
             synchronized (coordinator) {
                 verifyOwner(ctx);
-                return coordinator.completeSession(sessionId, req);
+                return coordinator.completeSession(sessionId, req, () -> verifyOwner(ctx));
             }
         }).onSuccess((BuildSessionRecord res) -> writeJson(ctx, 200, res))
           .onFailure(err -> writeError(ctx, err));
@@ -611,7 +611,10 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                 reason = r != null ? r.toString() : null;
             }
             synchronized (coordinator) {
-                if (identity(ctx).machine()) verifyOwner(ctx);
+                if (identity(ctx).machine()) {
+                    verifyOwner(ctx);
+                    return coordinator.abortSession(sessionId, reason, () -> verifyOwner(ctx));
+                }
                 return coordinator.abortSession(sessionId, reason);
             }
         }).onSuccess((BuildSessionRecord res) -> writeJson(ctx, 200, res))

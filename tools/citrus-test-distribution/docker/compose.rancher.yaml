@@ -3,7 +3,7 @@ services:
   coordinator:
     ports: !reset []
     environment:
-      CITRUS_DIST_PUBLIC_ORIGIN: https://${CTD_PUBLIC_HOST:-ctd.citrus.org}
+      CITRUS_DIST_PUBLIC_ORIGIN: ${CITRUS_DIST_PUBLIC_ORIGIN:-https://${CTD_PUBLIC_HOST:-ctd.citrus.org}}
       CITRUS_DIST_GITHUB_APP_CATALOGUE: /run/ctd-github/catalogue.json
       CITRUS_DIST_POOL_USE_GRANTS: ${CITRUS_DIST_POOL_USE_GRANTS:-}
     volumes:

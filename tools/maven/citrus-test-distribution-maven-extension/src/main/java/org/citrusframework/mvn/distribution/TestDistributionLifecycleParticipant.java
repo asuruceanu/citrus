@@ -122,6 +122,7 @@ public class TestDistributionLifecycleParticipant extends AbstractMavenLifecycle
         String pool = resolveProperty(session, DistributionSettings.POOL_ID_PROPERTY, null);
         boolean prewarm = Boolean.parseBoolean(resolveProperty(session, DistributionSettings.PREWARM_PROPERTY, "false"));
         long generation = 0;
+        Long leaseMs = null;
         byte[] nonce = new byte[32];
         new java.security.SecureRandom().nextBytes(nonce);
         String token = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(nonce);
@@ -142,6 +143,7 @@ public class TestDistributionLifecycleParticipant extends AbstractMavenLifecycle
                     var resumed = client.resume(resumeId, projectName, gitInfo.commit(), pool);
                     CoordinatorHttpClient.confirmPlacement(resumed, pool);
                     generation = resumed.placement().ownershipGeneration();
+                    leaseMs = resumed.sessionLeaseMs();
                 }
                 sessionId = existing.sessionId();
                 LOG.info("Resumed Citrus Test Distribution reactor session {} on coordinator {}", sessionId, coordinatorUrl);
@@ -155,6 +157,7 @@ public class TestDistributionLifecycleParticipant extends AbstractMavenLifecycle
                 if (pool != null) {
                     CoordinatorHttpClient.confirmPlacement(created, pool);
                     generation = created.placement().ownershipGeneration();
+                    leaseMs = created.sessionLeaseMs();
                 }
                 sessionId = created.sessionId();
                 LOG.info("Opened Citrus Test Distribution reactor session {} on coordinator {}", sessionId, coordinatorUrl);
@@ -167,18 +170,34 @@ public class TestDistributionLifecycleParticipant extends AbstractMavenLifecycle
                 String claimed = sessionId;
                 leaseRenewer = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(
                         Thread.ofPlatform().daemon().name("ctd-reactor-lease").factory());
+                long renewalMs = leaseMs == null ? 15_000 : Math.clamp(leaseMs / 3, 1, 15_000);
                 leaseRenewer.scheduleWithFixedDelay(() -> {
                     try {
                         client.renew(claimed);
                     } catch (Exception e) {
                         LOG.warn("Failed to renew CTD reactor lease {}", claimed);
                     }
-                }, 15, 15, java.util.concurrent.TimeUnit.SECONDS);
+                }, renewalMs, renewalMs, java.util.concurrent.TimeUnit.MILLISECONDS);
             }
             this.activeSessionId = sessionId;
             this.activeCoordinatorClient = client;
             registerAbortShutdownHook(sessionId, client);
         } catch (Exception e) {
+            if (generation > 0 && sessionId != null) {
+                if (leaseRenewer != null) leaseRenewer.shutdownNow();
+                try {
+                    client.abortSession(sessionId, "Managed session setup failed");
+                } catch (Exception cleanup) {
+                    e.addSuppressed(cleanup);
+                }
+                if (ownerFile != null) {
+                    try {
+                        java.nio.file.Files.deleteIfExists(ownerFile);
+                    } catch (java.io.IOException cleanup) {
+                        e.addSuppressed(cleanup);
+                    }
+                }
+            }
             if (pool != null || prewarm || !fallbackLocal || (resumeId != null && !resumeId.isBlank())) {
                 throw new MavenExecutionException(
                         "Failed to open Citrus Test Distribution session on coordinator " + coordinatorUrl, e);

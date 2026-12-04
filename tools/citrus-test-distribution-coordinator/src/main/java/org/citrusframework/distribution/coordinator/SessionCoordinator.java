@@ -267,6 +267,7 @@ public final class SessionCoordinator {
                 }
             }
         }
+        latest.keySet().forEach(this::getOrRehydrateSession);
         latest.keySet().forEach(this::restoreLendingPreferences);
         for (PartitionRuntime runtime : interrupted) {
             restoreInFlightTests(runtime);
@@ -363,7 +364,8 @@ public final class SessionCoordinator {
         eventHub.publish("session.created", sessionId, null, null, Map.of(
                 "projectName", record.projectName(),
                 "status", record.status().name()));
-        return new BuildSessionResponse(sessionId, SessionStatus.RUNNING, selected == null ? null : provisioning.receipt(sessionId));
+        return new BuildSessionResponse(sessionId, SessionStatus.RUNNING, selected == null ? null : provisioning.receipt(sessionId),
+                selected == null ? null : config.sessionLeaseMs());
     }
 
     static String ownerVerifier(String token) {
@@ -665,8 +667,13 @@ public final class SessionCoordinator {
      * The writes are idempotent, so when one fails nothing in memory has changed, the session is still running, and
      * retrying the abort completes it.
      */
-    public synchronized BuildSessionRecord abortSession(String sessionId, String reason) {
+    public BuildSessionRecord abortSession(String sessionId, String reason) {
+        return abortSession(sessionId, reason, () -> {});
+    }
+
+    synchronized BuildSessionRecord abortSession(String sessionId, String reason, Runnable verifyOwner) {
         SessionRuntime session = sessionToFinish(sessionId);
+        verifyOwner.run();
         if (session.record.status() != SessionStatus.RUNNING) {
             return session.record;
         }
@@ -776,8 +783,13 @@ public final class SessionCoordinator {
         return updated;
     }
 
-    public synchronized BuildSessionRecord completeSession(String sessionId, CompleteSessionRequest request) {
+    public BuildSessionRecord completeSession(String sessionId, CompleteSessionRequest request) {
+        return completeSession(sessionId, request, () -> {});
+    }
+
+    synchronized BuildSessionRecord completeSession(String sessionId, CompleteSessionRequest request, Runnable verifyOwner) {
         SessionRuntime session = sessionToFinish(sessionId);
+        verifyOwner.run();
         if (session.record.status() != SessionStatus.RUNNING) {
             return session.record;
         }
@@ -2261,11 +2273,13 @@ public final class SessionCoordinator {
                         "retriesUsed", pr.retriesUsed + 1,
                         "maxRetries", pr.maxRetries,
                         "nextAttempt", nextAttempt,
+                        "attempt", ended.attempt(),
                         "interruptedTestKeys", interrupted
                 ), null, null, List.of(ended, next));
             } else {
                 eventHub.publish("partition.lost", ended.sessionId(), ended.partitionId(), previousWorkerId, Map.of(
                         "reason", reason,
+                        "attempt", ended.attempt(),
                         "workUnits", ended.workUnits().stream().map(WorkUnitSpec::key).toList(),
                         "interruptedTestKeys", interrupted
                 ), null, null, List.of(ended));

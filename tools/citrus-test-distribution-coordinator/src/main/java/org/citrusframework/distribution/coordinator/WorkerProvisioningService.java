@@ -91,8 +91,10 @@ final class WorkerProvisioningService {
         for (Slot slot : ledger.outstanding()) {
             String session = slot.reservation().sessionId();
             int position = slot.releaseRequested() ? 0 : held.merge(session, 1, Integer::sum);
-            if (!live.containsKey(session) || ("ESTIMATED".equals(slot.tier()) && position > desired.getOrDefault(session, 0))) {
+            if (!live.containsKey(session)) {
                 ledger.requestRelease(slot.reservation().reservationId(), now);
+            } else if ("ESTIMATED".equals(slot.tier()) && position > desired.getOrDefault(session, 0)) {
+                ledger.reclaimSpeculative(slot.reservation().reservationId(), now);
             }
         }
         List<Slot> existing = ledger.outstanding();
@@ -100,7 +102,7 @@ final class WorkerProvisioningService {
         existing.stream().filter(Slot::dispatchClaimed).filter(slot -> now >= slot.nextRetryAt()).forEach(slot -> observe(slot, now));
         allocate(demands, live, now);
         for (Slot slot : ledger.outstanding()) {
-            if (slot.dispatchClaimed() || !live.containsKey(slot.reservation().sessionId())) continue;
+            if (now < slot.nextRetryAt() || slot.dispatchClaimed() || !live.containsKey(slot.reservation().sessionId())) continue;
             WorkerProvisioner provider;
             try {
                 provider = providers.apply(slot.providerId());
@@ -122,7 +124,8 @@ final class WorkerProvisioningService {
     }
 
     private void observe(Slot slot, long now) {
-        var lookup = new WorkerReservation.Lookup(slot.reservation(), slot.handle());
+        var lookup = new WorkerReservation.Lookup(slot.reservation(), slot.handle(),
+                slot.dispatchClaimed() ? Instant.ofEpochMilli(slot.dispatchClaimedAt()) : null);
         WorkerReservation.Result observation;
         try {
             var provider = providers.apply(slot.providerId());

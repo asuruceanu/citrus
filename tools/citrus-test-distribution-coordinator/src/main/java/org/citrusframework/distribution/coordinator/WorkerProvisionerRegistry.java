@@ -50,7 +50,13 @@ public final class WorkerProvisionerRegistry {
     private WorkerProvisionerRegistry(ServiceLoader<WorkerProvisioner> services) {
         Map<String, List<Entry>> byId = new TreeMap<>();
         var iterator = services.iterator();
-        while (iterator.hasNext()) {
+        while (true) {
+            try {
+                if (!iterator.hasNext()) break;
+            } catch (ServiceConfigurationError | LinkageError e) {
+                diagnostics.add("Cannot enumerate worker provider service entries: " + e.getClass().getSimpleName());
+                break;
+            }
             WorkerProvisioner provider;
             try {
                 provider = iterator.next();

@@ -20,7 +20,9 @@ export async function mount(root, {api}) {
     <button class="btn" type="submit">Filter</button></form>`;
   async function operationHistory(entry, details) {
     const history = details.querySelector('ol');
-    if (!details.open || history.childElementCount) return;
+    if (!details.open || history.dataset.loading || history.dataset.complete) return;
+    history.dataset.loading = 'true';
+    history.replaceChildren();
     try {
       const reservations = await api(url + '/' + encodeURIComponent(entry.id) + '/reservations');
       const panel = details.querySelector('.reservation-list');
@@ -34,7 +36,7 @@ export async function mount(root, {api}) {
           e.currentTarget.disabled = true;
           try {
             await api(url + '/reservations/' + encodeURIComponent(slot.id) + '/reconcile', 'POST', {});
-            history.replaceChildren();
+            delete history.dataset.complete;
             await operationHistory(entry, details);
           } catch (error) { message(root, error.message); }
         }}>Reconcile</button>` : ''}</p>`));
@@ -50,7 +52,10 @@ export async function mount(root, {api}) {
             ${event.diagnostic ? html`<p>Diagnostic · ${label(event.diagnostic)}</p>` : null}
             ${event.relatedOperationId ? html`<p>Related request · ${event.relatedOperationId}</p>` : null}</details></li>`);
         }
-        if (events.length < 100) break;
+        if (events.length < 100) {
+          history.dataset.complete = 'true';
+          break;
+        }
         after = events.at(-1).sequence;
       }
       if (reservations.length > 1) {
@@ -67,7 +72,7 @@ export async function mount(root, {api}) {
           IDENTITY_UNVERIFIED:'Check the workflow ref and run identity.'})[firstFailure.diagnostic] || 'Inspect the first failed step and its source.';
         details.querySelector('.first-failure').textContent = 'First failure · ' + firstFailure.step + ' · ' + hint;
       }
-    } catch (error) { message(root, error.message); }
+    } catch (error) { message(root, error.message); } finally { delete history.dataset.loading; }
   }
   async function refresh() {
     const current = ++version;

@@ -120,6 +120,26 @@ class WorkerProvisioningServiceTest {
     }
 
     @Test
+    void retriesTheSameReservationAfterTransientCredentialFailure() {
+        try (var database = database()) {
+            var service = service(database);
+            service.prewarm("a");
+            provider.retryCredentials = true;
+            service.reconcile();
+            var original = database.workerReservations().outstanding().getFirst();
+            assertThat(original.dispatchClaimed()).isFalse();
+            service.reconcile();
+            assertThat(provider.dispatches).isZero();
+            provider.now += 5_000;
+            service.reconcile();
+            var retried = database.workerReservations().outstanding().getFirst();
+            assertThat(retried.reservation()).isEqualTo(original.reservation());
+            assertThat(retried.handle()).isNotNull();
+            assertThat(provider.dispatches).isOne();
+        }
+    }
+
+    @Test
     void transfersExpiredOwnershipAndFencesThePreviousLauncher() {
         try (var database = database()) {
             var ledger = database.workerReservations();

@@ -56,7 +56,8 @@ public final class JdbcWorkerReservationStore {
     }
 
     public record Slot(WorkerReservation reservation, String providerId, String operationId, String handle,
-                       WorkerReservation.State providerState, boolean dispatchClaimed, boolean releaseRequested, String tier, long createdAt, Long registeredAt, long nextRetryAt, boolean cancellationAccepted) {
+                       WorkerReservation.State providerState, Long dispatchClaimedAt, boolean releaseRequested, String tier, long createdAt, Long registeredAt, long nextRetryAt, boolean cancellationAccepted) {
+        public boolean dispatchClaimed() { return dispatchClaimedAt != null; }
     }
 
     private static final TypeReference<Map<String, String>> REQUIREMENTS = new TypeReference<>() {};
@@ -715,7 +716,9 @@ public final class JdbcWorkerReservationStore {
                     """, now, reservationId);
             if (claimed == 1) {
                 String operation = value(conn, "SELECT operation_id FROM dist_worker_reservations WHERE reservation_id=?", reservationId);
-                event(conn, operation, reservationId, JdbcProvisioningAuditStore.Step.DISPATCH_CLAIMED, now);
+                JdbcProvisioningAuditStore.append(conn, new JdbcProvisioningAuditStore.Event(0, UUID.randomUUID().toString(),
+                        operation, reservationId, null, 1, JdbcProvisioningAuditStore.Source.COORDINATOR,
+                        JdbcProvisioningAuditStore.Step.DISPATCH_CLAIMED, JdbcProvisioningAuditStore.Outcome.PASSED, null, now));
             }
             return claimed == 1;
         });
@@ -781,6 +784,13 @@ public final class JdbcWorkerReservationStore {
                     """, result.state().name(), result.handle(), observed, terminal ? observed : null, observed + retryDelay, result.state().name(),
                     observed, reservationId, observed);
             if (changed == 1) {
+                if (result.reason() == WorkerReservation.Diagnostic.RETRY_BEFORE_DISPATCH) {
+                    update(conn, """
+                            UPDATE dist_worker_reservations SET dispatch_claimed_at=NULL,
+                                terminated_at=CASE WHEN cancel_requested_at IS NULL THEN NULL ELSE CAST(? AS BIGINT) END
+                            WHERE reservation_id=?
+                            """, observed, reservationId);
+                }
                 if (result.state() == WorkerReservation.State.ABSENT) {
                     String session = value(conn, "SELECT session_id FROM dist_worker_reservations WHERE reservation_id=?", reservationId);
                     if (update(conn, """
@@ -871,7 +881,7 @@ public final class JdbcWorkerReservationStore {
                             DistributionJson.fromJson(rows.getString("requirements_json"), REQUIREMENTS));
                     slots.add(new Slot(reservation, rows.getString("provider_id"), rows.getString("operation_id"),
                             rows.getString("provider_handle"), WorkerReservation.State.valueOf(rows.getString("provider_state")),
-                            rows.getObject("dispatch_claimed_at") != null, rows.getObject("cancel_requested_at") != null, rows.getString("demand_tier"),
+                            (Long) rows.getObject("dispatch_claimed_at"), rows.getObject("cancel_requested_at") != null, rows.getString("demand_tier"),
                             rows.getLong("created_at"), (Long) rows.getObject("registered_at"), rows.getLong("next_retry_at"), rows.getBoolean("cancellation_accepted")));
                 }
                 return List.copyOf(slots);

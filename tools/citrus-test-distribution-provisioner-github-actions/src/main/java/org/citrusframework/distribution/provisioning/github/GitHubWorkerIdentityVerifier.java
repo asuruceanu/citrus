@@ -20,7 +20,6 @@ import java.math.BigInteger;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyFactory;
 import java.security.PublicKey;
@@ -46,6 +45,7 @@ final class GitHubWorkerIdentityVerifier {
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
     private Map<String, PublicKey> keys = Map.of();
     private long refreshAt;
+    private long nextRefreshAttempt;
 
     GitHubWorkerIdentityVerifier() {
         this(URI.create(ISSUER + "/.well-known/jwks"), Clock.systemUTC());
@@ -76,11 +76,13 @@ final class GitHubWorkerIdentityVerifier {
             String ref = "refs/heads/" + settings.get("ref");
             long now = clock.instant().getEpochSecond();
             long expiry = claims.path("exp").asLong(0);
+            String repository = claims.path("repository").asString("");
+            if (!repository.equalsIgnoreCase(settings.get("repository"))) return Optional.empty();
             var expected = Map.ofEntries(
                     Map.entry("iss", ISSUER), Map.entry("aud", "urn:ctd:reservation:" + reservation.reservationId()),
-                    Map.entry("repository", settings.get("repository")), Map.entry("repository_id", settings.get("repositoryId")),
+                    Map.entry("repository_id", settings.get("repositoryId")),
                     Map.entry("ref", ref),
-                    Map.entry("workflow_ref", settings.get("repository") + "/.github/workflows/" + settings.get("workflow") + "@" + ref),
+                    Map.entry("workflow_ref", repository + "/.github/workflows/" + settings.get("workflow") + "@" + ref),
                     Map.entry("run_id", lookup.handle()), Map.entry("run_attempt", "1"),
                     Map.entry("event_name", "workflow_dispatch"), Map.entry("environment", "ctd-" + reservation.poolId()));
             if (expiry <= now || claims.path("nbf").asLong(Long.MAX_VALUE) > now
@@ -98,9 +100,11 @@ final class GitHubWorkerIdentityVerifier {
     }
 
     private synchronized PublicKey signingKey(String id) throws Exception {
-        if (clock.millis() >= refreshAt) {
+        long now = clock.millis();
+        if (now >= nextRefreshAttempt && (now >= refreshAt || !keys.containsKey(id))) {
+            nextRefreshAttempt = now + 5_000;
             var request = HttpRequest.newBuilder(jwks).timeout(Duration.ofSeconds(10)).build();
-            var response = http.send(request, HttpResponse.BodyHandlers.ofString());
+            var response = GitHubActionsClient.send(http, request);
             if (response.statusCode() != 200) return null;
             var loaded = new HashMap<String, PublicKey>();
             for (var item : JSON.readTree(response.body()).path("keys")) {
@@ -114,6 +118,6 @@ final class GitHubWorkerIdentityVerifier {
             keys = Map.copyOf(loaded);
             refreshAt = clock.millis() + 60_000;
         }
-        return keys.get(id);
+        return now < refreshAt ? keys.get(id) : null;
     }
 }

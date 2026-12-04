@@ -40,6 +40,8 @@ class GitHubActionsProvisionerTest {
         var runState = new java.util.concurrent.atomic.AtomicReference<>("queued");
         var duplicateOnSecondPage = new java.util.concurrent.atomic.AtomicBoolean();
         var sent = new java.util.concurrent.atomic.AtomicInteger();
+        var installationStatus = new java.util.concurrent.atomic.AtomicInteger(200);
+        var cancelStatus = new java.util.concurrent.atomic.AtomicInteger(202);
         var cancellation = new java.util.concurrent.atomic.AtomicInteger();
         var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("localhost", 0), 0);
         server.createContext("/", x -> {
@@ -47,8 +49,9 @@ class GitHubActionsProvisionerTest {
             Object data;
             String path = x.getRequestURI().getPath();
             var run = Map.of("display_title", "CTD worker r1", "event", "workflow_dispatch", "head_branch", "main",
-                    "path", ".github/workflows/worker.yml", "repository", Map.of("id", 8), "id", 17, "status", runState.get());
+                    "path", ".github/workflows/worker.yml@main", "repository", Map.of("id", 8), "id", 17, "status", runState.get());
             if (path.endsWith("/installation")) {
+                status = installationStatus.get();
                 String jwt = x.getRequestHeaders().getFirst("Authorization").substring("Bearer ".length());
                 String[] parts = jwt.split("\\.");
                 try {
@@ -71,7 +74,7 @@ class GitHubActionsProvisionerTest {
                 data = Map.of("workflow_runs", page);
             } else if (path.endsWith("/runs")) data = Map.of("workflow_runs", java.util.List.of(run));
             else if (path.endsWith("/17")) data = run;
-            else if (path.endsWith("/17/cancel")) { cancellation.incrementAndGet(); status = 202; data = Map.of(); }
+            else if (path.endsWith("/17/cancel")) { cancellation.incrementAndGet(); status = cancelStatus.get(); data = Map.of(); }
             else { status = 404; data = Map.of(); }
             byte[] response = GitHubActionsClient.JSON.writeValueAsBytes(data);
             x.sendResponseHeaders(status, response.length);
@@ -100,6 +103,10 @@ class GitHubActionsProvisionerTest {
             assertThat(sent).hasValue(0);
             grant.set("write");
             var reservation = new WorkerReservation("r1", "session", "pool", 1, provider.snapshot(settings), Map.of());
+            installationStatus.set(503);
+            assertThat(provider.request(reservation).reason()).isEqualTo(WorkerReservation.Diagnostic.RETRY_BEFORE_DISPATCH);
+            assertThat(sent).hasValue(0);
+            installationStatus.set(200);
             assertThat(provider.request(reservation).state()).isEqualTo(WorkerReservation.State.UNKNOWN);
             var lost = new WorkerReservation.Lookup(reservation, null);
             duplicateOnSecondPage.set(true);
@@ -108,6 +115,11 @@ class GitHubActionsProvisionerTest {
             assertThat(provider.lookup(lost).handle()).isEqualTo("17");
             assertThat(provider.release(lost).state()).isEqualTo(WorkerReservation.State.QUEUED);
             assertThat(cancellation).hasValue(1);
+            cancelStatus.set(409);
+            var unconfirmed = provider.release(lost);
+            assertThat(unconfirmed.handle()).isEqualTo("17");
+            assertThat(unconfirmed.state()).isEqualTo(WorkerReservation.State.QUEUED);
+            assertThat(unconfirmed.reason()).isNull();
             grant.set("read");
             assertThat(provider.lookup(lost).state()).isEqualTo(WorkerReservation.State.UNKNOWN);
             grant.set("write");
@@ -118,7 +130,7 @@ class GitHubActionsProvisionerTest {
                     + java.util.Base64.getMimeEncoder().encodeToString(rotated.getPrivate().getEncoded()) + "\n-----END PRIVATE KEY-----\n");
             runState.set("completed");
             assertThat(provider.release(lost).state()).isEqualTo(WorkerReservation.State.TERMINAL);
-            assertThat(cancellation).hasValue(1);
+            assertThat(cancellation).hasValue(2);
             assertThat(sent).hasValue(1);
         } finally {
             server.stop(0);

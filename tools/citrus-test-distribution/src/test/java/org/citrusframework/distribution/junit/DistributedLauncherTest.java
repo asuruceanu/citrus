@@ -469,10 +469,10 @@ class DistributedLauncherTest {
         assertThat(settings.forkWorkspace()).as("declaring inputs implies a forked JVM").isTrue();
     }
 
-    private record Outcome(int passed, int failed) {
+    record Outcome(int passed, int failed) {
     }
 
-    private static Outcome run(Class<?>... fixtures) {
+    static Outcome run(Class<?>... fixtures) {
         AtomicInteger passed = new AtomicInteger();
         AtomicInteger failed = new AtomicInteger();
         DistributedLauncher distributed = new DistributedLauncher(LauncherFactory.create());
@@ -556,117 +556,6 @@ class DistributedLauncherTest {
         public void close() {
             workers.forEach(DistributionWorkerClient::close);
             coordinator.close();
-        }
-    }
-
-    @Test
-    @org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named = "CTD_TEST_WORKER_IMAGE", matches = ".+")
-    void managedBuildReportsLocalAndIsolatedRemoteResults() throws Exception {
-        verifyManagedBuild("local");
-    }
-
-    @Test
-    @org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named = "CTD_TEST_WORKER_IMAGE", matches = ".+")
-    void managedActionsBuildReportsLocalAndIsolatedRemoteResults() throws Exception {
-        verifyManagedBuild("github-actions");
-    }
-
-    private void verifyManagedBuild(String origin) throws Exception {
-        String image = System.getenv("CTD_TEST_WORKER_IMAGE");
-        var builder = AuthenticatedTestCluster.configuration().port(0).cacheDir(tempDir.resolve("cache"))
-                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl()).jdbcUsername(PostgresTestDatabase.username())
-                .jdbcPassword(PostgresTestDatabase.password());
-        String pool;
-        org.citrusframework.distribution.coordinator.SessionCoordinator.CreatedAgentPool created;
-        AuthenticatedTestCluster identity;
-        try (var setup = new DistributionCoordinatorServer(builder.build())) {
-            identity = AuthenticatedTestCluster.start(setup);
-            created = AuthenticatedTestCluster.pool(setup, Map.of());
-            pool = created.pool().poolId();
-            setup.store().workerReservations().configure(pool, 0,
-                    new org.citrusframework.distribution.store.JdbcWorkerReservationStore.Configuration("fake", "small", 1,
-                            Map.of("jdk", "21", "citrus.workspace.jvm-layout.v1", "true"),
-                            Map.of("registrationKeyId", created.generatedKey().metadata().keyId()), 1, 60_000));
-        }
-        ClassLoader parent = Thread.currentThread().getContextClassLoader();
-        var services = Files.createDirectories(tempDir.resolve("META-INF/services"));
-        Files.writeString(services.resolve("org.citrusframework.distribution.provisioning.WorkerProvisioner"),
-                "org.citrusframework.distribution.coordinator.FakeWorkerProvisioner");
-        try (var loader = new java.net.URLClassLoader(new java.net.URL[]{tempDir.toUri().toURL()}, parent);
-             var server = new DistributionCoordinatorServer(builder.poolUseGrants(Map.of(pool, Set.of(identity.clientId))).build())) {
-            Thread.currentThread().setContextClassLoader(loader);
-            server.start();
-            System.setProperty(DistributionSettings.CI_CLIENT_ID_PROPERTY, identity.clientId);
-            System.setProperty(DistributionSettings.CI_CLIENT_SECRET_PROPERTY, identity.clientSecret);
-            var client = new CoordinatorHttpClient(server.baseUrl(), identity.clientId, identity.clientSecret, 10_000);
-            var owner = java.util.UUID.randomUUID().toString() + java.util.UUID.randomUUID();
-            client.owner(owner, 0);
-            var session = client.createSession(new org.citrusframework.distribution.model.CreateSessionRequest(
-                    "managed-fixture", "main", "abc", List.of(), 1, 1, List.of(), "managed-fixture", null, pool, true, origin));
-            var ownerFile = Files.writeString(tempDir.resolve("owner"), owner);
-            System.setProperty(CoordinatorHttpClient.OWNER_FILE_PROPERTY, ownerFile.toString());
-            System.setProperty(CoordinatorHttpClient.OWNER_GENERATION_PROPERTY, Long.toString(session.placement().ownershipGeneration()));
-            System.setProperty(DistributionSettings.POOL_ID_PROPERTY, pool);
-            System.setProperty(DistributionSettings.SESSION_ID_PROPERTY, session.sessionId());
-            System.setProperty(DistributionSettings.ENABLED_PROPERTY, "true");
-            System.setProperty(DistributionSettings.FALLBACK_LOCAL_PROPERTY, "true");
-            System.setProperty(DistributionSettings.COORDINATOR_URL_PROPERTY, server.baseUrl());
-            System.setProperty(DistributionSettings.REPORT_DIR_PROPERTY, tempDir.resolve("reports").toString());
-            var ledger = server.store().workerReservations();
-            long waitUntil = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
-            while (ledger.outstanding().stream().noneMatch(slot -> slot.handle() != null) && System.nanoTime() < waitUntil) Thread.sleep(100);
-            var slot = ledger.outstanding().getFirst();
-            var id = slot.reservation().reservationId();
-            var key = created.generatedKey();
-            var request = java.net.http.HttpRequest.newBuilder(java.net.URI.create(server.baseUrl() + "/api/v1/worker-reservations/" + id + "/identity"))
-                    .header("X-CTD-Pool-Id", pool).header("X-CTD-Registration-Key-Id", key.metadata().keyId())
-                    .header("Authorization", "Bearer " + key.secretKey())
-                    .POST(java.net.http.HttpRequest.BodyPublishers.ofString("test-identity-" + slot.handle())).build();
-            var response = AuthenticatedTestCluster.http.send(request, java.net.http.HttpResponse.BodyHandlers.ofString());
-            assertThat(response.statusCode()).isEqualTo(200);
-            var bootstrap = tempDir.resolve("bootstrap.json");
-            var exchange = Files.createDirectory(tempDir.resolve("exchange"));
-            Files.writeString(bootstrap, DistributionJson.toJson(Map.of("reservationId", id, "sessionId", session.sessionId(), "poolId", pool,
-                    "keyId", key.metadata().keyId(), "poolSecret", key.secretKey(), "reconnectSecret", owner + "-worker",
-                    "registrationCredential", DistributionJson.mapper().readTree(response.body()).path("registrationCredential").asString(),
-                    "image", image, "exchange", exchange.toString())));
-            // The supervisor can connect to the local TLS coordinator; its child workload uses the same pinned OCI digest as production.
-            var module = Path.of(DistributedLauncherTest.class.getProtectionDomain().getCodeSource().getLocation().toURI()).getParent().getParent();
-            var jar = module.resolveSibling("citrus-test-distribution-worker").resolve("target/citrus-test-distribution-worker.jar");
-            assertThat(jar).isRegularFile();
-            Path trust = tempDir.resolve("test-trust.p12");
-            var importCa = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin/keytool").toString(), "-importcert", "-noprompt",
-                    "-alias", "ctd", "-file", builder.build().tlsCertificate().toString(), "-keystore", trust.toString(), "-storepass", "changeit").start();
-            assertThat(importCa.waitFor()).isZero();
-            var worker = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin/java").toString(),
-                    "-Djavax.net.ssl.trustStore=" + trust, "-Djavax.net.ssl.trustStorePassword=changeit", "-jar", jar.toString())
-                    .directory(tempDir.toFile()).redirectErrorStream(true).redirectOutput(tempDir.resolve("supervisor.log").toFile());
-            worker.environment().put("CITRUS_DIST_HOSTED_BOOTSTRAP", bootstrap.toString());
-            worker.environment().put("CITRUS_DIST_COORDINATOR_URL", server.baseUrl());
-            var running = worker.start();
-            try {
-                long expires = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
-                while (running.isAlive() && ledger.outstanding().getFirst().registeredAt() == null && System.nanoTime() < expires) Thread.sleep(100);
-                assertThat(ledger.outstanding().getFirst().registeredAt()).as("supervisor registration").isNotNull();
-                LocalPinnedFixture.EXECUTED_ON_LAUNCHER_HOST.set(false);
-                RemoteSampleFixture.EXECUTED_ON_LAUNCHER_HOST.set(false);
-                assertThat(run(LocalPinnedFixture.class, RemoteSampleFixture.class)).isEqualTo(new Outcome(2, 0));
-                assertThat(LocalPinnedFixture.EXECUTED_ON_LAUNCHER_HOST).isTrue();
-                assertThat(RemoteSampleFixture.EXECUTED_ON_LAUNCHER_HOST).isFalse();
-                assertThat(run(SiblingFailingFixture.class)).isEqualTo(new Outcome(0, 1));
-                assertThat(server.store().findSession(session.sessionId()).orElseThrow().submissionOrigin()).isEqualTo(origin);
-                assertThat(server.store().listPartitions(session.sessionId())).allMatch(p -> ("worker-" + id).equals(p.workerId()));
-                assertThat(server.store().provisioningAudit().events(slot.operationId(), 0, 100))
-                        .filteredOn(e -> e.step().name().equals("FIRST_ASSIGNMENT")).hasSize(1);
-                assertThat(tempDir.resolve("reports")).isDirectory();
-            } finally {
-                running.destroy();
-                if (!running.waitFor(10, TimeUnit.SECONDS)) running.destroyForcibly();
-            }
-        } finally {
-            Thread.currentThread().setContextClassLoader(parent);
-            for (String property : List.of(CoordinatorHttpClient.OWNER_FILE_PROPERTY, CoordinatorHttpClient.OWNER_GENERATION_PROPERTY,
-                    DistributionSettings.POOL_ID_PROPERTY)) System.clearProperty(property);
         }
     }
 

@@ -53,8 +53,8 @@ export function editor(state, providers, redraw, check, submit, back) {
     </label>`;
   }
   return html`<section class="card"><div class="card-header"><h2 class="card-title">Worker provisioning</h2></div>
-    <form class="card-body dashboard-form provisioning-form" onSubmit=${e => { e.preventDefault(); if (writable) submit(); }}>
-      <fieldset class="provisioning-fields"><legend>Provider settings</legend>
+    <form class="card-body dashboard-form provisioning-form" onSubmit=${e => { e.preventDefault(); if (writable && !state.busy) submit(); }}>
+      <fieldset class="provisioning-fields" disabled=${Boolean(state.busy)}><legend>Provider settings</legend>
       <label class="dashboard-label">Provider
         <select class="search-input" aria-describedby="provider-help" onChange=${e => { reset(); state.binding = {...draftBinding(providers.find(p =>
           p.id === e.target.value)), expectedRevision:binding.expectedRevision}; redraw(); }}>
@@ -65,7 +65,7 @@ export function editor(state, providers, redraw, check, submit, back) {
       <label class="dashboard-label">Runner profile<select class="search-input" required disabled=${!writable} onChange=${e => { reset(); binding.runnerProfile = e.target.value; }}>
         ${Object.keys(provider?.profiles || {}).map(p => html`<option selected=${p === binding.runnerProfile}>${p}</option>`)}
       </select><small>Capabilities guaranteed by each worker.</small></label>
-      </fieldset><fieldset class="provisioning-fields"><legend>Worker limits</legend>
+      </fieldset><fieldset class="provisioning-fields" disabled=${Boolean(state.busy)}><legend>Worker limits</legend>
       <label class="dashboard-label">Maximum concurrent workers<input class="search-input" type="number" required disabled=${!writable} min="1" step="1"
         value=${binding.maxConcurrentWorkers} onInput=${e => { reset(); binding.maxConcurrentWorkers = e.target.valueAsNumber; }}/>
         <small>Shared by all builds using this pool.</small></label>

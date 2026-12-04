@@ -31,7 +31,8 @@ public record SubmitWorkRequest(
         List<String> outputPaths,
         boolean forkWorkspace,
         PartitionPolicy partitionPolicy,
-        String workingDirectory
+        String workingDirectory,
+        String discoveryId
 ) {
 
     /**
@@ -44,6 +45,14 @@ public record SubmitWorkRequest(
         outputPaths = outputPaths == null ? List.of() : List.copyOf(outputPaths);
         partitionPolicy = partitionPolicy == null ? PartitionPolicy.LPT : partitionPolicy;
         workingDirectory = workingDirectory == null ? "" : workingDirectory;
+    }
+
+    public SubmitWorkRequest(String submissionId, String moduleName, List<ArtifactRef> classpathArtifacts,
+                             Map<String, String> systemProperties, List<WorkUnitSpec> workUnits, int cachedBlobs,
+                             int uploadedBlobs, List<WorkspaceFileSet> inputArtifacts, List<String> outputPaths,
+                             boolean forkWorkspace, PartitionPolicy partitionPolicy, String workingDirectory) {
+        this(submissionId, moduleName, classpathArtifacts, systemProperties, workUnits, cachedBlobs, uploadedBlobs,
+                inputArtifacts, outputPaths, forkWorkspace, partitionPolicy, workingDirectory, null);
     }
 
     public SubmitWorkRequest(String submissionId,
