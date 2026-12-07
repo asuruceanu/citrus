@@ -202,7 +202,7 @@ A pool can have several active keys. To rotate a key, generate a replacement, up
 |===
 |Worker warning |What happens
 |`KEY_REVOKED`
-|New registrations stop immediately. A connected idle worker can still receive a matching partition until its next registration renewal, at most five minutes later, which ends the connection. A busy worker can finish its assigned work until it disconnects or the revocation deadline passes (one hour by default).
+|New registrations and partition assignments stop immediately. A busy worker can finish its current work until it disconnects or the revocation deadline passes (one hour by default).
 |`POOL_CAPABILITY_MISMATCH`
 |After a pool edit, connected workers that no longer have all mandatory capabilities get four hours to comply. During that time they can still receive work that matches both the old and new capabilities. Restart them with the required capabilities, or correct the pool, before the deadline.
 |`POOL_DELETED`
