@@ -157,8 +157,13 @@ function build(figure, svg) {
   let stepStarted = 0;
   let frame = 0;
 
-  function clearPackets() {
+  function stopPackets() {
     cancelAnimationFrame(frame);
+    frame = 0;
+  }
+
+  function clearPackets() {
+    stopPackets();
     packets.replaceChildren();
   }
 
@@ -296,8 +301,14 @@ function build(figure, svg) {
   // Clicking the diagram itself plays or pauses, like a video.
   svg.addEventListener('click', () => (playing ? pause : play)());
 
-  // Pause when the walkthrough scrolls out of view, so it never runs unseen.
+  // Pause and stop the packets when the walkthrough scrolls out of view, so nothing animates unseen. A step shown
+  // before it left the view sends its packets again when it comes back.
   new IntersectionObserver(entries => {
-    if (playing && !entries[0].isIntersecting) pause();
+    if (entries[0].isIntersecting) {
+      if (current >= 0 && !frame) sendPackets(STEPS[current].flows);
+    } else {
+      if (playing) pause();
+      stopPackets();
+    }
   }, { threshold: 0.2 }).observe(figure);
 }

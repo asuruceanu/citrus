@@ -125,7 +125,8 @@ a certificate even on one machine. To skip the certificate and the trust store o
 `install` puts the Maven extension into your local Maven repository, where your project finds it in step 8.
 
 . *Create a certificate.* Create a private CA, a certificate for `localhost` and a Java trust store that contains
-the CA, here in `~/ctd-tls`:
+the JDK's public CAs plus your CA, here in `~/ctd-tls`. The build uses this trust store for every HTTPS connection,
+including Maven Central, so it must keep the public CAs:
 +
 [source,bash]
 ----
@@ -134,6 +135,9 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj "/CN=CTD local CA" -ke
 openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" -keyout server.key -out server.csr
 openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 365 \
   -extfile <(printf 'subjectAltName=DNS:localhost,IP:127.0.0.1') -out server.pem
+JDK_HOME="$(java -XshowSettings:properties -version 2>&1 | awk -F'= ' '/java.home/ {print $2}')"
+keytool -importkeystore -noprompt -srckeystore "$JDK_HOME/lib/security/cacerts" -srcstorepass changeit \
+  -destkeystore trust.p12 -deststoretype PKCS12 -deststorepass changeit
 keytool -importcert -noprompt -alias ctd-ca -file ca.pem -keystore trust.p12 -storetype PKCS12 -storepass changeit
 cd -   # back to the Citrus checkout
 ----
@@ -412,10 +416,13 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      # Only for a coordinator certificate from a private CA kept in the repository.
-      - run: >
-          keytool -importcert -noprompt -alias ctd-ca -file .ci/ctd-ca.pem
-          -keystore "$RUNNER_TEMP/trust.p12" -storetype PKCS12 -storepass changeit
+      # Only for a coordinator certificate from a private CA kept in the repository. The trust store starts from
+      # the JDK's public CAs, so Maven can still download from Maven Central.
+      - run: |
+          keytool -importkeystore -noprompt -srckeystore "$JAVA_HOME/lib/security/cacerts" -srcstorepass changeit \
+            -destkeystore "$RUNNER_TEMP/trust.p12" -deststoretype PKCS12 -deststorepass changeit
+          keytool -importcert -noprompt -alias ctd-ca -file .ci/ctd-ca.pem \
+            -keystore "$RUNNER_TEMP/trust.p12" -storetype PKCS12 -storepass changeit
       - name: Test ${{ matrix.shard }}
         env:
           CITRUS_DIST_COORDINATOR_URL: https://ctd.example.org
@@ -761,7 +768,7 @@ environment variable, then uses the default.
 |`--max-partition-size`
 |-
 |`10`
-|Maximum work units per partition when the build sets no `maxPartitionSize` and adaptive LPT has no measured run time to size partitions from, for example on the first run, for an on-demand pool or with `minPartitionDurationMs=0`. With a measured run time, adaptive LPT ignores it.
+|Maximum work units per partition when the build sets no `maxPartitionSize` and adaptive LPT does not size partitions itself. That is the case for a session with a selected pool, and with `minPartitionDurationMs=0`. Otherwise adaptive LPT ignores it: a phase without history runs in one partition, whatever its size, and later runs are sized from the measured run time.
 
 |`--max-retries`
 |-
