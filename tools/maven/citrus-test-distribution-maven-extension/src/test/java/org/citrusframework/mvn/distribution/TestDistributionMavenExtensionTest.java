@@ -690,4 +690,49 @@ class TestDistributionMavenExtensionTest {
         when(session.getResult()).thenReturn(result);
         return session;
     }
+
+    @Test
+    void addsTheSlf4jApiTheBuildRecordedForTheTestJvm() {
+        assertThat(SurefirePluginMutator.SLF4J_API_VERSION).as("filtered from ${slf4j.version}").matches("\\d+\\.\\d+.*");
+        Xpp3Dom config = new Xpp3Dom("configuration");
+        SurefirePluginMutator.addSlf4jApi("3.5.6", config);
+        SurefirePluginMutator.addSlf4jApi("3.5.6", config);
+        Xpp3Dom dependencies = config.getChild("additionalClasspathDependencies");
+        assertThat(dependencies.getChildCount()).as("added once").isOne();
+        Xpp3Dom dependency = dependencies.getChild(0);
+        assertThat(dependency.getChild("groupId").getValue()).isEqualTo("org.slf4j");
+        assertThat(dependency.getChild("artifactId").getValue()).isEqualTo("slf4j-api");
+        assertThat(dependency.getChild("version").getValue()).isEqualTo(SurefirePluginMutator.SLF4J_API_VERSION);
+        assertThat(config.getChild("additionalClasspathElements")).isNull();
+    }
+
+    @Test
+    void keepsAnSlf4jApiTheModuleAlreadyAddsAndFallsBackOnOldPlugins() {
+        Xpp3Dom config = new Xpp3Dom("configuration");
+        Xpp3Dom own = new Xpp3Dom("additionalClasspathDependency");
+        for (String[] field : new String[][] {{"groupId", "org.slf4j"}, {"artifactId", "slf4j-api"}, {"version", "2.0.9"}}) {
+            Xpp3Dom child = new Xpp3Dom(field[0]);
+            child.setValue(field[1]);
+            own.addChild(child);
+        }
+        Xpp3Dom dependencies = new Xpp3Dom("additionalClasspathDependencies");
+        dependencies.addChild(own);
+        config.addChild(dependencies);
+        SurefirePluginMutator.addSlf4jApi("3.2.5", config);
+        assertThat(config.getChild("additionalClasspathDependencies").getChildCount()).isOne();
+        assertThat(config.getChild("additionalClasspathDependencies").getChild(0).getChild("version").getValue())
+                .isEqualTo("2.0.9");
+
+        Xpp3Dom legacy = new Xpp3Dom("configuration");
+        SurefirePluginMutator.addSlf4jApi("3.1.2", legacy);
+        assertThat(legacy.getChild("additionalClasspathDependencies")).isNull();
+        assertThat(legacy.getChild("additionalClasspathElements").getChild(0).getValue()).contains("slf4j-api");
+
+        assertThat(SurefirePluginMutator.supportsClasspathDependencies("3.2")).isTrue();
+        assertThat(SurefirePluginMutator.supportsClasspathDependencies("3.0.0-M5")).isFalse();
+        assertThat(SurefirePluginMutator.supportsClasspathDependencies("2.22.2")).isFalse();
+        assertThat(SurefirePluginMutator.supportsClasspathDependencies("4.0.0-beta-1")).isTrue();
+        assertThat(SurefirePluginMutator.supportsClasspathDependencies(null)).isFalse();
+        assertThat(SurefirePluginMutator.supportsClasspathDependencies("${surefire.version}")).isFalse();
+    }
 }

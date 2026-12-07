@@ -38,6 +38,9 @@ public final class SurefirePluginMutator {
     private static final String SUREFIRE_KEY = "org.apache.maven.plugins:maven-surefire-plugin";
     private static final String FAILSAFE_KEY = "org.apache.maven.plugins:maven-failsafe-plugin";
 
+    /** The SLF4J API version Test Distribution is built with; {@code null} if the build did not record it. */
+    static final String SLF4J_API_VERSION = runtimeProperty("slf4j.version");
+
     private SurefirePluginMutator() {
     }
 
@@ -220,6 +223,7 @@ public final class SurefirePluginMutator {
                 project.getProperties() == null ? "true" : project.getProperties().getProperty("enableAssertions", "true")));
         applyDomMutations(project, config, sessionId, extraClasspathJars, sharedProperties, resolution, assertions,
                 plugin.getArtifactId());
+        addSlf4jApi(plugin.getVersion(), config);
         plugin.setConfiguration(config);
 
         if (plugin.getExecutions() != null) {
@@ -227,6 +231,7 @@ public final class SurefirePluginMutator {
                 Xpp3Dom execDom = ensureDom(execution.getConfiguration());
                 applyDomMutations(project, execDom, sessionId, extraClasspathJars, sharedProperties, resolution,
                         assertionSetting(execDom, assertions), plugin.getArtifactId() + "/" + execution.getId());
+                addSlf4jApi(plugin.getVersion(), execDom);
                 execution.setConfiguration(execDom);
             }
         }
@@ -331,6 +336,84 @@ public final class SurefirePluginMutator {
             return dom;
         }
         return new Xpp3Dom("configuration");
+    }
+
+    /**
+     * Puts the SLF4J API on the test JVM classpath, where Test Distribution classes log through it. Surefire and
+     * Failsafe append it after the module's own dependencies, so a module that has an SLF4J API keeps using its own
+     * version. From plugin version 3.2, Maven resolves the version Test Distribution is built with
+     * ({@code additionalClasspathDependencies}). Older plugins get the SLF4J API jar of the running Maven, which may be
+     * a 1.7 release.
+     */
+    static void addSlf4jApi(String pluginVersion, Xpp3Dom config) {
+        if (SLF4J_API_VERSION != null && supportsClasspathDependencies(pluginVersion)) {
+            Xpp3Dom dependencies = getOrCreateChild(config, "additionalClasspathDependencies");
+            for (Xpp3Dom dependency : dependencies.getChildren()) {
+                if (hasValue(dependency, "groupId", "org.slf4j") && hasValue(dependency, "artifactId", "slf4j-api")) {
+                    return;
+                }
+            }
+            Xpp3Dom dependency = new Xpp3Dom("additionalClasspathDependency");
+            setChildValue(dependency, "groupId", "org.slf4j");
+            setChildValue(dependency, "artifactId", "slf4j-api");
+            setChildValue(dependency, "version", SLF4J_API_VERSION);
+            dependencies.addChild(dependency);
+            return;
+        }
+        String mavenSlf4jApi = codeSourceOf(org.slf4j.LoggerFactory.class);
+        if (mavenSlf4jApi != null) {
+            Xpp3Dom elements = getOrCreateChild(config, "additionalClasspathElements");
+            if (!containsChildValue(elements, mavenSlf4jApi)) {
+                Xpp3Dom element = new Xpp3Dom("additionalClasspathElement");
+                element.setValue(mavenSlf4jApi);
+                elements.addChild(element);
+            }
+        }
+    }
+
+    /** {@code additionalClasspathDependencies} exists from Surefire and Failsafe 3.2. */
+    static boolean supportsClasspathDependencies(String pluginVersion) {
+        if (pluginVersion == null) {
+            return false;
+        }
+        String[] parts = pluginVersion.trim().split("[.-]");
+        try {
+            int major = Integer.parseInt(parts[0]);
+            int minor = parts.length > 1 ? Integer.parseInt(parts[1]) : 0;
+            return major > 3 || major == 3 && minor >= 2;
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
+    private static boolean hasValue(Xpp3Dom parent, String name, String expected) {
+        Xpp3Dom child = parent.getChild(name);
+        return child != null && child.getValue() != null && expected.equals(child.getValue().trim());
+    }
+
+    private static String codeSourceOf(Class<?> type) {
+        try {
+            var source = type.getProtectionDomain().getCodeSource();
+            return source == null || source.getLocation() == null ? null
+                    : Path.of(source.getLocation().toURI()).toAbsolutePath().toString();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static String runtimeProperty(String key) {
+        try (var in = SurefirePluginMutator.class.getResourceAsStream(
+                "/META-INF/citrus-test-distribution/runtime.properties")) {
+            if (in == null) {
+                return null;
+            }
+            Properties properties = new Properties();
+            properties.load(in);
+            String value = properties.getProperty(key);
+            return value == null || value.isBlank() || value.contains("${") ? null : value.trim();
+        } catch (java.io.IOException e) {
+            return null;
+        }
     }
 
     private static Xpp3Dom getOrCreateChild(Xpp3Dom parent, String name) {
