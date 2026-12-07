@@ -963,8 +963,12 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
 
     private void handleWorkerWebSocket(RoutingContext ctx) {
         String auth = ctx.request().getHeader("Authorization");
-        if (!workerTransportAllowed(ctx.request()) || auth == null || !auth.startsWith("Bearer ")
-                || ctx.request().query() != null) {
+        if (!workerTransportAllowed(ctx.request())) {
+            // Not 401: the key may be valid, and the worker keeps retrying until the coordinator allows plain HTTP.
+            writeJson(ctx, 426, Map.of("error", "TLS required"));
+            return;
+        }
+        if (auth == null || !auth.startsWith("Bearer ") || ctx.request().query() != null) {
             writeJson(ctx, 401, Map.of("error", "Unauthorized"));
             return;
         }

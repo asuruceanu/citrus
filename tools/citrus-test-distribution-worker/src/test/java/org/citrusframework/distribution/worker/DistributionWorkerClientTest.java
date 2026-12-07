@@ -138,6 +138,31 @@ class DistributionWorkerClientTest {
                 .coordinatorUrl("https://ctd.example.org").build())).isEqualTo("Worker upgrade credentials were rejected");
     }
 
+    @Test
+    void plainHttpRefusedByTheCoordinatorIsRetriedNotRejected() throws Exception {
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/ws/v1/worker", exchange -> {
+            attempts.incrementAndGet();
+            exchange.sendResponseHeaders(426, -1);
+            exchange.close();
+        });
+        server.start();
+        try (var worker = new DistributionWorkerClient(testWorkerBuilder().workerId("plain-worker").reconnectDelayMs(50)
+                .coordinatorUrl("http://127.0.0.1:" + server.getAddress().getPort()).allowInsecureHttp(true)
+                .cacheDir(tempDir.resolve("plain-cache")).build())) {
+            worker.start();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (attempts.get() < 2 && System.nanoTime() < deadline) {
+                Thread.sleep(20);
+            }
+            assertThat(attempts.get()).as("upgrade attempts").isGreaterThanOrEqualTo(2);
+            assertThat(worker.rejectionReason()).isEmpty();
+        } finally {
+            server.stop(0);
+        }
+    }
+
     public static class SampleRemoteTest {
         @Test
         void shouldPassOnWorker() {

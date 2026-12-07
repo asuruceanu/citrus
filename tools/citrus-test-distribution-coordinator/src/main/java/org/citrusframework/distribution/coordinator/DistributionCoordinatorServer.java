@@ -167,7 +167,7 @@ public final class DistributionCoordinatorServer implements AutoCloseable {
         var provisioners = new org.citrusframework.distribution.store.JdbcProvisionerStore(jdbcStore, credentialStore, sessionClock);
         var access = new DistributionAccess(sessionsForBrowser, credentials, new JdbcStagingStore(jdbcStore, credentialStore), provisioners);
         verticle = new DistributionCoordinatorVerticle(config, blobCache, testLogs, eventHub, coordinator,
-                maxBlobUploadBytes, new AccountRoutes(new AccountService(jdbcStore.accounts()), new BrowserSessionRoutes(sessionsForBrowser),
+                maxBlobUploadBytes, new AccountRoutes(new AccountService(jdbcStore.accounts()), new BrowserSessionRoutes(sessionsForBrowser, config.allowInsecureHttp()),
                 credentials, providers, gitHubLogin, provisioners), access);
         verticle.authenticationClock(sessionClock);
         jdbcStore.onAccessChanged(() -> verticle.checkStreams(true));

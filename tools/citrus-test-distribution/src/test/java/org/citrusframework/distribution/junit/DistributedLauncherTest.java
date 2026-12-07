@@ -136,7 +136,7 @@ class DistributedLauncherTest {
 
     @Test
     void launcherRequiresHttpsBeforeExchangingClientCredentials() {
-        assertThatThrownBy(() -> new CoordinatorHttpClient("http://127.0.0.1:1", "client", "secret", 500))
+        assertThatThrownBy(() -> new CoordinatorHttpClient("http://127.0.0.1:1", "client", "secret", 500, false))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("HTTPS");
     }
 

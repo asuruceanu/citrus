@@ -42,9 +42,15 @@ final class BrowserSessionRoutes {
     final SignInDiagnostics diagnostics = new SignInDiagnostics();
 
     private final Semaphore loginSlots = new Semaphore(4);
+    private final boolean allowInsecureHttp;
 
     BrowserSessionRoutes(SessionService sessions) {
+        this(sessions, false);
+    }
+
+    BrowserSessionRoutes(SessionService sessions, boolean allowInsecureHttp) {
         this.sessions = sessions;
+        this.allowInsecureHttp = allowInsecureHttp;
     }
 
     void mount(Router router) {
@@ -190,12 +196,13 @@ final class BrowserSessionRoutes {
     }
 
     /**
-     * Whether the browser reached the coordinator over HTTPS, directly or through a TLS-terminating proxy. Cookies are
-     * {@code Secure} then; over plain HTTP they are not, because browsers drop {@code Secure} cookies sent over HTTP
-     * to any host other than {@code localhost}.
+     * Whether cookies get the {@code Secure} attribute. They always do, unless plain HTTP was explicitly allowed and
+     * the browser did not reach the coordinator over HTTPS, directly or through a TLS-terminating proxy: browsers drop
+     * {@code Secure} cookies sent over HTTP to any host other than {@code localhost}.
      */
-    static boolean secureRequest(RoutingContext ctx) {
-        return ctx.request().isSSL() || "https".equalsIgnoreCase(ctx.request().getHeader("X-Forwarded-Proto"));
+    boolean secureCookies(RoutingContext ctx) {
+        return !allowInsecureHttp || ctx.request().isSSL()
+                || "https".equalsIgnoreCase(ctx.request().getHeader("X-Forwarded-Proto"));
     }
 
     static String cookie(RoutingContext ctx, String name) {
@@ -203,8 +210,8 @@ final class BrowserSessionRoutes {
         return cookie == null ? null : cookie.getValue();
     }
 
-    static void setCookie(RoutingContext ctx, String name, String value, long age) {
-        Cookie cookie = Cookie.cookie(name, value).setPath("/").setSecure(secureRequest(ctx)).setHttpOnly(true)
+    void setCookie(RoutingContext ctx, String name, String value, long age) {
+        Cookie cookie = Cookie.cookie(name, value).setPath("/").setSecure(secureCookies(ctx)).setHttpOnly(true)
                 .setSameSite(CookieSameSite.LAX);
         if (age >= 0) {
             cookie.setMaxAge(age);

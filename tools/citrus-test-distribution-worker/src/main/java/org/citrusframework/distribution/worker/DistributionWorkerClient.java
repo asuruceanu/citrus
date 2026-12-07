@@ -341,14 +341,21 @@ public final class DistributionWorkerClient implements AutoCloseable {
             if (err != null) {
                 Throwable cause = err;
                 while (cause.getCause() != null && !(cause instanceof java.net.http.WebSocketHandshakeException)) cause = cause.getCause();
-                boolean denied = cause instanceof java.net.http.WebSocketHandshakeException handshake
-                        && handshake.getResponse().statusCode() == 401;
+                int status = cause instanceof java.net.http.WebSocketHandshakeException handshake
+                        ? handshake.getResponse().statusCode() : -1;
+                boolean denied = status == 401;
                 synchronized (this) {
                     if (connection != listener) return;
                     connection = null;
                     if (denied) {
                         rejectionReason = new WorkerRejectedPayload("INVALID_REGISTRATION_KEY", upgradeRejectedMessage(config));
                         registeredLatch.countDown();
+                    } else if (status == 426) {
+                        // The coordinator refuses plain HTTP; retry so the worker connects once it allows it.
+                        LOG.warn("Worker {} was refused by {}: the coordinator requires TLS; set "
+                                + "CITRUS_DIST_ALLOW_INSECURE_HTTP=true on the coordinator", config.workerId(),
+                                config.coordinatorUrl());
+                        scheduleReconnect();
                     } else {
                         LOG.warn("Worker {} failed to connect to {}", config.workerId(), config.coordinatorUrl());
                         scheduleReconnect();

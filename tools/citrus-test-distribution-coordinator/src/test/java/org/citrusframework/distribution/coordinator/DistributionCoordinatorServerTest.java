@@ -182,6 +182,10 @@ class DistributionCoordinatorServerTest {
                         .POST(HttpRequest.BodyPublishers.ofString("{}")).build(), HttpResponse.BodyHandlers.ofString());
                 assertThat(transfer.statusCode()).isEqualTo(401);
                 assertThat(identity.statusCode()).isEqualTo(401);
+                var upgrade = httpClient.send(HttpRequest.newBuilder(URI.create(server.baseUrl() + "/ws/v1/worker"))
+                        .header("Authorization", "Bearer unknown").build(), HttpResponse.BodyHandlers.ofString());
+                // Over plain HTTP without the opt-in, the worker learns that TLS is missing, not that its key is wrong.
+                assertThat(upgrade.statusCode()).isEqualTo(allowed ? 401 : 426);
                 if (allowed) {
                     assertThat(transfer.body()).doesNotContain("TLS required");
                     assertThat(identity.body()).doesNotContain("Worker authentication required");

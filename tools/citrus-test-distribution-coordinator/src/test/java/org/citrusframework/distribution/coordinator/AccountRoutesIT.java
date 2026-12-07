@@ -199,6 +199,28 @@ class AccountRoutesIT extends AccountHttpFixture {
 
 
     @Test
+    void cookiesDropSecureOnlyWhenPlainHttpIsExplicitlyAllowed() throws Exception {
+        var config = DistributionCoordinatorConfig.builder().port(0).cacheDir(directory.resolve("cache"))
+                .jdbcUrl("jdbc:hsqldb:file:" + directory.resolve("db") + ";shutdown=true").allowInsecureHttp(true).build();
+        try (var server = new DistributionCoordinatorServer(config)) {
+            server.start();
+            baseUrl = server.baseUrl();
+            assertThat(client.send(registration(server, """
+                    {"email":"admin@example.org","password":"Team-Fixture1234"}
+                    """), HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(200);
+            var plain = login("Team-Fixture1234", true);
+            assertThat(plain.statusCode()).isEqualTo(200);
+            assertThat(plain.headers().allValues("Set-Cookie")).hasSize(2).allSatisfy(v ->
+                    assertThat(v.toLowerCase()).contains("httponly", "samesite=").doesNotContain("secure"));
+            var proxied = browser("POST", "/api/authenticate", "", "username=ADMIN%40example.org&password=Team-Fixture1234",
+                    "Content-Type", "application/x-www-form-urlencoded", "X-Forwarded-Proto", "https");
+            assertThat(proxied.statusCode()).isEqualTo(200);
+            assertThat(proxied.headers().allValues("Set-Cookie")).isNotEmpty().allSatisfy(v ->
+                    assertThat(v.toLowerCase()).contains("secure"));
+        }
+    }
+
+    @Test
     void onlyExplicitActivityExtendsIdleTimeAndRememberedSessionsRequireOneTimeResume() throws Exception {
         var now = new AtomicLong(System.currentTimeMillis());
         try (var server = new DistributionCoordinatorServer(config(), UnaryOperator.identity(), 8192, now::get)) {
