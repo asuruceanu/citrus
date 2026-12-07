@@ -20,6 +20,7 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 import org.citrusframework.distribution.provisioning.WorkerProvisioner.ValidationReport;
 
@@ -101,7 +102,7 @@ public final class JdbcProvisioningAuditStore {
     }
 
     public record Operation(String id, String poolId, String sessionId, String initiator, String kind,
-                            long createdAt, long requested, long registered) {
+                            long createdAt, long requested, long registered, String operationOutcome) {
     }
 
     public String beginValidation(String pool, String actor, long now) {
@@ -134,13 +135,42 @@ public final class JdbcProvisioningAuditStore {
     }
 
     public List<Operation> operations(String pool, String session, String outcome, String request, int offset, int limit) {
+        return operations(pool, session, outcome, request, null, null, offset, limit);
+    }
+
+    public List<Operation> operations(String pool, String session, String outcome, String request, String query, String operationOutcome, int offset, int limit) {
         if (offset < 0 || limit < 1 || limit > 1000) throw new IllegalArgumentException("Invalid audit page");
         StringBuilder sql = new StringBuilder("""
-                SELECT o.*, (SELECT COUNT(*) FROM dist_worker_reservations r WHERE r.operation_id=o.operation_id) AS requested,
+                SELECT report.* FROM (SELECT o.*,
+                  TRIM(CASE
+                    WHEN EXISTS (SELECT 1 FROM dist_provisioning_events e WHERE e.operation_id=o.operation_id
+                        AND e.outcome='FAILED') THEN 'FAILED'
+                    WHEN EXISTS (SELECT 1 FROM dist_provisioning_events e WHERE e.operation_id=o.operation_id
+                        AND e.step_code='CONFIGURATION_CHECK' AND e.outcome='PASSED') THEN 'PASSED'
+                    WHEN EXISTS (SELECT 1 FROM dist_worker_reservations r WHERE r.operation_id=o.operation_id
+                        AND r.terminated_at IS NULL) THEN 'WAITING'
+                    WHEN EXISTS (SELECT 1 FROM dist_provisioning_events e
+                        JOIN dist_worker_reservations r ON r.reservation_id=e.reservation_id
+                        WHERE e.related_operation_id=o.operation_id AND e.step_code='REUSED'
+                          AND r.registered_at IS NULL AND r.terminated_at IS NULL) THEN 'WAITING'
+                    WHEN EXISTS (SELECT 1 FROM dist_worker_reservations r WHERE r.operation_id=o.operation_id
+                        AND (r.cancel_requested_at IS NOT NULL OR r.registered_at IS NOT NULL)) THEN 'PASSED'
+                    WHEN EXISTS (SELECT 1 FROM dist_provisioning_events e
+                        JOIN dist_worker_reservations r ON r.reservation_id=e.reservation_id
+                        WHERE e.related_operation_id=o.operation_id AND e.step_code='REUSED' AND e.outcome='PASSED'
+                          AND (r.registered_at IS NOT NULL OR r.cancel_requested_at IS NOT NULL)) THEN 'PASSED'
+                    ELSE 'WAITING'
+                  END) AS operation_outcome,
+                  (SELECT COUNT(*) FROM dist_worker_reservations r WHERE r.operation_id=o.operation_id) AS requested,
                   (SELECT COUNT(*) FROM dist_worker_reservations r WHERE r.operation_id=o.operation_id AND r.registered_at IS NOT NULL) AS registered
                 FROM dist_provisioning_operations o WHERE 1=1
                 """);
         List<String> filter = new ArrayList<>();
+        if (query != null && !query.isBlank()) {
+            sql.append(" AND (LOWER(o.operation_id) LIKE ? ESCAPE '!' OR LOWER(o.pool_id) LIKE ? ESCAPE '!' OR LOWER(o.session_id) LIKE ? ESCAPE '!')");
+            String pattern = "%" + query.trim().toLowerCase(Locale.ROOT).replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%";
+            filter.addAll(List.of(pattern, pattern, pattern));
+        }
         if (request != null) { sql.append(" AND o.operation_id=?"); filter.add(request); }
         if (pool != null) { sql.append(" AND o.pool_id=?"); filter.add(pool); }
         if (session != null) { sql.append(" AND o.session_id=?"); filter.add(session); }
@@ -148,7 +178,12 @@ public final class JdbcProvisioningAuditStore {
             sql.append(" AND EXISTS (SELECT 1 FROM dist_provisioning_events e WHERE e.operation_id=o.operation_id AND e.outcome=?)");
             filter.add(Outcome.valueOf(outcome).name());
         }
-        sql.append(" ORDER BY o.created_at DESC,o.operation_id OFFSET ? ROWS FETCH NEXT ? ROWS ONLY");
+        sql.append(") report");
+        if (operationOutcome != null) {
+            sql.append(" WHERE report.operation_outcome=?");
+            filter.add(Outcome.valueOf(operationOutcome).name());
+        }
+        sql.append(" ORDER BY report.created_at DESC,report.operation_id OFFSET ? ROWS FETCH NEXT ? ROWS ONLY");
         return store.transact("read provisioning operations", conn -> {
             try (var stmt = conn.prepareStatement(sql.toString())) {
                 int i = 1;
@@ -159,7 +194,7 @@ public final class JdbcProvisioningAuditStore {
                 try (var rows = stmt.executeQuery()) {
                     while (rows.next()) operations.add(new Operation(rows.getString("operation_id"), rows.getString("pool_id"),
                             rows.getString("session_id"), rows.getString("initiator"), rows.getString("operation_kind"),
-                            rows.getLong("created_at"), rows.getLong("requested"), rows.getLong("registered")));
+                            rows.getLong("created_at"), rows.getLong("requested"), rows.getLong("registered"), rows.getString("operation_outcome")));
                 }
                 return List.copyOf(operations);
             }

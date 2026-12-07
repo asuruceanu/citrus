@@ -1,4 +1,5 @@
 // Copyright the original author or authors. Licensed under the Apache License, Version 2.0.
+import { originIcon, originLabel } from './origins.js';
 import { html } from '../vendor/htm-mini.js';
 
 const supported = new Set(['text', 'number', 'choice', 'toggle', 'credential-reference']);
@@ -18,12 +19,12 @@ export function draftBinding(provider, stored = {}) {
   return {
     providerId: provider?.id || config.providerId || '', runnerProfile: config.runnerProfile || Object.keys(provider?.profiles || {})[0] || '',
     settings: Object.fromEntries((provider?.fields || []).map(f => [f.key, config.settings?.[f.key] ?? f.defaultValue ?? ''])),
-    maxConcurrentWorkers: config.maxConcurrentWorkers ?? 1, registrationTimeoutMs: config.registrationTimeoutMs ?? 600000,
+    maxConcurrentWorkers: config.maxConcurrentWorkers ?? '', registrationTimeoutMs: config.registrationTimeoutMs ?? 600000,
     expectedRevision: stored.revision || 0
   };
 }
 
-export function editor(state, providers, redraw, check, submit, back) {
+export function editor(state, providers, redraw, check, submit, back, cancel) {
   const binding = state.binding;
   const provider = providers.find(p => p.id === binding.providerId);
   const writable = editable(provider);
@@ -35,50 +36,78 @@ export function editor(state, providers, redraw, check, submit, back) {
     state.errors = {};
     if (hadEvidence) queueMicrotask(redraw);
   };
+  function control(key, label, description, render) {
+    const id = 'provisioning-' + key;
+    const error = state.errors?.[key];
+    const attrs = {id, name:key, class:'search-input', disabled:!writable, 'data-focus-id':id,
+      'aria-invalid':error ? 'true' : undefined, 'aria-describedby':id + (error ? '-error' : '-help')};
+    return html`<div class="provisioning-control">
+      <div class="help-line"><label for=${id}>${label}</label>
+        <span class="field-tip"><button type="button" aria-label=${'Help for ' + label}
+          aria-describedby=${id + '-help'} data-focus-id=${id + '-tip'}
+          onFocus=${e => { delete e.target.dataset.dismissed; }}
+          onClick=${e => { delete e.target.dataset.dismissed; e.target.focus(); }}
+          onKeyDown=${e => { if (e.key === 'Escape') e.target.dataset.dismissed = 'true'; }}>?</button>
+          <span role="tooltip" id=${id + '-help'}>${description}</span></span></div>
+      ${render(attrs)}
+      ${error ? html`<small class="field-error" id=${id + '-error'}>${error}</small>` : null}
+    </div>`;
+  }
   function field(f) {
     if (!supported.has(f.control)) return null;
-    const id = 'provisioning-' + f.key;
-    const error = state.errors?.[f.key];
-    const attrs = {id, name:f.key, required:f.required, disabled:!writable, 'aria-invalid':error ? 'true' : undefined,
-      'aria-describedby':id + '-help', 'data-focus-id':id};
     const value = binding.settings[f.key];
     const change = event => { reset(); binding.settings[f.key] = event.target.value; };
-    return html`<label class="dashboard-label">${f.label}
-      ${f.control === 'choice' || f.control === 'toggle' ? html`<select ...${attrs} class="search-input" onChange=${change}>
+    return control(f.key, f.label, f.help, attrs =>
+      f.control === 'choice' || f.control === 'toggle' ? html`<select ...${attrs} required=${f.required} onChange=${change}>
         ${(f.control === 'toggle' ? ['false','true'] : f.choices).map(choice =>
           html`<option value=${choice} selected=${choice === value}>${choice}</option>`)}
-      </select>` : html`<input ...${attrs} class="search-input" type=${f.control === 'number' ? 'number' : 'text'}
-        min=${f.constraints?.min} max=${f.constraints?.max} value=${value} onInput=${change}/>`}
-      <small id=${id + '-help'} class=${error ? 'field-error' : 'muted'}>${error || f.help}</small>
-    </label>`;
+      </select>` : html`<input ...${attrs} required=${f.required} type=${f.control === 'number' ? 'number' : 'text'}
+        min=${f.constraints?.min} max=${f.constraints?.max} value=${value} onInput=${change}/>`);
   }
-  return html`<section class="card"><div class="card-header"><h2 class="card-title">Worker provisioning</h2></div>
+  const editing = Boolean(state.saved);
+  const fields = provider?.fields || [];
+  const initialFields = fields.filter(f => editing || f.required);
+  const optionalFields = editing ? [] : fields.filter(f => !f.required && supported.has(f.control));
+  const identity = originLabel([binding.providerId]);
+  return html`<section class="card pool-wizard">
+    ${editing ? html`<div class="card-header"><h2 class="card-title">Configure provisioning</h2></div>` : null}
     <form class="card-body dashboard-form provisioning-form" onSubmit=${e => { e.preventDefault(); if (writable && !state.busy) submit(); }}>
-      <fieldset class="provisioning-fields" disabled=${Boolean(state.busy)}><legend>Provider settings</legend>
-      <label class="dashboard-label">Provider
-        <select class="search-input" aria-describedby="provider-help" onChange=${e => { reset(); state.binding = {...draftBinding(providers.find(p =>
-          p.id === e.target.value)), expectedRevision:binding.expectedRevision}; redraw(); }}>
+      <fieldset class="provisioning-fields" disabled=${Boolean(state.busy)}><legend>Provider connection</legend>
+      ${editing ? html`<strong class="provider-identity">${originIcon(identity)} ${provider?.displayName || identity} · On demand</strong>` :
+        control('providerId','Provider','Service that starts workers for this pool.',attrs => html`<div class="provider-select">
+        ${originIcon(identity)}<select ...${attrs} disabled=${false} onChange=${e => {
+          reset(); state.binding = draftBinding(providers.find(p => p.id === e.target.value)); redraw(); }}>
           ${providers.map(p => html`<option value=${p.id} selected=${p.id === binding.providerId}>${p.displayName}</option>`)}
-        </select><small id="provider-help">Service that starts workers for this pool.</small></label>
+        </select></div>`)}
       ${!writable ? html`<p role="status">This provider configuration requires a compatible dashboard.</p>` : null}
-      ${(provider?.fields || []).map(field)}
-      <label class="dashboard-label">Runner profile<select class="search-input" required disabled=${!writable} onChange=${e => { reset(); binding.runnerProfile = e.target.value; }}>
+      <div class="pool-grid">
+      ${initialFields.filter(f => f.control !== 'credential-reference').map(field)}
+      ${control('runnerProfile','Runner profile','Capabilities guaranteed by each worker.', attrs => html`<select ...${attrs}
+        required onChange=${e => { reset(); binding.runnerProfile = e.target.value; }}>
         ${Object.keys(provider?.profiles || {}).map(p => html`<option selected=${p === binding.runnerProfile}>${p}</option>`)}
-      </select><small>Capabilities guaranteed by each worker.</small></label>
-      </fieldset><fieldset class="provisioning-fields" disabled=${Boolean(state.busy)}><legend>Worker limits</legend>
-      <label class="dashboard-label">Maximum concurrent workers<input class="search-input" type="number" required disabled=${!writable} min="1" step="1"
-        value=${binding.maxConcurrentWorkers} onInput=${e => { reset(); binding.maxConcurrentWorkers = e.target.valueAsNumber; }}/>
-        <small>Shared by all builds using this pool.</small></label>
-      <label class="dashboard-label">Registration timeout (minutes)<input class="search-input" type="number" required disabled=${!writable} min="1" step="1"
-        value=${binding.registrationTimeoutMs / 60000} onInput=${e => { reset(); binding.registrationTimeoutMs = e.target.valueAsNumber * 60000; }}/>
-        <small>Starts when the coordinator accepts the first remote submission.</small></label>
+      </select>`)}
+      ${initialFields.filter(f => f.control === 'credential-reference').map(field)}
+      </div>
+      ${optionalFields.length ? html`<details class="pool-scheduling" open=${state.optionalOpen || optionalFields.some(f => state.errors?.[f.key])}
+        onToggle=${e => { if (e.currentTarget.isConnected) state.optionalOpen = e.currentTarget.open; }}>
+        <summary>Optional provider settings</summary><div class="pool-grid">${optionalFields.map(field)}</div></details>` : null}
       </fieldset>
+      <fieldset class="provisioning-fields" disabled=${Boolean(state.busy)}><legend>Worker limits</legend><div class="pool-grid">
+      ${control('maxConcurrentWorkers','Maximum concurrent workers','Shared across builds, including a prewarmed worker.', attrs =>
+        html`<input ...${attrs} type="number" required min="1" step="1" placeholder="Enter a limit" value=${binding.maxConcurrentWorkers}
+          onInput=${e => { reset(); binding.maxConcurrentWorkers = e.target.value ? e.target.valueAsNumber : ''; }}/>`)}
+      ${control('registrationTimeoutMs','Registration timeout (minutes)','Starts with the first remote submission.', attrs =>
+        html`<input ...${attrs} type="number" required min="1" step="1"
+          value=${binding.registrationTimeoutMs ? binding.registrationTimeoutMs / 60000 : ''}
+          onInput=${e => { reset(); binding.registrationTimeoutMs = e.target.valueAsNumber * 60000; }}/>`)}
+      </div></fieldset>
       ${state.checks?.length ? html`<ul aria-label="Configuration checks">${state.checks.map(check =>
         html`<li>${stages[check.stage] || check.stage} · ${outcomes[check.outcome] || check.outcome}</li>`)}</ul>` : null}
-      <div role="status">${state.feedback || ''}</div><div class="dashboard-actions">
-        ${back ? html`<button class="btn" type="button" onClick=${back}>Back</button>` : null}
+      <div role="status">${state.feedback || ''}</div><div class="dashboard-actions pool-footer">
+        <button class="btn" type="button" disabled=${state.busy} onClick=${cancel}>Cancel</button>
+        ${back ? html`<button class="btn" type="button" disabled=${state.busy} onClick=${back}>Back</button>` : null}
         <button class="btn" type="button" disabled=${!writable || state.busy} onClick=${e => { if (e.target.form.reportValidity()) check(); }}>Check configuration</button>
-        <button class="btn btn-primary" type="submit" disabled=${!writable || state.busy}>Save</button>
+        <button class="btn btn-primary" type="submit" disabled=${!writable || state.busy}>${editing ? 'Save provisioning' : 'Create pool'}</button>
       </div>
     </form></section>`;
 }

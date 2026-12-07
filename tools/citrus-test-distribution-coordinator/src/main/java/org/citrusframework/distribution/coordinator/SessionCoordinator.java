@@ -84,6 +84,7 @@ import org.citrusframework.distribution.scheduler.LptPartitionScheduler;
 import org.citrusframework.distribution.store.JdbcBrowserSessionStore;
 import org.citrusframework.distribution.store.DistributionStore.RecoverableWork;
 import org.citrusframework.distribution.store.DistributionStore;
+import org.citrusframework.distribution.store.JdbcAccountStore;
 import org.citrusframework.distribution.store.DuplicateDeliveryException;
 import org.citrusframework.distribution.store.StoredRegistrationKey;
 import org.slf4j.Logger;
@@ -1182,7 +1183,7 @@ public final class SessionCoordinator {
         int activeKeys = (int) keys.stream().filter(k -> k.revokedAt() == null).count();
         var summary = new AgentPoolSummary(live.poolId(), live.displayName(), live.capabilities(), live.priorityOrder(),
                 live.connectedWorkers(), live.busyWorkers(), live.idleWorkers(), activeKeys, live.createdAt(), live.updatedAt(),
-                live.splitAheadWorkers(), live.provisioningRevision(), live.maxConcurrentWorkers());
+                live.splitAheadWorkers(), live.provisioningRevision(), live.maxConcurrentWorkers(), live.providerId());
         return Optional.of(new AgentPoolDetail(summary, keys));
     }
 
@@ -1208,7 +1209,7 @@ public final class SessionCoordinator {
         }
         int activeKeys = (int) keys.stream().filter(k -> k.revokedAt() == null).count();
         return new AgentPoolSummary(pool.poolId(), pool.displayName(), pool.capabilities(), pool.priorityOrder(),
-                connected, busy, idle, activeKeys, pool.createdAt(), pool.updatedAt(), pool.splitAheadWorkers(), pool.provisioningRevision(), pool.maxConcurrentWorkers());
+                connected, busy, idle, activeKeys, pool.createdAt(), pool.updatedAt(), pool.splitAheadWorkers(), pool.provisioningRevision(), pool.maxConcurrentWorkers(), pool.providerId());
     }
 
     synchronized CreatedAgentPool createManagedPool(String name, Map<String, String> capabilities, int headroom,
@@ -1221,8 +1222,10 @@ public final class SessionCoordinator {
     }
 
     synchronized long configurePool(String id, long expectedRevision, org.citrusframework.distribution.store.JdbcWorkerReservationStore.Configuration binding) {
-        if (!workersInPool(id).isEmpty() && pools.get(id).provisioningRevision() == null) {
-            throw new IllegalStateException("Drain independently managed workers before enabling on-demand provisioning");
+        var pool = pools.get(id);
+        if (pool == null) throw new IllegalArgumentException("Unknown worker pool: " + id);
+        if (pool.provisioningRevision() == null || !binding.providerId().equals(pool.providerId())) {
+            throw new JdbcAccountStore.Conflict("Create a new pool to use a different worker source.");
         }
         long revision = store.workerReservations().configure(id, expectedRevision, binding);
         pools.reload();

@@ -21,13 +21,13 @@ import org.citrusframework.distribution.coordinator.AuthenticatedTestCluster;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
@@ -49,8 +49,6 @@ import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
-import sun.misc.Signal;
-import sun.misc.SignalHandler;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -437,33 +435,33 @@ class DistributionWorkerMainTest {
 
     @Test
     @DisabledOnOs(OS.WINDOWS)
-    @ResourceLock("citrus-dist-launcher-signals")
     void shouldExitZeroOnInterruptSignal() throws Exception {
-        Signal term = new Signal("TERM");
-        Signal interrupt = new Signal("INT");
-        SignalHandler previousTerm = Signal.handle(term, SignalHandler.SIG_DFL);
-        SignalHandler previousInt = Signal.handle(interrupt, SignalHandler.SIG_DFL);
-        try (DistributionCoordinatorServer coordinator = startCoordinator("signal")) {
-            var config = DistributionWorkerConfig.builder().coordinatorUrl(coordinator.baseUrl())
-                    .poolId(AuthenticatedTestCluster.pool(coordinator).pool().poolId())
-                    .registrationKeyId(AuthenticatedTestCluster.pool(coordinator).generatedKey().metadata().keyId())
-                    .registrationKey(AuthenticatedTestCluster.pool(coordinator).generatedKey().secretKey())
-                    .workerId("signal-worker").drainTimeout(Duration.ofSeconds(2))
-                    .cacheDir(tempDir.resolve("signal-wcache")).build();
-            CompletableFuture<Integer> exitCode = CompletableFuture.supplyAsync(
-                    () -> DistributionWorkerMain.runWorker(config, 0, out));
-
-            assertTimeoutPreemptively(Duration.ofSeconds(10), () -> {
-                while (!output().contains("signal-worker connected to")) {
-                    Thread.sleep(50);
-                }
-            });
-            Signal.raise(interrupt);
-
-            assertThat(exitCode.get(5, TimeUnit.SECONDS)).isZero();
-        } finally {
-            Signal.handle(term, previousTerm);
-            Signal.handle(interrupt, previousInt);
+        Path trustStore = tempDir.resolve("trust.p12");
+        AuthenticatedTestCluster.writeTrustStore(trustStore);
+        try (var coordinator = startCoordinator("signal")) {
+            var pool = AuthenticatedTestCluster.pool(coordinator);
+            Path log = tempDir.resolve("signal-worker.log");
+            var worker = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                    "-Djavax.net.ssl.trustStore=" + trustStore, "-Djavax.net.ssl.trustStorePassword=changeit",
+                    "-cp", System.getProperty("java.class.path"), DistributionWorkerMain.class.getName(),
+                    "--coordinator-url", coordinator.baseUrl(), "--pool", pool.pool().poolId(),
+                    "--registration-key-id", pool.generatedKey().metadata().keyId(),
+                    "--registration-key", pool.generatedKey().secretKey(), "--worker-id", "signal-worker",
+                    "--cache-dir", tempDir.resolve("signal-wcache").toString())
+                    .redirectErrorStream(true).redirectOutput(log.toFile()).start();
+            try {
+                assertTimeoutPreemptively(Duration.ofSeconds(20), () -> {
+                    while (worker.isAlive() && !Files.readString(log).contains("signal-worker connected to")) {
+                        Thread.sleep(50);
+                    }
+                    assertThat(worker.isAlive()).as("worker exited before connecting").isTrue();
+                });
+                assertThat(new ProcessBuilder("kill", "-INT", Long.toString(worker.pid())).start().waitFor()).isZero();
+                assertThat(worker.waitFor(10, TimeUnit.SECONDS)).isTrue();
+                assertThat(worker.exitValue()).isZero();
+            } finally {
+                worker.destroyForcibly();
+            }
         }
     }
 

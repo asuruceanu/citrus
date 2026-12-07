@@ -19,7 +19,9 @@ export async function serveRetryOrigins(page: Page) {
     estimatedDurationMs:200, requiredCapabilities:{}, workUnits:[], startedAt:at, finishedAt:at+300};
   const partitions = [{...attempt, attempt:0, state:'LOST', workerOrigin:'local'},
     {...attempt, attempt:1, state:'COMPLETED', workerOrigin:'github-actions', startedAt:at+500, finishedAt:at+1000}];
-  await page.route('**/api/v1/sessions?*', r => r.fulfill({json:[session]}));
+  await page.route('**/api/v1/sessions?*', r => r.fulfill({json:[session,
+    {...session,sessionId:'shard-one',runGroup:'mixed-build',submissionOrigin:'github-actions'},
+    {...session,sessionId:'shard-two',runGroup:'mixed-build'}]}));
   await page.route('**/api/v1/workers', r => r.fulfill({json:workers}));
   await page.route('**/api/v1/sessions/sess-origin', r => r.fulfill({json:{session, partitions, tests:[], workspaceChanges:[]}}));
 }

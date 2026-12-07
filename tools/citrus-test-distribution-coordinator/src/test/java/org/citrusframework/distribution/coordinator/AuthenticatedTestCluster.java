@@ -20,6 +20,7 @@ import java.net.URI;
 import java.net.http.*;
 import java.nio.file.*;
 import java.security.KeyStore;
+import java.security.cert.CertificateFactory;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import javax.net.ssl.*;
@@ -59,6 +60,16 @@ public final class AuthenticatedTestCluster {
                 Base64.getMimeEncoder(64,new byte[]{10}).encodeToString(bytes)+"\n-----END "+name+"-----\n");
         file.toFile().deleteOnExit();
         return file;
+    }
+
+    /** Writes the test coordinator's public certificate for clients running in a separate JVM. */
+    public static void writeTrustStore(Path target) throws Exception {
+        KeyStore trust = KeyStore.getInstance("PKCS12");
+        trust.load(null, null);
+        try (var in = Files.newInputStream(certificate); var out = Files.newOutputStream(target)) {
+            trust.setCertificateEntry("coordinator", CertificateFactory.getInstance("X.509").generateCertificate(in));
+            trust.store(out, "changeit".toCharArray());
+        }
     }
 
     public static DistributionCoordinatorConfig.Builder configuration() {

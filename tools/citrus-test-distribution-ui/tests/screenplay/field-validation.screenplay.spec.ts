@@ -33,19 +33,21 @@ it('pool settings and key generation show inline errors and accept corrected inp
     open(c.url, 'pools'),
   );
   await page.getByRole('button',{name:'Create Pool',exact:true}).click();
+  await page.getByText('Scheduling options',{exact:true}).click();
   await actor.attemptsTo(
     Enter.theValue('   ').into(field('displayName')),
     Enter.theValue('101').into(field('splitAheadWorkers')),
   );
   const editor = page.locator('#pool-editor');
-  await editor.getByRole('button', { name: 'Save', exact: true }).click();
+  await editor.getByRole('button', { name: 'Create pool', exact: true }).click();
   await it.expect(editor.locator('[name=displayName]')).toBeFocused();
   await it.expect(editor.locator('[name=splitAheadWorkers]')).toHaveAccessibleDescription(/whole number/);
   await actor.attemptsTo(
     Enter.theValue('Validation pool').into(field('displayName')),
     Enter.theValue('2').into(field('splitAheadWorkers')),
   );
-  await editor.getByRole('button', { name: 'Save', exact: true }).click();
+  await editor.getByRole('button', { name: 'Create pool', exact: true }).click();
+  await page.getByRole('row').filter({hasText:'Validation pool'}).getByRole('button',{name:'Manage'}).click();
   await actor.attemptsTo(
     Enter.theValue('x'.repeat(513)).into(field('description')),
     Click.on(button('Generate key')),

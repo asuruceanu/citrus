@@ -37,6 +37,25 @@ export function originIcon(label, x = 0, y = 0) {
   return html`<svg aria-hidden="true" x=${x} y=${y} width="16" height="16" viewBox="0 0 16 16">${shape}</svg>`;
 }
 
+export function showHint(anchor, tip) {
+  const bounds = anchor.getBoundingClientRect();
+  tip.showPopover();
+  const box = tip.getBoundingClientRect();
+  tip.style.left = Math.max(8, Math.min(bounds.left, innerWidth - box.width - 8)) + 'px';
+  tip.style.top = (bounds.top >= box.height + 8 ? bounds.top - box.height - 6 : bounds.bottom + 6) + 'px';
+}
+
+export function originHint(description) {
+  function show(event) {
+    const tip = document.getElementById('origin-hint');
+    tip.textContent = description;
+    showHint(event.currentTarget, tip);
+  }
+  const hide = () => document.getElementById('origin-hint')?.hidePopover();
+  return {onMouseEnter:show, onFocus:show, onBlur:hide,
+    onMouseLeave:event => { if (document.activeElement !== event.currentTarget) hide(); }};
+}
+
 export function originIndicator(origins, purpose, iconOnly = false) {
   const label = origins.length ? originLabel(origins) : 'No registered workers';
   const counts = new Map();
@@ -45,6 +64,6 @@ export function originIndicator(origins, purpose, iconOnly = false) {
     counts.set(name, (counts.get(name) || 0) + 1);
   }
   const detail = [purpose, label, ...Array.from(counts, ([key,n]) => key + ' ' + n)].join(' · ');
-  return html`<span class="ctd-origin" tabindex="0" title=${detail} aria-label=${detail}>
+  return html`<span class="ctd-origin" tabindex="0" ...${originHint(detail)} aria-label=${detail}>
     ${originIcon(label)}${iconOnly ? '' : label}</span>`;
 }

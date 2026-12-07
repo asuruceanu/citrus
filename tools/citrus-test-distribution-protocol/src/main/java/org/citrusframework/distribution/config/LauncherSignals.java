@@ -18,8 +18,7 @@ package org.citrusframework.distribution.config;
 
 import java.util.concurrent.atomic.AtomicBoolean;
 
-import sun.misc.Signal;
-import sun.misc.SignalHandler;
+import org.jline.utils.Signals;
 
 /**
  * Lets the Test Distribution launchers stop gracefully on {@code SIGTERM}/{@code SIGINT} and still exit with their own
@@ -31,8 +30,6 @@ import sun.misc.SignalHandler;
  * and {@code main} exits with the real code (e.g. {@code 0} after a drain).
  */
 public final class LauncherSignals {
-
-    private static final String[] SIGNALS = {"TERM", "INT"};
 
     private LauncherSignals() {
     }
@@ -48,34 +45,29 @@ public final class LauncherSignals {
      */
     public static boolean onTermination(Runnable action) {
         AtomicBoolean signalled = new AtomicBoolean();
-        SignalHandler handler = signal -> {
-            if (signalled.compareAndSet(false, true)) {
-                action.run();
-            } else {
-                System.exit(128 + signal.getNumber());
-            }
-        };
-
-        SignalHandler[] previous = new SignalHandler[SIGNALS.length];
-        int installed = 0;
+        Object previousTerm = null;
         try {
-            for (; installed < SIGNALS.length; installed++) {
-                previous[installed] = Signal.handle(new Signal(SIGNALS[installed]), handler);
+            previousTerm = Signals.register("TERM", () -> handle(signalled, action, 15));
+            if (previousTerm == null) {
+                return false;
             }
-            return true;
-        } catch (IllegalArgumentException | UnsupportedOperationException | LinkageError e) {
-            for (int i = 0; i < installed; i++) {
-                restore(SIGNALS[i], previous[i]);
+            if (Signals.register("INT", () -> handle(signalled, action, 2)) != null) {
+                return true;
             }
-            return false;
+        } catch (LinkageError ignored) {
+            // Signal support is optional on reduced JVM images.
         }
+        if (previousTerm != null) {
+            Signals.unregister("TERM", previousTerm);
+        }
+        return false;
     }
 
-    private static void restore(String name, SignalHandler previous) {
-        try {
-            Signal.handle(new Signal(name), previous);
-        } catch (IllegalArgumentException | UnsupportedOperationException | LinkageError ignored) {
-            // nothing more to undo
+    private static void handle(AtomicBoolean signalled, Runnable action, int signalNumber) {
+        if (signalled.compareAndSet(false, true)) {
+            action.run();
+        } else {
+            System.exit(128 + signalNumber);
         }
     }
 }
