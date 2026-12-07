@@ -27,7 +27,12 @@ it('shows each recorded origin across the overview, workers and retried waterfal
   await it.expect(page.getByRole('button',{name:/Details for old-worker .*Unknown/})).toBeVisible();
   await actor.attemptsTo(open(c.url,'session/sess-origin/waterfall'));
   await it.expect(page.locator('.waterfall-worker-label[aria-label*="Local"]').first()).toBeVisible();
-  await it.expect(page.locator('.waterfall-worker-label[aria-label*="GitHub Actions"]').first()).toBeVisible();
+  const githubLane = page.locator('.waterfall-worker-label[aria-label*="GitHub Actions"]').first();
+  await githubLane.focus();
+  const hint = page.getByRole('tooltip').filter({hasText:'Worker origin · GitHub Actions'});
+  await it.expect(hint).toBeVisible();
+  await githubLane.press('Escape');
+  await it.expect(hint).toBeHidden();
   await it.expect(page.locator('[aria-label^="Assignment origin · GitHub Actions"]').first()).toBeVisible();
 });
 

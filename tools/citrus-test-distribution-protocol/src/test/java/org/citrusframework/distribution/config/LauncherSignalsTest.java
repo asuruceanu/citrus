@@ -16,46 +16,61 @@
 
 package org.citrusframework.distribution.config;
 
+import java.nio.file.Path;
+import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.DisabledOnOs;
 import org.junit.jupiter.api.condition.OS;
-import org.junit.jupiter.api.parallel.ResourceLock;
-import sun.misc.Signal;
-import sun.misc.SignalHandler;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @DisabledOnOs(OS.WINDOWS)
-@ResourceLock("citrus-dist-launcher-signals")
 class LauncherSignalsTest {
 
     @Test
-    void shouldRunActionOnceOnInterrupt() throws Exception {
-        Signal term = new Signal("TERM");
-        Signal interrupt = new Signal("INT");
-        SignalHandler previousTerm = Signal.handle(term, SignalHandler.SIG_DFL);
-        SignalHandler previousInt = Signal.handle(interrupt, SignalHandler.SIG_DFL);
+    void shouldDrainOnInterruptAndExitOnTermination() throws Exception {
+        assertSignalSequence("INT", "TERM", 143);
+    }
+
+    @Test
+    void shouldDrainOnTerminationAndExitOnInterrupt() throws Exception {
+        assertSignalSequence("TERM", "INT", 130);
+    }
+
+    private static void assertSignalSequence(String first, String second, int exitCode) throws Exception {
+        var child = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp", System.getProperty("java.class.path"), Probe.class.getName()).start();
         try {
-            AtomicInteger runs = new AtomicInteger();
-            CountDownLatch ran = new CountDownLatch(1);
-
-            assertTrue(LauncherSignals.onTermination(() -> {
-                runs.incrementAndGet();
-                ran.countDown();
-            }));
-            Signal.raise(interrupt);
-
-            assertTrue(ran.await(5, TimeUnit.SECONDS), "action must run on INT");
-            Thread.sleep(200);
-            assertEquals(1, runs.get());
+            var output = child.inputReader();
+            assertTimeoutPreemptively(Duration.ofSeconds(15), () -> {
+                assertEquals("ready", output.readLine());
+                sendSignal(child, first);
+                assertEquals("draining", output.readLine());
+                sendSignal(child, second);
+                assertTrue(child.waitFor(5, TimeUnit.SECONDS));
+                assertEquals(exitCode, child.exitValue());
+            });
         } finally {
-            Signal.handle(term, previousTerm);
-            Signal.handle(interrupt, previousInt);
+            child.destroyForcibly();
+        }
+    }
+
+    private static void sendSignal(Process child, String signal) throws Exception {
+        assertEquals(0, new ProcessBuilder("kill", "-" + signal, Long.toString(child.pid())).start().waitFor());
+    }
+
+    public static class Probe {
+        public static void main(String[] args) throws InterruptedException {
+            if (!LauncherSignals.onTermination(() -> System.out.println("draining"))) {
+                throw new IllegalStateException("Could not install signal handlers");
+            }
+            System.out.println("ready");
+            new CountDownLatch(1).await();
         }
     }
 }
