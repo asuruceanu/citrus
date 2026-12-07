@@ -145,4 +145,20 @@ class CapabilityMatcherTest {
         assertThat(CapabilityMatcher.matches(required, noDockerWorker)).isFalse();
         assertThat(CapabilityMatcher.matches(required, matchingWorker)).isTrue();
     }
+
+    @Test
+    void poolNeedNotDeclareCapabilitiesThatWorkersReportThemselves() {
+        Map<String, String> forked = Map.of("jdk", ">=21", "citrus.workspace.jvm-layout.v1", "true",
+                "citrus.workspace.v1", "true");
+        assertThat(CapabilityMatcher.matchesPool(forked, Map.of())).isTrue();
+        assertThat(CapabilityMatcher.matchesPool(forked, Map.of("docker", "true"))).isTrue();
+        assertThat(CapabilityMatcher.matches(forked, Map.of())).isFalse();
+
+        Map<String, String> docker = Map.of("jdk", ">=21", "docker", "true");
+        assertThat(CapabilityMatcher.matchesPool(docker, Map.of())).isFalse();
+        assertThat(CapabilityMatcher.matchesPool(docker, Map.of("docker", "true"))).isTrue();
+        assertThat(CapabilityMatcher.matchesPool(Map.of("os", "linux"), Map.of("os", "macos"))).isFalse();
+        assertThat(CapabilityMatcher.matchesPool(null, Map.of())).isTrue();
+        assertThat(CapabilityMatcher.matchesPool(Map.of(), null)).isTrue();
+    }
 }
