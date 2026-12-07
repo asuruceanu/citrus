@@ -2640,6 +2640,36 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void revokedKeyStopsNewAssignmentsImmediatelyWhileBusyWorkerFinishesItsPartition() {
+        useControlledClock(false);
+        var pool = coordinator.createAgentPool("A", JDK, true, null);
+        String id = pool.pool().poolId();
+        String secret = pool.generatedKey().secretKey();
+        var busy = join("busy", id, secret, JDK);
+        String running = newSession(1);
+        demand(running, "running", JDK);
+        var current = busy.lastAssignment();
+        startTest(busy, current, "T", "running");
+        var idle = join("idle", id, secret, JDK);
+
+        coordinator.revokeRegistrationKey(id, pool.generatedKey().metadata().keyId());
+        String queued = newSession(1);
+        demand(queued, "queued", JDK);
+
+        assertThat(idle.assignments()).isEmpty();
+        assertThat(idle.closed).isFalse();
+        assertThat(busy.closed).isFalse();
+        assertThat(row("busy").activePartitionId()).isEqualTo(current.partitionId());
+        var fallback = join("fallback", null, null, JDK);
+        assertThat(fallback.lastAssignment().sessionId()).isEqualTo(queued);
+
+        busy.complete(current, current.attempt(), List.of());
+        assertThat(partition(running).state()).isEqualTo(PartitionState.COMPLETED);
+        assertThat(busy.assignments()).containsExactly(current);
+        assertThat(row("busy").activePartitionId()).isNull();
+    }
+
+    @Test
     void registersLegacyWorkersWithLargeCapabilityMapsAndMatchesTheirExactValues() {
         useControlledClock(false);
         var capabilities = Map.of("large", "x".repeat(5000), "variant", "exact");
