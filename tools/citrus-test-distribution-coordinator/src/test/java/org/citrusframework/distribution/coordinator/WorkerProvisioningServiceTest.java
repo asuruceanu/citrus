@@ -171,6 +171,18 @@ class WorkerProvisioningServiceTest {
             var module = audit.operations("pool", "a", null, 0, 100).stream()
                     .filter(o -> o.kind().equals("DEMAND")).findFirst().orElseThrow();
             assertThat(module.requested()).isZero();
+            assertThat(module.operationOutcome()).isEqualTo("WAITING");
+            var ledger = db.workerReservations();
+            String id = slot.reservation().reservationId();
+            String verifier = org.citrusframework.distribution.auth.SessionService.digest("secret");
+            assertThat(ledger.authorizeRegistration(id, "pool", slot.handle(), "1", verifier, provider.now + 1000, provider.now)).isTrue();
+            var payload = new org.citrusframework.distribution.model.WorkerRegisterPayload("w", "host", "v", "pool",
+                    null, Map.of("os", "linux"), null, false, null, id, "a", "secret", "a".repeat(64));
+            assertThat(ledger.register("pool", payload, provider.now)).isNotNull();
+            assertThat(audit.operations(null, null, null, module.id(), 0, 1))
+                    .singleElement().extracting(o -> o.operationOutcome()).isEqualTo("PASSED");
+            assertThat(audit.operations(null, null, null, slot.operationId(), 0, 1))
+                    .singleElement().extracting(o -> o.operationOutcome()).isEqualTo("WAITING");
             assertThat(audit.events(module.id(), 0, 100)).anyMatch(e -> e.step().name().equals("REUSED"));
             assertThat(audit.operations("pool", "a", null, 0, 100)).anyMatch(o -> o.initiator().equals("operator"));
             assertThat(provider.dispatches).isEqualTo(1);

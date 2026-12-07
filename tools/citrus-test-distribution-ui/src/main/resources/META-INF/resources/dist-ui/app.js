@@ -4229,6 +4229,13 @@ window.addEventListener('pagehide', () => {
 });
 
 window.addEventListener('keydown', e => {
+  if (e.key === 'Escape') {
+    const hint = document.querySelector('#origin-hint:popover-open');
+    if (hint) {
+      hint.hidePopover();
+      return;
+    }
+  }
   const inspecting = state.selectedPartition || state.selectedTestExecution || state.historyRunDetails;
   if (e.key === 'Escape' && inspecting) {
     state.selectedPartition = null;

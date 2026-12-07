@@ -176,6 +176,7 @@ class JdbcDistributionStoreTest {
         assertThat(store.provisioningAudit().events(session, 0, 20)).hasSize(3);
         assertThat(reservations.requestRelease(id, 10)).isTrue();
         assertThat(reservations.requestRelease(id, 11)).isFalse();
+        assertOperationOutcome(audit, session, "WAITING");
         assertThat(reservations.outstanding()).filteredOn(slot -> slot.reservation().reservationId().equals(id))
                 .singleElement().satisfies(slot -> {
                     assertThat(slot.handle()).isEqualTo("job-1");
@@ -184,8 +185,21 @@ class JdbcDistributionStoreTest {
         assertThat(reservations.reserve("still-full", other, other, "ACCEPTED", Map.of(), 12)).isFalse();
         reservations.observe(id, "confirmed-done",
                 new WorkerReservation.Result(WorkerReservation.State.TERMINAL, "job-1", "", Instant.ofEpochMilli(13)));
+        assertOperationOutcome(audit, session, "PASSED");
         assertThat(reservations.reserve("replacement", other, other, "ACCEPTED", Map.of(), 14)).isTrue();
+        assertOperationOutcome(audit, other, "FAILED");
 
+        audit.open("cancel", "pool", session, "launcher", "DEMAND", 15);
+        assertThat(reservations.requestRelease("replacement", 16)).isTrue();
+        assertThat(reservations.reserve("before-dispatch", session, "cancel", "ACCEPTED", Map.of(), 17)).isTrue();
+        assertThat(reservations.requestRelease("before-dispatch", 18)).isTrue();
+        assertOperationOutcome(audit, "cancel", "PASSED");
+
+    }
+
+    private static void assertOperationOutcome(JdbcProvisioningAuditStore audit, String operation, String expected) {
+        assertThat(audit.operations(null, null, null, operation, null, expected, 0, 20))
+                .singleElement().extracting(JdbcProvisioningAuditStore.Operation::operationOutcome).isEqualTo(expected);
     }
 
     @Test

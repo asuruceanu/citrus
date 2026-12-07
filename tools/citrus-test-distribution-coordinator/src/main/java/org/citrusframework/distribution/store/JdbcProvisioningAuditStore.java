@@ -142,17 +142,25 @@ public final class JdbcProvisioningAuditStore {
         if (offset < 0 || limit < 1 || limit > 1000) throw new IllegalArgumentException("Invalid audit page");
         StringBuilder sql = new StringBuilder("""
                 SELECT report.* FROM (SELECT o.*,
-                  CASE
+                  TRIM(CASE
                     WHEN EXISTS (SELECT 1 FROM dist_provisioning_events e WHERE e.operation_id=o.operation_id
                         AND e.outcome='FAILED') THEN 'FAILED'
                     WHEN EXISTS (SELECT 1 FROM dist_provisioning_events e WHERE e.operation_id=o.operation_id
                         AND e.step_code='CONFIGURATION_CHECK' AND e.outcome='PASSED') THEN 'PASSED'
-                    WHEN NOT EXISTS (SELECT 1 FROM dist_worker_reservations r WHERE r.operation_id=o.operation_id
-                        AND (r.registered_at IS NULL OR r.terminated_at IS NULL))
-                        AND EXISTS (SELECT 1 FROM dist_provisioning_events e WHERE e.operation_id=o.operation_id
-                        AND e.step_code IN ('RELEASE_CONFIRMED','REUSED') AND e.outcome='PASSED') THEN 'PASSED'
+                    WHEN EXISTS (SELECT 1 FROM dist_worker_reservations r WHERE r.operation_id=o.operation_id
+                        AND r.terminated_at IS NULL) THEN 'WAITING'
+                    WHEN EXISTS (SELECT 1 FROM dist_provisioning_events e
+                        JOIN dist_worker_reservations r ON r.reservation_id=e.reservation_id
+                        WHERE e.related_operation_id=o.operation_id AND e.step_code='REUSED'
+                          AND r.registered_at IS NULL AND r.terminated_at IS NULL) THEN 'WAITING'
+                    WHEN EXISTS (SELECT 1 FROM dist_worker_reservations r WHERE r.operation_id=o.operation_id
+                        AND (r.cancel_requested_at IS NOT NULL OR r.registered_at IS NOT NULL)) THEN 'PASSED'
+                    WHEN EXISTS (SELECT 1 FROM dist_provisioning_events e
+                        JOIN dist_worker_reservations r ON r.reservation_id=e.reservation_id
+                        WHERE e.related_operation_id=o.operation_id AND e.step_code='REUSED' AND e.outcome='PASSED'
+                          AND (r.registered_at IS NOT NULL OR r.cancel_requested_at IS NOT NULL)) THEN 'PASSED'
                     ELSE 'WAITING'
-                  END AS operation_outcome,
+                  END) AS operation_outcome,
                   (SELECT COUNT(*) FROM dist_worker_reservations r WHERE r.operation_id=o.operation_id) AS requested,
                   (SELECT COUNT(*) FROM dist_worker_reservations r WHERE r.operation_id=o.operation_id AND r.registered_at IS NOT NULL) AS registered
                 FROM dist_provisioning_operations o WHERE 1=1

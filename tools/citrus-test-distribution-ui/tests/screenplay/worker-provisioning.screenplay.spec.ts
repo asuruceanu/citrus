@@ -28,8 +28,12 @@ it('shows each recorded origin across the overview, workers and retried waterfal
   await actor.attemptsTo(open(c.url,'session/sess-origin/waterfall'));
   await it.expect(page.locator('.waterfall-worker-label[aria-label*="Local"]').first()).toBeVisible();
   const githubLane = page.locator('.waterfall-worker-label[aria-label*="GitHub Actions"]').first();
-  await githubLane.focus();
+  await githubLane.hover();
   const hint = page.getByRole('tooltip').filter({hasText:'Worker origin · GitHub Actions'});
+  await it.expect(hint).toBeVisible();
+  await page.keyboard.press('Escape');
+  await it.expect(hint).toBeHidden();
+  await githubLane.focus();
   await it.expect(hint).toBeVisible();
   await githubLane.press('Escape');
   await it.expect(hint).toBeHidden();
@@ -112,6 +116,7 @@ it('creates a pool on demand, preserves the draft across Back and checks both in
   await actor.attemptsTo(open(c.url,'provisioning-audit'));
   await page.getByRole('searchbox',{name:'Search audit log'}).fill('draft');
   await page.getByRole('combobox',{name:'Outcome'}).selectOption('FAILED');
+  await page.getByRole('button',{name:/Configuration check.*Failed/i}).first().click();
   await it.expect(page.locator('.audit-case[aria-pressed=true]')).toContainText('Failed');
   await it.expect(page.locator('.audit-detail .first-failure')).toContainText('First failure');
   await actor.attemptsTo(open(c.url,'users'));

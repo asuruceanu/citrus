@@ -53,8 +53,7 @@ export function originHint(description) {
   }
   const hide = () => document.getElementById('origin-hint')?.hidePopover();
   return {onMouseEnter:show, onFocus:show, onBlur:hide,
-    onMouseLeave:event => { if (document.activeElement !== event.currentTarget) hide(); },
-    onKeyDown:event => { if (event.key === 'Escape') hide(); }};
+    onMouseLeave:event => { if (document.activeElement !== event.currentTarget) hide(); }};
 }
 
 export function originIndicator(origins, purpose, iconOnly = false) {

@@ -11,7 +11,6 @@ export async function mount(root, {api}) {
   const pane = html`<section class="card audit-detail" aria-live="polite"></section>`;
   let offset = 0;
   let version = 0;
-  let selected;
   const url = '/api/v1/provisioning/audit';
   const form = html`<form class="audit-tools">
     <input class="search-input" type="search" name="q" aria-label="Search audit log" placeholder="Pool, session or request ID"/>
@@ -96,7 +95,6 @@ export async function mount(root, {api}) {
     }
   }
   function select(entry, button) {
-    selected = entry.id;
     for (const other of list.querySelectorAll('[aria-pressed]')) other.setAttribute('aria-pressed', String(other === button));
     const detail = html`<div><div class="audit-title"><h2>${operationName(entry.kind)}</h2>${operationBadge(entry)}</div>
       <p class="mono">${entry.id}</p><p>${entry.poolId} · ${entry.initiator} ${entry.sessionId || ''}</p>
@@ -116,7 +114,7 @@ export async function mount(root, {api}) {
       message(root,'');
       list.replaceChildren();
       pane.hidden = !entries.length;
-      const active = entries.find(entry => entry.id === selected) || entries[0];
+      pane.replaceChildren(html`<p class="empty-state">Select an operation to view its history.</p>`);
       for (const entry of entries) {
         const button = html`<button class="audit-case" type="button" aria-pressed="false">
           <strong>${operationName(entry.kind)}</strong><span>${entry.id}</span>
@@ -125,7 +123,6 @@ export async function mount(root, {api}) {
           ${entry.createdAt != null ? html`<time>${new Date(entry.createdAt).toLocaleString()}</time>` : null}</button>`;
         button.onclick = () => select(entry,button);
         list.append(button);
-        if (entry === active) select(entry,button);
       }
       if (!entries.length) {
         pane.replaceChildren();
