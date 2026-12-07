@@ -153,6 +153,11 @@
     <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
     <project.docs.version>${project.version}</project.docs.version>
     <java.version>21</java.version>
+    <!-- Empty default so @{argLine} resolves when no coverage agent adds to it. -->
+    <argLine></argLine>
+    <!-- Load Mockito as an agent instead of letting it self-attach. Its inline mock maker appends to the boot
+         class path, which disables class data sharing for app classes, so turn sharing off to skip that JVM warning. -->
+    <test.jvm.args>-javaagent:${org.mockito:mockito-core:jar} -Xshare:off</test.jvm.args>
 
     <!--
       gitflow-incremental-builder (registered in .mvn/extensions.xml) is off
@@ -1703,6 +1708,7 @@
           <artifactId>maven-surefire-plugin</artifactId>
           <version>${maven.surefire.plugin.version}</version>
           <configuration>
+            <argLine>@{argLine} ${test.jvm.args}</argLine>
             <failIfNoTests>false</failIfNoTests>
             <skipTests>${skip.unit.tests}</skipTests>
             <excludes>
@@ -1732,6 +1738,7 @@
           <artifactId>maven-failsafe-plugin</artifactId>
           <version>${maven.failsafe.plugin.version}</version>
           <configuration>
+            <argLine>@{argLine} ${test.jvm.args}</argLine>
             <systemPropertyVariables>
               <citrus.test.distribution.basedir>${project.basedir}</citrus.test.distribution.basedir>
               <citrus.test.distribution.inputs>${citrus.test.distribution.inputs}</citrus.test.distribution.inputs>
@@ -1956,6 +1963,19 @@
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-source-plugin</artifactId>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-dependency-plugin</artifactId>
+        <executions>
+          <execution>
+            <!-- Sets ${org.mockito:mockito-core:jar} for the test JVM agent. -->
+            <id>dependency-paths</id>
+            <goals>
+              <goal>properties</goal>
+            </goals>
+          </execution>
+        </executions>
       </plugin>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>

@@ -648,7 +648,8 @@ class SessionCoordinatorTest {
             Worker recovered = register("new-connection", "worker-a", Map.of());
             var test = new WorkerTestEventPayload(interrupted.partitionId(), sessionId, 1, "key", "pkg.Test", "one",
                     TestOutcomeStatus.PASSED, 10L, null, null, List.of());
-            Map<String, Object> delivery = new java.util.LinkedHashMap<>(DistributionJson.convert(test, Map.class));
+            Map<String, Object> delivery = new java.util.LinkedHashMap<>(DistributionJson.mapper().convertValue(test,
+                    new tools.jackson.core.type.TypeReference<Map<String, Object>>() { }));
             delivery.put(WorkerWsMessage.DELIVERY_ID, "0000000000000000001-00000000-0000-0000-0000-000000000001");
             recovered.send(WorkerWsMessage.TEST_EVENT, delivery);
             recovered.send(WorkerWsMessage.TEST_EVENT, delivery);
