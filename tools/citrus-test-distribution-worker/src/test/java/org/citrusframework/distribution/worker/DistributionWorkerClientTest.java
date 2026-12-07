@@ -108,6 +108,36 @@ class DistributionWorkerClientTest {
         }
     }
 
+    @Test
+    void startupRefusesPlainHttpUnlessAllowed() {
+        var config = new DistributionWorkerConfig.Builder(new Properties(), Map.of()).coordinatorUrl("http://127.0.0.1:8765")
+                .poolId("test-pool").registrationKeyId("key").registrationKey("hidden-worker-secret").build();
+        assertThat(config.allowInsecureHttp()).isFalse();
+        try (var worker = new DistributionWorkerClient(config)) {
+            assertThatThrownBy(worker::start).isInstanceOf(IllegalStateException.class)
+                    .hasMessage("CITRUS_DIST_COORDINATOR_URL must use HTTPS; set CITRUS_DIST_ALLOW_INSECURE_HTTP=true "
+                            + "to allow plain HTTP");
+        }
+        assertThatThrownBy(() -> DistributionWorkerClient.requireSecureScheme(testWorkerBuilder()
+                .coordinatorUrl("ftp://127.0.0.1:8765").allowInsecureHttp(true).build()))
+                .isInstanceOf(IllegalStateException.class).hasMessage("CITRUS_DIST_COORDINATOR_URL must use HTTPS");
+    }
+
+    @Test
+    void plainHttpOptInUsesUnencryptedWebSocket() {
+        var fromEnvironment = new DistributionWorkerConfig.Builder(new Properties(),
+                Map.of("CITRUS_DIST_ALLOW_INSECURE_HTTP", "true")).coordinatorUrl("http://127.0.0.1:8765").build();
+        assertThat(fromEnvironment.allowInsecureHttp()).isTrue();
+        DistributionWorkerClient.requireSecureScheme(fromEnvironment);
+        assertThat(DistributionWorkerClient.buildWsUri(fromEnvironment)).hasToString("ws://127.0.0.1:8765/ws/v1/worker");
+        assertThat(DistributionWorkerClient.buildWsUri(testWorkerBuilder().coordinatorUrl("https://ctd.example.org/ctd")
+                .build())).hasToString("wss://ctd.example.org/ctd/ws/v1/worker");
+        assertThat(DistributionWorkerClient.upgradeRejectedMessage(fromEnvironment))
+                .endsWith("the coordinator must also set CITRUS_DIST_ALLOW_INSECURE_HTTP=true");
+        assertThat(DistributionWorkerClient.upgradeRejectedMessage(testWorkerBuilder()
+                .coordinatorUrl("https://ctd.example.org").build())).isEqualTo("Worker upgrade credentials were rejected");
+    }
+
     public static class SampleRemoteTest {
         @Test
         void shouldPassOnWorker() {

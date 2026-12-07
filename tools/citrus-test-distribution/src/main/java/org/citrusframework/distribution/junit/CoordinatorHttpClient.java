@@ -38,6 +38,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.function.Predicate;
 
 import org.citrusframework.distribution.cache.ClasspathPackager;
+import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.model.CoordinatorEvent;
 import org.citrusframework.distribution.model.BuildSessionRecord;
@@ -97,11 +98,28 @@ public class CoordinatorHttpClient {
     }
 
     public CoordinatorHttpClient(String baseUrl, String clientId, String clientSecret, long connectTimeoutMs) {
+        this(baseUrl, clientId, clientSecret, connectTimeoutMs, DistributionSettings.isAllowInsecureHttp());
+    }
+
+    /**
+     * @param allowInsecureHttp whether CI credentials may be sent to an {@code http://} coordinator URL
+     * @throws IllegalArgumentException if CI credentials are set and the URL is not {@code https://} (or
+     *                                  {@code http://} with {@code allowInsecureHttp}), or has no host, user info, a
+     *                                  query or a fragment
+     */
+    public CoordinatorHttpClient(String baseUrl, String clientId, String clientSecret, long connectTimeoutMs,
+                                 boolean allowInsecureHttp) {
         URI origin = URI.create(baseUrl);
         if (clientId != null || clientSecret != null) {
-            if (!"https".equals(origin.getScheme()) || origin.getHost() == null || origin.getUserInfo() != null
-                    || origin.getQuery() != null || origin.getFragment() != null) {
-                throw new IllegalArgumentException("CI credentials require an HTTPS coordinator URL");
+            boolean plainHttp = "http".equals(origin.getScheme());
+            if (!("https".equals(origin.getScheme()) || plainHttp && allowInsecureHttp) || origin.getHost() == null
+                    || origin.getUserInfo() != null || origin.getQuery() != null || origin.getFragment() != null) {
+                throw new IllegalArgumentException("CI credentials require an HTTPS coordinator URL" + (plainHttp
+                        ? "; set " + DistributionSettings.ALLOW_INSECURE_HTTP_ENV + "=true to allow plain HTTP" : ""));
+            }
+            if (plainHttp) {
+                LOG.log(System.Logger.Level.WARNING, "Sending CI credentials to " + baseUrl
+                        + " over plain HTTP: they are not encrypted");
             }
         }
         this.baseUrl = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;

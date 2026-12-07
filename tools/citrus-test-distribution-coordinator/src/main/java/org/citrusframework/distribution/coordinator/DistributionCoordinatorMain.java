@@ -47,6 +47,18 @@ public final class DistributionCoordinatorMain {
     private DistributionCoordinatorMain() {
     }
 
+    /** The failure message followed by its root cause, which usually says what to fix. */
+    static String describeFailure(Throwable failure) {
+        Throwable root = failure;
+        while (root.getCause() != null && root.getCause() != root) {
+            root = root.getCause();
+        }
+        if (root == failure || root.getMessage() == null || root.getMessage().equals(failure.getMessage())) {
+            return failure.getMessage();
+        }
+        return failure.getMessage() + ": " + root.getMessage();
+    }
+
     public static void main(String[] args) {
         LauncherLogging.initialize(DistributionCoordinatorMain.class.getClassLoader());
         System.exit(run(args, System.out));
@@ -115,7 +127,7 @@ public final class DistributionCoordinatorMain {
             Thread.currentThread().interrupt();
             return 0;
         } catch (Exception e) {
-            out.println("Failed to start Citrus Test Distribution Coordinator: " + e.getMessage());
+            out.println("Failed to start Citrus Test Distribution Coordinator: " + describeFailure(e));
             return 1;
         } finally {
             try {

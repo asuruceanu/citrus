@@ -59,6 +59,7 @@ public final class DistributionWorkerConfig {
     private final String workerId;
     private final String hostName;
     private final String coordinatorUrl;
+    private final boolean allowInsecureHttp;
     private final String poolId;
     private final String registrationKey;
     private final String registrationKeyId;
@@ -80,6 +81,7 @@ public final class DistributionWorkerConfig {
         this.hosted = builder.hosted;
         this.hostName = builder.hostName;
         this.coordinatorUrl = builder.coordinatorUrl;
+        this.allowInsecureHttp = builder.allowInsecureHttp;
         this.poolId = builder.poolId;
         this.registrationKey = builder.registrationKey;
         this.registrationKeyId = builder.registrationKeyId;
@@ -183,6 +185,14 @@ public final class DistributionWorkerConfig {
     /**
      * Whether the worker evicts least recently used blobs to keep the free space buffer on the cache volume.
      */
+    /**
+     * Whether the worker may connect to an {@code http://} coordinator URL over plain HTTP and WebSocket
+     * ({@code ws://}). Off by default.
+     */
+    public boolean allowInsecureHttp() {
+        return allowInsecureHttp;
+    }
+
     public boolean cacheCleanup() {
         return cacheCleanup;
     }
@@ -254,6 +264,7 @@ public final class DistributionWorkerConfig {
         private String poolId;
         private String registrationKey;
         private String registrationKeyId;
+        private boolean allowInsecureHttp;
         private String version = DEFAULT_VERSION;
         private long registrationRenewalIntervalMs = Duration.ofHours(1).toMillis();
         /** Explicit cache settings; {@code null} means "resolve from settings in {@link #build()}". */
@@ -278,6 +289,7 @@ public final class DistributionWorkerConfig {
             poolId = DistributionSettings.resolveWorkerPool(properties, environment);
             registrationKeyId = DistributionSettings.resolveWorkerRegistrationKeyId(properties, environment);
             registrationKey = DistributionSettings.resolveWorkerRegistrationKey(properties, environment);
+            allowInsecureHttp = DistributionSettings.isAllowInsecureHttp(properties, environment);
             String bootstrap = environment.get("CITRUS_DIST_HOSTED_BOOTSTRAP");
             if (bootstrap != null) {
                 try {
@@ -372,6 +384,11 @@ public final class DistributionWorkerConfig {
          */
         public Builder cacheDir(Path cacheDir) {
             this.cacheDir = Objects.requireNonNull(cacheDir, "cacheDir must not be null");
+            return this;
+        }
+
+        public Builder allowInsecureHttp(boolean allowInsecureHttp) {
+            this.allowInsecureHttp = allowInsecureHttp;
             return this;
         }
 

@@ -162,6 +162,38 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    void shouldAcceptWorkerTrafficOverPlainHttpOnlyWhenAllowed() throws Exception {
+        for (boolean allowed : new boolean[] {false, true}) {
+            var config = DistributionCoordinatorConfig.builder().host("127.0.0.1").port(0)
+                    .cacheDir(tempDir.resolve("plain-cache-" + allowed))
+                    .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+                    .jdbcUsername(PostgresTestDatabase.username())
+                    .jdbcPassword(PostgresTestDatabase.password())
+                    .allowInsecureHttp(allowed).build();
+            try (var server = new DistributionCoordinatorServer(config)) {
+                server.start();
+                assertThat(server.baseUrl()).startsWith("http://");
+                var transfer = httpClient.send(HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/usage"))
+                        .header("Authorization", "Bearer ctdw_unknown").build(), HttpResponse.BodyHandlers.ofString());
+                var identity = httpClient.send(HttpRequest.newBuilder(URI.create(server.baseUrl()
+                                + "/api/v1/worker-reservations/r1/identity"))
+                        .header("Authorization", "Bearer ctrk_unknown").header("X-CTD-Pool-Id", "p1")
+                        .header("X-CTD-Registration-Key-Id", "k1")
+                        .POST(HttpRequest.BodyPublishers.ofString("{}")).build(), HttpResponse.BodyHandlers.ofString());
+                assertThat(transfer.statusCode()).isEqualTo(401);
+                assertThat(identity.statusCode()).isEqualTo(401);
+                if (allowed) {
+                    assertThat(transfer.body()).doesNotContain("TLS required");
+                    assertThat(identity.body()).doesNotContain("Worker authentication required");
+                } else {
+                    assertThat(transfer.body()).contains("TLS required");
+                    assertThat(identity.body()).contains("Worker authentication required");
+                }
+            }
+        }
+    }
+
+    @Test
     void shouldManagePoolsAndReturnSecretsOnlyOnCreation() throws Exception {
         var config = poolConfig().build();
         try (var server = new DistributionCoordinatorServer(config)) {
@@ -1547,5 +1579,11 @@ class DistributionCoordinatorServerTest {
                 DistributionCoordinatorVerticle.resolveListenHost(DistributionCoordinatorConfig.builder().host("0.0.0.0").port(8765).build()));
         assertThat(DistributionCoordinatorVerticle.resolveListenHost(ephemeralWildcard)).isEqualTo("127.0.0.1");
         assertThat(DistributionCoordinatorVerticle.resolveListenHost(explicitPortWildcard)).isEqualTo("0.0.0.0");
+        org.assertj.core.api.Assertions.assertThatIllegalArgumentException().isThrownBy(() ->
+                DistributionCoordinatorVerticle.resolveListenHost(DistributionCoordinatorConfig.builder().host("0.0.0.0")
+                        .port(8765).allowInsecureHttp(false).build()))
+                .withMessageContaining("CITRUS_DIST_ALLOW_INSECURE_HTTP=true");
+        assertThat(DistributionCoordinatorVerticle.resolveListenHost(DistributionCoordinatorConfig.builder()
+                .host("0.0.0.0").port(8765).allowInsecureHttp(true).build())).isEqualTo("0.0.0.0");
     }
 }

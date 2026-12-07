@@ -141,6 +141,27 @@ class DistributedLauncherTest {
     }
 
     @Test
+    void launcherSendsClientCredentialsOverPlainHttpOnlyWhenAllowed() {
+        assertThatThrownBy(() -> new CoordinatorHttpClient("http://127.0.0.1:1", "client", "secret", 500, false))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("CITRUS_DIST_ALLOW_INSECURE_HTTP=true");
+        assertThat(new CoordinatorHttpClient("http://127.0.0.1:1/", "client", "secret", 500, true).baseUrl())
+                .isEqualTo("http://127.0.0.1:1");
+        assertThatThrownBy(() -> new CoordinatorHttpClient("http://user@127.0.0.1:1", "client", "secret", 500, true))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new CoordinatorHttpClient("ftp://127.0.0.1:1", "client", "secret", 500, true))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        System.setProperty(DistributionSettings.ALLOW_INSECURE_HTTP_PROPERTY, "true");
+        try {
+            assertThat(new CoordinatorHttpClient("http://127.0.0.1:1", "client", "secret", 500).baseUrl())
+                    .isEqualTo("http://127.0.0.1:1");
+        } finally {
+            System.clearProperty(DistributionSettings.ALLOW_INSECURE_HTTP_PROPERTY);
+        }
+    }
+
+    @Test
     void shouldExecuteEndToEndWithDeclaredInputsOutputsBasedirRewriteAndSiblingSessionIsolation() throws Exception {
         try (Cluster cluster = Cluster.start(tempDir)) {
             Path module = Files.createDirectories(tempDir.resolve("module"));

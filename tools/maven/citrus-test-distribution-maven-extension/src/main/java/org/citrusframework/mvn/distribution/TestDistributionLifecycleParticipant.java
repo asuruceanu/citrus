@@ -78,6 +78,14 @@ public class TestDistributionLifecycleParticipant extends AbstractMavenLifecycle
                 DistributionSettings.getCoordinatorUrl());
         String clientId = resolveProperty(session, DistributionSettings.CI_CLIENT_ID_PROPERTY, DistributionSettings.ciClientId());
         String clientSecret = resolveProperty(session, DistributionSettings.CI_CLIENT_SECRET_PROPERTY, DistributionSettings.ciClientSecret());
+        boolean allowInsecureHttp;
+        try {
+            String insecure = resolveProperty(session, DistributionSettings.ALLOW_INSECURE_HTTP_PROPERTY, null);
+            allowInsecureHttp = insecure != null ? DistributionSettings.parseBooleanStrict(insecure,
+                    DistributionSettings.ALLOW_INSECURE_HTTP_PROPERTY) : DistributionSettings.isAllowInsecureHttp();
+        } catch (IllegalArgumentException e) {
+            throw new MavenExecutionException(e.getMessage(), e);
+        }
         boolean fallbackLocal = Boolean.parseBoolean(resolveProperty(
                 session, DistributionSettings.FALLBACK_LOCAL_PROPERTY,
                 Boolean.toString(DistributionSettings.isFallbackLocal())));
@@ -115,8 +123,13 @@ public class TestDistributionLifecycleParticipant extends AbstractMavenLifecycle
         }
 
         GitDiffDetector.GitWorkspaceInfo gitInfo = GitDiffDetector.inspect(rootDir);
-        CoordinatorHttpClient client = new CoordinatorHttpClient(
-                coordinatorUrl, clientId, clientSecret, DistributionSettings.getConnectTimeoutMs());
+        CoordinatorHttpClient client;
+        try {
+            client = new CoordinatorHttpClient(coordinatorUrl, clientId, clientSecret,
+                    DistributionSettings.getConnectTimeoutMs(), allowInsecureHttp);
+        } catch (IllegalArgumentException e) {
+            throw new MavenExecutionException(e.getMessage(), e);
+        }
 
         String sessionId = null;
         String pool = resolveProperty(session, DistributionSettings.POOL_ID_PROPERTY, null);
@@ -216,6 +229,9 @@ public class TestDistributionLifecycleParticipant extends AbstractMavenLifecycle
             fallbackLocal = false;
         }
         sharedProps.put(DistributionSettings.COORDINATOR_URL_PROPERTY, coordinatorUrl);
+        if (allowInsecureHttp) {
+            sharedProps.put(DistributionSettings.ALLOW_INSECURE_HTTP_PROPERTY, "true");
+        }
         if (clientId != null && !clientId.equals(System.getenv("CITRUS_DIST_CI_CLIENT_ID"))) {
             sharedProps.put(DistributionSettings.CI_CLIENT_ID_PROPERTY, clientId);
         }

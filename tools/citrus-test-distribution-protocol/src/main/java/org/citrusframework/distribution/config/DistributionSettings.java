@@ -72,7 +72,7 @@ public final class DistributionSettings {
 
     public static final String COORDINATOR_URL_PROPERTY = "citrus.test.distribution.coordinatorUrl";
     public static final String COORDINATOR_URL_ENV = "CITRUS_DIST_COORDINATOR_URL";
-    public static final String DEFAULT_COORDINATOR_URL = "https://localhost:8567";
+    public static final String DEFAULT_COORDINATOR_URL = "https://localhost:8765";
 
     public static final String CI_CLIENT_ID_PROPERTY = "citrus.test.distribution.ciClientId";
     public static final String CI_CLIENT_SECRET_PROPERTY = "citrus.test.distribution.ciClientSecret";
@@ -83,6 +83,30 @@ public final class DistributionSettings {
 
     public static String ciClientSecret() {
         return getString(CI_CLIENT_SECRET_PROPERTY, "CITRUS_DIST_CI_CLIENT_SECRET", null);
+    }
+
+    public static final String ALLOW_INSECURE_HTTP_PROPERTY = "citrus.test.distribution.allowInsecureHttp";
+    public static final String ALLOW_INSECURE_HTTP_ENV = "CITRUS_DIST_ALLOW_INSECURE_HTTP";
+
+    /**
+     * Whether plain {@code http://} coordinator URLs are allowed. Off by default: without TLS, CI credentials, bearer
+     * tokens, registration keys and test traffic cross the network unencrypted. The worker and the build host refuse
+     * an {@code http://} coordinator URL unless this is {@code true}; the coordinator refuses a non-loopback listener
+     * without a TLS certificate unless this is {@code true}.
+     *
+     * @throws IllegalArgumentException if the value is set but is neither {@code true} nor {@code false}
+     */
+    public static boolean isAllowInsecureHttp() {
+        return isAllowInsecureHttp(System::getProperty, System::getenv);
+    }
+
+    public static boolean isAllowInsecureHttp(UnaryOperator<String> prop, UnaryOperator<String> env) {
+        String raw = getString(prop, env, ALLOW_INSECURE_HTTP_PROPERTY, ALLOW_INSECURE_HTTP_ENV, null);
+        return raw != null && parseBooleanStrict(raw, ALLOW_INSECURE_HTTP_PROPERTY + " / " + ALLOW_INSECURE_HTTP_ENV);
+    }
+
+    public static boolean isAllowInsecureHttp(Properties properties, Map<String, String> environment) {
+        return isAllowInsecureHttp(properties::getProperty, environment::get);
     }
 
 

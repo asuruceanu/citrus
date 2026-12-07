@@ -304,6 +304,14 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         });
     }
 
+    /**
+     * Workers send their registration key and transfer tokens with every connection, so they must use TLS unless the
+     * coordinator allows plain HTTP.
+     */
+    private boolean workerTransportAllowed(io.vertx.core.http.HttpServerRequest request) {
+        return request.isSSL() || config.allowInsecureHttp();
+    }
+
     static String resolveListenHost(DistributionCoordinatorConfig config) {
         if (config.port() == 0 && "0.0.0.0".equals(config.host())) {
             return "127.0.0.1";
@@ -312,7 +320,12 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
             if ("localhost".equalsIgnoreCase(config.host())) return "127.0.0.1";
             var address = io.netty.util.NetUtil.createInetAddressFromIpAddressString(config.host());
             if (address == null || !address.isLoopbackAddress()) {
-                throw new IllegalArgumentException("Non-loopback listeners require a TLS certificate and private key");
+                if (!config.allowInsecureHttp()) {
+                    throw new IllegalArgumentException("Non-loopback listeners require a TLS certificate and private key;"
+                            + " set CITRUS_DIST_ALLOW_INSECURE_HTTP=true to serve plain HTTP");
+                }
+                LOG.warn("Serving plain HTTP on {}: passwords, API credentials, tokens and registration keys are not "
+                        + "encrypted. Use this only on a trusted network.", config.host());
             }
         }
         return config.host();
@@ -353,7 +366,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         }
         String header = ctx.request().getHeader("Authorization");
         if (header != null && header.startsWith("Bearer ctdw_")) {
-            if (!ctx.request().isSSL()) {
+            if (!workerTransportAllowed(ctx.request())) {
                 writeJson(ctx, 401, Map.of("error", "TLS required"));
                 return;
             }
@@ -934,7 +947,8 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
     private void exchangeWorkerIdentity(RoutingContext ctx) {
         var request = ctx.request();
         String authorization = request.getHeader("Authorization");
-        if (!request.isSSL() || authorization == null || !authorization.startsWith("Bearer ") || request.query() != null) {
+        if (!workerTransportAllowed(request) || authorization == null || !authorization.startsWith("Bearer ")
+                || request.query() != null) {
             writeJson(ctx, 401, Map.of("error", "Worker authentication required"));
             return;
         }
@@ -949,7 +963,8 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
 
     private void handleWorkerWebSocket(RoutingContext ctx) {
         String auth = ctx.request().getHeader("Authorization");
-        if (!ctx.request().isSSL() || auth == null || !auth.startsWith("Bearer ") || ctx.request().query() != null) {
+        if (!workerTransportAllowed(ctx.request()) || auth == null || !auth.startsWith("Bearer ")
+                || ctx.request().query() != null) {
             writeJson(ctx, 401, Map.of("error", "Unauthorized"));
             return;
         }

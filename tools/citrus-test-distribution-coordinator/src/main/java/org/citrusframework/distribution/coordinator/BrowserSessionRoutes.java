@@ -189,13 +189,23 @@ final class BrowserSessionRoutes {
         return (request.getScheme() + "://" + request.getRawAuthority()).equalsIgnoreCase(origin);
     }
 
+    /**
+     * Whether the browser reached the coordinator over HTTPS, directly or through a TLS-terminating proxy. Cookies are
+     * {@code Secure} then; over plain HTTP they are not, because browsers drop {@code Secure} cookies sent over HTTP
+     * to any host other than {@code localhost}.
+     */
+    static boolean secureRequest(RoutingContext ctx) {
+        return ctx.request().isSSL() || "https".equalsIgnoreCase(ctx.request().getHeader("X-Forwarded-Proto"));
+    }
+
     static String cookie(RoutingContext ctx, String name) {
         Cookie cookie = ctx.request().getCookie(name);
         return cookie == null ? null : cookie.getValue();
     }
 
     static void setCookie(RoutingContext ctx, String name, String value, long age) {
-        Cookie cookie = Cookie.cookie(name, value).setPath("/").setSecure(true).setHttpOnly(true).setSameSite(CookieSameSite.LAX);
+        Cookie cookie = Cookie.cookie(name, value).setPath("/").setSecure(secureRequest(ctx)).setHttpOnly(true)
+                .setSameSite(CookieSameSite.LAX);
         if (age >= 0) {
             cookie.setMaxAge(age);
         }
