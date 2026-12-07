@@ -55,7 +55,7 @@ function settingsNavigation(account, path) {
   const administrative = adminPages.includes(path);
   if (administrative && !dashboardPermissions(account).admin) return null;
   const links = administrative
-    ? [['users','Users'], ['providers','Authentication Providers'], ['provisioners','Pool credentials'], ['provisioning-audit','Provisioning audit']]
+    ? [['users','Users'], ['providers','Authentication Providers'], ['provisioners','Pool credentials'], ['provisioning-audit','Provisioning audit log']]
     : [['profile','Profile'], ...(account.canChangePassword ? [['change-password','Change password']] : []),
        ['api-credentials','API credentials'], ['logout','Sign out']];
   return html`<nav class="section-nav" aria-label=${administrative ? 'Administration pages' : 'Account pages'}>

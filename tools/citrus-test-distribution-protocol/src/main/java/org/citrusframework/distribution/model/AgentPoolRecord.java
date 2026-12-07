@@ -27,8 +27,23 @@ public record AgentPoolRecord(
         long updatedAt,
         int splitAheadWorkers,
         Long provisioningRevision,
-        Integer maxConcurrentWorkers
+        Integer maxConcurrentWorkers,
+        String providerId
 ) {
+
+    public AgentPoolRecord(
+            String poolId,
+            String displayName,
+            Map<String, String> capabilities,
+            int priorityOrder,
+            long createdAt,
+            long updatedAt,
+            int splitAheadWorkers,
+            Long provisioningRevision,
+            Integer maxConcurrentWorkers) {
+        this(poolId, displayName, capabilities, priorityOrder, createdAt,
+                updatedAt, splitAheadWorkers, provisioningRevision, maxConcurrentWorkers, null);
+    }
 
     public AgentPoolRecord(String poolId, String displayName, Map<String, String> capabilities, int priorityOrder,
                            long createdAt, long updatedAt, int splitAheadWorkers) {

@@ -13,7 +13,7 @@ import { startNavigation, accountMenu, dashboardPermissions } from './auth/navig
 import { html } from './vendor/htm-mini.js';
 import { openPicker } from './search-picker.js';
 import { draftBinding, editor as provisioningEditor } from './provisioning/settings.js';
-import { originLabel, originIcon, originIndicator } from './provisioning/origins.js';
+import { originLabel, originIcon, originIndicator, originHint, showHint } from './provisioning/origins.js';
 import { renderUsageChart } from './usage-chart.js';
 
 const STORAGE_LOG_WRAP_KEY = 'citrus.dist.logWrap';
@@ -1099,8 +1099,8 @@ function renderRunGroup(group, showActions) {
   const action = expanded ? 'Hide' : 'Show';
   return html`<tr class="shard-group-row">
     <td>
-      <strong>Sharded build</strong>
-      <div class="shard-group-id mono">${group.runGroup}</div>${originIndicator(shards.map(s => s.submissionOrigin), 'Maven submission')}
+      <div class="origin-line"><strong>Sharded build</strong>${originIndicator(shards.map(s => s.submissionOrigin), 'Maven submission')}</div>
+      <div class="shard-group-id mono">${group.runGroup}</div>
       <button class="btn btn-sm" type="button" data-focus-id=${'run-group-' + group.runGroup}
         aria-label=${action + ' shards for ' + group.runGroup}
         aria-expanded=${String(expanded)} onClick=${() => {
@@ -1134,11 +1134,7 @@ function renderSpeedupBadge(session, detail = false) {
     About ${ratio} seconds of test time per second of elapsed time, counting tests that ran together.
   </span>`;
   function show(event) {
-    const badge = event.currentTarget.getBoundingClientRect();
-    tip.showPopover();
-    const box = tip.getBoundingClientRect();
-    tip.style.left = Math.max(8, Math.min(badge.left, innerWidth - box.width - 8)) + 'px';
-    tip.style.top = (badge.top >= box.height + 8 ? badge.top - box.height - 6 : badge.bottom + 6) + 'px';
+    showHint(event.currentTarget, tip);
   }
   return html`<span><button type="button" class="speedup-badge" aria-describedby=${id}
     aria-label=${ratio + ' times estimated test speedup'} data-focus-id=${id + '-badge'}
@@ -1184,13 +1180,12 @@ function renderSessionsTable(rows, showActions = false) {
               <tr class="clickable-row" onClick=${() => loadSessionDetail(s.sessionId, true)}>
                 <td>
                   ${s.runGroup ? html`<div class="shard-child">
-                    <strong>${s.projectName || 'Shard'}</strong>
+                    <div class="origin-line"><strong>${s.projectName || 'Shard'}</strong>${originIndicator([s.submissionOrigin], 'Maven submission')}</div>
                     <div class="mono shard-group-id">${s.sessionId}</div>
                   </div>` : html`
-                    <div class="mono" style="font-weight:700;color:var(--citrus-orange-deep)">${s.sessionId}</div>
+                    <div class="origin-line"><strong class="mono" style="color:var(--citrus-orange-deep)">${s.sessionId}</strong>${originIndicator([s.submissionOrigin], 'Maven submission')}</div>
                     <div style="font-size:11.5px;color:var(--text-muted)">${s.projectName || 'citrus'}</div>
                   `}
-                  ${originIndicator([s.submissionOrigin], 'Maven submission')}
                   ${Array.isArray(s.modules) && s.modules.length > 0 ? html`
                     <div class="session-modules" title=${s.modules.join('\n')}>${modulesLabel(s)}</div>
                   ` : null}
@@ -1603,7 +1598,7 @@ function renderWaterfallSvg(session, partitions, modules, selectedModule) {
             return html`
               <g>
                 <rect x="4" y=${y + 3} width=${svgWidth - 8} height=${rowHeight - 6} rx="6" fill="#94a3b8" fill-opacity="0.07" pointer-events="none" />
-                <g class="waterfall-worker-label" role="img" tabindex="0" aria-label=${laneLabel}><title>${laneLabel}</title>
+                <g class="waterfall-worker-label" role="img" tabindex="0" aria-label=${laneLabel} ...${originHint(laneLabel)}>
                   ${workerId && (first || !slotLabel) ? originIcon(originLabel([workerOrigin]), 12, y + 13) : null}
                   ${first || !slotLabel ? html`<text x=${workerId ? 34 : 14} y=${y + 26} font-size="12" font-weight="600" fill="currentColor"
                     clip-path="url(#waterfall-worker-label-clip)">${fitWorkerLaneLabel(workerLabel)}</text>` : null}
@@ -2365,7 +2360,7 @@ function renderWorkerRow(w, now) {
     <tbody>
       <tr class="worker-summary">
         <td>
-          <button class="worker-disclosure" type="button" title=${w.workerId + ' · Worker origin · ' + originLabel([w.origin])}
+          <button class="worker-disclosure" type="button" ...${originHint(w.workerId + ' · Worker origin · ' + originLabel([w.origin]))}
             data-focus-id=${detailId + '-toggle'} aria-label=${'Details for ' + w.workerId + ' · Worker origin · ' + originLabel([w.origin])}
             aria-expanded=${String(expanded)} aria-controls=${expanded ? detailId : null}
             onClick=${() => {
@@ -2395,7 +2390,7 @@ function renderWorkerRow(w, now) {
       ${expanded ? html`<tr id=${detailId} class="worker-detail"><td colspan="4">
         <div class="worker-detail-grid">
           <div>
-            <div><strong>Worker ID</strong> <span class="mono">${w.workerId}</span> ${originIndicator([w.origin], 'Worker origin')}</div>
+            <div><strong>Worker ID</strong> <span class="mono">${w.workerId}</span></div><div><strong>Worker origin</strong> ${originIndicator([w.origin], 'Worker origin')}</div>
             <div><strong>Hostname</strong> <span class="mono">${w.host || '—'}</span></div>
             <div><strong>Version</strong> <span class="mono">${w.version || '—'}</span></div>
             <div class="worker-mobile-activity">${renderWorkerStatus(w, now)} · Last heartbeat ${formatAgo(w.lastHeartbeatAt)}
@@ -2681,6 +2676,12 @@ function bindPoolFields(form, rules, touched) {
   const validation = validateFields(form, rules, touched);
   form.addEventListener('submit', event => {
     if (validation.valid()) return;
+    const invalid = form.querySelector('[aria-invalid=true]');
+    const section = invalid?.closest('details');
+    if (section && !section.open) {
+      section.open = true;
+      invalid.focus();
+    }
     event.preventDefault();
     event.stopImmediatePropagation();
   }, true);
@@ -2693,6 +2694,7 @@ function saveAgentPool(e) {
   const generate = e.submitter?.value === 'generate';
   const displayName = draft.displayName.trim();
   if (!commitCapabilityChips(draft.capabilities)) {
+    draft.schedulingOpen = true;
     renderApp();
     document.getElementById('pool-capabilities')?.focus();
     return;
@@ -2705,10 +2707,10 @@ function saveAgentPool(e) {
   const request = { displayName, capabilities: draft.capabilities.chips, splitAheadWorkers: headroom };
   runPoolMutation('save worker pool', async isCurrent => {
     if (!poolId) {
-      const created = await apiPost(AGENT_POOLS_API, { ...request, generateRegistrationKey: generate });
+      await apiPost(AGENT_POOLS_API, request);
       if (isCurrent()) {
-        setView('pools', null, created.pool.poolId);
-        revealPoolSecret(created.pool.poolId, created.generatedKey);
+        state.poolDraft = null;
+        state.provisioning = null;
       }
       return;
     }
@@ -2826,7 +2828,8 @@ function renderAgentPoolTable() {
                 ` : html`<span class="mono">${i + 1}</span>`}
                 </div>
               </td>
-              <td><strong>${pool.displayName}</strong></td>
+              <td><strong>${pool.displayName}</strong><div class="muted">${pool.provisioningRevision == null ? 'Independently managed' :
+                html`<span class="provider-identity">${originIcon(originLabel([pool.providerId]))} ${pool.providerId ? originLabel([pool.providerId]) + ' · ' : ''}On demand</span>`}</div></td>
               <td>
                 <div class="dashboard-actions pool-id">
                   <code class="mono">${pool.poolId}</code>
@@ -2877,12 +2880,15 @@ function provisioningCard() {
     return html`<section class="card"><div class="card-header"><h2 class="card-title">Worker provisioning</h2></div>
       <div class="card-body">Independently managed</div></section>`;
   }
-  if (!permissions().admin) {
-    const saved = current.saved;
+  if (poolId && !current.configuring) {
+    const saved = current.saved.configuration || current.saved;
+    const name = state.providerCatalogue.find(provider => provider.id === saved.providerId)?.displayName || originLabel([saved.providerId]);
     return html`<section class="card"><div class="card-header"><h2>Worker provisioning</h2></div>
-      <div class="card-body"><p>${saved.providerId} · On demand</p>
+      <div class="card-body"><strong class="provider-identity">${originIcon(originLabel([saved.providerId]))} ${name} · On demand</strong>
       <p>Maximum ${saved.maxConcurrentWorkers} workers · Registration timeout ${saved.registrationTimeoutMs / 60000} min</p>
-      <p>An administrator can update provisioning settings.</p></div></section>`;
+      ${permissions().admin ? html`<button class="btn" onClick=${() => {
+        current.configuring = true; current.edited = true; renderApp();
+      }}>Configure provisioning</button>` : html`<p>An administrator can update provisioning settings.</p>`}</div></section>`;
   }
   async function submit(save) {
     if (current.busy) return;
@@ -2902,7 +2908,9 @@ function provisioningCard() {
       if (errors.length || !save) return;
       if (poolId) {
         await apiPut(poolPath(poolId) + '/provisioning', binding);
+        if (state.provisioning !== current) return;
         current.edited = false;
+        current.configuring = false;
         await loadPools();
       } else {
         const draft = state.poolDraft;
@@ -2918,7 +2926,23 @@ function provisioningCard() {
     finally { current.busy = false; if (state.view === 'pools') renderApp(); }
   }
   return provisioningEditor(current, state.providerCatalogue, renderApp, () => submit(false), () => submit(true),
-    poolId ? null : () => { state.poolDraft.configure = false; renderApp(); });
+    poolId ? null : () => { state.poolDraft.configure = false; renderApp(); },
+    () => {
+      if (poolId) {
+        const provider = state.providerCatalogue.find(p => p.id === current.saved.configuration.providerId);
+        state.provisioning = {saved: current.saved, binding: draftBinding(provider, current.saved)};
+        renderApp();
+      } else {
+        cancelPoolCreation();
+      }
+    });
+}
+
+function cancelPoolCreation() {
+  state.poolDraft = null;
+  state.provisioning = null;
+  state.poolMutationError = '';
+  renderApp();
 }
 
 function renderAgentPoolForm() {
@@ -2926,23 +2950,11 @@ function renderAgentPoolForm() {
   const draft = state.poolDraft;
   const pool = state.poolDetail?.pool;
   if (!pool && draft.configure) return provisioningCard();
-  return html`
-    <section class="card">
-      <div class="card-header">
-        <h2 class="card-title">${pool ? 'Edit Pool' : 'Create Pool'}</h2>
-        ${pool ? html`<code class="mono pool-id">${pool.poolId}</code>` : null}
-      </div>
-      <form id="pool-editor" class="card-body dashboard-form" onSubmit=${saveAgentPool}>
-        <label class="dashboard-label">Display name
-          <input class="search-input" name="displayName" data-focus-id="pool-name" type="text" required
-            value=${draft.displayName} disabled=${busy}
-            onInput=${e => { draft.displayName = e.target.value; draft.edited = true; }} />
-        </label>
-        ${!pool && permissions().admin ? html`<label class="dashboard-label">Worker provisioning
-          <select onChange=${e => { draft.mode = e.target.value; renderApp(); }}>
-            <option value="independent" selected=${draft.mode !== 'on-demand'}>Independently managed</option>
-            <option value="on-demand" selected=${draft.mode === 'on-demand'}>On demand</option>
-          </select></label>` : null}
+  const scheduling = html`<div class="pool-grid">
+        ${renderCapabilityEditor({
+          label: 'Mandatory capabilities', id: 'pool-capabilities', editor: draft.capabilities, touched: draft.touched, disabled: busy,
+          onInput: () => { draft.edited = true; }, onChange: () => { draft.edited = true; }
+        })}
         <label class="dashboard-label">Split-ahead headroom
           <input class="search-input" data-focus-id="pool-split-ahead" type="number" name="splitAheadWorkers"
             min="0" max="100" step="1" value=${draft.splitAheadWorkers} disabled=${busy}
@@ -2950,17 +2962,37 @@ function renderAgentPoolForm() {
             onInput=${e => { draft.splitAheadWorkers = e.target.value; draft.edited = true; }} />
           <small class="muted" id="pool-split-ahead-help">Extra batches per submission for workers you plan to add. Set before the build starts. 0 = split as today.</small>
         </label>
-        ${renderCapabilityEditor({
-          label: 'Mandatory capabilities', id: 'pool-capabilities', editor: draft.capabilities, touched: draft.touched, disabled: busy,
-          onInput: () => { draft.edited = true; }, onChange: () => { draft.edited = true; }
-        })}
-        <div class="dashboard-actions">
-          <button class="btn btn-primary" type="submit" disabled=${busy}>${!pool && draft.mode === 'on-demand' ? 'Next' : 'Save'}</button>
-          ${permissions().admin && draft.mode !== 'on-demand' ? html`<button class="btn" type="submit" value="generate" disabled=${busy}>Save and generate registration key</button>` : null}
-          ${pool && permissions().admin
-            ? html`<button class="btn btn-danger" type="button" disabled=${busy} onClick=${() => deleteAgentPool(pool)}>Delete</button>`
-            : html`<button class="btn" type="button" disabled=${busy}
-                onClick=${() => { state.poolDraft = null; state.poolMutationError = ''; renderApp(); }}>Cancel</button>`}
+      </div>`;
+  return html`
+    <section class=${pool ? 'card' : 'card pool-wizard'}>
+      ${pool ? html`<div class="card-header"><h2 class="card-title">Edit Pool</h2>
+        <code class="mono pool-id">${pool.poolId}</code></div>` : null}
+      <form id="pool-editor" class="card-body dashboard-form" onSubmit=${saveAgentPool}>
+        ${!pool && permissions().admin ? html`<fieldset class="pool-source">
+          <legend>How will workers join?</legend><div class="pool-grid">
+          ${[['independent','Independently managed','Register workers that you start yourself.'],
+             ['on-demand','On demand','CTD starts workers when a build needs them.']].map(([mode,title,help]) => html`
+            <label class="pool-choice"><input type="radio" name="mode" data-focus-id=${mode} value=${mode}
+              checked=${(draft.mode || 'independent') === mode}
+              onChange=${() => { draft.mode = mode; renderApp(); }}/>
+              <span><strong>${title}</strong><small>${help}</small></span></label>`)}
+          </div></fieldset>` : null}
+        <label class="dashboard-label pool-name">${pool ? 'Display name' : 'Pool name'}
+          <input class="search-input" name="displayName" data-focus-id="pool-name" type="text" required
+            placeholder="e.g. Payments CI workers" value=${draft.displayName} disabled=${busy}
+            onInput=${e => { draft.displayName = e.target.value; draft.edited = true; }} />
+        </label>
+        ${pool ? scheduling : html`<details class="pool-scheduling" open=${draft.schedulingOpen}
+          onToggle=${e => { if (e.currentTarget.isConnected) draft.schedulingOpen = e.currentTarget.open; }}>
+          <summary>Scheduling options</summary>${scheduling}</details>`}
+        <div class=${pool ? 'dashboard-actions' : 'dashboard-actions pool-footer'}>
+          ${!pool ? html`<button class="btn" type="button" disabled=${busy} onClick=${cancelPoolCreation}>Cancel</button>` : null}
+          <button class="btn btn-primary" type="submit" disabled=${busy}>${pool ? 'Save' : draft.mode === 'on-demand' ? 'Continue to provider →' : 'Create pool'}</button>
+          ${pool && permissions().admin ? html`
+            <button class="btn" type="submit" value="generate" disabled=${busy}>Save and generate registration key</button>
+            <button class="btn btn-danger" type="button" disabled=${busy} onClick=${() => deleteAgentPool(pool)}>Delete</button>` : null}
+          ${pool && !permissions().admin ? html`<button class="btn" type="button" disabled=${busy}
+            onClick=${() => { state.poolDraft = newPoolDraft(pool); renderApp(); }}>Cancel</button>` : null}
         </div>
       </form>
     </section>
@@ -3057,6 +3089,14 @@ function renderAgentPools() {
   const poolId = state.selectedPoolId;
   const pool = state.poolDetail?.pool;
   const error = state.poolMutationError || (poolId ? state.poolDetailError : state.poolListError);
+  if (!poolId && state.poolDraft) {
+    const draft = state.poolDraft;
+    return html`<div><button class="btn pool-back" disabled=${state.poolMutationInFlight || state.provisioning?.busy} onClick=${cancelPoolCreation}>‹ Worker Pools</button>
+      <div class="page-header"><div><h1 class="page-title">${draft.configure ? 'Configure provisioning' : 'Create pool'}</h1>
+      <p class="page-subtitle">${draft.configure ? draft.displayName + ' · On demand' : 'Choose a worker source and name the pool.'}</p></div></div>
+      ${error ? html`<p class="alert-banner alert-banner-rose" role="alert">${error}</p>` : null}
+      ${renderAgentPoolForm()}</div>`;
+  }
   return html`
     <div>
       <div class="page-header">
@@ -4119,6 +4159,7 @@ export function renderApp() {
           ${renderMainView()}
         </main>
       </div>
+      <span id="origin-hint" class="speedup-tip" popover="manual" role="tooltip"></span>
       ${renderModals()}
       ${state.toastMessage ? html`<div class="toast">${state.toastMessage}</div>` : null}
     </div>

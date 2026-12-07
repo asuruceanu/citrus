@@ -24,7 +24,8 @@ record ProvisioningAuditRoutes(DistributionCoordinatorVerticle http, JdbcProvisi
         String operations = "/api/v1/provisioning/audit";
         router.get(operations).handler(ctx -> http.respond(ctx, 200, () ->
                 audit.operations(ctx.request().getParam("poolId"), ctx.request().getParam("sessionId"),
-                        ctx.request().getParam("outcome"), ctx.request().getParam("requestId"), Integer.parseInt(ctx.request().getParam("offset", "0")),
+                        ctx.request().getParam("outcome"), ctx.request().getParam("requestId"), ctx.request().getParam("q"), ctx.request().getParam("operationOutcome"),
+                        Integer.parseInt(ctx.request().getParam("offset", "0")),
                         Integer.parseInt(ctx.request().getParam("limit", "50")))));
         router.get(operations + "/:operationId/reservations").handler(ctx -> http.respond(ctx, 200, () ->
                 audit.reservations(ctx.pathParam("operationId"))));

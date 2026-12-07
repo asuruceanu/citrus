@@ -109,6 +109,7 @@ class JdbcDistributionStoreTest {
         long revision = reservations.configure("pool", 0, new JdbcWorkerReservationStore.Configuration(
                 "fixture", "linux", 1, Map.of("os", "linux"), settings, 1, 600_000));
         assertThat(revision).isEqualTo(1);
+        assertThat(store.listAgentPools()).singleElement().extracting(AgentPoolRecord::providerId).isEqualTo("fixture");
         for (String id : List.of("a", "b")) {
             store.saveSession(new BuildSessionRecord(id, id, "main", "abc", SessionStatus.RUNNING,
                     1, 0, 0, 0, 0, 0, 0, 0, 0, 0));
@@ -136,6 +137,11 @@ class JdbcDistributionStoreTest {
         assertThat(first.reservation().settings()).isEqualTo(settings);
         assertThat(reservations.reserve(id, session, session, "ACCEPTED", Map.of(), 3)).isTrue();
         assertThat(store.provisioningAudit().events(session, 0, 20)).hasSize(1);
+        var audit = store.provisioningAudit();
+        assertThat(audit.operations(null, null, null, null, "PoOl", null, 0, 20)).hasSize(2);
+        assertThat(audit.operations(null, null, null, null, "%", null, 0, 20)).isEmpty();
+        assertThat(audit.operations(null, null, "PASSED", null, session, "WAITING", 0, 20))
+                .singleElement().extracting(JdbcProvisioningAuditStore.Operation::operationOutcome).isEqualTo("WAITING");
         assertThat(reservations.claimDispatch(id, 4)).isTrue();
         assertThat(reservations.claimDispatch(id, 5)).isFalse();
         assertThat(reservations.outstanding().getFirst().dispatchClaimed()).isTrue();

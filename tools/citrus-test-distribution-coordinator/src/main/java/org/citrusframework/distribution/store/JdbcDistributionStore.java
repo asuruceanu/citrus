@@ -109,6 +109,13 @@ public class JdbcDistributionStore implements DistributionStore {
     static final int MAX_OUTPUT_GZ_BYTES = 4 * 1024 * 1024;
 
     private static final String POOL_COLUMNS = "display_name, capabilities_json, priority_order, created_at, updated_at, split_ahead_workers, pool_id";
+    private static final String SELECT_POOLS = "SELECT " + POOL_COLUMNS + """
+            , provisioning_revision, max_concurrent_workers,
+              (SELECT r.provider_id FROM dist_worker_pool_revisions r
+               WHERE r.pool_id=p.pool_id AND r.revision=p.provisioning_revision) AS provider_id
+            FROM dist_agent_pools p
+            """;
+
     private static final String REGISTRATION_KEY_COLUMNS = "key_id, pool_id, key_prefix, description, created_at, "
             + "last_used_at, last_used_by, revoked_at, key_hash";
 
@@ -801,7 +808,7 @@ public class JdbcDistributionStore implements DistributionStore {
 
     @Override
     public Optional<AgentPoolRecord> findAgentPool(String poolId) {
-        String sql = "SELECT " + POOL_COLUMNS + ", provisioning_revision, max_concurrent_workers FROM dist_agent_pools WHERE pool_id=?";
+        String sql = SELECT_POOLS + " WHERE pool_id=?";
         try (Connection conn = connection(); PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, poolId);
             try (ResultSet rs = ps.executeQuery()) {
@@ -814,7 +821,7 @@ public class JdbcDistributionStore implements DistributionStore {
 
     @Override
     public List<AgentPoolRecord> listAgentPools() {
-        String sql = "SELECT " + POOL_COLUMNS + ", provisioning_revision, max_concurrent_workers FROM dist_agent_pools ORDER BY priority_order, created_at, pool_id";
+        String sql = SELECT_POOLS + " ORDER BY priority_order, created_at, pool_id";
         try (Connection conn = connection(); PreparedStatement ps = conn.prepareStatement(sql);
              ResultSet rs = ps.executeQuery()) {
             List<AgentPoolRecord> pools = new ArrayList<>();
@@ -832,7 +839,7 @@ public class JdbcDistributionStore implements DistributionStore {
                 DistributionJson.fromJson(rs.getString("capabilities_json"), STRING_MAP_TYPE),
                 rs.getInt("priority_order"), rs.getLong("created_at"), rs.getLong("updated_at"),
                 rs.getInt("split_ahead_workers"), (Long) rs.getObject("provisioning_revision"),
-                (Integer) rs.getObject("max_concurrent_workers"));
+                (Integer) rs.getObject("max_concurrent_workers"), rs.getString("provider_id"));
     }
 
     @Override

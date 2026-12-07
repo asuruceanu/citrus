@@ -12,8 +12,9 @@ it('shows administrator provisioning outcomes and reservation history', async ({
   await page.route('**/api/v1/provisioning/audit/op-1?*',route=>route.fulfill({json:[
     {sequence:1,reservationId:'res-2',source:'PROVIDER',attempt:1,step:'PROVIDER_OBSERVED',outcome:'FAILED',diagnostic:'ACCESS_DENIED',occurredAt:100}]}));
   await actorCalled(administrator).attemptsTo(open(c.url,'provisioning-audit'));
-  await page.getByText(/Requested 2 · Registered 1/).click();
-  await page.getByText(/res-2 · Provider observed · Failed/).click();
+  await it.expect(page.getByRole('heading',{name:'Provisioning audit log'})).toBeVisible();
+  await it.expect(page.getByText('Requested 2 · Registered 1')).toBeVisible();
+  await page.locator('.audit-step summary').filter({hasText:'res-2 · Provider observed'}).click();
   await it.expect(page.getByText('Source · Provider')).toBeVisible();
   await it.expect(page.getByText(/First inconclusive observation/)).toBeVisible();
   await page.getByRole('combobox',{name:'Reservation',exact:true}).selectOption('res-1');

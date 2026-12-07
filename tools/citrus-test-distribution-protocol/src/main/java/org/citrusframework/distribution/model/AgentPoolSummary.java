@@ -31,8 +31,27 @@ public record AgentPoolSummary(
         long updatedAt,
         int splitAheadWorkers,
         Long provisioningRevision,
-        Integer maxConcurrentWorkers
+        Integer maxConcurrentWorkers,
+        String providerId
 ) {
+
+    public AgentPoolSummary(
+            String poolId,
+            String displayName,
+            Map<String, String> capabilities,
+            int priorityOrder,
+            int connectedWorkers,
+            int busyWorkers,
+            int idleWorkers,
+            int activeKeyCount,
+            long createdAt,
+            long updatedAt,
+            int splitAheadWorkers,
+            Long provisioningRevision,
+            Integer maxConcurrentWorkers) {
+        this(poolId, displayName, capabilities, priorityOrder, connectedWorkers,
+                busyWorkers, idleWorkers, activeKeyCount, createdAt, updatedAt, splitAheadWorkers, provisioningRevision, maxConcurrentWorkers, null);
+    }
 
     public AgentPoolSummary(String poolId, String displayName, Map<String, String> capabilities, int priorityOrder,
                             int connectedWorkers, int busyWorkers, int idleWorkers, int activeKeyCount,
