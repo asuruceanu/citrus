@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="ctd-arch" viewBox="0 0 1280 900" width="1280" height="900" role="img" aria-labelledby="ctd-arch-title ctd-arch-desc">
+  <title id="ctd-arch-title">Citrus Test Distribution architecture and execution flow</title>
+  <desc id="ctd-arch-desc">The Maven build host opens a session on the coordinator, uploads missing SHA-256 blobs and submits work units. The coordinator schedules partitions and assigns them over a worker-initiated WebSocket. Workers fetch missing blobs, run the partition and stream results and logs back. The build host receives live events, reports local tests, writes Surefire reports and completes the session. A browser shows the Web UI, and an optional worker provider starts workers for on-demand pools.</desc>
+  <defs>
+    <marker id="ctd-arch-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="#60a5fa"/></marker>
+    <marker id="ctd-arch-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="#fbbf24"/></marker>
+    <marker id="ctd-arch-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="#34d399"/></marker>
+    <marker id="ctd-arch-violet" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="#a78bfa"/></marker>
+    <linearGradient id="ctd-arch-coordinator" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1c1a1a"/><stop offset="1" stop-color="#0f172a"/></linearGradient>
+    <style>
+      .ctd-arch text { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .ctd-arch .eyebrow { fill: #f5921d; font-size: 12px; font-weight: 700; letter-spacing: .14em; }
+      .ctd-arch .heading { fill: #f8fafc; font-size: 27px; font-weight: 700; letter-spacing: -.02em; }
+      .ctd-arch .subheading { fill: #94a3b8; font-size: 13.5px; }
+      .ctd-arch .zone { fill: #f1f5f9; font-size: 16px; font-weight: 700; }
+      .ctd-arch .zone-sub { fill: #94a3b8; font-size: 12px; }
+      .ctd-arch .row { fill: #111827; stroke: #334155; stroke-width: 1; }
+      .ctd-arch .row-core { fill: rgba(245,146,29,.10); stroke: #f5921d; stroke-width: 1.2; }
+      .ctd-arch .name { fill: #f1f5f9; font-size: 13.5px; font-weight: 600; }
+      .ctd-arch .detail { fill: #94a3b8; font-size: 11.5px; }
+      .ctd-arch .mono { font-family: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace; font-size: 11px; }
+      .ctd-arch .lbl { font-size: 10.5px; font-weight: 600; }
+      .ctd-arch .badge-text { fill: #0b1120; font-size: 11.5px; font-weight: 800; }
+      .ctd-arch .legend { fill: #cbd5e1; font-size: 12px; }
+      .ctd-arch .foot { fill: #64748b; font-size: 11.5px; }
+      .ctd-arch .hl { fill: transparent; }
+    </style>
+  </defs>
+  <rect x="0.5" y="0.5" width="1279" height="899" rx="18" fill="#0b1120" stroke="#1e293b"/>
+  <text class="eyebrow" x="40" y="54">CITRUS TEST DISTRIBUTION · ARCHITECTURE</text>
+  <text class="heading" x="40" y="88">Architecture and execution flow</text>
+  <text class="subheading" x="40" y="113">Maven keeps the build. The coordinator schedules. Workers run the tests.</text>
+<g data-part="browser"><rect x="560" y="142" width="200" height="54" rx="10" fill="#111827" stroke="#3b82f6" stroke-opacity=".55"/><text class="name" x="660" y="165" text-anchor="middle">Browser</text><text class="detail" x="660" y="183" text-anchor="middle">CTD Web UI · /ui/</text></g>
+<g data-part="flow-browser" class="flow"><line data-path="1" x1="660" y1="228" x2="660" y2="198" stroke="#60a5fa" stroke-width="1.6" marker-start="url(#ctd-arch-blue)" marker-end="url(#ctd-arch-blue)"/><text class="lbl" x="670" y="217" fill="#60a5fa">HTTPS · SSE</text></g>
+<g data-part="zone-host"><rect x="40" y="230" width="340" height="490" rx="14" fill="#0f172a" stroke="#3b82f6" stroke-opacity=".45"/><circle cx="64" cy="256" r="5" fill="#60a5fa"/><text class="zone" x="78" y="261">Build host</text><text class="zone-sub" x="60" y="282">Maven · citrus-test-distribution</text></g>
+<g data-part="host-session"><rect class="row" x="60" y="300" width="300" height="50" rx="8"/><text class="name" x="76" y="321">Maven core extension</text><text class="detail" x="76" y="339">Opens and completes the build session</text></g>
+<g data-part="host-blobs"><rect class="row" x="60" y="370" width="300" height="50" rx="8"/><text class="name" x="76" y="391">Blob packager</text><text class="detail" x="76" y="409">Classpath and inputs as SHA-256 blobs</text></g>
+<g data-part="host-submit"><rect class="row" x="60" y="440" width="300" height="50" rx="8"/><text class="name" x="76" y="461">JUnit LauncherInterceptor</text><text class="detail" x="76" y="479">Discovers, splits and submits tests</text></g>
+<g data-part="host-events"><rect class="row" x="60" y="510" width="300" height="50" rx="8"/><text class="name" x="76" y="531">Live event listener</text><text class="detail" x="76" y="549">Test and partition events as they happen</text></g>
+<g data-part="host-local"><rect class="row" x="60" y="580" width="300" height="50" rx="8"/><text class="name" x="76" y="601">Local executor</text><text class="detail" x="76" y="619">@LocalOnly tests · lost-partition fallback</text></g>
+<g data-part="host-reports"><rect class="row" x="60" y="650" width="300" height="50" rx="8"/><text class="name" x="76" y="671">Report writer</text><text class="detail" x="76" y="689">TEST-*.xml · declared outputs committed</text></g>
+<g data-part="zone-coordinator"><rect x="490" y="230" width="340" height="490" rx="14" fill="url(#ctd-arch-coordinator)" stroke="#f5921d" stroke-opacity=".7"/><circle cx="514" cy="256" r="5" fill="#f5921d"/><text class="zone" x="528" y="261">Coordinator</text><text class="zone-sub" x="510" y="282">Vert.x · REST, SSE and WebSocket</text></g>
+<g data-part="co-rest"><rect class="row" x="510" y="300" width="300" height="50" rx="8"/><text class="name" x="526" y="321">REST API</text><text class="detail mono" x="526" y="339">/api/v1/sessions · work · local-tests</text></g>
+<g data-part="co-blobs"><rect class="row" x="510" y="370" width="300" height="50" rx="8"/><text class="name" x="526" y="391">Blob cache</text><text class="detail" x="526" y="409">SHA-256 · each digest stored once</text></g>
+<g data-part="co-sched"><rect class="row-core" x="510" y="440" width="300" height="50" rx="8"/><text class="name" x="526" y="461">Scheduler</text><text class="detail" x="526" y="479">LPT · capabilities · pool priority · retries</text></g>
+<g data-part="co-hub"><rect class="row" x="510" y="510" width="300" height="50" rx="8"/><text class="name" x="526" y="531">Worker hub and event stream</text><text class="detail" x="526" y="549">Heartbeats · leases · SSE fan-out</text></g>
+<g data-part="co-store"><rect class="row" x="510" y="580" width="300" height="50" rx="8"/><text class="name" x="526" y="601">JDBC store</text><text class="detail" x="526" y="619">HSQLDB or PostgreSQL · history, durations</text></g>
+<g data-part="co-spi"><rect class="row" x="510" y="650" width="300" height="50" rx="8" stroke="#a78bfa" stroke-opacity=".6"/><text class="name" x="526" y="671">Provisioning SPI</text><text class="detail" x="526" y="689">Starts workers for on-demand pools</text></g>
+<g data-part="zone-workers"><rect x="940" y="230" width="300" height="490" rx="14" fill="#0f172a" stroke="#10b981" stroke-opacity=".45"/><circle cx="964" cy="256" r="5" fill="#34d399"/><text class="zone" x="978" y="261">Worker fleet</text><text class="zone-sub" x="960" y="282">Machines, containers or pods</text></g>
+<g data-part="wk-card"><rect class="row" x="960" y="300" width="260" height="330" rx="10"/><text class="name" x="976" y="321">CTD Worker</text><text class="detail" x="976" y="339">Connects out · needs no inbound port</text><line x1="960" y1="360" x2="1220" y2="360" stroke="#1e293b"/><line x1="960" y1="430" x2="1220" y2="430" stroke="#1e293b"/><line x1="960" y1="500" x2="1220" y2="500" stroke="#1e293b"/><line x1="960" y1="570" x2="1220" y2="570" stroke="#1e293b"/></g>
+<g data-part="wk-cache"><rect class="hl" x="962" y="362" width="256" height="66" rx="6"/><circle cx="980" cy="395" r="3.5" fill="#fbbf24"/><text class="name" x="992" y="391" font-size="13">Local blob cache</text><text class="detail" x="992" y="409">Fetches only missing digests</text></g>
+<g data-part="wk-exec"><rect class="hl" x="962" y="432" width="256" height="66" rx="6"/><circle cx="980" cy="465" r="3.5" fill="#34d399"/><text class="name" x="992" y="461" font-size="13">Partition executor</text><text class="detail" x="992" y="479">Forked JVM or child-first ClassLoader</text></g>
+<g data-part="wk-stream"><rect class="hl" x="962" y="502" width="256" height="66" rx="6"/><circle cx="980" cy="535" r="3.5" fill="#34d399"/><text class="name" x="992" y="531" font-size="13">Result stream</text><text class="detail" x="992" y="549">Per-test outcomes · console output</text></g>
+<g data-part="wk-caps"><rect class="hl" x="962" y="572" width="256" height="66" rx="6"/><circle cx="980" cy="605" r="3.5" fill="#94a3b8"/><text class="name" x="992" y="601" font-size="13">Capabilities</text><text class="detail mono" x="992" y="619">os · jdk · cpuCores · tags</text></g>
+<g data-part="wk-more"><rect class="row" x="960" y="650" width="80" height="50" rx="8"/><text class="detail" x="1000" y="679" text-anchor="middle" fill="#cbd5e1">Worker 2</text><rect class="row" x="1050" y="650" width="80" height="50" rx="8"/><text class="detail" x="1090" y="679" text-anchor="middle" fill="#cbd5e1">Worker 3</text><rect class="row" x="1140" y="650" width="80" height="50" rx="8" stroke-dasharray="4 3"/><text class="detail" x="1180" y="679" text-anchor="middle" fill="#cbd5e1">Worker N</text></g>
+<g data-part="flow-session" class="flow">
+<line data-path="1" x1="380" y1="325" x2="488" y2="325" stroke="#60a5fa" stroke-width="1.6" marker-end="url(#ctd-arch-blue)"/>
+<g data-badge="1"><circle cx="400" cy="325" r="11" fill="#60a5fa"/><text class="badge-text" x="400" y="329" text-anchor="middle">1</text></g>
+<g data-badge="9"><circle cx="425" cy="325" r="11" fill="#60a5fa"/><text class="badge-text" x="425" y="329" text-anchor="middle">9</text></g>
+<text class="lbl" x="441" y="317" fill="#93c5fd">session</text>
+</g>
+<g data-part="flow-upload" class="flow">
+<line data-path="1" x1="380" y1="395" x2="488" y2="395" stroke="#fbbf24" stroke-width="1.6" marker-end="url(#ctd-arch-amber)"/>
+<g data-badge="2"><circle cx="400" cy="395" r="11" fill="#fbbf24"/><text class="badge-text" x="400" y="399" text-anchor="middle">2</text></g>
+<text class="lbl" x="416" y="387" fill="#fcd34d">missing blobs</text>
+</g>
+<g data-part="flow-submit" class="flow">
+<line data-path="1" x1="380" y1="465" x2="488" y2="465" stroke="#60a5fa" stroke-width="1.6" marker-end="url(#ctd-arch-blue)"/>
+<g data-badge="3"><circle cx="400" cy="465" r="11" fill="#60a5fa"/><text class="badge-text" x="400" y="469" text-anchor="middle">3</text></g>
+<text class="lbl" x="416" y="457" fill="#93c5fd">work units</text>
+</g>
+<g data-part="flow-events" class="flow">
+<line data-path="1" x1="488" y1="535" x2="382" y2="535" stroke="#60a5fa" stroke-width="1.6" marker-end="url(#ctd-arch-blue)"/>
+<g data-badge="7"><circle cx="470" cy="535" r="11" fill="#60a5fa"/><text class="badge-text" x="470" y="539" text-anchor="middle">7</text></g>
+<text class="lbl" x="390" y="527" fill="#93c5fd">live events</text>
+</g>
+<g data-part="flow-local" class="flow">
+<line data-path="1" x1="380" y1="605" x2="488" y2="605" stroke="#60a5fa" stroke-width="1.6" marker-end="url(#ctd-arch-blue)"/>
+<g data-badge="8"><circle cx="400" cy="605" r="11" fill="#60a5fa"/><text class="badge-text" x="400" y="609" text-anchor="middle">8</text></g>
+<text class="lbl" x="416" y="597" fill="#93c5fd">local results</text>
+</g>
+<g data-part="flow-fetch" class="flow">
+<line data-path="1" x1="830" y1="395" x2="938" y2="395" stroke="#fbbf24" stroke-width="1.6" marker-end="url(#ctd-arch-amber)"/>
+<g data-badge="5"><circle cx="850" cy="395" r="11" fill="#fbbf24"/><text class="badge-text" x="850" y="399" text-anchor="middle">5</text></g>
+<text class="lbl" x="866" y="387" fill="#fcd34d">fetch blobs</text>
+</g>
+<g data-part="flow-assign" class="flow">
+<line data-path="1" x1="830" y1="465" x2="938" y2="465" stroke="#34d399" stroke-width="1.6" marker-end="url(#ctd-arch-green)"/>
+<g data-badge="4"><circle cx="850" cy="465" r="11" fill="#34d399"/><text class="badge-text" x="850" y="469" text-anchor="middle">4</text></g>
+<text class="lbl" x="866" y="457" fill="#6ee7b7">assign</text>
+</g>
+<g data-part="flow-results" class="flow">
+<line data-path="1" x1="938" y1="535" x2="832" y2="535" stroke="#34d399" stroke-width="1.6" marker-end="url(#ctd-arch-green)"/>
+<g data-badge="6"><circle cx="920" cy="535" r="11" fill="#34d399"/><text class="badge-text" x="920" y="539" text-anchor="middle">6</text></g>
+<text class="lbl" x="838" y="527" fill="#6ee7b7">results, logs</text>
+</g>
+<g data-part="flow-heartbeat" class="flow">
+<line data-path="1" x1="832" y1="605" x2="938" y2="605" stroke="#34d399" stroke-width="1.2" stroke-dasharray="3 4" stroke-opacity=".7" marker-start="url(#ctd-arch-green)" marker-end="url(#ctd-arch-green)"/>
+<text class="lbl" x="846" y="597" fill="#6ee7b7" fill-opacity="0.8">heartbeats</text>
+</g>
+<g data-part="flow-provision" class="flow"><path data-path="1" d="M660 720 V768" fill="none" stroke="#a78bfa" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#ctd-arch-violet)"/></g>
+<g data-part="provider"><rect x="540" y="770" width="240" height="54" rx="10" fill="#111827" stroke="#a78bfa" stroke-opacity=".6" stroke-dasharray="5 4"/><text class="name" x="660" y="793" text-anchor="middle">Worker provider</text><text class="detail" x="660" y="811" text-anchor="middle">For example GitHub Actions · optional</text></g>
+<g data-part="flow-start" class="flow"><path data-path="1" d="M780 797 H1090 V722" fill="none" stroke="#a78bfa" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#ctd-arch-violet)"/><text class="lbl" x="800" y="789" fill="#c4b5fd">starts workers, which then connect</text></g>
+  <g data-part="legend">
+  <line x1="40" y1="848" x2="1240" y2="848" stroke="#1e293b"/>
+  <rect x="40" y="864" width="14" height="10" rx="2" fill="#60a5fa"/><text class="legend" x="62" y="873">REST and SSE</text>
+  <rect x="180" y="864" width="14" height="10" rx="2" fill="#fbbf24"/><text class="legend" x="202" y="873">Blob transfers</text>
+  <rect x="330" y="864" width="14" height="10" rx="2" fill="#34d399"/><text class="legend" x="352" y="873">Worker WebSocket (worker-initiated)</text>
+  <rect x="590" y="864" width="14" height="10" rx="2" fill="#a78bfa"/><text class="legend" x="612" y="873">Provisioning</text>
+  <rect x="720" y="864" width="14" height="10" rx="3" fill="rgba(245,146,29,.25)" stroke="#f5921d"/><text class="legend" x="742" y="873">Scheduling decision</text>
+  <text class="foot" x="1240" y="873" text-anchor="end">Numbers follow the execution order</text>
+  </g>
+</svg>

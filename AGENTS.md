@@ -175,6 +175,7 @@ public class MyFeatureIT implements TestActionSupport {
 ## Documentation
 
 - The user guide documentation can be found in `src/manual`
+- The Test Distribution manual and dashboard guide live in `tools/citrus-test-distribution-manual/src/main/asciidoc` (not in `src/manual`); the dashboard guide is rendered into the Web UI as `/ui/help/index.html`
 
 ## Special Notes
 
