@@ -82,35 +82,23 @@ final class WorkerProvisioningService {
     synchronized void reconcile() {
         long now = clock.getAsLong();
         Map<String, Placement> live = new HashMap<>();
-        List<Demand> demands = new ArrayList<>();
         for (Placement p : ledger.sessions()) {
             if (!ledger.expire(p.sessionId(), now, grace) && policy.allows(p.receipt().poolId(), p.launcherId())) {
                 live.put(p.sessionId(), p);
-                demands.addAll(ledger.demand(p, now));
             }
         }
 
-        Map<String, Integer> desired = new HashMap<>();
-        Map<String, Integer> isolated = new HashMap<>();
-        for (Demand d : demands) {
-            desired.merge(d.session(), d.count(), Math::addExact);
-            isolated.merge(d.session(), d.isolatedCount(), Math::addExact);
-        }
-        desired.replaceAll((session, count) -> runnersNeeded(count, isolated.get(session), live.get(session)));
-        var held = new HashMap<String, Integer>();
         for (Slot slot : ledger.outstanding()) {
-            String session = slot.reservation().sessionId();
-            int position = slot.offersCapacity() ? held.merge(session, 1, Integer::sum) : 0;
-            if (!live.containsKey(session)) {
+            if (!live.containsKey(slot.reservation().sessionId())) {
                 ledger.requestRelease(slot.reservation().reservationId(), now);
-            } else if ("ESTIMATED".equals(slot.tier()) && position > desired.getOrDefault(session, 0)) {
-                ledger.reclaimSpeculative(slot.reservation().reservationId(), now);
             }
         }
-        List<Slot> existing = ledger.outstanding();
-        // Lookup or cancel previously sent jobs before sizing the next round.
-        existing.stream().filter(Slot::dispatchClaimed).filter(slot -> now >= slot.nextRetryAt()).forEach(slot -> observe(slot, now));
-        allocate(demands, live, isolated, now);
+        // Provider calls can block. Observe them before reading demand and outside the drain/admission lock.
+        ledger.outstanding().stream().filter(Slot::dispatchClaimed).filter(slot -> now >= slot.nextRetryAt())
+                .forEach(slot -> observe(slot, now));
+        synchronized (ledger) {
+            planCapacity(live, now);
+        }
         for (Slot slot : ledger.outstanding()) {
             if (now < slot.nextRetryAt() || slot.dispatchClaimed() || !live.containsKey(slot.reservation().sessionId())) continue;
             WorkerProvisioner provider;
@@ -123,6 +111,29 @@ final class WorkerProvisioningService {
                 observe(slot, now);
             }
         }
+    }
+
+    private void planCapacity(Map<String, Placement> live, long now) {
+        List<Demand> demands = new ArrayList<>();
+        for (Placement placement : live.values()) {
+            demands.addAll(ledger.demand(placement, now));
+        }
+        Map<String, Integer> desired = new HashMap<>();
+        Map<String, Integer> isolated = new HashMap<>();
+        for (Demand d : demands) {
+            desired.merge(d.session(), d.count(), Math::addExact);
+            isolated.merge(d.session(), d.isolatedCount(), Math::addExact);
+        }
+        desired.replaceAll((session, count) -> runnersNeeded(count, isolated.get(session), live.get(session)));
+        var held = new HashMap<String, Integer>();
+        for (Slot slot : ledger.outstanding()) {
+            String session = slot.reservation().sessionId();
+            int position = slot.offersCapacity() ? held.merge(session, 1, Integer::sum) : 0;
+            if ("ESTIMATED".equals(slot.tier()) && position > desired.getOrDefault(session, 0)) {
+                ledger.reclaimSpeculative(slot.reservation().reservationId(), now);
+            }
+        }
+        allocate(demands, live, isolated, now);
     }
 
     synchronized void reconcileReservation(String id, String actor) {

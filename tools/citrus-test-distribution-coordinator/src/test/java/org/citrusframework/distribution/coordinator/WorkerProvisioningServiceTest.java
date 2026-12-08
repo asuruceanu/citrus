@@ -164,7 +164,12 @@ class WorkerProvisioningServiceTest {
             provider.dispatches = 0;
             try (var db = database("fake", Map.of("maxSlotsPerWorker", "2"), limit)) {
                 var ledger = db.workerReservations();
-                var service = new WorkerProvisioningService(ledger, ignored -> provider,
+                var drainOnProviderLookup = new java.util.concurrent.atomic.AtomicReference<String>();
+                var service = new WorkerProvisioningService(ledger, ignored -> {
+                    String draining = drainOnProviderLookup.getAndSet(null);
+                    if (draining != null) ledger.drainWorkerReservation(draining);
+                    return provider;
+                },
                         new PoolUsePolicy(Map.of("pool", Set.of("launcher"))), () -> provider.now, 60_000,
                         ignored -> { throw new IllegalStateException("worker socket unavailable"); });
                 var caps = Map.of("os", "linux");
@@ -177,7 +182,9 @@ class WorkerProvisioningServiceTest {
                         provider.now + 1000, provider.now)).isTrue();
                 assertThat(ledger.register("pool", registration(id, false, "runner", "a".repeat(64)), provider.now)).isNotNull();
                 db.savePartition(new PartitionRecord("p", "a", "runner", PartitionState.RUNNING, 1, 100, 1, 0, caps, List.of()));
-                ledger.drainWorkerReservation(id);
+                // An operator starts draining while the reconciler is polling the provider.
+                drainOnProviderLookup.set(id);
+                provider.now += 5_000;
                 service.reconcile();
                 assertThat(provider.dispatches).isOne();
                 submit(db, "a", "payments", demand());

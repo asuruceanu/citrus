@@ -26,6 +26,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 class IndependentOverflowSlotTest {
 
     @Test
+    void leavesDebuggerAttachedToPrimaryOnly() {
+        String listener = "transport=dt_socket,server=y,suspend=n,address=127.0.0.1:5005";
+        assertThat(IndependentOverflowSlot.forwardedOptions(List.of("-ea", "-agentlib:jdwp=" + listener,
+                "-Xrunjdwp:" + listener, "-agentlib:other=option"))).containsExactly("-ea", "-agentlib:other=option");
+    }
+
+    @Test
     void resolvesOnlyAgentJarPathsBeforeChangingWorkingDirectory() {
         String jar = "agent dir/probe.jar";
         String absolute = Path.of(jar).toAbsolutePath().toString();

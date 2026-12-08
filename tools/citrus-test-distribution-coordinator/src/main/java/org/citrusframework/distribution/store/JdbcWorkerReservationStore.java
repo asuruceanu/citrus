@@ -727,7 +727,8 @@ public final class JdbcWorkerReservationStore {
         }
     }
 
-    public void drainWorkerReservation(String reservation) {
+    // The provisioning sweep holds this monitor from its demand read through reservation admission.
+    public synchronized void drainWorkerReservation(String reservation) {
         store.transact("drain worker reservation", conn -> update(conn,
                 "UPDATE dist_worker_reservations SET operator_draining=TRUE WHERE reservation_id=?", reservation));
     }

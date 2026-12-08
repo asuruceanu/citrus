@@ -1384,8 +1384,9 @@ worker image with the required software.
 
 Set JVM options for the worker with `CITRUS_DIST_WORKER_JAVA_OPTS`, for example
 `-e CITRUS_DIST_WORKER_JAVA_OPTS="-Xmx2g -XX:+UseZGC"`. The entrypoint splits the value on whitespace (quoting is not
-supported) and puts it before `-jar` for the worker JVM, and for both slot JVMs when two slots are enabled.
-It does not reach the forked test JVMs; set their options with `CITRUS_DIST_WORKER_FORK_JVM_ARGS`
+supported). With two slots, both worker JVMs receive these options, except that only the primary receives JDWP
+debugger options. Relative `-javaagent` JAR paths resolve from the primary's launch directory.
+Set forked test JVM options with `CITRUS_DIST_WORKER_FORK_JVM_ARGS`
 (see <<tools-test-distribution-worker-execution>>).
 
 WARNING: Do not use `JAVA_TOOL_OPTIONS` for worker JVM options. The worker passes its environment to every test JVM

@@ -18,7 +18,7 @@ mkdir "$root/bin" "$root/work"
 cd "$root/work"
 export CITRUS_DIST_HOSTED_BOOTSTRAP="$root/bootstrap.json"
 touch "$CITRUS_DIST_HOSTED_BOOTSTRAP"
-unset CITRUS_DIST_WORKER_ID CITRUS_DIST_WORKER_MAX_SLOTS CITRUS_DIST_COMPOSE_WORKER
+unset CITRUS_DIST_WORKER_ID CITRUS_DIST_WORKER_MAX_SLOTS CITRUS_DIST_COMPOSE_WORKER CITRUS_DIST_WORKER_JAVA_OPTS
 export PATH="$root/bin:$PATH"
 
 # Stand in for the slot JVM. Each child writes a report in its own working
@@ -32,6 +32,21 @@ for arg in "$@"; do
     if [[ $arg = -Dcitrus.test.distribution.worker.overflowSlot=true ]]; then slot=overflow; fi
 done
 if [[ $slot = overflow ]]; then [[ ${!#} = "--cache-dir=$PWD/cache" ]]; fi
+if [[ -n ${CITRUS_DIST_WORKER_JAVA_OPTS:-} ]]; then
+    agent=false
+    debugger=false
+    for arg in "$@"; do
+        case "$arg" in
+            -javaagent:*)
+                jar=${arg#-javaagent:}
+                [[ -f ${jar%%=*} && ${jar#*=} = 'tag=x=y' ]]
+                agent=true ;;
+            -agentlib:jdwp=*) debugger=true ;;
+        esac
+    done
+    [[ $agent = true ]]
+    if [[ $slot = primary ]]; then [[ $debugger = true ]]; else [[ $debugger = false ]]; fi
+fi
 trap 'echo "$slot" > report; exit 0' TERM
 echo "$slot" > ready
 while [[ ! -f finish ]]; do sleep 0.05; done
@@ -64,6 +79,8 @@ check_slots() {
 check_slots 1
 export CITRUS_DIST_HOSTED_BOOTSTRAP=../bootstrap.json
 export CITRUS_DIST_WORKER_MAX_SLOTS=2
+touch probe.jar
+export CITRUS_DIST_WORKER_JAVA_OPTS="-javaagent:probe.jar=tag=x=y -agentlib:jdwp=transport=dt_socket,server=y,address=5005"
 check_slots 2
 
 # An idle hosted slot can be released before its sibling has reported.

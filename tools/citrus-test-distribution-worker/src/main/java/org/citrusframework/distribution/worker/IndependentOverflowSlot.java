@@ -85,6 +85,8 @@ final class IndependentOverflowSlot {
     static List<String> forwardedOptions(List<String> options) {
         return options.stream()
                 .filter(option -> !option.startsWith("-D" + DistributionSettings.WORKER_REGISTRATION_KEY_PROPERTY + "="))
+                .filter(option -> !option.equals("-agentlib:jdwp") && !option.startsWith("-agentlib:jdwp=")
+                        && !option.startsWith("-Xrunjdwp:"))
                 .map(IndependentOverflowSlot::resolveAgentJar)
                 .toList();
     }

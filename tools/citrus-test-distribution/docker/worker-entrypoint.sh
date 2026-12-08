@@ -54,15 +54,15 @@ if [ -n "${CITRUS_DIST_CA_FILE:-}" ]; then
         -keystore "$trust_dir/trust.p12" -storetype PKCS12 -storepass changeit
     java_opts+=("-Djavax.net.ssl.trustStore=$trust_dir/trust.p12" "-Djavax.net.ssl.trustStorePassword=changeit")
 fi
-worker_command=("${java_opts[@]}" "-Dcitrus.test.distribution.worker.handshakeTimeoutMs=${CITRUS_DIST_WORKER_HANDSHAKE_TIMEOUT_MS:-90000}" -jar /opt/citrus/worker/citrus-test-distribution-worker.jar)
+worker_command=("-Dcitrus.test.distribution.worker.handshakeTimeoutMs=${CITRUS_DIST_WORKER_HANDSHAKE_TIMEOUT_MS:-90000}" -jar /opt/citrus/worker/citrus-test-distribution-worker.jar)
 # Independent workers learn their pool policy from the primary registration.
 # Keep the packaged overflow directory so existing journals survive a restart.
 if [[ -z "${CITRUS_DIST_HOSTED_BOOTSTRAP:-}" ]]; then
     export CITRUS_DIST_WORKER_OVERFLOW_DIR="$PWD/overflow-slot"
-    exec java "${worker_command[@]}" "$@"
+    exec java "${java_opts[@]}" "${worker_command[@]}" "$@"
 fi
 case "${CITRUS_DIST_WORKER_MAX_SLOTS:-1}" in
-    1) exec java "${worker_command[@]}" "$@" ;;
+    1) exec java "${java_opts[@]}" "${worker_command[@]}" "$@" ;;
     2) ;;
     *) echo 'CITRUS_DIST_WORKER_MAX_SLOTS must be 1 or 2' >&2; exit 2 ;;
 esac
@@ -79,11 +79,20 @@ stop_slots() {
 }
 trap 'stop_slots; exit 0' TERM INT
 # Bash ignores SIGINT in background jobs. Reset it so their test JVMs can handle it.
-env --default-signal=INT java "${worker_command[@]}" "$@" &
+env --default-signal=INT java "${java_opts[@]}" "${worker_command[@]}" "$@" &
 children+=("$!")
 (
+    overflow_opts=()
+    for opt in "${java_opts[@]}"; do
+        case "$opt" in
+            -agentlib:jdwp|-agentlib:jdwp=*|-Xrunjdwp:*) continue ;;
+            -javaagent:/*) ;;
+            -javaagent:*) opt="-javaagent:$PWD/${opt#-javaagent:}" ;;
+        esac
+        overflow_opts+=("$opt")
+    done
     cd "$overflow_dir"
-    exec env --default-signal=INT java -Dcitrus.test.distribution.worker.overflowSlot=true "${worker_command[@]}" "$@" --cache-dir="$overflow_dir/cache"
+    exec env --default-signal=INT java "${overflow_opts[@]}" -Dcitrus.test.distribution.worker.overflowSlot=true "${worker_command[@]}" "$@" --cache-dir="$overflow_dir/cache"
 ) &
 children+=("$!")
 status=0

@@ -3169,6 +3169,32 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void isolatedManagedPartitionWaitsWhileSiblingRunsIsolatedWork() {
+        String session = newSession(1);
+        var binding = reserveTwoSlotWorker(session);
+        var continuity = RegistrationKeyCrypto.generateSecret();
+        var primary = new Worker("primary");
+        var overflow = new Worker("overflow");
+        for (var slot : List.of(primary, overflow)) {
+            var registration = new WorkerRegisterPayload("runner", "host", "1", "pool", null, Map.of(), null,
+                    slot == overflow, null, "r", session, "credential", continuity.sha256Hex());
+            coordinator.registerBoundWorker(slot.connectionId, binding, registration, slot.received::add, () -> {});
+        }
+        submit(session, "first", List.of(), List.of(), false,
+                new WorkUnitSpec("A", "A", null, null, Map.of(), 100, List.of(), true));
+        var first = primary.lastAssignment();
+        primary.send(WorkerWsMessage.PARTITION_STARTED, Map.of("sessionId", session,
+                "partitionId", first.partitionId(), "attempt", first.attempt()));
+        submit(session, "second", List.of(), List.of(), false,
+                new WorkUnitSpec("B", "B", null, null, Map.of(), 100, List.of(), true));
+        assertThat(store.listPartitions(session)).extracting(PartitionRecord::state)
+                .containsExactlyInAnyOrder(PartitionState.RUNNING, PartitionState.PENDING);
+        assertThat(overflow.assignments()).isEmpty();
+        primary.complete(first, first.attempt(), List.of());
+        assertThat(primary.lastAssignment().workUnits().getFirst().key()).isEqualTo("B");
+    }
+
+    @Test
     void managedSlotsRunDistinctModulesAndReconnectAndDrainIndependently() {
         String session = newSession(1);
         var binding = reserveTwoSlotWorker(session);
