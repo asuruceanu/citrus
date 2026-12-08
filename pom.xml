@@ -156,8 +156,11 @@
     <!-- Empty default so @{argLine} resolves when no coverage agent adds to it. -->
     <argLine></argLine>
     <!-- Load Mockito as an agent instead of letting it self-attach. Its inline mock maker appends to the boot
-         class path, which disables class data sharing for app classes, so turn sharing off to skip that JVM warning. -->
-    <test.jvm.args>"-javaagent:${org.mockito:mockito-core:jar}" -Xshare:off</test.jvm.args>
+         class path, which disables class data sharing for app classes, so turn sharing off to skip that JVM warning.
+         The jar path comes from the local repository because every module has mockito-core on its test class path,
+         so surefire and failsafe resolve it before forking, also when their goals run without the lifecycle. -->
+    <mockito.agent.jar>${settings.localRepository}/org/mockito/mockito-core/${mockito.version}/mockito-core-${mockito.version}.jar</mockito.agent.jar>
+    <test.jvm.args>"-javaagent:${mockito.agent.jar}" -Xshare:off</test.jvm.args>
 
     <!--
       gitflow-incremental-builder (registered in .mvn/extensions.xml) is off
@@ -1963,19 +1966,6 @@
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-source-plugin</artifactId>
-      </plugin>
-      <plugin>
-        <groupId>org.apache.maven.plugins</groupId>
-        <artifactId>maven-dependency-plugin</artifactId>
-        <executions>
-          <execution>
-            <!-- Sets ${org.mockito:mockito-core:jar} for the test JVM agent. -->
-            <id>dependency-paths</id>
-            <goals>
-              <goal>properties</goal>
-            </goals>
-          </execution>
-        </executions>
       </plugin>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
