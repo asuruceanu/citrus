@@ -1207,7 +1207,7 @@ public final class SessionCoordinator {
         int activeKeys = (int) keys.stream().filter(k -> k.revokedAt() == null).count();
         var summary = new AgentPoolSummary(live.poolId(), live.displayName(), live.capabilities(), live.priorityOrder(),
                 live.connectedWorkers(), live.busyWorkers(), live.idleWorkers(), activeKeys, live.createdAt(), live.updatedAt(),
-                live.splitAheadWorkers(), live.provisioningRevision(), live.maxConcurrentWorkers(), live.providerId());
+                live.splitAheadWorkers(), live.provisioningRevision(), live.maxConcurrentWorkers(), live.providerId(), live.maxSlotsPerWorker());
         return Optional.of(new AgentPoolDetail(summary, keys));
     }
 
@@ -1233,12 +1233,12 @@ public final class SessionCoordinator {
         }
         int activeKeys = (int) keys.stream().filter(k -> k.revokedAt() == null).count();
         return new AgentPoolSummary(pool.poolId(), pool.displayName(), pool.capabilities(), pool.priorityOrder(),
-                connected, busy, idle, activeKeys, pool.createdAt(), pool.updatedAt(), pool.splitAheadWorkers(), pool.provisioningRevision(), pool.maxConcurrentWorkers(), pool.providerId());
+                connected, busy, idle, activeKeys, pool.createdAt(), pool.updatedAt(), pool.splitAheadWorkers(), pool.provisioningRevision(), pool.maxConcurrentWorkers(), pool.providerId(), pool.maxSlotsPerWorker());
     }
 
     synchronized CreatedAgentPool createManagedPool(String name, Map<String, String> capabilities, int headroom,
             org.citrusframework.distribution.store.JdbcWorkerReservationStore.Configuration binding) {
-        var pool = pools.newPool(name, capabilities, headroom, now());
+        var pool = pools.newPool(name, capabilities, headroom, null, now());
         store.insertAgentPool(pool, null, binding);
         pools.reload();
         poolUpdated(pool.poolId());
@@ -1265,8 +1265,14 @@ public final class SessionCoordinator {
     public synchronized CreatedAgentPool createAgentPool(String displayName, Map<String, String> capabilities,
                                                          int splitAheadWorkers, boolean generateKey,
                                                          String keyDescription) {
+        return createAgentPool(displayName, capabilities, splitAheadWorkers, null, generateKey, keyDescription);
+    }
+
+    synchronized CreatedAgentPool createAgentPool(String displayName, Map<String, String> capabilities,
+                                                  int splitAheadWorkers, Integer maxSlotsPerWorker,
+                                                  boolean generateKey, String keyDescription) {
         long now = now();
-        AgentPoolRecord pool = pools.newPool(displayName, capabilities, splitAheadWorkers, now);
+        AgentPoolRecord pool = pools.newPool(displayName, capabilities, splitAheadWorkers, maxSlotsPerWorker, now);
         var key = generateKey ? AgentPoolRegistry.issueKey(pool.poolId(), keyDescription, now) : null;
         pools.insert(pool, key);
         poolUpdated(pool.poolId());
@@ -1274,8 +1280,8 @@ public final class SessionCoordinator {
     }
 
     synchronized CreatedAgentPool createDelegatedPool(String name, Map<String,String> capabilities, int headroom,
-                                                      String bearer, org.citrusframework.distribution.store.JdbcProvisionerStore grants) {
-        var proposed = pools.newPool(name,capabilities,headroom,now());
+                                                      Integer maxSlotsPerWorker, String bearer, org.citrusframework.distribution.store.JdbcProvisionerStore grants) {
+        var proposed = pools.newPool(name,capabilities,headroom,maxSlotsPerWorker,now());
         String id = grants.bind(bearer,proposed);
         pools.reload();
         poolUpdated(id);
@@ -1290,12 +1296,21 @@ public final class SessionCoordinator {
     public synchronized Optional<AgentPoolSummary> updateAgentPool(String poolId, String displayName,
                                                                     Map<String, String> capabilities,
                                                                     Integer splitAheadWorkers) {
+        return updateAgentPool(poolId, displayName, capabilities, splitAheadWorkers, false, null);
+    }
+
+    synchronized Optional<AgentPoolSummary> updateAgentPool(String poolId, String displayName,
+            Map<String, String> capabilities, Integer splitAheadWorkers, boolean setSlots, Integer maxSlotsPerWorker) {
         AgentPoolRecord previous = pools.get(poolId);
         if (previous == null) {
             return Optional.empty();
         }
         long now = now();
-        AgentPoolRecord updated = pools.update(previous, displayName, capabilities, splitAheadWorkers, now);
+        if (previous.provisioningRevision() != null && maxSlotsPerWorker != null) {
+            throw new IllegalArgumentException("Set managed worker slots in the provisioning configuration");
+        }
+        AgentPoolRecord updated = pools.update(previous, displayName, capabilities, splitAheadWorkers,
+                setSlots ? maxSlotsPerWorker : previous.maxSlotsPerWorker(), now);
         var affected = workersInPool(poolId);
         for (WorkerConnection conn : affected) {
             if (conn.expiredWarning(now) == null) {
@@ -1556,6 +1571,10 @@ public final class SessionCoordinator {
                 ? Map.of("workerId", workerId, WorkerWsMessage.TEST_EVENTS, true, WorkerWsMessage.TEST_OUTPUT, true)
                 : Map.of("workerId", workerId, "poolId", pool.poolId(), WorkerWsMessage.TEST_EVENTS, true,
                         WorkerWsMessage.TEST_OUTPUT, true);
+        if (pool != null && !managed && pool.maxSlotsPerWorker() != null) {
+            acknowledgement = new LinkedHashMap<>(acknowledgement);
+            acknowledgement.put("maxSlotsPerWorker", pool.maxSlotsPerWorker());
+        }
         if (binding != null) {
             acknowledgement = new LinkedHashMap<>(acknowledgement);
             var secret = RegistrationKeyCrypto.generateSecret();
@@ -2490,6 +2509,7 @@ public final class SessionCoordinator {
     private boolean eligible(WorkerConnection conn, Map<String, String> requirements, long now) {
         AgentPoolRecord current = conn.pool == null ? null : pools.get(conn.poolId());
         return (conn.state == WorkerState.IDLE || conn.state == WorkerState.BUSY)
+                && !(conn.overflowSlot && current != null && Integer.valueOf(1).equals(current.maxSlotsPerWorker()))
                 && conn.cancelledPartitionId == null
                 && !conn.warnings.containsKey(WorkerWarningCode.POOL_DELETED)
                 // A revoked key stops new work at once; the grace period only lets a busy worker finish its partition.

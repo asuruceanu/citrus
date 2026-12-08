@@ -81,11 +81,24 @@ it('creates an independently managed pool on a narrow screen in one step', async
   await page.getByLabel('Pool name').fill('Local CI');
   await page.getByText('Scheduling options',{exact:true}).click();
   await page.getByLabel('Split-ahead headroom').fill('2');
+  const slots = page.getByRole('combobox',{name:'Execution slots per worker',exact:true});
+  await it.expect(slots).toHaveValue('');
+  await slots.selectOption('2');
   await page.getByRole('button',{name:'Create pool',exact:true}).click();
   const row = page.getByRole('row').filter({hasText:'Local CI'});
   await it.expect(row.getByText('Independently managed')).toBeVisible();
   await row.getByRole('button',{name:'Manage'}).click();
   await it.expect(page.getByLabel('Split-ahead headroom')).toHaveValue('2');
+  await it.expect(slots).toHaveValue('2');
+  for (const value of ['1', '']) {
+    await slots.selectOption(value);
+    const saved = page.waitForResponse(response =>
+      response.request().method() === 'PUT' && response.url().includes('/api/v1/agent-pools/'));
+    await page.getByRole('button',{name:'Save',exact:true}).click();
+    it.expect((await saved).ok()).toBe(true);
+    await page.reload();
+    await it.expect(slots).toHaveValue(value);
+  }
 });
 
 it.use({workerProvisioning:true});

@@ -3020,6 +3020,35 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void independentPoolSlotOverrideIsAdvertisedAndFencesOverflowAssignments() {
+        var pool = coordinator.createAgentPool("Local", Map.of(), 0, 1, true, "");
+        String id = pool.pool().poolId();
+        assertThat(store.findAgentPool(id).orElseThrow().maxSlotsPerWorker()).isOne();
+        String key = pool.generatedKey().secretKey();
+        var primary = join("runner", id, key, Map.of());
+        var overflow = new Worker("overflow");
+        coordinator.registerWorker("overflow", new WorkerRegisterPayload("runner", "host", "5.0", id, key,
+                Map.of(), null, true), overflow.received::add);
+        assertThat(primary.messagesOfType(WorkerWsMessage.WORKER_REGISTERED).getFirst().payload())
+                .containsEntry("maxSlotsPerWorker", 1);
+        var session = newSession(0);
+        submit(session, "batch", List.of(), List.of(), false, unit("a"), unit("b"));
+        assertThat(primary.assignments()).hasSize(1);
+        assertThat(overflow.assignments()).isEmpty();
+        coordinator.updateAgentPool(id, "Local", Map.of(), null, true, 2);
+        assertThat(overflow.assignments()).hasSize(1);
+        assertThat(store.findAgentPool(id).orElseThrow().maxSlotsPerWorker()).isEqualTo(2);
+        var two = join("second", id, key, Map.of());
+        assertThat(two.messagesOfType(WorkerWsMessage.WORKER_REGISTERED).getFirst().payload())
+                .containsEntry("maxSlotsPerWorker", 2);
+        coordinator.updateAgentPool(id, "Local", Map.of(), null, true, null);
+        assertThat(store.findAgentPool(id).orElseThrow().maxSlotsPerWorker()).isNull();
+        var legacy = join("third", id, key, Map.of());
+        assertThat(legacy.messagesOfType(WorkerWsMessage.WORKER_REGISTERED).getFirst().payload())
+                .doesNotContainKey("maxSlotsPerWorker");
+    }
+
+    @Test
     void managedLptPlansTwoSlotsPerRunnerAndKeepsIsolatedGroupsAtRunnerWidth() {
         store.insertAgentPool(new AgentPoolRecord("pool", "Managed", Map.of(), 1, 1, 1), null,
                 new JdbcWorkerReservationStore.Configuration("example-provider", "small", 1, Map.of(),

@@ -52,6 +52,12 @@ if [ -n "${CITRUS_DIST_CA_FILE:-}" ]; then
     java_opts+=("-Djavax.net.ssl.trustStore=$trust_dir/trust.p12" "-Djavax.net.ssl.trustStorePassword=changeit")
 fi
 worker_command=("${java_opts[@]}" "-Dcitrus.test.distribution.worker.handshakeTimeoutMs=${CITRUS_DIST_WORKER_HANDSHAKE_TIMEOUT_MS:-90000}" -jar /opt/citrus/worker/citrus-test-distribution-worker.jar)
+# Independent workers learn their pool policy from the primary registration.
+# Keep the packaged overflow directory so existing journals survive a restart.
+if [[ -z "${CITRUS_DIST_HOSTED_BOOTSTRAP:-}" ]]; then
+    export CITRUS_DIST_WORKER_OVERFLOW_DIR="$PWD/overflow-slot"
+    exec java "${worker_command[@]}" "$@"
+fi
 case "${CITRUS_DIST_WORKER_MAX_SLOTS:-1}" in
     1) exec java "${worker_command[@]}" "$@" ;;
     2) ;;
@@ -60,9 +66,6 @@ esac
 
 # Each slot has its own JVM, working directory, cache lock and durable result journal.
 # Hosted supervisors derive the shared worker ID from the reservation in the bootstrap.
-if [[ -z "${CITRUS_DIST_HOSTED_BOOTSTRAP:-}" ]]; then
-    : "${CITRUS_DIST_WORKER_ID:?Two slots require a stable worker ID}"
-fi
 overflow_dir="$PWD/overflow-slot"
 mkdir -p "$overflow_dir"
 children=()
@@ -82,7 +85,7 @@ children+=("$!")
 children+=("$!")
 status=0
 wait -n || status=$?
-if [[ -n "${CITRUS_DIST_HOSTED_BOOTSTRAP:-}" && "$status" == 0 ]]; then
+if [[ "$status" == 0 ]]; then
     # The coordinator may release an idle slot while its sibling is still
     # running a partition. Each hosted slot receives its own drain request.
     for child in "${children[@]}"; do

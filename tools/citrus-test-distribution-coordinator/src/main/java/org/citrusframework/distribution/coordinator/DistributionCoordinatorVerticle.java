@@ -413,7 +413,13 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
     }
 
     private record PoolRequest(String displayName, Map<String, String> capabilities, Boolean generateRegistrationKey,
-                               String keyDescription, Integer splitAheadWorkers, WorkerProvisioningRoutes.Binding provisioning) {
+                               String keyDescription, Integer splitAheadWorkers, Object maxSlotsPerWorker,
+                               WorkerProvisioningRoutes.Binding provisioning) {
+        Integer slotLimit() {
+            if (maxSlotsPerWorker == null) return null;
+            if (maxSlotsPerWorker instanceof Integer slots && (slots == 1 || slots == 2)) return slots;
+            throw new IllegalArgumentException("maxSlotsPerWorker must be 1 or 2");
+        }
     }
 
     private record PoolPriorityRequest(List<String> poolIds) {
@@ -440,6 +446,9 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                 if (request.provisioning() != null) {
                     DistributionAccess.require(caller, "providers.manage");
                     if (caller.machine()) throw new JdbcBrowserSessionStore.Forbidden();
+                    if (request.slotLimit() != null) {
+                        throw new IllegalArgumentException("Set managed worker slots in the provisioning configuration");
+                    }
                     var binding = WorkerProvisioningRoutes.configuration(coordinator.providers, request.provisioning());
                     return coordinator.createManagedPool(request.displayName(), request.capabilities(),
                             request.splitAheadWorkers() == null ? 0 : request.splitAheadWorkers(), binding);
@@ -447,10 +456,10 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                 if ("PROVISIONER".equals(caller.kind())) {
                     if (Boolean.TRUE.equals(request.generateRegistrationKey())) throw new IllegalArgumentException("Issue keys from the bound pool");
                     return coordinator.createDelegatedPool(request.displayName(),request.capabilities(),
-                            request.splitAheadWorkers()==null ? 0 : request.splitAheadWorkers(),caller.bearerHash(),access.provisioners);
+                            request.splitAheadWorkers()==null ? 0 : request.splitAheadWorkers(),request.slotLimit(),caller.bearerHash(),access.provisioners);
                 }
                 return coordinator.createAgentPool(request.displayName(), request.capabilities(),
-                        request.splitAheadWorkers() == null ? 0 : request.splitAheadWorkers(),
+                        request.splitAheadWorkers() == null ? 0 : request.splitAheadWorkers(), request.slotLimit(),
                         Boolean.TRUE.equals(request.generateRegistrationKey()), request.keyDescription());
             });
         });
@@ -463,7 +472,8 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         router.put(pool).handler(ctx -> respond(ctx, 200, () -> {
             var request = readPoolRequest(ctx, PoolRequest.class);
             return coordinator.updateAgentPool(ctx.pathParam("poolId"), request.displayName(), request.capabilities(),
-                            request.splitAheadWorkers()).orElse(null);
+                            request.splitAheadWorkers(), ctx.body().asJsonObject().containsKey("maxSlotsPerWorker"),
+                            request.slotLimit()).orElse(null);
         }));
         router.delete(pool).handler(ctx -> respond(ctx, 200, () -> {
             String poolId = ctx.pathParam("poolId");

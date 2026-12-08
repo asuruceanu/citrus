@@ -78,7 +78,7 @@ starts. The key is stored in the project’s `pool-registration` volume, mounted
 the workers. The Overview summarizes pool capacity, and Workers lists each replica and its slots.
 
 Each worker connects to `https://coordinator:8765` on the Compose network with one execution slot by default.
-Run `CITRUS_DIST_WORKER_MAX_SLOTS=2 ./start.sh` to enable a standby slot on each worker.
+In **Worker pools → Manage**, choose **Execution slots per worker → 1** or **2** to set the count for workers in that pool. Drain and restart existing workers to apply it. Choose **Use worker setting** (the default) to use the environment instead, for example `CITRUS_DIST_WORKER_MAX_SLOTS=2 ./start.sh`.
 The coordinator assigns queued partitions to eligible idle workers first. Once those workers are busy,
 a worker with a standby slot can run a second partition in an independent JVM. Both slots use the same worker ID.
 The standby JVM uses its own cache and working directory under `/var/lib/citrus/overflow-slot`.
@@ -120,7 +120,7 @@ docker compose -f tools/citrus-test-distribution/docker/compose.yaml up -d --no-
 batch finish, and exits. To retire a single worker, use the **Drain** button in the Workers view or
 `POST /api/v1/workers/:workerId/drain`. The worker finishes its batch and exits with code 0, and Compose does not
 restart it (`restart: on-failure`). A drain cannot be undone. A worker with two slots
-(`CITRUS_DIST_WORKER_MAX_SLOTS=2`) registers both slots under one worker ID, so the drain reaches both and the
+registers both slots under one worker ID, so the drain reaches both and the
 container exits with code 0 once both slots have finished.
 
 Because of `restart: on-failure`, a drained worker stays stopped, and after a Docker daemon or VM restart the workers are
@@ -235,7 +235,7 @@ stop, and cleanup when you select a project name.
 | `CITRUS_DIST_HOST_PORT` | `8765` | Changes the port on the host loopback address. Workers still use the coordinator's internal port. |
 | `CITRUS_DIST_WORKER_HANDSHAKE_TIMEOUT_MS` | `90000` | Time allowed for a forked test JVM to connect to its worker during startup. |
 | `CITRUS_DIST_WORKER_JAVA_OPTS` | Empty | JVM options for the worker JVM, for example `-Xmx2g`. Split on whitespace; quoting is not supported. Applies to both slot JVMs, not to forked test JVMs. |
-| `CITRUS_DIST_WORKER_MAX_SLOTS` | `1` | Set to `2` to allow a second partition when work is queued. |
+| `CITRUS_DIST_WORKER_MAX_SLOTS` | `1` | Fallback for independently managed pools using **Use worker setting**. Set to `2` to allow a second concurrent partition. |
 | `CITRUS_DIST_WORKERS` | `8` | Sets the number of worker replicas. |
 | `CITRUS_DIST_WORKER_DRAIN_TIMEOUT` | `10m` | How long a worker waits for its running batch after `SIGTERM` or a drain. Same duration format as `stop_grace_period` (`90s`, `1.5m`, `1h30m`). Use at least 2 minutes. Also the container stop grace period. |
 | `CITRUS_DIST_JDBC_PASSWORD` | `citrus` | Sets the initial PostgreSQL password and the coordinator's JDBC password. Configure it before creating the database volume. To change it later, update the PostgreSQL role as well. |

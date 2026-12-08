@@ -466,10 +466,20 @@ class DistributionWorkerMainTest {
     }
 
     @Test
+    void registrationOverridesTheIndependentSlotFallback() {
+        assertThat(DistributionWorkerMain.slotCount(1, "2")).isEqualTo(1);
+        assertThat(DistributionWorkerMain.slotCount(2, "1")).isEqualTo(2);
+        assertThat(DistributionWorkerMain.slotCount(null, "2")).isEqualTo(2);
+        assertThat(DistributionWorkerMain.slotCount(null, null)).isEqualTo(1);
+        assertThatThrownBy(() -> DistributionWorkerMain.slotCount(3, "2"))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void shouldHoldShutdownHookUntilWorkerClientIsClosed() throws Exception {
         CountDownLatch stop = new CountDownLatch(1);
         CountDownLatch closed = new CountDownLatch(1);
-        Thread hook = DistributionWorkerMain.shutdownHook(stop, closed, 10_000L);
+        Thread hook = DistributionWorkerMain.shutdownHook(stop::countDown, closed, 10_000L);
         assertThat(hook.getName()).isEqualTo("citrus-dist-worker-shutdown");
 
         hook.start();
