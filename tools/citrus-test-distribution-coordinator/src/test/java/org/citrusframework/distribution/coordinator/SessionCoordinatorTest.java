@@ -1452,6 +1452,51 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void sendsDrainToBothSlotsWhenDrainEventPersistenceFails() {
+        var failing = new JdbcDistributionStore(newDatabaseUrl(), username(), password()) {
+            @Override
+            public long appendEvent(CoordinatorEvent event, String deliveryId, TestExecutionRecord result,
+                                    List<PartitionRecord> partitions) {
+                if ("worker.draining".equals(event.type())) {
+                    throw new IllegalStateException("drain event persistence failed");
+                }
+                return super.appendEvent(event, deliveryId, result, partitions);
+            }
+        };
+        failing.initialize();
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder().build(), failing, new CoordinatorEventStreamHub(failing));
+        var first = register("first", "runner", Map.of());
+        var sibling = register("sibling", "runner", Map.of());
+        assertThatThrownBy(() -> coordinator.drainWorker("runner")).hasMessage("drain event persistence failed");
+        assertThat(first.messagesOfType(WorkerWsMessage.WORKER_DRAIN)).hasSize(1);
+        assertThat(sibling.messagesOfType(WorkerWsMessage.WORKER_DRAIN)).hasSize(1);
+        assertThat(coordinator.drainWorker("runner")).isPresent();
+        assertThat(first.messagesOfType(WorkerWsMessage.WORKER_DRAIN)).hasSize(1);
+        assertThat(sibling.messagesOfType(WorkerWsMessage.WORKER_DRAIN)).hasSize(1);
+    }
+
+    @Test
+    void failedDrainDeliveryFencesTheSlotAndStillNotifiesItsSibling() {
+        Worker first = new Worker("first");
+        var firstDelivery = new java.util.concurrent.atomic.AtomicBoolean(true);
+        coordinator.registerWorker("first", new WorkerRegisterPayload("runner", "host", Map.of()), message -> {
+            if (WorkerWsMessage.WORKER_DRAIN.equals(message.type()) && firstDelivery.getAndSet(false)) {
+                throw new IllegalStateException("delivery failed");
+            }
+            first.received.add(message);
+        });
+        var sibling = register("sibling", "runner", Map.of());
+        assertThatThrownBy(() -> coordinator.drainWorker("runner")).hasMessage("delivery failed");
+        assertThat(sibling.messagesOfType(WorkerWsMessage.WORKER_DRAIN)).hasSize(1);
+        submit(newSession(0), "pending", List.of(), List.of(), false, unit("test"));
+        assertThat(first.assignments()).isEmpty();
+        assertThat(sibling.assignments()).isEmpty();
+        coordinator.drainWorker("runner");
+        assertThat(first.messagesOfType(WorkerWsMessage.WORKER_DRAIN)).hasSize(1);
+        assertThat(sibling.messagesOfType(WorkerWsMessage.WORKER_DRAIN)).hasSize(1);
+    }
+
+    @Test
     void drainingAgainSendsNoSecondMessage() {
         Worker worker = register("c1", "w", Map.of());
         coordinator.drainWorker("w");

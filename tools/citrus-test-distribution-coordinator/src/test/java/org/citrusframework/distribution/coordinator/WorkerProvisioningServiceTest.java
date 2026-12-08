@@ -21,6 +21,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
+import org.citrusframework.distribution.auth.SessionService;
 import org.citrusframework.distribution.model.AgentPoolRecord;
 import org.citrusframework.distribution.model.BuildSessionRecord;
 import org.citrusframework.distribution.model.CoordinatorEvent;
@@ -154,6 +155,41 @@ class WorkerProvisioningServiceTest {
                     .receipt().ownershipGeneration()).isEqualTo(2);
             assertThatThrownBy(() -> ledger.verifyOwner("a", "launcher", "verifier", 1, 1_000_002))
                     .isInstanceOf(org.citrusframework.distribution.store.JdbcBrowserSessionStore.Forbidden.class);
+        }
+    }
+
+    @Test
+    void drainingRunnerFinishesAssignedWorkAndOnlyProviderHeadroomCanServePendingWork() {
+        for (int limit : List.of(1, 2)) {
+            provider.dispatches = 0;
+            try (var db = database("fake", Map.of("maxSlotsPerWorker", "2"), limit)) {
+                var ledger = db.workerReservations();
+                var service = new WorkerProvisioningService(ledger, ignored -> provider,
+                        new PoolUsePolicy(Map.of("pool", Set.of("launcher"))), () -> provider.now, 60_000,
+                        ignored -> { throw new IllegalStateException("worker socket unavailable"); });
+                var caps = Map.of("os", "linux");
+                saveSubmission(db, "a", "orders", List.of(new PartitionRecord("p", "a", null, PartitionState.PENDING,
+                        0, 100, 0, 0, caps, List.of())));
+                service.reconcile();
+                var original = ledger.outstanding().getFirst();
+                String id = original.reservation().reservationId();
+                assertThat(ledger.authorizeRegistration(id, "pool", original.handle(), "1", SessionService.digest("secret"),
+                        provider.now + 1000, provider.now)).isTrue();
+                assertThat(ledger.register("pool", registration(id, false, "runner", "a".repeat(64)), provider.now)).isNotNull();
+                db.savePartition(new PartitionRecord("p", "a", "runner", PartitionState.RUNNING, 1, 100, 1, 0, caps, List.of()));
+                ledger.drainWorkerReservation(id);
+                service.reconcile();
+                assertThat(provider.dispatches).isOne();
+                submit(db, "a", "payments", demand());
+                service.reconcile();
+                assertThat(provider.dispatches).isEqualTo(limit);
+                assertThat(ledger.mayReport(id, "a", "runner", 1, false)).isTrue();
+                assertThat(provider.releases).isZero();
+                provider.jobs.put(id, WorkerReservation.State.TERMINAL);
+                provider.now += 5_000;
+                service.reconcile();
+                assertThat(provider.dispatches).isEqualTo(2);
+            }
         }
     }
 

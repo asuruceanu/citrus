@@ -62,6 +62,7 @@ check_slots() {
     rm ready report
 }
 check_slots 1
+export CITRUS_DIST_HOSTED_BOOTSTRAP=../bootstrap.json
 export CITRUS_DIST_WORKER_MAX_SLOTS=2
 check_slots 2
 

@@ -37,6 +37,9 @@ if [ "${CITRUS_DIST_COMPOSE_WORKER:-}" = true ]; then
 fi
 
 if [ -n "${CITRUS_DIST_HOSTED_BOOTSTRAP:-}" ]; then
+    if [[ "$CITRUS_DIST_HOSTED_BOOTSTRAP" != /* ]]; then
+        export CITRUS_DIST_HOSTED_BOOTSTRAP="$PWD/$CITRUS_DIST_HOSTED_BOOTSTRAP"
+    fi
     [[ -f "$CITRUS_DIST_HOSTED_BOOTSTRAP" && -r "$CITRUS_DIST_HOSTED_BOOTSTRAP" ]] || {
         echo 'Hosted supervisor requires a readable bootstrap file' >&2
         exit 2

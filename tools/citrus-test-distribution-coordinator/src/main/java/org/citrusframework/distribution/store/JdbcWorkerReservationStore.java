@@ -62,7 +62,8 @@ public final class JdbcWorkerReservationStore {
     }
 
     public record Slot(WorkerReservation reservation, String providerId, String operationId, String handle,
-                       WorkerReservation.State providerState, Long dispatchClaimedAt, Long releaseRequestedAt, boolean sessionCompleted, String tier, long createdAt, Long registeredAt, long nextRetryAt, boolean cancellationAccepted) {
+                       WorkerReservation.State providerState, Long dispatchClaimedAt, Long releaseRequestedAt, boolean sessionCompleted, String tier, long createdAt, Long registeredAt, long nextRetryAt, boolean cancellationAccepted, boolean operatorDraining) {
+        public boolean offersCapacity() { return !releaseRequested() && !operatorDraining; }
         public boolean releaseRequested() { return releaseRequestedAt != null; }
         public boolean dispatchClaimed() { return dispatchClaimedAt != null; }
     }
@@ -459,6 +460,9 @@ public final class JdbcWorkerReservationStore {
             try (var parts = conn.prepareStatement("""
                     SELECT p.partition_id,p.required_caps_json%s FROM dist_partitions p
                     WHERE p.session_id=? AND p.state IN ('PENDING','ASSIGNED','RUNNING')
+                    AND (p.state='PENDING' OR NOT EXISTS (
+                        SELECT 1 FROM dist_worker_reservations r WHERE r.session_id=p.session_id
+                            AND r.worker_id=p.worker_id AND r.terminated_at IS NULL AND r.operator_draining))
                     AND NOT EXISTS (SELECT 1 FROM dist_partitions newer WHERE newer.partition_id=p.partition_id AND newer.attempt>p.attempt)
                     """.formatted(sharing ? ",p.work_units_json" : ""))) {
                 parts.setString(1, session);
@@ -953,7 +957,8 @@ public final class JdbcWorkerReservationStore {
                             (Long) rows.getObject("dispatch_claimed_at"), (Long) rows.getObject("cancel_requested_at"),
                             "PASSED".equals(rows.getString("session_status")) || "FAILED".equals(rows.getString("session_status")),
                             rows.getString("demand_tier"),
-                            rows.getLong("created_at"), (Long) rows.getObject("registered_at"), rows.getLong("next_retry_at"), rows.getBoolean("cancellation_accepted")));
+                            rows.getLong("created_at"), (Long) rows.getObject("registered_at"), rows.getLong("next_retry_at"), rows.getBoolean("cancellation_accepted"),
+                            rows.getBoolean("operator_draining")));
                 }
                 return List.copyOf(slots);
             }

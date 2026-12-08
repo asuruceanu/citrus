@@ -1377,7 +1377,7 @@ It does not reach the forked test JVMs; set their options with `CITRUS_DIST_WORK
 (see <<tools-test-distribution-worker-execution>>).
 
 WARNING: Do not use `JAVA_TOOL_OPTIONS` for worker JVM options. The worker passes its environment to every test JVM
-it forks, so the options would also apply to the tests.
+it forks, so the options would also apply to the tests. If an environment-wide JVM option loads a Java agent, use an absolute path to the agent JAR because each slot has its own working directory.
 
 The image sets `CITRUS_DIST_WORKER_CACHE_DIR=/var/lib/citrus/cache`. For the Compose stack with a coordinator,
 PostgreSQL and eight workers, including image-specific environment settings, see

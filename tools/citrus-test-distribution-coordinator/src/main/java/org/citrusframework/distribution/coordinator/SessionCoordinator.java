@@ -1025,12 +1025,27 @@ public final class SessionCoordinator {
     }
 
     private synchronized void drainReservation(String reservationId) {
-        for (WorkerConnection conn : List.copyOf(workers.values())) {
-            if (reservationId.equals(conn.reservationId) && conn.state != WorkerState.DRAINING) {
-                markDraining(conn);
+        sendDrain(workers.values().stream().filter(conn -> reservationId.equals(conn.reservationId)).toList());
+    }
+
+    private void sendDrain(List<WorkerConnection> connections) {
+        RuntimeException failure = null;
+        for (WorkerConnection conn : connections) {
+            if (conn.state == WorkerState.OFFLINE || (conn.state == WorkerState.DRAINING && !conn.drainDeliveryPending)) {
+                continue;
+            }
+            try {
+                // A failed status publication must not prevent the worker from receiving the command.
+                conn.drainDeliveryPending = true;
                 conn.sender.accept(new WorkerWsMessage(WorkerWsMessage.WORKER_DRAIN, Map.of("workerId", conn.workerId)));
+                conn.drainDeliveryPending = false;
+                markDraining(conn);
+            } catch (RuntimeException e) {
+                conn.state = WorkerState.DRAINING;
+                if (failure == null) failure = e;
             }
         }
+        if (failure != null) throw failure;
     }
 
     private void markDraining(WorkerConnection conn) {
@@ -1051,17 +1066,8 @@ public final class SessionCoordinator {
         var connected = List.copyOf(connections);
         connected.stream().map(conn -> conn.reservationId).filter(Objects::nonNull).distinct()
                 .forEach(store.workerReservations()::drainWorkerReservation);
-        boolean known = false;
-        for (WorkerConnection conn : connected) {
-            if (conn.state == WorkerState.IDLE || conn.state == WorkerState.BUSY) {
-                known = true;
-                markDraining(conn);
-                conn.sender.accept(new WorkerWsMessage(WorkerWsMessage.WORKER_DRAIN, Map.of("workerId", workerId)));
-            } else if (conn.state == WorkerState.DRAINING) {
-                known = true;
-            }
-        }
-        return known ? Optional.of(Map.of("workerId", workerId, "draining", true)) : Optional.empty();
+        sendDrain(connected);
+        return Optional.of(Map.of("workerId", workerId, "draining", true));
     }
 
     synchronized Deletion deleteWorker(String workerId) {
@@ -1585,7 +1591,8 @@ public final class SessionCoordinator {
         }
         sender.accept(new WorkerWsMessage(WorkerWsMessage.WORKER_REGISTERED, acknowledgement));
         if (conn.state == WorkerState.DRAINING) {
-            conn.sender.accept(new WorkerWsMessage(WorkerWsMessage.WORKER_DRAIN, Map.of("workerId", workerId)));
+            conn.drainDeliveryPending = true;
+            sendDrain(List.of(conn));
         }
         eventHub.publish("worker.registered", null, null, workerId, Map.of("host", conn.host,
                 "capabilities", conn.capabilities));
@@ -3113,6 +3120,7 @@ public final class SessionCoordinator {
         private long stateUpdatedAt;
         private WorkerRecord lastPersisted;
         private WorkerState state = WorkerState.IDLE;
+        private boolean drainDeliveryPending;
         /** Sequence number of this worker's latest assignment (0 = never), for least-recently-used dispatch. */
         private long lastAssignedAt;
         private String activePartitionId;

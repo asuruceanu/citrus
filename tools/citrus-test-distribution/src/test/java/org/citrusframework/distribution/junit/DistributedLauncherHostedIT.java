@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import org.citrusframework.distribution.annotations.RemoteOnly;
@@ -200,7 +201,7 @@ class DistributedLauncherHostedIT {
                 assertThat(registeredSlots(server, id)).as("supervisor registrations").isEqualTo(slotCount);
                 assertThat(ledger.outstanding()).hasSize(1);
                 if (slotCount == 2) {
-                    verifyConcurrentReports(server, session.sessionId());
+                    verifyConcurrentReports(server, session.sessionId(), exchange);
                 } else {
                     LocalPinnedFixture.EXECUTED_ON_LAUNCHER_HOST.set(false);
                     RemoteSampleFixture.EXECUTED_ON_LAUNCHER_HOST.set(false);
@@ -234,12 +235,24 @@ class DistributedLauncherHostedIT {
                 && ("worker-" + reservationId).equals(e.workerId())).count();
     }
 
-    private void verifyConcurrentReports(DistributionCoordinatorServer server, String sessionId) throws Exception {
+    private void verifyConcurrentReports(DistributionCoordinatorServer server, String sessionId, Path exchange) throws Exception {
         var module = Files.createDirectory(tempDir.resolve("module"));
         System.setProperty(DistributionSettings.BASEDIR_PROPERTY, module.toString());
         System.setProperty(DistributionSettings.OUTPUTS_PROPERTY, "target/reports");
         System.setProperty(DistributionSettings.MAX_PARTITION_SIZE_PROPERTY, "1");
-        assertThat(run(PrimaryReportFixture.class, SiblingReportFixture.class)).isEqualTo(new Outcome(2, 0));
+        try (var executor = Executors.newSingleThreadExecutor()) {
+            var rendezvous = executor.submit(() -> {
+                releaseConcurrentWorkloads(exchange);
+                return null;
+            });
+            try {
+                var outcome = run(PrimaryReportFixture.class, SiblingReportFixture.class);
+                assertThat(outcome).isEqualTo(new Outcome(2, 0));
+                rendezvous.get(5, TimeUnit.SECONDS);
+            } finally {
+                rendezvous.cancel(true);
+            }
+        }
         var partitions = server.store().listPartitions(sessionId);
         assertThat(partitions).hasSize(2);
         var first = partitions.getFirst();
@@ -250,10 +263,45 @@ class DistributedLauncherHostedIT {
         assertThat(module.resolve("target/reports/second.txt")).hasContent("second");
     }
 
+    private static void releaseConcurrentWorkloads(Path exchange) throws Exception {
+        // Only the host can see both private output mounts.
+        Path first = null;
+        Path second = null;
+        long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(2);
+        while (System.nanoTime() < deadline) {
+            try (var roots = Files.list(exchange)) {
+                for (var root : roots.toList()) {
+                    var output = root.resolve("outputs");
+                    if (Files.exists(output.resolve("first.ready"))) first = output;
+                    if (Files.exists(output.resolve("second.ready"))) second = output;
+                }
+            }
+            if (first != null && second != null) {
+                assertThat(first).isNotEqualTo(second);
+                Files.createFile(first.resolve("release"));
+                Files.createFile(second.resolve("release"));
+                return;
+            }
+            Thread.sleep(100);
+        }
+        throw new AssertionError("Timed out waiting for both hosted workloads to start");
+    }
+
+    private static void awaitSibling(String marker) throws Exception {
+        var output = Path.of("/outputs");
+        Files.createFile(output.resolve(marker + ".ready"));
+        long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(2);
+        while (!Files.exists(output.resolve("release"))) {
+            if (System.nanoTime() >= deadline) throw new AssertionError("Timed out waiting for sibling workload");
+            Thread.sleep(100);
+        }
+    }
+
     @RemoteOnly
     public static class PrimaryReportFixture {
         @Test
         void writesFirstReport() throws Exception {
+            awaitSibling("first");
             Files.createDirectories(Path.of("target/reports"));
             Files.writeString(Path.of("target/reports/first.txt"), "first");
         }
@@ -263,6 +311,7 @@ class DistributedLauncherHostedIT {
     public static class SiblingReportFixture {
         @Test
         void writesSecondReport() throws Exception {
+            awaitSibling("second");
             Files.createDirectories(Path.of("target/reports"));
             Files.writeString(Path.of("target/reports/second.txt"), "second");
         }

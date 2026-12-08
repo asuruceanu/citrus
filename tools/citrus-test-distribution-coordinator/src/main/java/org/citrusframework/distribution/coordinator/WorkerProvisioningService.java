@@ -100,7 +100,7 @@ final class WorkerProvisioningService {
         var held = new HashMap<String, Integer>();
         for (Slot slot : ledger.outstanding()) {
             String session = slot.reservation().sessionId();
-            int position = slot.releaseRequested() ? 0 : held.merge(session, 1, Integer::sum);
+            int position = slot.offersCapacity() ? held.merge(session, 1, Integer::sum) : 0;
             if (!live.containsKey(session)) {
                 ledger.requestRelease(slot.reservation().reservationId(), now);
             } else if ("ESTIMATED".equals(slot.tier()) && position > desired.getOrDefault(session, 0)) {
@@ -142,12 +142,15 @@ final class WorkerProvisioningService {
             if (slot.releaseRequested() && !slot.cancellationAccepted()) {
                 if (slot.sessionCompleted() && slot.registeredAt() != null
                         && now - slot.releaseRequestedAt() < WORKFLOW_EXIT_GRACE_MS) {
-                    drainReservation.accept(slot.reservation().reservationId());
+                    notifyDrainingWorker(slot.reservation().reservationId());
                     observation = provider.lookup(lookup);
                 } else {
                     observation = provider.release(lookup);
                 }
             } else if (slot.dispatchClaimed()) {
+                if (slot.operatorDraining() && !slot.releaseRequested()) {
+                    notifyDrainingWorker(slot.reservation().reservationId());
+                }
                 observation = provider.lookup(lookup);
             } else {
                 observation = provider.request(slot.reservation());
@@ -160,10 +163,19 @@ final class WorkerProvisioningService {
         ledger.observe(slot.reservation().reservationId(), UUID.randomUUID().toString(), observation);
     }
 
+    private void notifyDrainingWorker(String reservationId) {
+        try {
+            drainReservation.accept(reservationId);
+        } catch (RuntimeException e) {
+            // A dead socket can precede provider termination. Always check the provider's state.
+            LOG.warn("Could not notify draining worker for reservation {} ({})", reservationId, e.getClass().getSimpleName());
+        }
+    }
+
     private void allocate(List<Demand> demands, Map<String, Placement> sessions, Map<String, Integer> isolated, long now) {
         Map<String, List<RunnerCapacity>> reusable = new HashMap<>();
         for (Slot slot : ledger.outstanding()) {
-            if (!slot.releaseRequested()) {
+            if (slot.offersCapacity()) {
                 var reservation = slot.reservation();
                 addRunner(reusable, isolated, reservation.sessionId(), reservation.reservationId(), slot.operationId(),
                         WorkerReservation.maxSlotsPerWorker(reservation.settings()));
@@ -271,7 +283,7 @@ final class WorkerProvisioningService {
         var slots = ledger.outstanding().stream().filter(s -> poolId.equals(s.reservation().poolId())).toList();
         long needed = count - slots.stream().filter(Slot::releaseRequested).count();
         if (needed <= 0) return;
-        var candidates = slots.stream().filter(s -> !s.releaseRequested() && priority(s.tier()) > 0)
+        var candidates = slots.stream().filter(s -> s.offersCapacity() && priority(s.tier()) > 0)
                 .filter(s -> demands.stream().noneMatch(d -> d.session().equals(s.reservation().sessionId()) && priority(d.tier()) == 0))
                 .sorted(Comparator.comparingInt((Slot s) -> priority(s.tier())).thenComparingLong(Slot::createdAt)
                         .reversed().thenComparing(s -> s.reservation().reservationId()))

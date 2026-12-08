@@ -79,7 +79,22 @@ final class IndependentOverflowSlot {
         if (entry < 0) entry = arguments.indexOf(DistributionWorkerMain.class.getName());
         List<String> options = entry < 0 ? ManagementFactory.getRuntimeMXBean().getInputArguments()
                 : arguments.subList(0, entry);
-        return options.stream().filter(option -> !option.startsWith("-D" + DistributionSettings.WORKER_REGISTRATION_KEY_PROPERTY + "="))
+        return forwardedOptions(options);
+    }
+
+    static List<String> forwardedOptions(List<String> options) {
+        return options.stream()
+                .filter(option -> !option.startsWith("-D" + DistributionSettings.WORKER_REGISTRATION_KEY_PROPERTY + "="))
+                .map(IndependentOverflowSlot::resolveAgentJar)
                 .toList();
+    }
+
+    private static String resolveAgentJar(String option) {
+        String prefix = "-javaagent:";
+        if (!option.startsWith(prefix)) return option;
+        int separator = option.indexOf('=', prefix.length());
+        String jar = option.substring(prefix.length(), separator < 0 ? option.length() : separator);
+        String arguments = separator < 0 ? "" : option.substring(separator);
+        return prefix + Path.of(jar).toAbsolutePath() + arguments;
     }
 }
