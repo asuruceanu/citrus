@@ -78,7 +78,7 @@ const state = {
   testStatusFilter: 'ALL',
   localTestsSession: null,
   workerQuery: '',
-  workerStateFilter: 'ALL',
+  workerStateFilter: 'CONNECTED',
   expandedWorkers: new Set(),
   historyQuery: '',
   historyOutcome: 'all',
@@ -2378,7 +2378,7 @@ function renderWorkerRow(w, now) {
             <span class="worker-chevron" aria-hidden="true">›</span>${originIcon(originLabel([w.origin]))}<span class="worker-name mono">${w.workerId}</span>
           </button>
         </td>
-        <td>${statusBadge(w.state)}
+        <td>${statusBadge(w.state === 'OFFLINE' && w.origin === 'github-actions' && w.reservationTerminated ? 'FINISHED' : w.state)}
           ${isLowDisk(w) ? html`<span class="badge badge-failed">LOW DISK</span>` : null}
           ${warningList(w).length ? html`<span class="badge badge-warning">Warning</span>` : null}
         </td>
@@ -2446,7 +2446,9 @@ function renderWorkerGroup(label, workers, now, deleted = false) {
 function renderWorkerResults() {
   const q = state.workerQuery.trim().toLowerCase();
   const filtered = state.workers.filter(w => {
-    if (state.workerStateFilter === 'LOW_DISK') {
+    if (state.workerStateFilter === 'CONNECTED') {
+      if (w.state === 'OFFLINE') return false;
+    } else if (state.workerStateFilter === 'LOW_DISK') {
       if (!isLowDisk(w)) return false;
     } else if (state.workerStateFilter === 'WARNING') {
       if (!warningList(w).length) return false;
@@ -2468,7 +2470,7 @@ function renderWorkerResults() {
 }
 
 function renderWorkersPool() {
-  const states = ['ALL', 'IDLE', 'BUSY', 'WARNING', 'DRAINING', 'OFFLINE', 'LOW_DISK'];
+  const states = ['CONNECTED', 'ALL', 'IDLE', 'BUSY', 'WARNING', 'DRAINING', 'OFFLINE', 'LOW_DISK'];
   const busy = state.workers.filter(w => w.state === 'BUSY').length;
   const idle = state.workers.filter(w => w.state === 'IDLE').length;
 

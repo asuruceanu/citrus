@@ -1175,9 +1175,20 @@ public class JdbcDistributionStore implements DistributionStore {
 
     @Override
     public List<WorkerRecord> listWorkers() {
-        String sql = "SELECT worker_id, host, capabilities_json, state, active_partition_id, " +
-                "last_heartbeat_at, registered_at, cache_stats_json, version, pool_id, pool_display_name, " +
-                "active_test_display, state_updated_at, warnings_json, worker_origin FROM dist_workers ORDER BY registered_at ASC";
+        String sql = """
+                SELECT w.*, (w.worker_origin='github-actions' AND w.pool_id IS NOT NULL AND
+                    (finished.worker_id IS NOT NULL OR pool.pool_id IS NULL)) AS reservation_terminated
+                FROM dist_workers w
+                -- A deleted pool could only be removed after all of its reservations terminated.
+                LEFT JOIN dist_agent_pools pool ON pool.pool_id=w.pool_id
+                LEFT JOIN (
+                    SELECT pool_id, worker_id FROM dist_worker_reservations
+                    WHERE provider_id='github-actions' AND worker_id IS NOT NULL
+                    GROUP BY pool_id, worker_id HAVING COUNT(*)=COUNT(terminated_at)
+                ) finished ON finished.pool_id=w.pool_id
+                    AND finished.worker_id=w.worker_id
+                ORDER BY w.registered_at ASC
+                """;
         List<WorkerRecord> workers = new ArrayList<>();
         try (Connection conn = connection();
              PreparedStatement ps = conn.prepareStatement(sql);
@@ -1201,7 +1212,7 @@ public class JdbcDistributionStore implements DistributionStore {
                         rs.getLong("registered_at"),
                         cacheStats,
                         readWorkerWarnings(rs.getString("warnings_json"), workerId),
-                        0, null, rs.getString("worker_origin")
+                        0, null, rs.getString("worker_origin"), rs.getBoolean("reservation_terminated")
                 ));
             }
             return workers;

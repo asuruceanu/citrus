@@ -4,9 +4,16 @@ test('the workers dashboard opens directly from its hash', async () => {
   history.replaceState(null, '', '#workers');
   global.fetch = jest.fn(async path => {
     const results = {'/api/setup/status':true, '/api/account':{email:'a@example.org',authorities:['ROLE_MEMBER']},
+      '/api/v1/sessions?limit=500&completeGroups=true':[],
+      '/api/v1/workers':[
+        {workerId:'live', state:'DRAINING'},
+        {workerId:'disconnected', state:'OFFLINE', origin:'github-actions'},
+        {workerId:'completed', state:'OFFLINE', origin:'github-actions', reservationTerminated:true},
+        {workerId:'persistent', state:'OFFLINE', origin:'local'},
+      ],
       '/api/auth/info':{github:{enabled:false},registration:{enabled:true}}};
     if (!(path in results)) return new Promise(() => {});
-    return {ok:true,status:200,text:async()=>JSON.stringify(results[path])};
+    return {ok:true,status:200,json:async()=>results[path],text:async()=>JSON.stringify(results[path])};
   });
   global.EventSource = class { addEventListener() {} close() {} };
   await import('../../src/main/resources/META-INF/resources/dist-ui/app.js');
@@ -20,6 +27,14 @@ test('the workers dashboard opens directly from its hash', async () => {
   expect(document.querySelector('.sidebar-footer-text')?.textContent).toBe('Powered by Citrus™');
   expect(document.querySelector('.topbar .account-menu')).toBeNull();
   expect(document.querySelector('main')?.textContent).toMatch(/workers/i);
+  const filter = name => document.querySelector(`[data-focus-id="worker-state-${name}"]`);
+  const rows = () => [...document.querySelectorAll('.worker-summary')];
+  expect(filter('CONNECTED')?.getAttribute('aria-pressed')).toBe('true');
+  expect(rows().map(row => row.querySelector('.worker-name').textContent)).toEqual(['live']);
+  filter('ALL').click();
+  expect(rows()).toHaveLength(4);
+  filter('OFFLINE').click();
+  expect(rows().map(row => row.querySelector('.badge').textContent)).toEqual(['FINISHED', 'OFFLINE', 'OFFLINE']);
   const dialog = document.createElement('dialog');
   dialog.className = 'record-delete-dialog';
   dialog.close = jest.fn();

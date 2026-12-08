@@ -1080,7 +1080,16 @@ public final class SessionCoordinator {
     private static List<WorkerRecord> currentWorkerRows(Map<String, WorkerRecord> unwritten, List<WorkerRecord> stored) {
         Map<String, WorkerRecord> rows = new LinkedHashMap<>();
         stored.forEach(row -> rows.put(row.workerId(), row));
-        rows.putAll(unwritten);
+        unwritten.forEach((id, pending) -> {
+            WorkerRecord persisted = rows.get(id);
+            if (persisted != null && persisted.reservationTerminated() && pending.state() == WorkerState.OFFLINE
+                    && persisted.registeredAt() == pending.registeredAt()
+                    && Objects.equals(persisted.poolId(), pending.poolId()) && Objects.equals(persisted.origin(), pending.origin())) {
+                rows.put(id, pending.withTerminatedReservation());
+            } else {
+                rows.put(id, pending);
+            }
+        });
         List<WorkerRecord> merged = new ArrayList<>(rows.values());
         merged.sort(Comparator.comparingLong(WorkerRecord::registeredAt));
         return merged;

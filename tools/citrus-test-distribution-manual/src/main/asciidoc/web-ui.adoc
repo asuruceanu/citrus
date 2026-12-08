@@ -144,6 +144,8 @@ The flaky count in the sidebar opens this page with the *Flaky* filter (`#histor
 
 === Workers
 
+*Connected* opens by default and shows idle, busy and draining workers. Choose *All* for the full inventory or *Offline* for disconnected workers. In both views, an offline GitHub Actions worker shows *Finished* once the coordinator records its reservation as terminated. Build history keeps the worker ID and origin for each assignment attempt.
+
 Search by worker ID, host or capability. Workers are grouped by pool, so you can see where a busy worker is serving a build. Use *Warning* for registration issues or *Low Disk* for workers short of cache space. Check the last heartbeat before investigating a slow assignment.
 
 .The worker row places its state, host and capabilities together.
