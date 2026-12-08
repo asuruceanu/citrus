@@ -42,21 +42,19 @@ jobs:
       RESERVATION: ${{ inputs.reservation }}
       POOL: ${{ inputs.pool }}
       CTD_ORIGIN: ${{ vars.CTD_COORDINATOR_ORIGIN }}
-      WORKER_DIGEST: ${{ vars.CTD_WORKER_DIGEST }}
+      # Copy the reviewed image reference from the worker publication run summary.
+      CTD_IMAGE: ghcr.io/asuruceanu/ctd-worker@sha256:cd93babb3afc4787072b6b67a4afca217b66d3b3cc349e2864afcc5a4effbf5b
     steps:
       - name: Pull the approved immutable worker image
         env:
           PACKAGE_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          [[ "$WORKER_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
-          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/ctd-worker@$WORKER_DIGEST"
           DOCKER_CONFIG=$(mktemp -d)
           export DOCKER_CONFIG
           trap 'rm -rf "$DOCKER_CONFIG"' EXIT
           printf '%s' "$PACKAGE_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker pull "$image"
-          printf 'CTD_IMAGE=%s\n' "$image" >> "$GITHUB_ENV"
+          docker pull "$CTD_IMAGE"
       - name: Exchange the workflow identity for one registration
         env:
           POOL_KEY: ${{ secrets.CTD_POOL_KEY }}
