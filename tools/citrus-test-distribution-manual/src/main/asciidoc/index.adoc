@@ -341,11 +341,11 @@ TIP: Projects that do not use the Maven extension can add `org.citrusframework:c
 |unset
 
 |`citrus.test.distribution.minRemoteDurationMs` / `CITRUS_DIST_MIN_REMOTE_DURATION_MS`
-|Run an eligible module locally when the sum of its remote units' historical durations is strictly below this threshold in milliseconds. Every remote unit needs a duration. The coordinator estimates each duration from up to 10 recent runs. Set to `0` to disable the duration check.
+|Run each eligible whole-class selection on the Maven host when its historical duration is strictly below this threshold in milliseconds. Missing estimates and estimates equal to the threshold keep the class eligible for workers. The coordinator estimates each duration from up to 10 recent runs. Set to `0` to disable the duration check.
 |`2000`
 
 |`citrus.test.distribution.minRemoteColdUnits` / `CITRUS_DIST_MIN_REMOTE_COLD_UNITS`
-|Run an eligible module locally when history is missing, partial, or disabled and the number of remote units is at most this value. Set to `0` to disable this fallback.
+|In an unmanaged submission with at most this many remote units, allow local placement for units without a duration when no pin, capability or workspace requirement prevents it. Set to `0` to disable this fallback.
 |`0`
 
 |`citrus.test.distribution.maxRetries` / `CITRUS_DIST_MAX_RETRIES`
@@ -373,7 +373,7 @@ TIP: Projects that do not use the Maven extension can add `org.citrusframework:c
 |`ALL`
 |===
 
-Local bypass applies when the selection has no `@RemoteOnly` tests, remote capability requirements, declared workspace inputs or outputs, or explicit workspace fork. The build host runs the discovered tests directly and reports the results to an existing Maven reactor session, when present. Scheduling and the duration-based bypass use timing history scoped to the Maven root group ID and artifact ID. Set `citrus.test.distribution.projectKey` to distinguish builds that share coordinates. Older sessions without a project key retain their recorded timing history under their project name.
+Duration placement respects class and enclosing placement pins and capability requirements. Method, partial-class and dynamic source selections retain their original placement. Modules with private workspace inputs or outputs, external build directories, Quarkus bootstrap models or additional worker classpaths keep worker placement. A module with only an explicit worker fork can place short classes locally inside a Surefire or Failsafe fork. The build host runs the discovered tests directly and reports the results to an existing Maven reactor session, when present. Scheduling and the duration-based bypass use timing history scoped to the Maven root group ID and artifact ID. Set `citrus.test.distribution.projectKey` to distinguish builds that share coordinates. Older sessions without a project key retain their recorded timing history under their project name.
 
 For module-level workspace and isolation settings (`inputs`, `outputs`, `fork`, `partitionPolicy`, `skip`), see <<tools-test-distribution-external-resources>>.
 
@@ -457,6 +457,17 @@ The Maven extension passes the selection to both Surefire and Failsafe in every 
 ----
 
 Remote partitions can run only on workers admitted for this build in the selected pool. Tests pinned with `@LocalOnly` still run on the build host and contribute their normal reports.
+For example, with the extension installed and coordinator credentials configured, run the full module verify on the Mac:
+
+[source,shell]
+----
+./mvnw -pl core/citrus-base verify -Dcitrus.test.distribution.enabled=true \
+  -Dcitrus.test.distribution.poolId=j30krvq1 \
+  -Dcitrus.test.distribution.minRemoteDurationMs=5000
+----
+
+The same options apply to a multi-module reactor. Each module places its own discovered classes in the shared session. Eligible short classes execute in the Maven test process on the Mac. Docker is only needed locally when the tests themselves require it. Omit the pool selection to use the regular worker scheduler.
+
 An incompatible requirement fails before work is accepted. An all-local build requests no workers by default.
 Add `-Dcitrus.test.distribution.prewarm=true` to request one worker in advance, while the reactor starts, so it is ready by the first submission.
 
@@ -595,7 +606,8 @@ running session ID from the log or dashboard:
 ----
 
 Keep the same coordinator URL and local user account. Maven reuses the existing remote submissions for each test plugin
-execution and reads their stored events to recreate test reports. Results of tests that ran locally are journaled under
+execution and reads their stored events to recreate test reports. The launcher saves the placement decision alongside
+the local result journal before dispatch, so new timing history cannot move a previously submitted class onto the host on resume. Results of tests that ran locally are journaled under
 `${user.home}/.citrus/distribution-local-results` until accepted. A deliberate session abort remains terminal.
 
 Event replay is available for events written after the upgrade. Existing session, partition, and test result records stay

@@ -130,6 +130,11 @@ class DistributedLauncherHostedIT {
             System.setProperty(DistributionSettings.CI_CLIENT_ID_PROPERTY, identity.clientId);
             System.setProperty(DistributionSettings.CI_CLIENT_SECRET_PROPERTY, identity.clientSecret);
             var client = new CoordinatorHttpClient(server.baseUrl(), identity.clientId, identity.clientSecret, 10_000);
+            String history = client.createSession(new CreateSessionRequest(
+                    "managed-fixture", "main", "abc", List.of(), 1, 1, List.of(), "managed-fixture", null)).sessionId();
+            DistributedLauncherTest.seedDuration(client, history, DistributedLauncherTest.AtThresholdFixture.class, 4999);
+            System.setProperty(DistributionSettings.PROJECT_KEY_PROPERTY, "managed-fixture");
+            System.setProperty(DistributionSettings.MIN_REMOTE_DURATION_MS_PROPERTY, "5000");
             var owner = java.util.UUID.randomUUID().toString() + java.util.UUID.randomUUID();
             client.owner(owner, 0);
             var session = client.createSession(new CreateSessionRequest(
@@ -179,11 +184,30 @@ class DistributedLauncherHostedIT {
                 long expires = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
                 while (running.isAlive() && ledger.outstanding().getFirst().registeredAt() == null && System.nanoTime() < expires) Thread.sleep(100);
                 assertThat(ledger.outstanding().getFirst().registeredAt()).as("supervisor registration").isNotNull();
+                System.setProperty(DistributionSettings.MAVEN_TEST_EXECUTION_PROPERTY, "fixture/surefire");
                 LocalPinnedFixture.EXECUTED_ON_LAUNCHER_HOST.set(false);
                 RemoteSampleFixture.EXECUTED_ON_LAUNCHER_HOST.set(false);
-                assertThat(run(LocalPinnedFixture.class, RemoteSampleFixture.class)).isEqualTo(new Outcome(2, 0));
+                assertThat(run(LocalPinnedFixture.class, DistributedLauncherTest.AtThresholdFixture.class, RemoteSampleFixture.class))
+                        .isEqualTo(new Outcome(3, 0));
                 assertThat(LocalPinnedFixture.EXECUTED_ON_LAUNCHER_HOST).isTrue();
                 assertThat(RemoteSampleFixture.EXECUTED_ON_LAUNCHER_HOST).isFalse();
+                assertThat(server.store().listTestExecutions(session.sessionId()))
+                        .extracting(e -> e.className() + ":" + "local".equals(e.partitionId()))
+                        .containsExactlyInAnyOrder(LocalPinnedFixture.class.getName() + ":true",
+                                DistributedLauncherTest.AtThresholdFixture.class.getName() + ":true",
+                                RemoteSampleFixture.class.getName() + ":false");
+                for (Class<?> fixture : List.of(LocalPinnedFixture.class, DistributedLauncherTest.AtThresholdFixture.class,
+                        RemoteSampleFixture.class)) {
+                    assertThat(tempDir.resolve("reports/TEST-" + fixture.getName() + ".xml")).isRegularFile();
+                }
+                var originalPartitions = server.store().listPartitions(session.sessionId());
+                String remoteKey = RemoteSampleFixture.class.getName();
+                assertThat(client.findHistoricalDurations(List.of(remoteKey), 10, "key:managed-fixture").orElseThrow().get(remoteKey))
+                        .isBetween(0L, 4999L);
+                assertThat(run(LocalPinnedFixture.class, DistributedLauncherTest.AtThresholdFixture.class, RemoteSampleFixture.class))
+                        .isEqualTo(new Outcome(3, 0));
+                assertThat(RemoteSampleFixture.EXECUTED_ON_LAUNCHER_HOST).isFalse();
+                assertThat(server.store().listPartitions(session.sessionId())).isEqualTo(originalPartitions);
                 assertThat(run(SiblingFailingFixture.class)).isEqualTo(new Outcome(0, 1));
                 assertThat(server.store().findSession(session.sessionId()).orElseThrow().submissionOrigin()).isEqualTo(origin);
                 assertThat(server.store().listPartitions(session.sessionId())).allMatch(p -> ("worker-" + id).equals(p.workerId()));
@@ -197,7 +221,8 @@ class DistributedLauncherHostedIT {
         } finally {
             Thread.currentThread().setContextClassLoader(parent);
             for (String property : List.of(CoordinatorHttpClient.OWNER_FILE_PROPERTY, CoordinatorHttpClient.OWNER_GENERATION_PROPERTY,
-                    DistributionSettings.POOL_ID_PROPERTY)) System.clearProperty(property);
+                    DistributionSettings.POOL_ID_PROPERTY, DistributionSettings.PROJECT_KEY_PROPERTY,
+                    DistributionSettings.MAVEN_TEST_EXECUTION_PROPERTY)) System.clearProperty(property);
         }
     }
 
