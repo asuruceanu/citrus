@@ -157,7 +157,7 @@
     <argLine></argLine>
     <!-- Load Mockito as an agent instead of letting it self-attach. Its inline mock maker appends to the boot
          class path, which disables class data sharing for app classes, so turn sharing off to skip that JVM warning. -->
-    <test.jvm.args>-javaagent:${org.mockito:mockito-core:jar} -Xshare:off</test.jvm.args>
+    <test.jvm.args>"-javaagent:${org.mockito:mockito-core:jar}" -Xshare:off</test.jvm.args>
 
     <!--
       gitflow-incremental-builder (registered in .mvn/extensions.xml) is off
