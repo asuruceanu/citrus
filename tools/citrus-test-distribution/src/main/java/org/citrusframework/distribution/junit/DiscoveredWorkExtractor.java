@@ -20,6 +20,7 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -47,7 +48,11 @@ public final class DiscoveredWorkExtractor {
     public record ExtractedWork(
             List<WorkUnitSpec> localUnits,
             List<WorkUnitSpec> remoteUnits,
-            boolean hasRemoteOnlyUnits) {
+            boolean hasRemoteOnlyUnits,
+            Set<String> durationEligibleKeys) {
+        public ExtractedWork(List<WorkUnitSpec> localUnits, List<WorkUnitSpec> remoteUnits, boolean hasRemoteOnlyUnits) {
+            this(localUnits, remoteUnits, hasRemoteOnlyUnits, Set.of());
+        }
     }
 
     public static ExtractedWork extract(TestPlan testPlan, long defaultDurationMs) {
@@ -68,7 +73,7 @@ public final class DiscoveredWorkExtractor {
         Selection selection = new Selection(
                 partiallySelectedClasses != null ? partiallySelectedClasses : Set.of(), remoteLocalOnlyClasses,
                 remoteLocalOnlyMethods.stream().map(DiscoveredWorkExtractor::normalizeMethodSelector)
-                        .collect(Collectors.toUnmodifiableSet()));
+                        .collect(Collectors.toUnmodifiableSet()), new LinkedHashSet<>());
         return extractWork(testPlan, defaultDurationMs, selection);
     }
 
@@ -77,7 +82,7 @@ public final class DiscoveredWorkExtractor {
     }
 
     private record Selection(Set<String> partialClasses, Set<String> remoteLocalOnlyClasses,
-                             Set<String> remoteLocalOnlyMethods) {
+                             Set<String> remoteLocalOnlyMethods, Set<String> durationEligibleKeys) {
 
         boolean isLocalOnly(Class<?> testClass) {
             return !remoteLocalOnlyClasses.contains(testClass.getName())
@@ -175,7 +180,7 @@ public final class DiscoveredWorkExtractor {
         return new ExtractedWork(
                 List.copyOf(localByKey.values()),
                 List.copyOf(remoteByKey.values()),
-                hasRemoteOnly[0]);
+                hasRemoteOnly[0], Set.copyOf(selection.durationEligibleKeys()));
     }
 
     private static void collectClassOrMethodNode(TestPlan plan,
@@ -269,6 +274,9 @@ public final class DiscoveredWorkExtractor {
             caps.putAll(CapabilityMatcher.extractRequiredCapabilities(testClass, null));
             WorkUnitSpec unit = new WorkUnitSpec(keyPrefix + testClass.getName(), testClass.getName(), null, null,
                     caps, defaultDurationMs, enclosingNames);
+            if (!local && !enclosingRemote && !selection.declaresRemoteOnly(testClass) && caps.isEmpty()) {
+                selection.durationEligibleKeys().add(unit.key());
+            }
             (local ? localByKey : remoteByKey).putIfAbsent(unit.key(), unit);
             return;
         }

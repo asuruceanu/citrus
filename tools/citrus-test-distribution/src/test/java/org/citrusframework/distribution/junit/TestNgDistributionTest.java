@@ -20,6 +20,7 @@ import org.citrusframework.distribution.coordinator.AuthenticatedTestCluster;
 
 import java.nio.file.Path;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
@@ -28,6 +29,7 @@ import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.DistributionSettings.WorkerForkMode;
 import org.citrusframework.distribution.coordinator.DistributionCoordinatorConfig;
 import org.citrusframework.distribution.coordinator.DistributionCoordinatorServer;
+import org.citrusframework.distribution.model.CreateSessionRequest;
 import org.citrusframework.distribution.model.PartitionState;
 import org.citrusframework.distribution.worker.DistributionWorkerClient;
 import org.citrusframework.distribution.worker.DistributionWorkerConfig;
@@ -97,7 +99,8 @@ class TestNgDistributionTest {
                 setProperty(previous, DistributionSettings.ROLE_PROPERTY, null);
                 setProperty(previous, DistributionSettings.ENABLED_PROPERTY, "true");
                 setProperty(previous, DistributionSettings.COORDINATOR_URL_PROPERTY, coordinator.baseUrl());
-                setProperty(previous, DistributionSettings.MIN_REMOTE_DURATION_MS_PROPERTY, "0");
+                setProperty(previous, DistributionSettings.PROJECT_NAME_PROPERTY, "testng-placement");
+                setProperty(previous, DistributionSettings.MIN_REMOTE_DURATION_MS_PROPERTY, "5000");
                 setProperty(previous, DistributionSettings.MIN_REMOTE_COLD_UNITS_PROPERTY, "1");
                 setProperty(previous, DistributionSettings.FALLBACK_LOCAL_PROPERTY, "false");
                 setProperty(previous, DistributionSettings.REPORT_DIR_PROPERTY, tempDir.resolve("reports").toString());
@@ -106,8 +109,13 @@ class TestNgDistributionTest {
 
                 var summaryListener = new SummaryGeneratingListener();
                 try {
+                    var client = new CoordinatorHttpClient(coordinator.baseUrl(), identity.clientId, identity.clientSecret, 5000);
+                    String history = client.createSession(new CreateSessionRequest(
+                            "testng-placement", "main", "seed", List.of(), 1, 0)).sessionId();
+                    DistributedLauncherTest.seedDuration(client, history, WarmNgFixture.class, 4999);
                     var request = LauncherDiscoveryRequestBuilder.request()
-                            .selectors(selectClass(DataProviderNgFixture.class), selectClass(MixedGroupNgFixture.class))
+                            .selectors(selectClass(DataProviderNgFixture.class), selectClass(MixedGroupNgFixture.class),
+                                    selectClass(WarmNgFixture.class))
                             .filters(TagFilter.excludeTags("should-fail"))
                             .build();
                     new DistributedLauncher(LauncherFactory.create()).execute(request, summaryListener);
@@ -117,10 +125,13 @@ class TestNgDistributionTest {
 
                 var summary = summaryListener.getSummary();
                 assertThat(summary.getFailures()).isEmpty();
-                assertThat(summary.getTestsSucceededCount()).isEqualTo(4);
+                assertThat(summary.getTestsSucceededCount()).isEqualTo(5);
                 assertThat(summary.getTestsSkippedCount()).isZero();
 
                 String session = coordinator.store().listSessions(1).getFirst().sessionId();
+                assertThat(coordinator.store().listTestExecutions(session))
+                        .filteredOn(e -> e.className().equals(WarmNgFixture.class.getName()))
+                        .singleElement().satisfies(e -> assertThat(e.partitionId()).isEqualTo("local"));
                 assertThat(coordinator.store().listPartitions(session)).isNotEmpty().allSatisfy(partition -> {
                     assertThat(partition.workerId()).isEqualTo("testng-worker");
                     assertThat(partition.state()).isEqualTo(PartitionState.COMPLETED);
@@ -173,5 +184,12 @@ class MixedGroupNgFixture {
             dataProviderClass = DataProviderNgFixture.class)
     public void excluded(int value) {
         throw new AssertionError("The excluded group ran on the worker with value " + value);
+    }
+}
+
+class WarmNgFixture {
+    @org.testng.annotations.Test
+    public void executesOnHost() {
+        assertThat(System.getProperty(DistributionSettings.ROLE_PROPERTY)).isNotEqualTo(DistributionSettings.ROLE_WORKER);
     }
 }
