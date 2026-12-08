@@ -12,6 +12,7 @@ import { client } from './auth/client.js';
 import { startNavigation, accountMenu, dashboardPermissions } from './auth/navigation.js';
 import { html } from './vendor/htm-mini.js';
 import { openPicker } from './search-picker.js';
+import { submissionButton } from './maven-submission.js';
 import { draftBinding, editor as provisioningEditor } from './provisioning/settings.js';
 import { originLabel, originIcon, originIndicator, originHint, showHint } from './provisioning/origins.js';
 import { renderUsageChart } from './usage-chart.js';
@@ -1104,7 +1105,7 @@ function renderRunGroup(group, showActions) {
   const action = expanded ? 'Hide' : 'Show';
   return html`<tr class="shard-group-row">
     <td>
-      <div class="origin-line"><strong>Sharded build</strong>${originIndicator(shards.map(s => s.submissionOrigin), 'Maven submission')}</div>
+      <div class="origin-line"><strong>Sharded build</strong>${submissionButton(shards, group.runGroup)}</div>
       <div class="shard-group-id mono">${group.runGroup}</div>
       <button class="btn btn-sm" type="button" data-focus-id=${'run-group-' + group.runGroup}
         aria-label=${action + ' shards for ' + group.runGroup}
@@ -1185,10 +1186,10 @@ function renderSessionsTable(rows, showActions = false) {
               <tr class="clickable-row" onClick=${() => loadSessionDetail(s.sessionId, true)}>
                 <td>
                   ${s.runGroup ? html`<div class="shard-child">
-                    <div class="origin-line"><strong>${s.projectName || 'Shard'}</strong>${originIndicator([s.submissionOrigin], 'Maven submission')}</div>
+                    <div class="origin-line"><strong>${s.projectName || 'Shard'}</strong>${submissionButton([s])}</div>
                     <div class="mono shard-group-id">${s.sessionId}</div>
                   </div>` : html`
-                    <div class="origin-line"><strong class="mono" style="color:var(--citrus-orange-deep)">${s.sessionId}</strong>${originIndicator([s.submissionOrigin], 'Maven submission')}</div>
+                    <div class="origin-line"><strong class="mono" style="color:var(--citrus-orange-deep)">${s.sessionId}</strong>${submissionButton([s])}</div>
                     <div style="font-size:11.5px;color:var(--text-muted)">${s.projectName || 'citrus'}</div>
                   `}
                   ${Array.isArray(s.modules) && s.modules.length > 0 ? html`
@@ -1972,6 +1973,7 @@ function renderSessionDetail() {
             <span class="mono">${session.sessionId}</span>
             ${statusBadge(session.status)}
             ${renderSpeedupBadge(session, true)}
+            ${submissionButton([session])}
           </h1>
           <p class="page-subtitle">
             Project <strong>${session.projectName || 'citrus'}</strong>

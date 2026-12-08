@@ -2301,3 +2301,32 @@ a.brand { color: var(--nav-text); text-decoration: none; }
   .audit-workspace { grid-template-columns: minmax(0,1fr); }
   .audit-list { max-height: 40vh; }
 }
+
+.ctd-origin.submission-trigger {
+  cursor: pointer; font-family: inherit; font-weight: 550; line-height: 1.4;
+  padding: 3px 7px; border: 1px solid var(--border-color); border-radius: 6px; background: var(--bg-card);
+}
+.submission-trigger:hover { color: var(--text-primary); border-color: var(--border-strong); }
+.submission-dialog {
+  box-sizing: border-box; width: min(43rem, calc(100% - 2rem)); max-height: calc(100dvh - 2rem);
+  padding: 0; margin: auto; border: 1px solid var(--border-strong); border-radius: 14px;
+  color: var(--text-primary); background: var(--bg-card); box-shadow: 0 18px 68px rgb(0 0 0 / 26%);
+}
+.submission-dialog[open] { display: flex; flex-direction: column; }
+.submission-dialog::backdrop { background: rgb(12 19 31 / 48%); backdrop-filter: blur(2px); }
+.submission-dialog header { display: flex; align-items: center; justify-content: space-between; padding: 16px 20px; border-bottom: 1px solid var(--border-color); }
+.submission-dialog h2 { font-size: 1.15rem; margin: 0; }
+.submission-body { overflow: auto; padding: 18px 20px 22px; }
+.submission-selector { display: grid; gap: 4px; margin-bottom: 16px; font-size: .82rem; }
+.submission-selector select { width: 100%; min-width: 0; }
+.submission-context, .submission-context span { display: flex; align-items: center; gap: 6px; }
+.submission-context { flex-wrap: wrap; gap: 6px 14px; color: var(--text-muted); font-size: .82rem; }
+.submission-context code { overflow-wrap: anywhere; }
+.submission-details h3 { margin: 22px 0 8px; font-size: .9rem; }
+.submission-details h3 span, .submission-rows em, .submission-note { color: var(--text-muted); }
+.submission-rows { margin: 8px 0 0; }
+.submission-rows > div { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 12px; padding: 9px 0; border-top: 1px solid var(--border-color); }
+.submission-rows dt, .submission-rows dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; font: .8rem/1.5 var(--font-mono, monospace); }
+.submission-rows dd { font-weight: 600; }
+.submission-rows em { font: normal .8rem/1.5 var(--font-sans, sans-serif); }
+@media (max-width: 540px) { .submission-rows > div { grid-template-columns: 1fr; gap: 2px; } }

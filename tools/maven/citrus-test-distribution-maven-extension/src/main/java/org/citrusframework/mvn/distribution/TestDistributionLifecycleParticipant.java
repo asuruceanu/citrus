@@ -44,6 +44,7 @@ import org.citrusframework.distribution.model.BuildSessionResponse;
 import org.citrusframework.distribution.model.SessionStatus;
 import org.citrusframework.distribution.model.CompleteSessionRequest;
 import org.citrusframework.distribution.model.CreateSessionRequest;
+import org.citrusframework.distribution.model.MavenSubmission;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -166,7 +167,7 @@ public class TestDistributionLifecycleParticipant extends AbstractMavenLifecycle
                         maxRetries, gitInfo.workspaceChanges(), projectKey,
                         resolveProperty(session, DistributionSettings.RUN_GROUP_PROPERTY, null), pool, prewarm,
                         "true".equalsIgnoreCase(System.getenv("GITHUB_ACTIONS")) ? "github-actions" :
-                                (System.getenv("CI") == null ? "local" : null)));
+                                (System.getenv("CI") == null ? "local" : null), mavenSubmission(session)));
                 if (pool != null) {
                     CoordinatorHttpClient.confirmPlacement(created, pool);
                     generation = created.placement().ownershipGeneration();
@@ -430,6 +431,23 @@ public class TestDistributionLifecycleParticipant extends AbstractMavenLifecycle
             }
         }
         return session.getTopLevelProject();
+    }
+
+    private static MavenSubmission mavenSubmission(MavenSession session) {
+        Properties user = session.getUserProperties();
+        var properties = new LinkedHashMap<String, String>();
+        user.stringPropertyNames().forEach(name -> properties.put(name, user.getProperty(name)));
+        var projects = new ArrayList<String>();
+        MavenExecutionRequest request = session.getRequest();
+        if (request != null) {
+            projects.addAll(request.getSelectedProjects());
+            request.getExcludedProjects().forEach(project -> projects.add("!" + project));
+        }
+        // Maven 3 exposes project selectors on the request but has no accessor for the -ntp switch.
+        boolean noTransferProgress = ProcessHandle.current().info().arguments().stream()
+                .flatMap(java.util.Arrays::stream)
+                .anyMatch(arg -> "-ntp".equals(arg) || "--no-transfer-progress".equals(arg));
+        return new MavenSubmission(properties, String.join(",", projects), noTransferProgress);
     }
 
     private static Properties reactorProperties(MavenSession session, Properties rootProperties) {

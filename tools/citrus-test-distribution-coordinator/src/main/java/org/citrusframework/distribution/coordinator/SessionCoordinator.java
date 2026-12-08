@@ -335,7 +335,7 @@ public final class SessionCoordinator {
                 SessionStatus.RUNNING,
                 now,
                 0L,
-                0, 0, 0, 0, 0, 0, 0L, 0L, null, List.of(), request.runGroup(), null, request.submissionOrigin()
+                0, 0, 0, 0, 0, 0, 0L, 0L, null, List.of(), request.runGroup(), null, request.submissionOrigin(), request.mavenSubmission()
         );
         String historyScope = DistributionSettings.historyScope(request.projectKey(), record.projectName());
         AgentPoolRecord selected = null;
@@ -927,7 +927,7 @@ public final class SessionCoordinator {
                 session.gitCommit(), session.status(), session.startedAt(), session.finishedAt(), summary.totalTests(),
                 summary.passedTests(), summary.failedTests(), summary.skippedTests(), summary.totalBlobs(),
                 summary.cachedBlobs(), summary.serialDurationMs(), summary.wallDurationMs(), session.failureReason(),
-                session.modules(), session.runGroup(), session.executionCounts(), session.submissionOrigin());
+                session.modules(), session.runGroup(), session.executionCounts(), session.submissionOrigin(), session.mavenSubmission());
     }
 
     enum Deletion { DELETED, MISSING, ACTIVE, CHANGED }

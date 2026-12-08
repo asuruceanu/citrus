@@ -106,7 +106,12 @@ class TestDistributionMavenExtensionTest {
             Properties userProps = new Properties();
             userProps.setProperty(DistributionSettings.ENABLED_PROPERTY, "true");
             userProps.setProperty(DistributionSettings.COORDINATOR_URL_PROPERTY, coordinator.baseUrl());
+            userProps.setProperty("maven.repo.local", "/fixture/m2");
+            userProps.setProperty("custom.password", "never-store-this");
             MavenSession session = mockSession(List.of(modA, modB), userProps);
+            var request = new org.apache.maven.execution.DefaultMavenExecutionRequest();
+            request.setSelectedProjects(List.of("core/citrus-base"));
+            when(session.getRequest()).thenReturn(request);
 
             TestDistributionLifecycleParticipant participant = new TestDistributionLifecycleParticipant();
             String id = System.setProperty(DistributionSettings.CI_CLIENT_ID_PROPERTY, fixture.clientId);
@@ -145,6 +150,14 @@ class TestDistributionMavenExtensionTest {
             participant.afterSessionEnd(session);
             BuildSessionRecord record = coordinator.store().findSession(sessionId).orElseThrow();
             assertThat(record.status()).isEqualTo(SessionStatus.PASSED);
+            assertThat(record.mavenSubmission().projects()).isEqualTo("core/citrus-base");
+            assertThat(record.mavenSubmission().properties())
+                    .containsEntry("maven.repo.local", "/fixture/m2")
+                    .containsEntry(DistributionSettings.ENABLED_PROPERTY, "true")
+                    .containsEntry("custom.password", "[hidden]");
+            assertThat(DistributionJson.toJson(record.mavenSubmission())).doesNotContain("never-store-this", fixture.clientSecret);
+            assertThat(coordinator.store().listSessions(10, true)).extracting(BuildSessionRecord::mavenSubmission)
+                    .contains(record.mavenSubmission());
         }
     }
 

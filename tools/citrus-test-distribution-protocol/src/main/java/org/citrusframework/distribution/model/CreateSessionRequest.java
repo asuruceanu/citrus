@@ -30,7 +30,8 @@ public record CreateSessionRequest(
         String runGroup,
         String poolId,
         Boolean prewarm,
-        String submissionOrigin
+        String submissionOrigin,
+        MavenSubmission mavenSubmission
 ) {
 
     public CreateSessionRequest(String projectName, String gitBranch, String gitCommit, List<String> changedFiles,
@@ -38,6 +39,13 @@ public record CreateSessionRequest(
                                 String projectKey, String runGroup) {
         this(projectName, gitBranch, gitCommit, changedFiles, maxPartitionSize, maxRetries, workspaceChanges,
                 projectKey, runGroup, null, null, null);
+    }
+
+    public CreateSessionRequest(String projectName, String gitBranch, String gitCommit, List<String> changedFiles,
+                                int maxPartitionSize, int maxRetries, List<WorkspaceChange> workspaceChanges,
+                                String projectKey, String runGroup, String poolId, Boolean prewarm, String submissionOrigin) {
+        this(projectName, gitBranch, gitCommit, changedFiles, maxPartitionSize, maxRetries, workspaceChanges,
+                projectKey, runGroup, poolId, prewarm, submissionOrigin, null);
     }
 
     public CreateSessionRequest {

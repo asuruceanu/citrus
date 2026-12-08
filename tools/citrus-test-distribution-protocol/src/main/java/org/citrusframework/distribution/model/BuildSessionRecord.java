@@ -36,7 +36,8 @@ public record BuildSessionRecord(
         java.util.List<String> modules,
         String runGroup,
         ExecutionCounts executionCounts,
-        String submissionOrigin
+        String submissionOrigin,
+        MavenSubmission mavenSubmission
 ) {
 
     public BuildSessionRecord(String sessionId, String projectName, String gitBranch, String gitCommit,
@@ -47,6 +48,16 @@ public record BuildSessionRecord(
         this(sessionId, projectName, gitBranch, gitCommit, status, startedAt, finishedAt, totalTests, passedTests,
                 failedTests, skippedTests, totalBlobs, cachedBlobs, serialDurationMs, wallDurationMs, failureReason,
                 modules, runGroup, executionCounts, null);
+    }
+
+    public BuildSessionRecord(String sessionId, String projectName, String gitBranch, String gitCommit,
+                              SessionStatus status, long startedAt, long finishedAt, int totalTests, int passedTests,
+                              int failedTests, int skippedTests, int totalBlobs, int cachedBlobs,
+                              long serialDurationMs, long wallDurationMs, String failureReason,
+                              java.util.List<String> modules, String runGroup, ExecutionCounts executionCounts, String submissionOrigin) {
+        this(sessionId, projectName, gitBranch, gitCommit, status, startedAt, finishedAt, totalTests, passedTests,
+                failedTests, skippedTests, totalBlobs, cachedBlobs, serialDurationMs, wallDurationMs, failureReason,
+                modules, runGroup, executionCounts, submissionOrigin, null);
     }
 
     public record ExecutionCounts(long local, long workers) {}
@@ -101,7 +112,7 @@ public record BuildSessionRecord(
     public BuildSessionRecord withModules(java.util.List<String> modules) {
         return new BuildSessionRecord(sessionId, projectName, gitBranch, gitCommit, status, startedAt, finishedAt,
                 totalTests, passedTests, failedTests, skippedTests, totalBlobs, cachedBlobs, serialDurationMs,
-                wallDurationMs, failureReason, modules, runGroup, executionCounts, submissionOrigin);
+                wallDurationMs, failureReason, modules, runGroup, executionCounts, submissionOrigin, mavenSubmission);
     }
 
     /** Session without a failure reason (running or passed sessions). */
