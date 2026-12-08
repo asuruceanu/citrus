@@ -205,16 +205,25 @@ public final class JdbcProvisioningAuditStore {
                                     String state, long createdAt, Long observedAt, Long nextRetryAt, Long firstInconclusiveAt, Long terminatedAt) {}
 
     public List<ReservationDetail> reservations(String operation) {
+        return reservations(operation, 0, null);
+    }
+
+    public List<ReservationDetail> reservations(String operation, int offset, Integer limit) {
+        if (offset < 0 || (limit != null && (limit < 1 || limit > 1000))) {
+            throw new IllegalArgumentException("Invalid reservation page");
+        }
         return store.transact("read operation reservations", conn -> {
             try (var stmt = conn.prepareStatement("""
                     SELECT r.* FROM dist_worker_reservations r WHERE r.operation_id=? OR EXISTS (
                         SELECT 1 FROM dist_provisioning_events e WHERE e.reservation_id=r.reservation_id
                         AND (e.operation_id=? OR e.related_operation_id=?))
-                    ORDER BY r.created_at,r.reservation_id
-                    """)) {
+                    ORDER BY r.created_at,r.reservation_id OFFSET ? ROWS
+                    """ + (limit == null ? "" : " FETCH NEXT ? ROWS ONLY"))) {
                 stmt.setString(1, operation);
                 stmt.setString(2, operation);
                 stmt.setString(3, operation);
+                stmt.setInt(4, offset);
+                if (limit != null) stmt.setInt(5, limit);
                 try (var rows = stmt.executeQuery()) {
                     var reservations = new ArrayList<ReservationDetail>();
                     while (rows.next()) reservations.add(new ReservationDetail(rows.getString("reservation_id"),
@@ -228,19 +237,27 @@ public final class JdbcProvisioningAuditStore {
     }
 
     public List<Event> events(String operationId, long afterSequence, int limit) {
-        if (limit < 1 || limit > 1000) {
+        return events(operationId, afterSequence, limit, null, null);
+    }
+
+    public List<Event> events(String operationId, long afterSequence, int limit, String reservation, String outcome) {
+        if (limit < 1 || limit > 1000 || afterSequence < 0) {
             throw new IllegalArgumentException("Audit page size must be between 1 and 1000");
         }
         return store.transact("read provisioning history", conn -> {
             try (var stmt = conn.prepareStatement("""
                     SELECT * FROM dist_provisioning_events
                     WHERE (operation_id=? OR related_operation_id=?) AND sequence_id>?
-                    ORDER BY sequence_id FETCH FIRST ? ROWS ONLY
-                    """)) {
+                    """ + (reservation == null ? "" : " AND (reservation_id=? OR reservation_id IS NULL)")
+                    + (outcome == null ? "" : " AND outcome=?")
+                    + " ORDER BY sequence_id FETCH FIRST ? ROWS ONLY")) {
                 stmt.setString(1, operationId);
                 stmt.setString(2, operationId);
                 stmt.setLong(3, afterSequence);
-                stmt.setInt(4, limit);
+                int index = 4;
+                if (reservation != null) stmt.setString(index++, reservation);
+                if (outcome != null) stmt.setString(index++, Outcome.valueOf(outcome).name());
+                stmt.setInt(index, limit);
                 try (var rows = stmt.executeQuery()) {
                     var events = new ArrayList<Event>();
                     while (rows.next()) {

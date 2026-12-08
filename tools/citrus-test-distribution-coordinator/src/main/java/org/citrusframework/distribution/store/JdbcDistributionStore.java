@@ -58,6 +58,7 @@ import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.model.InputPreparation;
 import org.citrusframework.distribution.model.AgentPoolRecord;
 import org.citrusframework.distribution.model.BuildSessionRecord;
+import org.citrusframework.distribution.model.MavenSubmission;
 import org.citrusframework.distribution.model.CoordinatorEvent;
 import org.citrusframework.distribution.model.FailureOutput;
 import org.citrusframework.distribution.model.OutputChunk;
@@ -192,7 +193,8 @@ public class JdbcDistributionStore implements DistributionStore {
                         UpsertStatement.Column.keepIfNull("history_scope", "VARCHAR(1024)"),
                         UpsertStatement.Column.keepIfNull("max_retries", "INT"),
                         UpsertStatement.Column.keepIfNull("run_group", "VARCHAR(255)"),
-                        UpsertStatement.Column.keepIfNull("submission_origin", "VARCHAR(128)")));
+                        UpsertStatement.Column.keepIfNull("submission_origin", "VARCHAR(128)"),
+                        UpsertStatement.Column.keepIfNull("maven_submission_json", longText)));
         this.upsertAgentPoolSql = UpsertStatement.sql(dialect, "dist_agent_pools", List.of(col("pool_id", "VARCHAR(64)")),
                 List.of(col("display_name", "VARCHAR(255)"), col("capabilities_json", longText),
                         col("priority_order", "INT"), col("created_at", "BIGINT"), col("updated_at", "BIGINT"),
@@ -485,6 +487,7 @@ public class JdbcDistributionStore implements DistributionStore {
             ps.setObject(19, maxRetries, Types.INTEGER);
             ps.setString(20, s.runGroup());
             ps.setString(21, s.submissionOrigin());
+            ps.setString(22, s.mavenSubmission() == null ? null : DistributionJson.toJson(s.mavenSubmission()));
             ps.executeUpdate();
         }
     }
@@ -603,10 +606,26 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     @Override
+    public Optional<MavenSubmission> findMavenSubmission(String sessionId) {
+        try (Connection conn = connection();
+             PreparedStatement query = conn.prepareStatement("SELECT maven_submission_json FROM dist_sessions WHERE session_id=?")) {
+            query.setString(1, sessionId);
+            try (ResultSet rows = query.executeQuery()) {
+                String json = rows.next() ? rows.getString(1) : null;
+                return json == null ? Optional.empty() : Optional.of(DistributionJson.fromJson(json, MavenSubmission.class));
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to read Maven submission for " + sessionId, e);
+        }
+    }
+
+    private static final String SESSION_COLUMNS = "session_id, project_name, git_branch, git_commit, status, started_at, "
+            + "finished_at, total_tests, passed_tests, failed_tests, skipped_tests, total_blobs, cached_blobs, "
+            + "serial_duration_ms, wall_duration_ms, failure_reason, run_group, submission_origin";
+
+    @Override
     public Optional<BuildSessionRecord> findSession(String sessionId) {
-        String sql = "SELECT session_id, project_name, git_branch, git_commit, status, started_at, finished_at, " +
-                "total_tests, passed_tests, failed_tests, skipped_tests, total_blobs, cached_blobs, " +
-                "serial_duration_ms, wall_duration_ms, failure_reason, run_group, submission_origin FROM dist_sessions WHERE session_id=?";
+        String sql = "SELECT " + SESSION_COLUMNS + " FROM dist_sessions WHERE session_id=?";
         try (Connection conn = connection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, sessionId);
@@ -630,10 +649,10 @@ public class JdbcDistributionStore implements DistributionStore {
     @Override
     public List<BuildSessionRecord> listSessions(int limit, boolean completeGroups) {
         String selected = completeGroups
-                ? "SELECT s.* FROM dist_sessions s WHERE s.session_id IN (SELECT session_id FROM recent) "
+                ? "SELECT " + SESSION_COLUMNS + " FROM dist_sessions s WHERE s.session_id IN (SELECT session_id FROM recent) "
                     + "OR s.run_group IN (SELECT run_group FROM recent WHERE run_group IS NOT NULL)"
                 : "SELECT * FROM recent";
-        String sql = "WITH recent AS (SELECT * FROM dist_sessions ORDER BY started_at DESC, session_id FETCH FIRST ? ROWS ONLY), "
+        String sql = "WITH recent AS (SELECT " + SESSION_COLUMNS + " FROM dist_sessions ORDER BY started_at DESC, session_id FETCH FIRST ? ROWS ONLY), "
                 + "selected AS (" + selected + "), "
                 // Counted per location, like the session detail: a test that ran locally and on a worker counts in both.
                 + "counts AS (SELECT e.session_id, "

@@ -116,7 +116,7 @@ html[data-theme=light] .ctd-screen { color-scheme: light; --bg: #f5f7fa; --card:
 .ctd-screen .filters { flex-wrap: nowrap; }
 }
 @media (max-width:660px) {
-.ctd-screen .selectwrap select { max-width: 90px; }
+.ctd-screen .selectwrap select { max-width: 100%; }
 }
 @media (max-width:660px) {
 .ctd-screen .search { min-width: 0; }

@@ -40,6 +40,38 @@ it('shows each recorded origin across the overview, workers and retried waterfal
   await it.expect(page.locator('[aria-label^="Assignment origin · GitHub Actions"]').first()).toBeVisible();
 });
 
+it('opens the submitted Maven settings for the chosen run without following the row', async ({coordinator:c,actorCalled,page}) => {
+  await serveRetryOrigins(page);
+  await actorCalled(administrator).attemptsTo(setup(c.url,c.admin),signIn(c.url,c.admin),open(c.url,'sessions'));
+  const local = page.getByRole('button', {name:'Maven submission · Local · sess-origin'});
+  await local.click();
+  const dialog = page.getByRole('dialog', {name:'Maven submission'});
+  await it.expect(dialog).toContainText('Maven options and properties were not recorded');
+  await page.keyboard.press('Escape');
+  await it.expect(local).toBeFocused();
+  const group = page.getByRole('button', {name:'Maven submission · Mixed origins · mixed-build'});
+  await group.click();
+  await it.expect(dialog).toContainText('GitHub Actions');
+  await it.expect(dialog).toContainText('core/citrus-base');
+  await it.expect(dialog).toContainText('-ntp');
+  await it.expect(dialog).toContainText('-Dcitrus.test.distribution.partitionPolicy');
+  await it.expect(dialog).toContainText('LPT');
+  await it.expect(dialog).toContainText('Value hidden');
+  await dialog.getByLabel('Shard').selectOption({index:1});
+  await it.expect(dialog).toContainText('shard-two');
+  await it.expect(dialog).not.toContainText('LPT');
+  await dialog.getByRole('button', {name:'Close'}).click();
+  await it.expect(group).toBeFocused();
+  await it.expect(page).toHaveURL(/#sessions$/);
+  await page.route('**/api/v1/sessions/sess-origin/maven-submission', async route => {
+    await page.context().clearCookies();
+    await route.fulfill({status:401});
+  });
+  await local.click();
+  await it.expect(page.locator('dialog.submission-dialog')).toHaveCount(0);
+  await it.expect(page.getByRole('heading', {name:'Sign in to your dashboard'})).toBeVisible();
+});
+
 it('creates an independently managed pool on a narrow screen in one step', async ({coordinator:c,actorCalled,page}) => {
   await actorCalled(administrator).attemptsTo(setup(c.url,c.admin),signIn(c.url,c.admin),open(c.url,'pools'));
   await page.setViewportSize({width:390,height:844});

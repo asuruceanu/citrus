@@ -188,6 +188,15 @@ class JdbcDistributionStoreTest {
         assertOperationOutcome(audit, session, "PASSED");
         assertThat(reservations.reserve("replacement", other, other, "ACCEPTED", Map.of(), 14)).isTrue();
         assertOperationOutcome(audit, other, "FAILED");
+        var allReservations = audit.reservations(other);
+        assertThat(allReservations.size()).isGreaterThan(2);
+        assertThat(audit.reservations(other, 1, 2)).containsExactlyElementsOf(allReservations.subList(1, 3));
+        assertThat(audit.events(other, 0, 1, null, "FAILED")).singleElement()
+                .satisfies(event -> assertThat(event.eventId()).isEqualTo("conflict/RESERVED"));
+        var selected = audit.events(session, 0, 1, id, null).getFirst();
+        assertThat(audit.events(session, selected.sequence(), 1, id, null)).singleElement()
+                .satisfies(event -> assertThat(event.sequence()).isGreaterThan(selected.sequence()));
+        assertThat(audit.events(session, 0, 10, "absent", null)).isEmpty();
 
         audit.open("cancel", "pool", session, "launcher", "DEMAND", 15);
         assertThat(reservations.requestRelease("replacement", 16)).isTrue();

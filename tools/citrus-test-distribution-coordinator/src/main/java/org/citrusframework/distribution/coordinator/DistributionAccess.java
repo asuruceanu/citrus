@@ -89,7 +89,7 @@ final class DistributionAccess {
                 throw new JdbcBrowserSessionStore.Forbidden();
             }
             String operation = parts.length == 5 ? "" : parts[5];
-            if (method.equals("GET") && (operation.isEmpty() || operation.equals("placement") || operation.equals("events") || operation.startsWith("test-logs") || operation.startsWith("test-log-blobs/")
+            if (method.equals("GET") && (operation.isEmpty() || operation.equals("placement") || operation.equals("maven-submission") || operation.equals("events") || operation.startsWith("test-logs") || operation.startsWith("test-log-blobs/")
                     || operation.startsWith("partitions/") || operation.startsWith("output-blobs/"))) {
                 require(caller, "runs.read");
             } else if (method.equals("DELETE") && operation.startsWith("test-log-blobs/")) {

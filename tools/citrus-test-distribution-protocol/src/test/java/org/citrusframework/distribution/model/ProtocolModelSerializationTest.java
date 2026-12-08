@@ -31,6 +31,23 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class ProtocolModelSerializationTest {
 
     @Test
+    void boundsMavenPropertiesAndKeepsDisplayableSettingsAheadOfHiddenNames() {
+        var properties = new java.util.LinkedHashMap<String, String>();
+        for (int i = 0; i < 100; i++) properties.put("custom." + i, "private");
+        properties.put("maven.repo.local", "/repo");
+        var snapshot = new MavenSubmission(properties, "", false);
+        assertThat(snapshot.truncated()).isTrue();
+        assertThat(snapshot.properties()).hasSize(64).containsEntry("maven.repo.local", "/repo");
+        assertThat(DistributionJson.toJson(snapshot)).doesNotContain("private");
+        properties.clear();
+        for (int i = 0; i < 100; i++) properties.put("x".repeat(180) + i, "private");
+        snapshot = new MavenSubmission(properties, "", false);
+        assertThat(snapshot.properties().size()).isLessThan(64);
+        assertThat(snapshot.truncated()).isTrue();
+        assertThat(DistributionJson.fromJson(DistributionJson.toJson(snapshot), MavenSubmission.class)).isEqualTo(snapshot);
+    }
+
+    @Test
     void shouldRoundTripAgentPoolsAndRegistrationKeys() {
         Map<String, String> capabilities = Map.of("docker", "true");
         var pool = new AgentPoolRecord("p1", "Linux workers", capabilities, 0, 400L, 500L);

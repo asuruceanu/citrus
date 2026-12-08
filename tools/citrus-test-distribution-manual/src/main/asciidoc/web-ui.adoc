@@ -47,6 +47,8 @@ image::ctd/sessions.png[Build Sessions showing the Orders integration run on the
 
 Build Sessions (`#sessions`) are named after the root Maven project; point at the name to see the modules the session ran. Filter by session ID, Git branch, commit SHA or project name, and by status: `ALL`, `RUNNING`, `PASSED`, `FAILED` or `ABORTED`. A `RUNNING` session shows test progress, the blob cache hit rate and the elapsed time as partitions and `@LocalOnly` tests report.
 
+Select the *Local* or *GitHub Actions* icon beside a session to open *Maven submission*. For grouped builds, use *Shard* to see each invocation separately. The Maven extension records user properties when it creates the session, including the resolved values of repository paths, partition policy, pool, thresholds and run group. Other property names can appear with *Value hidden* to protect credentials. The popup loads these details on demand and indicates when the property count or size limit omitted additional settings. The popup also shows recorded project selectors (`-pl`) and the no-transfer-progress switch (`-ntp`) when observed. For sessions without a submission snapshot, it shows the available run context.
+
 A session page (`#session/<sessionId>/<tab>`) shows five counts: *Passed Tests*, *Failed Tests*, *Flaky Recovered*, *Wall vs Serial Time* and *Blob Cache Hit*. While the session is `RUNNING`, *✕ Abort Session* stops it. A `FAILED` session shows a banner with the failure reason, for example the failing module and its number of failed tests. The page has four tabs: *Waterfall & Partitions* (`waterfall`), *Test Executions* (`tests`), *Failing Tests* (`failures`) and *Changed Files* (`files`).
 
 === Session Waterfall
@@ -173,7 +175,7 @@ image::ctd/provisioned-pool.png[Pool provisioning settings and runner profile,li
 
 Build Sessions shows where Maven submitted the build. Workers and the session waterfall show where each worker or assignment attempt ran. A workstation submission can have Actions attempts, including a retry on another worker. Older records can lack an origin.
 
-Administrators can open *Administration → Provisioning audit log*, search by pool, session or request ID, and select an operation. Its history shows each observed step, worker reservation, outcome and available failure diagnostic. A queued run alone does not establish a quota problem.
+Administrators can open *Administration → Provisioning audit log*, search by pool, session or request ID, and select an operation. The operations list shows 20 matches per page. Open an operation to page through its reservations (10 per page) and observed steps (25 per page) independently. Expand a reservation for worker and provider details, or select its ID in the step filter to show its history alongside operation-wide events. Failed operations show the first failure even when that step is on a later page. A queued run alone does not establish a quota problem.
 
 ==== Pool capabilities
 

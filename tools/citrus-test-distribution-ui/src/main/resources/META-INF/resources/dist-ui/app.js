@@ -12,6 +12,7 @@ import { client } from './auth/client.js';
 import { startNavigation, accountMenu, dashboardPermissions } from './auth/navigation.js';
 import { html } from './vendor/htm-mini.js';
 import { openPicker } from './search-picker.js';
+import { submissionButton } from './maven-submission.js';
 import { draftBinding, editor as provisioningEditor } from './provisioning/settings.js';
 import { originLabel, originIcon, originIndicator, originHint, showHint } from './provisioning/origins.js';
 import { renderUsageChart } from './usage-chart.js';
@@ -1082,6 +1083,11 @@ function renderLocationCounts(counts) {
   return counts?.local > 0 ? html`<div class="kpi-meta">Distinct tests · ${counts.local.toLocaleString()} local · ${counts.workers.toLocaleString()} on workers</div>` : null;
 }
 
+function gitLabel(value) {
+  const label = value?.trim();
+  return label && label.toLowerCase() !== 'unknown' ? label : '—';
+}
+
 function renderRunGroup(group, showActions) {
   const expanded = state.expandedRunGroups.has(group.runGroup);
   const shards = group.shards;
@@ -1094,12 +1100,12 @@ function renderRunGroup(group, showActions) {
   const tests = shards.reduce((sum, shard) => sum + shard.totalTests, 0);
   const startedAt = Math.min(...shards.map(s => s.startedAt));
   const finishedAt = counts.has('RUNNING') ? Date.now() : Math.max(...shards.map(s => s.finishedAt));
-  const branches = new Set(shards.map(s => s.gitBranch || 'local'));
-  const commits = new Set(shards.map(s => s.gitCommit));
+  const branches = new Set(shards.map(s => gitLabel(s.gitBranch)));
+  const commits = new Set(shards.map(s => gitLabel(s.gitCommit)));
   const action = expanded ? 'Hide' : 'Show';
   return html`<tr class="shard-group-row">
     <td>
-      <div class="origin-line"><strong>Sharded build</strong>${originIndicator(shards.map(s => s.submissionOrigin), 'Maven submission')}</div>
+      <div class="origin-line"><strong>Sharded build</strong>${submissionButton(shards, group.runGroup)}</div>
       <div class="shard-group-id mono">${group.runGroup}</div>
       <button class="btn btn-sm" type="button" data-focus-id=${'run-group-' + group.runGroup}
         aria-label=${action + ' shards for ' + group.runGroup}
@@ -1109,8 +1115,8 @@ function renderRunGroup(group, showActions) {
           renderApp();
         }}>${action} ${shards.length} ${shards.length === 1 ? 'shard' : 'shards'}</button>
     </td>
-    <td>${branches.size === 1 ? shards[0].gitBranch || 'local' : 'Multiple branches'}
-      <div class="shard-group-id mono">${commits.size === 1 ? (shards[0].gitCommit || '').slice(0, 10) : 'Multiple commits'}</div>
+    <td>${branches.size === 1 ? gitLabel(shards[0].gitBranch) : 'Multiple branches'}
+      <div class="shard-group-id mono">${commits.size === 1 ? gitLabel(shards[0].gitCommit).slice(0, 10) : 'Multiple commits'}</div>
     </td>
     <td><div class="shard-status-list">${[...counts].map(([status, count]) => html`
       <span class=${'badge badge-' + status.toLowerCase()}>${count} ${status.toLowerCase()}</span>
@@ -1180,10 +1186,10 @@ function renderSessionsTable(rows, showActions = false) {
               <tr class="clickable-row" onClick=${() => loadSessionDetail(s.sessionId, true)}>
                 <td>
                   ${s.runGroup ? html`<div class="shard-child">
-                    <div class="origin-line"><strong>${s.projectName || 'Shard'}</strong>${originIndicator([s.submissionOrigin], 'Maven submission')}</div>
+                    <div class="origin-line"><strong>${s.projectName || 'Shard'}</strong>${submissionButton([s])}</div>
                     <div class="mono shard-group-id">${s.sessionId}</div>
                   </div>` : html`
-                    <div class="origin-line"><strong class="mono" style="color:var(--citrus-orange-deep)">${s.sessionId}</strong>${originIndicator([s.submissionOrigin], 'Maven submission')}</div>
+                    <div class="origin-line"><strong class="mono" style="color:var(--citrus-orange-deep)">${s.sessionId}</strong>${submissionButton([s])}</div>
                     <div style="font-size:11.5px;color:var(--text-muted)">${s.projectName || 'citrus'}</div>
                   `}
                   ${Array.isArray(s.modules) && s.modules.length > 0 ? html`
@@ -1191,8 +1197,8 @@ function renderSessionsTable(rows, showActions = false) {
                   ` : null}
                 </td>
                 <td>
-                  <div style="font-weight:600">${s.gitBranch || 'local'}</div>
-                  <div class="mono" style="font-size:11.5px;color:var(--text-muted)">${(s.gitCommit || '').slice(0, 10) || 'working-tree'}</div>
+                  <div style="font-weight:600">${gitLabel(s.gitBranch)}</div>
+                  <div class="mono" style="font-size:11.5px;color:var(--text-muted)">${gitLabel(s.gitCommit).slice(0, 10)}</div>
                 </td>
                 <td title=${s.failureReason || ''}>${statusBadge(s.status)}</td>
                 <td>
@@ -1967,10 +1973,11 @@ function renderSessionDetail() {
             <span class="mono">${session.sessionId}</span>
             ${statusBadge(session.status)}
             ${renderSpeedupBadge(session, true)}
+            ${submissionButton([session])}
           </h1>
           <p class="page-subtitle">
             Project <strong>${session.projectName || 'citrus'}</strong>
-            ${Array.isArray(session.modules) && session.modules.length > 0 ? html` · <span class="session-modules" title=${session.modules.join('\n')}>${modulesLabel(session)}</span>` : null}${' '}· Branch <strong class="mono">${session.gitBranch || 'local'}</strong> · Commit <code class="mono">${session.gitCommit || 'HEAD'}</code> · Started ${formatAgo(session.startedAt)}
+            ${Array.isArray(session.modules) && session.modules.length > 0 ? html` · <span class="session-modules" title=${session.modules.join('\n')}>${modulesLabel(session)}</span>` : null}${' '}· Branch <strong class="mono">${gitLabel(session.gitBranch)}</strong> · Commit <code class="mono">${gitLabel(session.gitCommit)}</code> · Started ${formatAgo(session.startedAt)}
           </p>
         </div>
 
@@ -1988,8 +1995,8 @@ function renderSessionDetail() {
                 selected: session.sessionId, recentLimit: 8,
                 options: [...state.sessions].sort((a, b) => b.startedAt - a.startedAt).map(s => ({
                   key: s.sessionId, label: s.projectName || s.sessionId, status: s.status,
-                  detail: [s.gitBranch, s.startedAt && new Date(s.startedAt).toLocaleString(), s.sessionId].filter(Boolean).join(' · '),
-                  commit: s.gitCommit
+                  detail: [gitLabel(s.gitBranch), s.startedAt && new Date(s.startedAt).toLocaleString(), s.sessionId].filter(Boolean).join(' · '),
+                  commit: gitLabel(s.gitCommit)
                 })),
                 onSelect: id => loadSessionDetail(id)
               })}>Switch session</button>
@@ -3399,8 +3406,8 @@ function renderHistoryRuns(details) {
                     <li class="history-run-group">
                       <div class="history-run-session">
                         <div>
-                          <div class="history-run-session-title">${recent.gitBranch || 'Session'}
-                            ${recent.gitCommit ? html`<code>${recent.gitCommit.slice(0, 8)}</code>` : null}
+                          <div class="history-run-session-title">${gitLabel(recent.gitBranch)}
+                            <code>${gitLabel(recent.gitCommit).slice(0, 8)}</code>
                           </div>
                           <div class="history-test-context">${recent.recordedAt > 0 ? new Date(recent.recordedAt).toLocaleString() : ''}
                             ${recent.sessionId ? html`<span class="mono"> · ${recent.sessionId}</span>` : null}
@@ -4098,6 +4105,7 @@ function renderMainView() {
 }
 
 let renderedRoute;
+let renderAfterPicker;
 
 function applyPendingLogView(root) {
   const logBody = pendingLogScroll && root.querySelector('#test-log-body');
@@ -4132,6 +4140,12 @@ export function renderApp() {
   // A test window or a change of history filter keeps focus and scroll on the underlying page.
   const route = state.view === 'history' ? '#history' : detailRouteOf(buildHash());
   const samePage = route === renderedRoute;
+  // Replacing the select dismisses its platform picker, even if focus is restored.
+  clearTimeout(renderAfterPicker);
+  if (samePage && !state.authError && window.CSS?.supports('selector(select:open)') && root.querySelector('select:open')) {
+    renderAfterPicker = setTimeout(renderApp, 250);
+    return;
+  }
   const pageX = window.scrollX;
   const pageY = window.scrollY;
   const offsets = new Map();
@@ -4272,7 +4286,7 @@ function startDashboard() {
 
 function stopDashboard() {
   dashboardActive = false;
-  for (const dialog of document.querySelectorAll('body > dialog.record-delete-dialog')) {
+  for (const dialog of document.querySelectorAll('body > dialog:is(.record-delete-dialog, .submission-dialog)')) {
     dialog.close();
     dialog.remove();
   }
