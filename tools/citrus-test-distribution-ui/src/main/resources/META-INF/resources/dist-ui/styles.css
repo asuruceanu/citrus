@@ -2251,29 +2251,53 @@ a.brand { color: var(--nav-text); text-decoration: none; }
   .field-tip [role=tooltip] { left: auto; right: 0; }
 }
 
-.audit-page { width: 100%; }
-.audit-tools { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 20px 0; }
-.audit-tools input { flex: 1; min-width: 12rem; }
-.audit-workspace { display: grid; grid-template-columns: minmax(13rem,1fr) minmax(0,2.4fr); gap: 16px; align-items: start; }
-.audit-case { display: grid; gap: 5px; width: 100%; text-align: left; font: inherit; color: inherit; background: transparent; border: 0; border-bottom: 1px solid var(--border-color); padding: 14px; cursor: pointer; overflow-wrap: anywhere; }
-.audit-case[aria-pressed=true] { box-shadow: inset 3px 0 var(--citrus-orange); background: rgba(245,146,29,.08); }
-.audit-case small, .audit-case time { color: var(--text-secondary); }
-.audit-detail { padding: 20px; overflow-wrap: anywhere; }
-.audit-detail h2, .audit-detail h3 { margin: 0 0 8px; }
-.audit-detail .first-failure:not(:empty) { border-left: 3px solid var(--rose-text); padding: 10px; }
-.audit-timeline { list-style: none; padding: 0; }
-.audit-step { padding: 9px 0; border-bottom: 1px solid var(--border-color); }
-.audit-step summary { cursor: pointer; }
-.audit-outcome { display: inline-block; border: 1px solid currentColor; border-radius: 1rem; padding: 1px 8px; font-size: .8rem; }
-.audit-outcome[data-outcome=PASSED] { color: var(--emerald-text); }
-.audit-outcome[data-outcome=FAILED] { color: var(--rose-text); }
-.audit-outcome[data-outcome=WAITING] { color: var(--amber-text); }
-@media (max-width: 740px) { .audit-workspace { grid-template-columns: minmax(0,1fr); } }
-
-.account-main:has(.audit-page) { width: min(100%, 1280px); }
-.audit-page .section-nav { display: flex; flex-wrap: wrap; gap: 16px; margin-bottom: 24px; }
-.audit-page .section-nav a { color: var(--text-secondary); }
-.audit-page .section-nav [aria-current] { color: var(--text-primary); font-weight: 600; }
-
-.audit-title { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
-.audit-case .audit-outcome { justify-self: start; }
+.account-main:has(.audit-page) { width: 100%; padding: 24px clamp(14px, 2.5vw, 40px) 48px; }
+.audit-page .section-nav { display: flex; flex-wrap: wrap; gap: 4px 20px; margin-bottom: 24px; border-bottom: 1px solid var(--border-color); }
+.audit-page .section-nav a { padding: 8px 0; color: var(--text-secondary); text-decoration: none; }
+.audit-page .section-nav a:hover { color: var(--text-primary); }
+.audit-page .section-nav [aria-current] { color: var(--text-primary); font-weight: 600; box-shadow: inset 0 -2px var(--citrus-orange); }
+.audit-tools { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 12px; margin: 20px 0; }
+.audit-tools label, .audit-block label { display: grid; gap: 5px; font-size: 13px; font-weight: 600; color: var(--text-secondary); }
+.audit-tools .audit-search { flex: 1 1 18rem; }
+.audit-tools .search-input { width: 100%; min-width: 0; min-height: 38px; }
+.audit-tools .btn { min-height: 38px; }
+.audit-workspace { display: grid; grid-template-columns: minmax(16rem, 1fr) minmax(0, 2fr); align-items: start; gap: 16px; }
+.audit-index > h2, .audit-title h2 { margin: 0; font-size: 18px; }
+.audit-index > h2 { padding: 16px 16px 0; }
+.audit-index, .audit-detail { min-width: 0; }
+.audit-list { max-height: 72vh; overflow-y: auto; }
+.audit-case { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center; gap: 5px 8px; width: 100%; padding: 12px 16px; text-align: start; font: inherit; color: inherit; background: transparent; border: 0; border-top: 1px solid var(--border-color); cursor: pointer; overflow-wrap: anywhere; }
+.audit-case:hover { background: var(--bg-hover); }
+.audit-case:focus-visible { outline-offset: -3px; }
+.audit-case[aria-pressed=true] { box-shadow: inset 3px 0 var(--citrus-orange); background: var(--citrus-orange-soft); }
+.audit-case small, .audit-case time, .audit-request-id { grid-column: 1 / -1; color: var(--text-secondary); font-size: 12px; }
+.audit-request-id { font-family: ui-monospace, monospace; }
+.audit-pager { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-block: 10px; }
+.audit-index > .audit-pager { padding-inline: 16px; }
+.audit-pager [role=status] { flex: 1; font-size: 12px; font-variant-numeric: tabular-nums; color: var(--text-secondary); }
+.audit-pager .btn { font-size: 12px; padding: 5px 9px; }
+.audit-pager .btn:disabled { opacity: .45; cursor: default; }
+.audit-pager [hidden], .audit-block [hidden] { display: none; }
+.audit-detail { padding: clamp(16px, 2vw, 28px); overflow-wrap: anywhere; scroll-margin-top: 68px; }
+.audit-title, .audit-reservation summary { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.audit-facts { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,15rem),1fr)); gap: 12px 20px; margin: 18px 0; }
+.audit-facts dt, .audit-reservation small, .audit-step small { color: var(--text-secondary); font-size: 12px; }
+.audit-facts dd { margin: 3px 0 0; }
+.audit-counts { font-variant-numeric: tabular-nums; }
+.audit-detail .first-failure:not(:empty) { border-left: 3px solid var(--rose-text); padding: 10px; background: var(--rose-bg); }
+.audit-block { margin-top: 20px; border-top: 1px solid var(--border-color); padding-top: 16px; }
+.audit-block h3 { margin: 0 0 6px; font-size: 16px; }
+.audit-block select { width: fit-content; min-width: 0; max-width: 100%; }
+.audit-timeline { list-style: none; margin: 0; padding: 0; }
+.audit-step, .audit-reservation { border-top: 1px solid var(--border-color); }
+.audit-step summary, .audit-reservation summary { padding: 10px 0; cursor: pointer; }
+.audit-reservation summary { display: list-item; }
+.audit-step small { display: block; margin-top: 3px; }
+.audit-outcome { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 1rem; font-size: 12px; font-weight: 600; }
+.audit-outcome[data-outcome=PASSED] { color: var(--emerald-text); background: var(--emerald-bg); }
+.audit-outcome[data-outcome=FAILED] { color: var(--rose-text); background: var(--rose-bg); }
+.audit-outcome[data-outcome=WAITING] { color: var(--amber-text); background: var(--amber-bg); }
+@media (max-width: 740px) {
+  .audit-workspace { grid-template-columns: minmax(0,1fr); }
+  .audit-list { max-height: 40vh; }
+}
