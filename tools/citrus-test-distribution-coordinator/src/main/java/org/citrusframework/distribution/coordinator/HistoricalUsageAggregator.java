@@ -136,7 +136,7 @@ final class HistoricalUsageAggregator {
                 continue;
             }
             List<PoolSampleBucket> compatible = pools.stream().filter(p -> !p.deleted() && !Boolean.FALSE.equals(p.eligibleForUnbound()))
-                    .filter(p -> CapabilityMatcher.matches(job.requiredCapabilities(), p.capabilities())).toList();
+                    .filter(p -> CapabilityMatcher.matchesPool(job.requiredCapabilities(), p.capabilities())).toList();
             if (!compatible.isEmpty()) {
                 demands.add(new Demand(job, compatible, new TreeMap<>(job.requiredCapabilities()).toString()));
             }

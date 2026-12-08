@@ -2454,7 +2454,7 @@ public final class SessionCoordinator {
                 && (conn.transferHash == null || now < conn.transferExpiry)
                 && conn.lastHeartbeatAt >= now - config.leaseTimeoutMs()
                 && conn.expiredWarning(now) == null
-                && (conn.pool == null || (current != null && (current.provisioningRevision() != null || CapabilityMatcher.matches(requirements, current.capabilities()))))
+                && (conn.pool == null || (current != null && (current.provisioningRevision() != null || CapabilityMatcher.matchesPool(requirements, current.capabilities()))))
                 && CapabilityMatcher.matches(requirements, conn.capabilities);
     }
 
@@ -2552,7 +2552,7 @@ public final class SessionCoordinator {
     /** Workers that pools able to run these requirements may still add, as set by their split-ahead headroom. */
     private int splitAheadHeadroom(Map<String, String> requirements) {
         return pools.ordered().stream().filter(pool -> pool.provisioningRevision() == null)
-                .filter(pool -> CapabilityMatcher.matches(requirements, pool.capabilities()))
+                .filter(pool -> CapabilityMatcher.matchesPool(requirements, pool.capabilities()))
                 .mapToInt(AgentPoolRecord::splitAheadWorkers)
                 .sum();
     }

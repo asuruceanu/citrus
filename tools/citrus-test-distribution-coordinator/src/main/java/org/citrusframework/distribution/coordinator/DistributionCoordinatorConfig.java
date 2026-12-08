@@ -52,6 +52,7 @@ public final class DistributionCoordinatorConfig {
     private final int maxWavesPerWorker;
     private final long leaseTimeoutMs;
     private final boolean requireAgentPool;
+    private final boolean allowInsecureHttp;
     private final long keyRevocationGraceMs;
     private final long poolDriftGraceMs;
     private final long usageSampleIntervalMs;
@@ -82,6 +83,7 @@ public final class DistributionCoordinatorConfig {
         this.maxWavesPerWorker = Math.max(0, builder.maxWavesPerWorker);
         this.leaseTimeoutMs = builder.leaseTimeoutMs;
         this.requireAgentPool = builder.requireAgentPool;
+        this.allowInsecureHttp = builder.allowInsecureHttp;
         this.keyRevocationGraceMs = builder.keyRevocationGraceMs;
         this.poolDriftGraceMs = builder.poolDriftGraceMs;
         this.usageSampleIntervalMs = builder.usageSampleIntervalMs;
@@ -173,6 +175,14 @@ public final class DistributionCoordinatorConfig {
         return requireAgentPool;
     }
 
+    /**
+     * Whether the coordinator may listen on a non-loopback address without a TLS certificate, serving plain HTTP.
+     * Off by default.
+     */
+    public boolean allowInsecureHttp() {
+        return allowInsecureHttp;
+    }
+
     public long keyRevocationGraceMs() {
         return keyRevocationGraceMs;
     }
@@ -241,6 +251,7 @@ public final class DistributionCoordinatorConfig {
         private int maxWavesPerWorker = DistributionSettings.getCoordinatorMaxWavesPerWorker();
         private long leaseTimeoutMs = 60_000L;
         private boolean requireAgentPool = DistributionSettings.isCoordinatorRequireAgentPool();
+        private boolean allowInsecureHttp = DistributionSettings.isAllowInsecureHttp();
         private long keyRevocationGraceMs = 3_600_000L;
         private long poolDriftGraceMs = 14_400_000L;
         private long usageSampleIntervalMs = 15_000L;
@@ -327,6 +338,11 @@ public final class DistributionCoordinatorConfig {
 
         public Builder requireAgentPool(boolean requireAgentPool) {
             this.requireAgentPool = requireAgentPool;
+            return this;
+        }
+
+        public Builder allowInsecureHttp(boolean allowInsecureHttp) {
+            this.allowInsecureHttp = allowInsecureHttp;
             return this;
         }
 

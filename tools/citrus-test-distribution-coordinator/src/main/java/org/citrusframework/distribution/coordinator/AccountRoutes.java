@@ -115,7 +115,7 @@ final class AccountRoutes {
             boolean remember = Boolean.parseBoolean(ctx.request().getParam("rememberMe"));
             ctx.response().putHeader("Cache-Control", "no-store");
             ctx.vertx().executeBlocking(() -> github.begin(remember), false).onSuccess(start -> {
-                BrowserSessionRoutes.setCookie(ctx, "CTD_GH_" + start.state(), start.browser(), 600);
+                browserSessions.setCookie(ctx, "CTD_GH_" + start.state(), start.browser(), 600);
                 ctx.redirect(start.location());
             }).onFailure(error -> githubFailure(ctx));
         });
@@ -131,10 +131,10 @@ final class AccountRoutes {
             String code = ctx.request().getParam("error") == null ? ctx.request().getParam("code") : null;
             String oldSession = BrowserSessionRoutes.cookie(ctx, BrowserSessionRoutes.SESSION);
             String oldRemember = BrowserSessionRoutes.cookie(ctx, BrowserSessionRoutes.REMEMBER);
-            BrowserSessionRoutes.setCookie(ctx, cookie, "", 0);
+            browserSessions.setCookie(ctx, cookie, "", 0);
             github.complete(state, browser, code, oldSession, oldRemember).onSuccess(result -> {
-                BrowserSessionRoutes.setCookie(ctx, BrowserSessionRoutes.SESSION, result.session(), -1);
-                BrowserSessionRoutes.setCookie(ctx, BrowserSessionRoutes.REMEMBER, result.remember() == null ? "" : result.remember(),
+                browserSessions.setCookie(ctx, BrowserSessionRoutes.SESSION, result.session(), -1);
+                browserSessions.setCookie(ctx, BrowserSessionRoutes.REMEMBER, result.remember() == null ? "" : result.remember(),
                         result.remember() == null ? 0 : SessionService.REMEMBER_LIFETIME.toSeconds());
                 ctx.redirect("/ui/index.html");
             }).onFailure(error -> githubFailure(ctx));

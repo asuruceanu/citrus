@@ -45,28 +45,34 @@
         <version>${asciidoctor.maven.plugin.version}</version>
         <executions>
           <execution>
-            <id>dashboard-help</id>
+            <id>help</id>
             <phase>generate-resources</phase>
             <goals>
               <goal>process-asciidoc</goal>
             </goals>
             <configuration>
-              <sourceDirectory>${project.basedir}/../../src/manual</sourceDirectory>
-              <sourceDocumentName>tools-test-distribution-dashboard.adoc</sourceDocumentName>
+              <sourceDirectory>${project.basedir}/../citrus-test-distribution-manual/src/main/asciidoc</sourceDirectory>
+              <sourceDocumentName>index.adoc</sourceDocumentName>
               <outputDirectory>${project.build.outputDirectory}/META-INF/resources/dist-ui/help</outputDirectory>
               <outputFile>index.html</outputFile>
               <attributes>
                 <docinfo>shared-head,private-head</docinfo>
                 <nofooter>true</nofooter>
+                <!-- Served by the coordinator: no web fonts or icon fonts from a CDN. -->
+                <webfonts>false</webfonts>
+                <icons>false</icons>
                 <toc>left</toc>
-                <toc-title>Dashboard guide</toc-title>
-                <toclevels>2</toclevels>
+                <toc-title>User manual</toc-title>
+                <toclevels>3</toclevels>
+                <citrus-version>${project.version}</citrus-version>
+                <slf4j-version>${slf4j.version}</slf4j-version>
               </attributes>
               <resources>
                 <resource>
-                  <directory>${project.basedir}/../../src/manual</directory>
+                  <directory>${project.basedir}/../citrus-test-distribution-manual/src/main/asciidoc</directory>
                   <includes>
                     <include>images/ctd/*.png</include>
+                    <include>images/ctd/*.svg</include>
                   </includes>
                 </resource>
               </resources>

@@ -125,9 +125,7 @@ public final class DistributionWorkerClient implements AutoCloseable {
             return;
         }
         try {
-            if (!"https".equalsIgnoreCase(URI.create(config.coordinatorUrl()).getScheme())) {
-                throw new IllegalStateException("CITRUS_DIST_COORDINATOR_URL must use HTTPS");
-            }
+            requireSecureScheme(config);
             requireSetting(config.poolId(), "CITRUS_DIST_WORKER_POOL");
             requireSetting(config.registrationKeyId(), "CITRUS_DIST_WORKER_REGISTRATION_KEY_ID");
             requireSetting(config.registrationKey(), "CITRUS_DIST_WORKER_REGISTRATION_KEY");
@@ -343,14 +341,21 @@ public final class DistributionWorkerClient implements AutoCloseable {
             if (err != null) {
                 Throwable cause = err;
                 while (cause.getCause() != null && !(cause instanceof java.net.http.WebSocketHandshakeException)) cause = cause.getCause();
-                boolean denied = cause instanceof java.net.http.WebSocketHandshakeException handshake
-                        && handshake.getResponse().statusCode() == 401;
+                int status = cause instanceof java.net.http.WebSocketHandshakeException handshake
+                        ? handshake.getResponse().statusCode() : -1;
+                boolean denied = status == 401;
                 synchronized (this) {
                     if (connection != listener) return;
                     connection = null;
                     if (denied) {
-                        rejectionReason = new WorkerRejectedPayload("INVALID_REGISTRATION_KEY", "Worker upgrade credentials were rejected");
+                        rejectionReason = new WorkerRejectedPayload("INVALID_REGISTRATION_KEY", upgradeRejectedMessage(config));
                         registeredLatch.countDown();
+                    } else if (status == 426) {
+                        // The coordinator refuses plain HTTP; retry so the worker connects once it allows it.
+                        LOG.warn("Worker {} was refused by {}: the coordinator requires TLS; set "
+                                + "CITRUS_DIST_ALLOW_INSECURE_HTTP=true on the coordinator", config.workerId(),
+                                config.coordinatorUrl());
+                        scheduleReconnect();
                     } else {
                         LOG.warn("Worker {} failed to connect to {}", config.workerId(), config.coordinatorUrl());
                         scheduleReconnect();
@@ -388,8 +393,40 @@ public final class DistributionWorkerClient implements AutoCloseable {
         ws.request(1);
     }
 
+    /**
+     * Accepts an {@code https://} coordinator URL, and an {@code http://} one only when plain HTTP is allowed.
+     *
+     * @throws IllegalStateException for any other scheme, or for {@code http://} without the opt-in
+     */
+    static void requireSecureScheme(DistributionWorkerConfig config) {
+        String scheme = URI.create(config.coordinatorUrl()).getScheme();
+        if ("https".equalsIgnoreCase(scheme)) {
+            return;
+        }
+        if ("http".equalsIgnoreCase(scheme) && config.allowInsecureHttp()) {
+            LOG.warn("Worker {} connects to {} over plain HTTP: the registration key and test traffic are not "
+                    + "encrypted", config.workerId(), config.coordinatorUrl());
+            return;
+        }
+        throw new IllegalStateException("CITRUS_DIST_COORDINATOR_URL must use HTTPS"
+                + ("http".equalsIgnoreCase(scheme)
+                        ? "; set CITRUS_DIST_ALLOW_INSECURE_HTTP=true to allow plain HTTP" : ""));
+    }
+
+    static String upgradeRejectedMessage(DistributionWorkerConfig config) {
+        return "Worker upgrade credentials were rejected" + (config.coordinatorUrl().regionMatches(true, 0, "http:", 0, 5)
+                ? "; over plain HTTP the coordinator must also set CITRUS_DIST_ALLOW_INSECURE_HTTP=true" : "");
+    }
+
+    static URI buildWsUri(DistributionWorkerConfig config) {
+        String url = config.coordinatorUrl();
+        int separator = url.indexOf("://");
+        String scheme = "http".equalsIgnoreCase(url.substring(0, Math.max(separator, 0))) ? "ws://" : "wss://";
+        return URI.create(scheme + url.substring(separator + 3) + "/ws/v1/worker");
+    }
+
     private URI buildWsUri() {
-        return URI.create("wss://" + config.coordinatorUrl().substring("https://".length()) + "/ws/v1/worker");
+        return buildWsUri(config);
     }
 
     private void scheduleReconnect() {

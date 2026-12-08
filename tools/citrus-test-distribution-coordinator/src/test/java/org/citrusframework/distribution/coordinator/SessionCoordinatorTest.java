@@ -2439,6 +2439,29 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void poolWithoutDeclaredCapabilitiesRunsForkedPartitionsButNotUndeclaredRequirements() {
+        useControlledClock(false);
+        var plain = coordinator.createAgentPool("plain", Map.of(), true, "");
+        var worker = join("w", plain.pool().poolId(), plain.generatedKey().secretKey(),
+                Map.of("jdk", "25", "docker", "true", "citrus.workspace.v1", "true", "citrus.workspace.jvm-layout.v1", "true"));
+        String session = newSession(1);
+        demand(session, "docker", Map.of("jdk", ">=21", "docker", "true"));
+        assertThat(worker.assignments()).as("docker is not declared by the pool").isEmpty();
+        demand(session, "forked", Map.of("jdk", ">=21", "citrus.workspace.jvm-layout.v1", "true"));
+        assertThat(worker.lastAssignment().workUnits().getFirst().key()).isEqualTo("forked");
+    }
+
+    @Test
+    void poolWorkersStillNeedTheJdkAPartitionRequires() {
+        useControlledClock(false);
+        var plain = coordinator.createAgentPool("plain", Map.of(), true, "");
+        var worker = join("w", plain.pool().poolId(), plain.generatedKey().secretKey(), Map.of("jdk", "21"));
+        String session = newSession(1);
+        demand(session, "newer", Map.of("jdk", ">=25"));
+        assertThat(worker.assignments()).isEmpty();
+    }
+
+    @Test
     void choosesByPoolPriorityThenFallsBackAndIgnoresWorkerOnlyCapabilities() {
         useControlledClock(false);
         var low = coordinator.createAgentPool("low", JDK, true, "");

@@ -211,7 +211,7 @@ services or tools require them in the environment where they execute.
 ## Run another Maven project
 
 Register the distribution Maven extension in that project's `.mvn/extensions.xml` as shown in the
-[Maven quickstart](../../../src/manual/tools-test-distribution.adoc#tools-test-distribution-maven).
+[Maven quickstart](../../citrus-test-distribution-manual/src/main/asciidoc/index.adoc#tools-test-distribution-maven).
 Then run its Maven wrapper with distribution enabled and the coordinator's host URL.
 
 ```sh
@@ -289,7 +289,7 @@ docker build -f tools/citrus-test-distribution/docker/Dockerfile --target worker
 
 The coordinator target runs `java -jar /opt/citrus/coordinator/citrus-test-distribution-coordinator.jar`. The worker
 target runs `java -jar /opt/citrus/worker/citrus-test-distribution-worker.jar` through its entrypoint script.
-The [Docker deployment guide](../../../src/manual/tools-test-distribution.adoc#tools-test-distribution-docker-production)
+The [Docker deployment guide](../../citrus-test-distribution-manual/src/main/asciidoc/index.adoc#tools-test-distribution-docker-images)
 describes using the images with deployment tooling and connecting a worker to an existing coordinator.
 
 ## Maven property reference
@@ -322,7 +322,7 @@ Maven version for the temporary extension descriptor.
 
 To verify changes to the coordinator or worker launchers, `-Dtest=DistributionCoordinatorMainTest,DistributionWorkerMainTest`
 selects their tests and `-Dsurefire.failIfNoSpecifiedTests=false` lets prerequisite modules without those classes pass. See the
-[Maven settings guide](../../../src/manual/tools-test-distribution.adoc#tools-test-distribution-maven)
+[Maven settings guide](../../citrus-test-distribution-manual/src/main/asciidoc/index.adoc#tools-test-distribution-maven)
 for the rest of the distribution settings.
 
 ### Group parallel Maven shards in the dashboard

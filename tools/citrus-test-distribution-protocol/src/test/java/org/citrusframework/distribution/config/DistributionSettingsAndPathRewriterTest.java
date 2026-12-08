@@ -72,6 +72,23 @@ class DistributionSettingsAndPathRewriterTest {
     }
 
     @Test
+    void shouldResolveInsecureHttpOptInStrictly() {
+        String property = "citrus.test.distribution.allowInsecureHttp";
+        String env = "CITRUS_DIST_ALLOW_INSECURE_HTTP";
+        assertThat(DistributionSettings.ALLOW_INSECURE_HTTP_PROPERTY).isEqualTo(property);
+        assertThat(DistributionSettings.ALLOW_INSECURE_HTTP_ENV).isEqualTo(env);
+        UnaryOperator<String> unset = key -> null;
+        assertThat(DistributionSettings.isAllowInsecureHttp(unset, unset)).isFalse();
+        assertThat(DistributionSettings.isAllowInsecureHttp(unset, Map.of(env, " TRUE ")::get)).isTrue();
+        assertThat(DistributionSettings.isAllowInsecureHttp(Map.of(property, "false")::get, Map.of(env, "true")::get))
+                .isFalse();
+        assertThat(DistributionSettings.isAllowInsecureHttp(new java.util.Properties(), Map.of(env, "true"))).isTrue();
+        org.assertj.core.api.Assertions.assertThatIllegalArgumentException()
+                .isThrownBy(() -> DistributionSettings.isAllowInsecureHttp(unset, Map.of(env, "yes")::get))
+                .withMessageContaining(env);
+    }
+
+    @Test
     void shouldResolveCoordinatorAgentPoolRequirement() {
         String property = "citrus.test.distribution.coordinator.requireAgentPool";
         String env = "CITRUS_DIST_COORDINATOR_REQUIRE_AGENT_POOL";

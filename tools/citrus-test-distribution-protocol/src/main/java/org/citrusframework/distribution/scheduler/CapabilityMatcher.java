@@ -95,6 +95,33 @@ public final class CapabilityMatcher {
         }
     }
 
+    /**
+     * Whether an independently managed pool may run work with these requirements. Requirements on capabilities that
+     * every worker reports about itself ({@code jdk} and the {@code citrus.workspace.*} protocol versions) are left
+     * out: the build adds them to every forked partition, the worker's own capabilities are checked against them, and
+     * a pool admits only workers that have every capability the pool declares. All other requirements must be
+     * declared by the pool.
+     */
+    public static boolean matchesPool(Map<String, String> requiredCapabilities, Map<String, String> poolCapabilities) {
+        if (requiredCapabilities == null || requiredCapabilities.isEmpty()) {
+            return true;
+        }
+        Map<String, String> declared = new LinkedHashMap<>();
+        requiredCapabilities.forEach((key, value) -> {
+            if (!isWorkerReported(key)) {
+                declared.put(key, value);
+            }
+        });
+        return matches(declared, poolCapabilities);
+    }
+
+    /** Capabilities every worker reports about its own runtime, rather than ones a pool owner vouches for. */
+    static boolean isWorkerReported(String key) {
+        return key != null && ("jdk".equals(key) || key.startsWith(WORKSPACE_CAPABILITY_PREFIX));
+    }
+
+    private static final String WORKSPACE_CAPABILITY_PREFIX = "citrus.workspace.";
+
     public static boolean matches(Map<String, String> requiredCapabilities, Map<String, String> workerCapabilities) {
         if (requiredCapabilities == null || requiredCapabilities.isEmpty()) {
             return true;

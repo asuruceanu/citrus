@@ -1,0 +1,2107 @@
+[[tools-test-distribution]]
+= Citrus Test Distribution
+:toc: left
+:toclevels: 3
+:icons: font
+:idprefix:
+:idseparator: -
+:imagesdir: images
+
+Citrus Test Distribution (CTD) runs the tests of a Maven build on a pool of remote workers instead of on the build host alone. Maven still compiles, packages and reports; CTD only takes over running the tests, and gives the same Surefire and Failsafe results back.
+
+[[tools-test-distribution-introduction]]
+== Introduction
+
+Integration test phases are often the slowest part of a build. They run one test class after another on one machine, even when many machines sit idle. CTD splits each module's tests into partitions, runs the partitions in parallel on workers and streams the results back into the running Maven build. The build log, the `TEST-*.xml` reports and the exit code look as if the tests had run locally.
+
+You opt in per build, with a Maven extension and `-Dcitrus.test.distribution.enabled=true`. Your tests do not change. Tests that must stay on the build host are marked `@LocalOnly`; everything else may run on a worker.
+
+To try CTD on one machine, follow the <<tools-test-distribution-quickstart,quickstart>>. <<tools-test-distribution-architecture>> shows how one run flows through CTD; on the Web UI help page, its diagram is a walkthrough you can play step by step.
+
+[[tools-test-distribution-concepts]]
+=== Key concepts
+
+Build host:: The machine that runs Maven: a developer's workstation or a CI runner. It discovers the tests, sends the remote ones to the coordinator, runs `@LocalOnly` tests itself and writes the reports.
+Build session:: One Maven run as the coordinator sees it. It records the project, Git branch, commit and changed files, and collects every result of that run.
+Run group:: Several build sessions shown as one run, for example the shards of a CI matrix. Each shard still finishes with its own exit status. See `citrus.test.distribution.runGroup`.
+Work unit:: The smallest piece of work CTD moves: a test class, a test method or a dynamic Citrus test source.
+Partition:: A group of work units that one worker runs in one go. The coordinator sizes partitions from recorded test durations (<<tools-test-distribution-partition-policies>>).
+Coordinator:: The server that keeps sessions, schedules partitions, stores blobs and serves the CTD Web UI.
+Worker:: A process on a machine, container or pod that connects to the coordinator and runs partitions. By default each partition gets its own JVM (`forkMode=ALWAYS`). With `forkMode=AUTO`, partitions without files to transfer run in the shared worker JVM.
+Worker pool:: A named group of workers with the capabilities its members must have. Pools have a priority order and registration keys (<<tools-test-distribution-agent-pools>>).
+Capability:: A property a worker advertises, such as `os`, `jdk`, `cpuCores` or a tag like `docker`. A partition goes only to workers whose capabilities match its requirements.
+Flaky test:: A test that failed or was interrupted on one attempt and passed when the coordinator retried its partition in the same session. The coordinator retries a partition only when its worker disconnects or stalls (`maxRetries`). A test that fails on a healthy worker is reported as failed and is not retried.
+Blob:: A file or directory identified by its SHA-256 digest: the test classpath, declared inputs, outputs and logs. Each digest is uploaded and downloaded once, then cached.
+
+[[tools-test-distribution-when]]
+=== When CTD helps
+
+CTD pays off when a module's tests take minutes and can run independently of each other. It helps less, or not at all, when:
+
+* a phase is short, so starting remote JVMs costs more than it saves. CTD can run such phases locally (local bypass, see <<tools-test-distribution-maven>>);
+* tests need something only the build host has, such as a local service or a device. Mark them `@LocalOnly`, or declare what they need as <<tools-test-distribution-external-resources,external test resources>>;
+* tests depend on running in a fixed order or share state across classes.
+
+[[tools-test-distribution-requirements]]
+=== Requirements
+
+* Maven with the `citrus-test-distribution-maven-extension` registered in `.mvn/extensions.xml`.
+* Tests on the JUnit Platform. Forked partitions, the default, need JUnit Platform 6 on the module's test classpath; older modules need workers started with `forkMode=AUTO` and must not declare `inputs`, `outputs` or `fork=true`, because those partitions are still forked.
+* The same Citrus version on the build host and the workers.
+* A coordinator reachable over HTTPS by the build host and the workers, or over plain HTTP on a trusted network
+(<<tools-test-distribution-plain-http>>). Workers only connect out, so they need no inbound port.
+
+[[tools-test-distribution-reading-path]]
+=== Where to go next
+
+[cols="2,3",options="header"]
+|===
+|If you want to |Read
+|Understand how a run works |<<tools-test-distribution-architecture>>
+|Try it on one machine |<<tools-test-distribution-quickstart>>, or the local Docker stack in `tools/citrus-test-distribution/docker/README.md`
+|Turn it on in your build |<<tools-test-distribution-maven>>
+|Run a coordinator for a team |<<tools-test-distribution-coordinator>> and <<tools-test-distribution-docker-images>>
+|Add workers |<<tools-test-distribution-workers>>
+|Investigate a failed build |<<tools-test-distribution-ui>>
+|Control where tests run |<<tools-test-distribution-annotations>> and <<tools-test-distribution-external-resources>>
+|===
+
+[[tools-test-distribution-architecture]]
+== Architecture and Execution Flow
+
+A distributed test run involves three components: the Maven build host, the coordinator and the workers. Maven keeps compiling, packaging and deciding when each module's tests run. The coordinator only schedules the tests that Maven submits.
+
+.Architecture and execution flow. The numbers follow the steps below.
+[.ctd-guide-shot.ctd-diagram]
+image::ctd/architecture.svg[Build host, coordinator and worker fleet with the numbered steps of a distributed run,link={imagesdir}/ctd/architecture.svg]
+
+[[tools-test-distribution-execution-flow]]
+=== Execution flow
+
+. *Open the session.* The Maven extension opens one build session per Maven run (`POST /api/v1/sessions`). It records the project, Git branch, commit SHA and changed workspace files.
+. *Upload missing blobs.* The build host packages the test classpath and declared input paths as SHA-256 blobs. It asks which digests the coordinator lacks and uploads only those.
+. *Submit work units.* The JUnit `LauncherInterceptor` discovers the tests of each module and submits the remote work units (`POST /api/v1/sessions/<id>/work`).
+. *Schedule and assign.* The coordinator splits the work into partitions. It picks an idle worker whose capabilities match, checking pools in priority order; with the LPT (longest processing time first) policy it balances partitions using recorded test durations. It sends the assignment over the WebSocket that the worker opened (`/ws/v1/worker`).
+. *Fetch blobs.* The worker downloads the digests missing from its local cache.
+. *Run and report.* The worker runs the partition in a forked JVM (default) or, with `forkMode=AUTO`, in the shared worker JVM. It streams each test's outcome, the Citrus endpoints it used and, for forked runs, its console output. If a worker stops sending heartbeats, the coordinator requeues its partition, up to `maxRetries` times.
+. *Follow live events.* The build host follows the session's event stream and replays each remote result as a JUnit Platform event, so Surefire, Failsafe and the build log see results as they arrive.
+. *Run local tests.* `@LocalOnly` tests, and partitions that could not be recovered, run on the build host. Their results are reported to the coordinator (`POST /api/v1/sessions/<id>/local-tests`).
+. *Finish.* The build host writes standard `TEST-*.xml` reports, commits declared output files into the module and completes the session (`POST /api/v1/sessions/<id>/complete`).
+
+For on-demand pools, the coordinator's provisioning SPI asks a worker provider, such as GitHub Actions, to start workers. They connect like any other worker. A browser shows the same session in the <<tools-test-distribution-ui,CTD Web UI>>.
+
+[[tools-test-distribution-components]]
+=== Components
+
+. *Build Host (Maven Extension + JUnit `LauncherInterceptor`):* Opens a single build session on the coordinator (recording project name, Git branch, commit SHA, and changed workspace files), discovers JUnit Platform test descriptors per module, executes `@LocalOnly` tests locally, packages the test classpath and any declared external input paths into SHA-256 content-addressed blobs, uploads only missing digests, submits remote work units, streams live test and partition events over Server-Sent Events (SSE), writes standard `TEST-*.xml` Surefire/Failsafe reports, and atomically commits any declared output files back into the module.
+. *Coordinator (`DistributionCoordinatorServer`):* Persists sessions, partitions, worker leases, and historical test durations in JDBC (`HSQLDB` or `PostgreSQL`), schedules partitions on capability-matching workers and, when LPT is selected, balances work units using historical execution times (choosing an eligible idle worker by pool priority and then favoring workers least recently assigned), deduplicates classpath/workspace blobs on disk, monitors worker heartbeats, automatically requeues evicted or stalled partitions up to `maxRetries`, and serves the real-time Web UI and REST/SSE APIs.
+. *Workers (`DistributionWorkerClient`):* Maintain outbound WebSocket connections (`/ws/v1/worker`) to the coordinator, advertise auto-detected host capabilities (`os`, `arch`, `jdk`, `cpuCores`, `memoryMb`, `citrus.workspace.v1`) plus user tags, pull missing blobs into a local content-addressed cache, execute assigned partitions in a forked JVM (default) or, with `forkMode=AUTO`, in the shared worker JVM with an isolated class loader, stream per-test outcomes and captured Citrus endpoint names, capture each test's console output when the partition runs in its own JVM (see <<tools-test-distribution-output>>), and, on `SIGTERM`, finish the running partition within the drain timeout.
+
+[[tools-test-distribution-maven]]
+== Maven Quickstart and Build Host Settings
+
+This chapter shows how to try CTD on one machine and lists the settings of the build host.
+
+[[tools-test-distribution-quickstart]]
+=== Quickstart
+
+This walk-through starts a coordinator and one worker on your machine, then runs the tests of one of your Maven
+projects on them. You need Java 21 or later, a Citrus checkout and a project that meets the
+<<tools-test-distribution-requirements,requirements>>. To try CTD without creating certificates yourself, use the
+local Docker stack in `tools/citrus-test-distribution/docker/README.md` instead. It starts a coordinator, PostgreSQL
+and eight workers and creates the first administrator for you.
+
+The worker and the build connect to the coordinator over HTTPS by default, so this walk-through gives the coordinator
+a certificate even on one machine. To skip the certificate and the trust store on a machine or network you trust, see
+<<tools-test-distribution-plain-http>>. Run steps 1, 3 and 7 in the Citrus checkout and step 8 in your project.
+
+. *Build and install CTD.*
++
+[source,bash]
+----
+./mvnw install -DskipTests -am -pl tools/maven/citrus-test-distribution-maven-extension,tools/citrus-test-distribution-coordinator,tools/citrus-test-distribution-worker
+----
++
+`install` puts the Maven extension into your local Maven repository, where your project finds it in step 8.
+
+. *Create a certificate.* Create a private CA, a certificate for `localhost` and a Java trust store that contains
+the JDK's public CAs plus your CA, here in `~/ctd-tls`. The build uses this trust store for every HTTPS connection,
+including Maven Central, so it must keep the public CAs:
++
+[source,bash]
+----
+mkdir -p ~/ctd-tls && cd ~/ctd-tls
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj "/CN=CTD local CA" -keyout ca.key -out ca.pem
+openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" -keyout server.key -out server.csr
+openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 365 \
+  -extfile <(printf 'subjectAltName=DNS:localhost,IP:127.0.0.1') -out server.pem
+JDK_HOME="$(java -XshowSettings:properties -version 2>&1 | awk -F'= ' '/java.home/ {print $2}')"
+keytool -importkeystore -noprompt -srckeystore "$JDK_HOME/lib/security/cacerts" -srcstorepass changeit \
+  -destkeystore trust.p12 -deststoretype PKCS12 -deststorepass changeit
+keytool -importcert -noprompt -alias ctd-ca -file ca.pem -keystore trust.p12 -storetype PKCS12 -storepass changeit
+cd -   # back to the Citrus checkout
+----
++
+The coordinator uses `server.pem` and `server.key`. The worker and Maven use `trust.p12` to trust the coordinator.
+
+. *Start the coordinator.*
++
+[source,bash]
+----
+export CITRUS_DIST_TLS_CERTIFICATE="$HOME/ctd-tls/server.pem"
+export CITRUS_DIST_TLS_PRIVATE_KEY="$HOME/ctd-tls/server.key"
+java -jar tools/citrus-test-distribution-coordinator/target/citrus-test-distribution-coordinator.jar --host=127.0.0.1
+----
++
+It listens on port 8765 and keeps its data in an embedded database under `~/.citrus/dist-db`. `--host=127.0.0.1`
+keeps it reachable from this machine only, which matters in the next step.
+
+. *Create the administrator.* Open https://localhost:8765/ui/ and complete the welcome page. Your browser does not
+know the private CA: accept the warning for this local test, or add `ca.pem` to your system's trusted certificates.
+The first person to complete the welcome page becomes administrator. That is why the coordinator should not be
+reachable by others until you have signed in, also the first time you start this version on an existing distribution
+database.
+
+. *Create a worker pool and a registration key.* Open *Worker Pools*, choose *Create Pool*, enter a name and choose
+*Independently managed*. Leave the capabilities empty; add one, such as `docker`, only when your tests require it
+(<<pool-capabilities>>). Generate a registration key for the pool. Copy the pool ID, the key ID and the `ctrk_...`
+secret. The secret is shown only once (<<tools-test-distribution-registration-keys>>).
+
+. *Create a credential for the build.* Open *Account → API credentials* and create a credential, for example
+`local build`. It inherits your account's permissions, so an administrator's credential can submit and read runs.
+Copy its client ID and secret. You can also use the default API credential saved on the welcome page.
+
+. *Start the worker* in a second terminal:
++
+[source,bash]
+----
+export CITRUS_DIST_WORKER_POOL=<pool ID>
+export CITRUS_DIST_WORKER_REGISTRATION_KEY_ID=<key ID>
+export CITRUS_DIST_WORKER_REGISTRATION_KEY=<ctrk_... secret>
+java -Djavax.net.ssl.trustStore="$HOME/ctd-tls/trust.p12" -Djavax.net.ssl.trustStorePassword=changeit \
+  -jar tools/citrus-test-distribution-worker/target/citrus-test-distribution-worker.jar
+----
++
+Without `--coordinator-url`, the worker connects to `https://localhost:8765`. It appears in the *Workers* view once
+it is connected. If your tests need Docker, add `--capabilities=docker=true` and give the pool the `docker`
+capability (<<tools-test-distribution-workers>>).
+
+. *Run your build.* In your project, register the extension in `.mvn/extensions.xml`:
++
+[source,xml,subs="attributes+"]
+----
+<extensions xmlns="http://maven.apache.org/EXTENSIONS/1.0.0">
+  <extension>
+    <groupId>org.citrusframework.mvn</groupId>
+    <artifactId>citrus-test-distribution-maven-extension</artifactId>
+    <version>{citrus-version}</version>
+  </extension>
+</extensions>
+----
++
+Then run the build with distribution enabled:
++
+[source,bash]
+----
+export CITRUS_DIST_CI_CLIENT_ID=<client ID>
+export CITRUS_DIST_CI_CLIENT_SECRET=<secret>
+./mvnw verify -Dcitrus.test.distribution.enabled=true \
+  -Djavax.net.ssl.trustStore="$HOME/ctd-tls/trust.p12" -Djavax.net.ssl.trustStorePassword=changeit
+----
++
+The build uses `https://localhost:8765` unless you set `citrus.test.distribution.coordinatorUrl`. Remote results
+appear in the build log as they arrive. Open *Build Sessions* in the Web UI to follow the run.
+
+To share the coordinator with a team, restart it without `--host=127.0.0.1` and give it a certificate for its DNS
+name. For a production database, see <<tools-test-distribution-coordinator-run>>.
+
+[[tools-test-distribution-plain-http]]
+=== Running without TLS
+
+For a try-out on one machine, or on a network you trust, the coordinator, the workers and the build can talk plain
+HTTP. You then need no certificate and no trust store.
+
+WARNING: Without TLS, passwords, API credentials, bearer tokens, registration keys, test classes and test results
+cross the network unencrypted. Anyone who can read the traffic can sign in as your build or register workers. Use
+plain HTTP only on `localhost` or a network you control, and use HTTPS for anything shared.
+
+Plain HTTP is off by default. Allow it on every component with `CITRUS_DIST_ALLOW_INSECURE_HTTP=true` or the system
+property `citrus.test.distribution.allowInsecureHttp=true`:
+
+[cols="1,3,2",options="header"]
+|===
+|Component |Without the setting |With the setting
+
+|Coordinator
+|Without `CITRUS_DIST_TLS_CERTIFICATE`, serves the Web UI and the build API over plain HTTP on a loopback address
+(`--host=127.0.0.1` or `--host=localhost`) only. Refuses to start on any other address with `Non-loopback listeners
+require a TLS certificate and private key`. Refuses workers that connect without TLS.
+|Listens on any address without a certificate and accepts workers over plain HTTP.
+
+|Worker
+|Refuses an `http://` coordinator URL with `CITRUS_DIST_COORDINATOR_URL must use HTTPS`.
+|Connects over plain HTTP and `ws://` instead of `wss://`.
+
+|Build
+|Refuses to send its API credential to an `http://` coordinator URL with `CI credentials require an HTTPS coordinator
+URL`.
+|Sends it over plain HTTP. The extension passes the setting on to the test JVMs.
+|===
+
+The quickstart then becomes: skip step 2, and start the coordinator without the TLS variables:
+
+[source,bash]
+----
+export CITRUS_DIST_ALLOW_INSECURE_HTTP=true
+java -jar tools/citrus-test-distribution-coordinator/target/citrus-test-distribution-coordinator.jar --host=127.0.0.1
+----
+
+Open http://localhost:8765/ui/ for steps 4 to 6. Start the worker without the trust store:
+
+[source,bash]
+----
+export CITRUS_DIST_ALLOW_INSECURE_HTTP=true
+java -jar tools/citrus-test-distribution-worker/target/citrus-test-distribution-worker.jar \
+  --coordinator-url=http://localhost:8765
+----
+
+Run the build with the `http://` URL:
+
+[source,bash]
+----
+./mvnw verify -Dcitrus.test.distribution.enabled=true \
+  -Dcitrus.test.distribution.coordinatorUrl=http://localhost:8765 \
+  -Dcitrus.test.distribution.allowInsecureHttp=true
+----
+
+To reach the coordinator from other machines over plain HTTP, start it without `--host=127.0.0.1`, and point workers
+and builds at `http://<host>:8765`. Over plain HTTP the coordinator
+sends its sign-in cookies without the `Secure` flag, so browsers keep them on any host name. GitHub sign-in needs an
+HTTPS callback URL except on `localhost` (<<tools-test-distribution-auth>>).
+
+[[tools-test-distribution-build-host]]
+=== Build host settings
+
+Register the extension in `.mvn/extensions.xml` of every project that should use distribution, as in step 8 of the
+quickstart. Use the Citrus version of the coordinator and the workers.
+
+Normal Maven builds without `-Dcitrus.test.distribution.enabled=true` execute locally with zero coordinator traffic. In multi-module Maven reactors, the extension automatically shares one coordinator `sessionId` across all modules, reports both remote partitions and `@LocalOnly` module executions into that session, and aborts the session on the coordinator if the Maven build is interrupted (`Ctrl+C`).
+
+The extension adds what the tests need to run distributed to the Surefire and Failsafe test classpath: the CTD
+runtime, Jackson and the SLF4J API. They come after the module's own dependencies, so a module that already has the
+SLF4J API, for example with Logback, keeps its own version and logging setup. Without one, the tests get SLF4J
+{slf4j-version} from Surefire or Failsafe 3.2 or later, and the SLF4J API of the running Maven with older plugins.
+
+TestNG modules can use distribution with the `surefire-junit-platform` provider and
+`org.junit.support:testng-engine` as a test-scoped project dependency. The engine maps TestNG groups to
+JUnit Platform tags, so Surefire and Failsafe group filters apply before work is sent to workers.
+
+TIP: Projects that do not use the Maven extension can add `org.citrusframework:citrus-test-distribution` to the test runtime classpath and enable JUnit Platform interceptor discovery (`-Djunit.platform.launcher.interceptors.enabled=true -Dcitrus.test.distribution.enabled=true`).
+
+.Build host system properties and environment variables
+[cols="2,4,1",options="header"]
+|===
+|Property / Environment Variable |Description |Default
+
+|`citrus.test.distribution.enabled` / `CITRUS_DIST_ENABLED`
+|Enables distributed test execution for the build or JUnit run.
+|`false`
+
+|`citrus.test.distribution.coordinatorUrl` / `CITRUS_DIST_COORDINATOR_URL`
+|HTTPS URL of the coordinator for authenticated builds (for example `https://build.example.org:8765`).
+|`https://localhost:8765`
+
+|`citrus.test.distribution.allowInsecureHttp` / `CITRUS_DIST_ALLOW_INSECURE_HTTP`
+|`true` allows an `http://` coordinator URL, so the build sends its API credential unencrypted
+(<<tools-test-distribution-plain-http>>).
+|`false`
+
+|`citrus.test.distribution.ciClientId` / `CITRUS_DIST_CI_CLIENT_ID`
+|Client ID of the API credential the build uses. It needs run submission permission (see <<tools-test-distribution-auth>>).
+|none
+
+|`citrus.test.distribution.ciClientSecret` / `CITRUS_DIST_CI_CLIENT_SECRET`
+|Secret of that API credential. Set it in the CI job's secret environment.
+|none
+
+|`citrus.test.distribution.projectName`
+|Display name recorded on the build session (defaults to the root Maven artifactId or working directory name).
+|auto-detected
+
+|`citrus.test.distribution.runGroup`
+|Groups independent Maven sessions in *Overview* and *Build Sessions*. Pass the same unique value (up to 255 characters) to each shard of a build attempt. Each shard retains its own result and waterfall.
+|unset
+
+|`citrus.test.distribution.fallbackLocal` / `CITRUS_DIST_FALLBACK_LOCAL`
+|When `true`, allows local execution if the coordinator is unreachable or partitions are permanently `LOST`. A selection containing `@RemoteOnly` tests requires workers.
+|`true`
+
+|`citrus.test.distribution.maxPartitionSize` / `CITRUS_DIST_MAX_PARTITION_SIZE`
+|Explicit maximum work units grouped into one partition. Leave unset to let the coordinator size partitions adaptively, starting from its configured default size. See <<tools-test-distribution-partition-policies>>.
+|unset
+
+|`citrus.test.distribution.minRemoteDurationMs` / `CITRUS_DIST_MIN_REMOTE_DURATION_MS`
+|Run an eligible module locally when the sum of its remote units' historical durations is strictly below this threshold in milliseconds. Every remote unit needs a duration. The coordinator estimates each duration from up to 10 recent runs. Set to `0` to disable the duration check.
+|`2000`
+
+|`citrus.test.distribution.minRemoteColdUnits` / `CITRUS_DIST_MIN_REMOTE_COLD_UNITS`
+|Run an eligible module locally when history is missing, partial, or disabled and the number of remote units is at most this value. Set to `0` to disable this fallback.
+|`0`
+
+|`citrus.test.distribution.maxRetries` / `CITRUS_DIST_MAX_RETRIES`
+|Maximum automatic coordinator retries when a worker disconnects or stalls mid-partition. The build's value wins over the coordinator's `--max-retries`.
+|`1`
+
+|`citrus.test.distribution.defaultTestDurationMs` / `CITRUS_DIST_DEFAULT_DURATION_MS`
+|Estimated duration (ms) assumed by the LPT scheduler for tests with no prior history. The build sends this estimate with every work unit, so the coordinator uses it rather than a value of its own.
+|`1000`
+
+|`citrus.test.distribution.connectTimeoutMs` / `CITRUS_DIST_CONNECT_TIMEOUT_MS`
+|HTTP connect timeout in milliseconds. History lookups and local bypass reports also use this value, with a 500 ms minimum, as a deadline for the complete response.
+|`3000`
+
+|`citrus.test.distribution.sessionTimeoutMs` / `CITRUS_DIST_SESSION_TIMEOUT_MS`
+|Maximum time (ms) a module waits for all submitted partitions in a session to finish.
+|`600000`
+
+|`citrus.test.distribution.cacheDir` / `CITRUS_DIST_CACHE_DIR`
+|Local content-addressed staging/download cache directory (relative paths under Maven resolve inside `target/`).
+|`.citrus-dist/cache`
+
+|`citrus.test.distribution.output.capture` / `CITRUS_DIST_OUTPUT_CAPTURE`
+|Which tests have their console output (stdout and stderr) captured on workers and shown in the build report and Web UI: `ALL`, `FAILED` or `NONE`. The build host reads the setting and sends it to the workers with each partition. See <<tools-test-distribution-output>>.
+|`ALL`
+|===
+
+Local bypass applies when the selection has no `@RemoteOnly` tests, remote capability requirements, declared workspace inputs or outputs, or explicit workspace fork. The build host runs the discovered tests directly and reports the results to an existing Maven reactor session, when present. Scheduling and the duration-based bypass use timing history scoped to the Maven root group ID and artifact ID. Set `citrus.test.distribution.projectKey` to distinguish builds that share coordinates. Older sessions without a project key retain their recorded timing history under their project name.
+
+For module-level workspace and isolation settings (`inputs`, `outputs`, `fork`, `partitionPolicy`, `skip`), see <<tools-test-distribution-external-resources>>.
+
+[[tools-test-distribution-deferred-failures]]
+=== Failed tests and dependent modules
+
+Maven normally skips every module that depends on a module with a failed test, even with `--fail-at-end`. One failing
+test can then hide the results of a large part of the reactor. With distribution enabled, `--fail-at-end` and `verify`
+as the only goal, the Maven extension defers test failures from Surefire (`test`) and Failsafe (`verify`) instead. The
+failed module's remaining goals and the modules that depend on it still run, and their tests are still sent to workers.
+The build ends with `BUILD FAILURE` and exit code 1 as usual.
+
+Compilation errors, dependency resolution errors and failures of other plugins still stop the dependent modules. Other
+goals, including `clean verify` and `install`, keep Maven's normal behaviour, so run `clean` as a separate command when
+you need it.
+
+[[tools-test-distribution-ci]]
+=== Running shards in CI
+
+To spread a large reactor over several CI jobs, give each job its own `-pl` list and the same `runGroup`. Each job is
+its own build session and finishes with its own exit status. The Web UI shows the jobs of one attempt together. Use a
+value that is unique per attempt, so a re-run starts a new group. This GitHub Actions example runs two shards:
+
+[source,yaml]
+----
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false            # let every shard finish and report
+      matrix:
+        include:
+          - shard: core
+            modules: core/citrus-api,core/citrus-base
+          - shard: endpoints
+            modules: endpoints/citrus-http,endpoints/citrus-jms
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      # Only for a coordinator certificate from a private CA kept in the repository. The trust store starts from
+      # the JDK's public CAs, so Maven can still download from Maven Central.
+      - run: |
+          keytool -importkeystore -noprompt -srckeystore "$JAVA_HOME/lib/security/cacerts" -srcstorepass changeit \
+            -destkeystore "$RUNNER_TEMP/trust.p12" -deststoretype PKCS12 -deststorepass changeit
+          keytool -importcert -noprompt -alias ctd-ca -file .ci/ctd-ca.pem \
+            -keystore "$RUNNER_TEMP/trust.p12" -storetype PKCS12 -storepass changeit
+      - name: Test ${{ matrix.shard }}
+        env:
+          CITRUS_DIST_COORDINATOR_URL: https://ctd.example.org
+          CITRUS_DIST_CI_CLIENT_ID: ${{ secrets.CTD_CLIENT_ID }}
+          CITRUS_DIST_CI_CLIENT_SECRET: ${{ secrets.CTD_CLIENT_SECRET }}
+        run: >
+          ./mvnw -B -ntp --fail-at-end verify -pl "${{ matrix.modules }}"
+          -Dcitrus.test.distribution.enabled=true
+          -Dcitrus.test.distribution.runGroup=${{ github.run_id }}-${{ github.run_attempt }}
+          -Djavax.net.ssl.trustStore="$RUNNER_TEMP/trust.p12" -Djavax.net.ssl.trustStorePassword=changeit
+----
+
+Store the client ID and secret of the build's API credential as CI secrets. Each shard needs the artifacts of the
+modules it depends on, for example from an earlier job that runs `install` and shares the local repository.
+
+The slowest shard sets the wall time of the whole run. The coordinator can only schedule what Maven has already
+submitted, so near the end a single shard often runs alone while other workers sit idle. Balance the shards by the
+measured wall time of their modules, not by the number of modules. In one six-shard Citrus build, moving modules
+between shards by their measured times cut the time the last shard ran alone from 80 to 21 seconds and the wall time
+from 14m 24s to 12m 10s.
+
+[[tools-test-distribution-pool-selection]]
+=== Selecting an on-demand worker pool
+
+Use the stable pool ID from *Worker Pools*. The build's API credential needs run submission permission, and the coordinator must allow its client ID to use the pool. Set `CITRUS_DIST_POOL_USE_GRANTS` on the coordinator to a JSON map from pool ID to the allowed client IDs, for example `{"abcd1234":["build-client-id"]}`, and restart it.
+The Maven extension passes the selection to both Surefire and Failsafe in every module.
+
+[source,shell]
+----
+./mvnw verify -Dcitrus.test.distribution.enabled=true \
+  -Dcitrus.test.distribution.poolId=abcd1234
+----
+
+Remote partitions can run only on workers admitted for this build in the selected pool. Tests pinned with `@LocalOnly` still run on the build host and contribute their normal reports.
+An incompatible requirement fails before work is accepted. An all-local build requests no workers by default.
+Add `-Dcitrus.test.distribution.prewarm=true` to request one worker in advance, while the reactor starts, so it is ready by the first submission.
+
+The first accepted remote submission starts the pool's registration clock (ten minutes by default).
+A worker ready before submission can start work immediately. A worker admitted just before the deadline still receives the full execution allowance for that submission.
+If registration expires, Maven reports an infrastructure failure and preserves results already produced locally.
+The Maven extension renews the session lease during the build. The coordinator defaults to a 90-second lease and a five-minute abandonment grace period, configurable with `CITRUS_DIST_SESSION_LEASE_MS` and `CITRUS_DIST_SESSION_ABANDONMENT_GRACE_MS`.
+
+[[tools-test-distribution-docker-images]]
+== Docker Images for Production Deployments
+
+The Dockerfile provides separate `coordinator` and `worker` image targets for deployment with your own
+container tooling. For the coordinator, configure <<tools-test-distribution-coordinator,PostgreSQL and the
+artifact cache>> on persistent storage.
+
+* Coordinator image: <<tools-test-distribution-coordinator-docker>>
+* Worker image: <<tools-test-distribution-worker-docker>>
+
+[[tools-test-distribution-coordinator]]
+== Coordinator, CLI, and REST API
+
+The coordinator (`citrus-test-distribution-coordinator`) runs an embedded Vert.x HTTP/WebSocket server backed by a content-addressed filesystem blob cache and a JDBC telemetry store (`HSQLDB` by default, or `PostgreSQL` for shared CI deployments).
+
+[cols="3,5,1",options="header"]
+|===
+|Property / environment variable |Description |Default
+
+|`citrus.test.distribution.coordinator.minPartitionDurationMs` / `CITRUS_DIST_COORDINATOR_MIN_PARTITION_DURATION_MS`
+|Target minimum estimated duration of an adaptive LPT partition in milliseconds. In a shard group, LPT can borrow spare workers when historical timings predict that the shorter execution pays for the extra forks. It reserves capacity for sibling shards waiting for a worker. When another shard has more estimated time remaining, borrowing is limited by the submitting shard’s share of the group’s remaining time. The estimate uses elapsed session time and the latest successful grouped run with the same history scope and project name. Set to `0` to disable the duration target.
+|`5000`
+
+|`citrus.test.distribution.coordinator.maxWavesPerWorker` / `CITRUS_DIST_COORDINATOR_MAX_WAVES_PER_WORKER`
+|Target maximum number of adaptive LPT partitions per eligible worker. Set to `0` to disable the wave target.
+|`2`
+
+|===
+
+[[tools-test-distribution-partition-policies]]
+=== Partition policies
+
+The build host submits each module's Surefire run and Failsafe run separately. The coordinator splits every
+submission into one or more partitions according to its partition policy. Each partition runs on one worker slot.
+Set the policy with `citrus.test.distribution.partitionPolicy` on the command line, in the module's `<properties>`,
+or with the environment variable `CITRUS_DIST_PARTITION_POLICY`. See <<tools-test-distribution-external-resources-settings>> for the precedence.
+
+[cols="1,3,2",options="header"]
+|===
+|Policy |How work is split |Use it when
+
+|`LPT` (default)
+|Adaptive longest-processing-time-first packing. A phase without history runs in one partition so its elapsed time
+can be measured. Later runs split it across as many eligible workers as the measured time justifies, after allowing
+for the cost of each extra fork and the needs of sibling shards in the same run group. The longest classes are placed
+first, each on the lightest partition. Free workers can take pending partitions while the first partitions run.
+|Most builds, including several shards or pull requests that share one worker pool.
+
+|`AVAILABLE_WORKERS`
+|Balances the work units over the distinct matching workers that are available when the work is submitted. It
+ignores the whole-phase history that LPT uses to decide whether splitting pays off.
+|A single build on an otherwise idle pool where every phase should spread out at once.
+
+|`SINGLE` (deprecated)
+|Accepted as an alias of `LPT` and logs a warning. Before adaptive LPT became the default, `SINGLE` ran each
+submission in one partition. LPT keeps a phase in one partition until history shows that splitting it finishes sooner.
+|Replace it with `LPT` or remove the setting.
+|===
+
+Rules shared by all policies:
+
+* An explicit `citrus.test.distribution.maxPartitionSize` turns off adaptive sizing. Work units are packed into
+partitions of at most that size.
+* A submission that declares workspace `outputs` runs in one partition, so a single worker owns the produced files,
+unless the build specifies a maximum partition size.
+* Partitions that need the worker's JUnit isolation lock are not placed on another slot of a worker that is already
+running an isolated partition.
+* A partition is fixed once a worker takes it. An idle worker can take another queued partition, but not the tests a
+running partition has not started yet.
+
+Compatibility with mixed versions, for example while an upgrade is in progress:
+
+* `AVAILABLE_WORKERS` requires a coordinator of the same version as the build host. An older coordinator rejects the
+submission because it does not know the value.
+* A coordinator of this version reads `SINGLE` from an older build host as `LPT`.
+
+Adaptive sizing applies to LPT submissions that do not declare workspace outputs and leave `maxPartitionSize` unset.
+For a matching set of work units previously run in one partition, LPT uses the median of up to three recent successful
+first-attempt wall times to choose how many eligible workers to use at submission. The lookup checks the latest 128
+completed partitions for the same project, module, fork mode and working directory. A submission without a module name
+matches earlier submissions without one.
+
+When no partition ran exactly this set, for example after a class was added or renamed, after a failed shard, or once
+only split runs remain in history, LPT estimates the elapsed time from the latest 512 finished partitions of the same
+phase. Each partition's elapsed time is divided among its classes in proportion to their estimated durations. The most
+recent share of every class is summed, and a class without a share counts as the average of the others. Failed
+partitions and sessions count as well, because the tests ran. The estimate needs a share for at least half of the
+classes. Otherwise, adaptive LPT keeps each compatible group in submission order in one partition to measure its
+elapsed time again.
+
+Each additional partition needs enough independent work outside the longest class to justify a fork. LPT assigns the
+longest estimated classes first to the lightest partition. For shards sharing a run group, the coordinator divides the matching
+worker pool among the active shards before allocating extra partitions. As shards finish, their share becomes available. An explicit partition-size cap or a disabled duration target uses the
+configured size and wave limits.
+
+When other workers are busy, LPT can leave additional partitions of independent classes in the queue if their predicted
+savings cover the cost of another fork. A worker released by another shard can take a pending partition while the first
+partitions are still running. Each class belongs to one planned partition. Running forks keep their original selections,
+and submissions declaring shared outputs retain their existing placement rules.
+
+The build host also marks work that requires the worker's JUnit isolation lock. When a partition needs that lock,
+the coordinator avoids assigning it to another slot on a worker already running an isolated partition.
+The worker still enforces isolation during execution.
+
+=== Recovering a distributed run after a process crash
+
+Use file-backed HSQLDB or PostgreSQL for the coordinator and keep its artifact cache on persistent storage.
+Queued work, dispatch instructions, partition attempts, retry limits, results, and the event stream are stored in JDBC.
+After a coordinator restart, pending work becomes available to reconnecting workers. Interrupted attempts are retried
+under the original policy, and the previous attempts remain visible in the session history.
+
+Use a persistent cache directory for each worker and keep the same worker identity when restarting it. The worker writes
+test events and partition completions to its on-disk journal and removes them after the coordinator acknowledges them.
+The coordinator keeps a record of accepted delivery IDs, so repeating a delivery does not create another test result.
+
+Test results and delivery receipts are committed to the database before the coordinator acknowledges them. Worker status
+and the running summary of a session are written asynchronously, so they can lag briefly, and a hard crash of the
+coordinator can lose their last update. Completing or aborting a session waits up to 30 seconds for results that are
+still being written.
+
+If Maven or its test JVM exits abruptly, use the same checkout, Maven goals, selectors, and options, and add the existing
+running session ID from the log or dashboard:
+
+[source,shell]
+----
+./mvnw verify -Dcitrus.test.distribution.enabled=true \
+  -Dcitrus.test.distribution.resumeSessionId=sess-your-session-id
+----
+
+Keep the same coordinator URL and local user account. Maven reuses the existing remote submissions for each test plugin
+execution and reads their stored events to recreate test reports. Results of tests that ran locally are journaled under
+`${user.home}/.citrus/distribution-local-results` until accepted. A deliberate session abort remains terminal.
+
+Event replay is available for events written after the upgrade. Existing session, partition, and test result records stay
+available in the dashboard. Saved dispatch instructions include the system properties forwarded to the test JVM.
+
+[[tools-test-distribution-upgrade]]
+=== Upgrading the coordinator
+
+The coordinator manages its database schema with Flyway, in the history table `dist_schema_history`, and applies
+pending migrations at startup. It refuses to start when a migration fails or when a migration already applied to the
+database differs from the one it ships. Back up the database before an upgrade and try the upgrade on a copy first.
+Migrations that add columns to large tables such as `dist_events` make the first startup slower.
+Use the same Citrus version on the coordinator, the workers and the build hosts. They do not compare versions with
+each other, so a mixed installation can fail in unexpected ways. Upgrade everything in one maintenance window:
+
+. Wait until *Build Sessions* shows no `RUNNING` session, or tell the team to pause builds.
+. Drain the workers: use *Drain* in the *Workers* view or send them `SIGTERM`. They finish their running partitions
+  and exit with `0`.
+. Stop the coordinator and back up its database and cache directory.
+. Start the new coordinator and watch its log until it prints its address. Migrations run at this point. If the
+  database comes from a version without user accounts, the welcome page is open: start with `--host=127.0.0.1`
+  until you have created the administrator.
+. Replace the worker jar or image and start the workers with the same cache directory and worker ID, so they keep their
+  file cache.
+. Change the extension version in each project's `.mvn/extensions.xml`.
+
+Migrations only go forward. To roll back, stop the coordinator, restore the backup taken before the upgrade, start the
+previous version and roll the workers and build hosts back with it. Restore the cache directory from the same backup.
+Everything recorded after the backup is lost: results, accounts, API credentials, pools, registration keys and audit
+entries. Workers drained under a service manager that restarts only on failure stay stopped (exit code `0`), so the old version
+does not come back on its own.
+
+[[tools-test-distribution-coordinator-run]]
+=== Running the coordinator
+
+The coordinator is a runnable jar. Start it on a host with Java, or use the `coordinator` image target.
+
+[[tools-test-distribution-coordinator-jar]]
+==== JAR
+
+The coordinator needs Java 21 or later on Linux or macOS. Test Distribution is not published as a download yet, so
+build the jar from a Citrus checkout:
+
+[source,bash]
+----
+./mvnw package -pl tools/citrus-test-distribution-coordinator,tools/citrus-test-distribution-worker -am -DskipTests
+----
+
+The build writes `tools/citrus-test-distribution-coordinator/target/citrus-test-distribution-coordinator.jar` and its
+runtime dependencies to `target/lib/`. The jar's manifest finds `lib/` next to the jar, so copy both together when
+you move the coordinator to another host.
+
+[source,bash]
+----
+# Coordinator and Web UI on port 8765, embedded HSQLDB under ~/.citrus
+export CITRUS_DIST_TLS_CERTIFICATE=/etc/citrus/server.pem
+export CITRUS_DIST_TLS_PRIVATE_KEY=/etc/citrus/server.key
+java -jar citrus-test-distribution-coordinator.jar --host=127.0.0.1
+
+# Coordinator backed by PostgreSQL, with coordinator TLS
+export CITRUS_DIST_JDBC_USER=citrus
+export CITRUS_DIST_JDBC_PASSWORD=...
+export CITRUS_DIST_TLS_CERTIFICATE=/etc/citrus/server.pem
+export CITRUS_DIST_TLS_PRIVATE_KEY=/etc/citrus/server.key
+java -jar citrus-test-distribution-coordinator.jar \
+  --port=8765 \
+  --jdbc-url=jdbc:postgresql://db.internal:5432/citrus_dist \
+  --cache-dir=/var/lib/citrus/blobs
+----
+
+Once the server is up, the coordinator prints its address and the Web UI address:
+
+[source,text]
+----
+Citrus Test Distribution Coordinator listening on https://127.0.0.1:8765 (UI: https://127.0.0.1:8765/ui/)
+----
+
+Pass JVM options before `-jar`, for example `java -Xmx2g -jar citrus-test-distribution-coordinator.jar`.
+`java -jar citrus-test-distribution-coordinator.jar --help` lists the options.
+
+The coordinator runs until it is stopped. `SIGTERM` (`kill <pid>`, `docker stop`, a service manager) or `Ctrl+C`
+closes the server and the process exits with `0`. It also exits with `0` after `--duration-seconds` and for `--help`.
+It exits with `1` for invalid options or when the server fails to start, for example because the port is in use or
+the database is unreachable. Run it under a service manager such as systemd or launchd, and let it restart the
+coordinator on a nonzero exit.
+
+To check a running coordinator, open the Web UI at `https://<host>:<port>/ui/` (<<tools-test-distribution-ui>>):
+the *Workers* view lists connected workers and the *Build Sessions* view lists build sessions. The same data is
+available from the REST API (see <<tools-test-distribution-rest-token>> for tokens):
+
+[source,bash]
+----
+# Health probe, no token needed. ca.pem is the CA that issued the coordinator certificate.
+curl --cacert ca.pem https://localhost:8765/health
+----
+
+[[tools-test-distribution-coordinator-docker]]
+==== Docker
+
+The `coordinator` target of `tools/citrus-test-distribution/docker/Dockerfile` runs the same jar. Arguments after the
+image name are coordinator options. The image runs as user `citrus` and uses `/var/lib/citrus` as its working
+directory, so mount a volume there and point the cache and database at it:
+
+[source,bash]
+----
+docker build -f tools/citrus-test-distribution/docker/Dockerfile --target coordinator -t citrus-dist-coordinator .
+docker run -d --init -p 8765:8765 \
+  -v citrus-dist-coordinator:/var/lib/citrus \
+  -e CITRUS_DIST_JDBC_USER -e CITRUS_DIST_JDBC_PASSWORD \
+  -v "$CITRUS_DIST_TLS_CERTIFICATE:/tls/server.pem:ro" -e CITRUS_DIST_TLS_CERTIFICATE=/tls/server.pem \
+  -v "$CITRUS_DIST_TLS_PRIVATE_KEY:/tls/server.key:ro" -e CITRUS_DIST_TLS_PRIVATE_KEY=/tls/server.key \
+  citrus-dist-coordinator \
+  --jdbc-url=jdbc:postgresql://db.internal:5432/citrus_dist \
+  --cache-dir=/var/lib/citrus/blobs
+----
+
+Set JVM options for the coordinator with the standard `JAVA_TOOL_OPTIONS` variable, for example
+`-e JAVA_TOOL_OPTIONS=-Xmx2g`. The coordinator starts no other JVMs, so the variable affects only the coordinator.
+For a complete stack with PostgreSQL, a coordinator and workers, use the Compose files and the README in
+`tools/citrus-test-distribution/docker/`.
+
+[[tools-test-distribution-coordinator-configuration]]
+==== Configuration
+
+Each setting is a command-line option, an environment variable or JVM system property, or both. An option given on
+the command line wins. Without it, the coordinator reads the JVM system property (`-D...` before `-jar`), then the
+environment variable, then uses the default.
+
+.Coordinator settings
+[cols="2,3,2,4",options="header"]
+|===
+|Option |Environment variable / system property |Default |Description
+
+|`--host`
+|-
+|`0.0.0.0`
+|Bind address for HTTP, WebSocket, and Web UI traffic.
+
+|`-p`, `--port`
+|-
+|`8765`
+|HTTPS and WebSocket listen port. Without a TLS certificate the coordinator serves plain HTTP, which workers and builds that sign in accept only when plain HTTP is allowed (<<tools-test-distribution-plain-http>>).
+
+|`--jdbc-url`
+|-
+|`jdbc:hsqldb:file:~/.citrus/dist-db/citrus_dist`
+|JDBC URL for session, partition, worker, and test history persistence (`jdbc:hsqldb:file:...` or
+`jdbc:postgresql://...`).
+
+|-
+|`CITRUS_DIST_JDBC_USER` / `citrus.test.distribution.jdbcUser`
+|`SA`
+|Database user.
+
+|-
+|`CITRUS_DIST_JDBC_PASSWORD` / `citrus.test.distribution.jdbcPassword`
+|Empty
+|Database password.
+
+|`--cache-dir`
+|-
+|`~/.citrus/dist-coordinator-cache`
+|Directory storing SHA-256 content-addressed classpath and workspace blobs.
+
+|-
+|`CITRUS_DIST_TLS_CERTIFICATE` and `CITRUS_DIST_TLS_PRIVATE_KEY`
+|Unset
+|Server PEM certificate and private key for HTTPS and WSS.
+
+|`--max-partition-size`
+|-
+|`10`
+|Maximum work units per partition when the build sets no `maxPartitionSize` and adaptive LPT does not size partitions itself. That is the case for a session with a selected pool, and with `minPartitionDurationMs=0`. Otherwise adaptive LPT ignores it: a phase without history runs in one partition, whatever its size, and later runs are sized from the measured run time.
+
+|`--max-retries`
+|-
+|`1`
+|Maximum partition retries when a worker disconnects or stalls, for builds that send no `maxRetries`. Builds with the Maven extension always send one (default `1`).
+
+|`--duration-seconds`
+|-
+|`0`
+|Stop after the given number of seconds. `0` runs until stopped.
+
+|`-h`, `--help`
+|-
+|-
+|Print the options and exit.
+|===
+
+The scheduling settings at the start of <<tools-test-distribution-coordinator>> and the
+<<test-distribution-coordinator-connection-pool,connection pool settings>> have no command-line option; set them as
+environment variables or system properties. When embedding `DistributionCoordinatorConfig.fromSettings()`, the
+coordinator also reads the JDBC URL and cache directory from `citrus.test.distribution.jdbcUrl`
+(`CITRUS_DIST_JDBC_URL`) and `citrus.test.distribution.cacheDir` (`CITRUS_DIST_CACHE_DIR`). The jar does not read
+these two; use `--jdbc-url` and `--cache-dir`.
+
+[[test-distribution-coordinator-connection-pool]]
+==== Database connection pool
+
+The coordinator keeps its JDBC connections in an Apache Commons DBCP2 pool that caches prepared statements per
+connection (up to 128 each). The following settings size the pool and bound how long a call waits for a connection.
+The coordinator jar and `DistributionCoordinatorConfig.builder()` read them as system properties or environment variables;
+embedded coordinators can also set them on the builder (`jdbcPoolMaxTotal`, `jdbcPoolMinIdle`, `jdbcPoolMaxWaitMs`).
+
+.Coordinator connection pool settings
+[cols="3,3,1,4",options="header"]
+|===
+|System property |Environment variable |Default |Description
+
+|`citrus.test.distribution.coordinator.jdbcPoolMaxTotal`
+|`CITRUS_DIST_COORDINATOR_JDBC_POOL_MAX_TOTAL`
+|`24`
+|Most connections open at once. Idle connections are kept up to the same number, so a connection keeps its
+statement cache when it goes back to the pool. The coordinator runs every blocking call (REST calls, worker
+messages, SSE replays, maintenance) on the Vert.x worker pool of 20 threads, and its two background status writers
+use one more thread each. With 24 connections each of those threads finds a free connection, so even many slow
+dashboard reads or SSE replays cannot keep the event commit waiting. Each connection caches up to 128 statements,
+so a full default pool keeps up to 3,072 (24 × 128) prepared statements in the database. On PostgreSQL, leave enough
+`max_connections` for every coordinator.
+
+|`citrus.test.distribution.coordinator.jdbcPoolMinIdle`
+|`CITRUS_DIST_COORDINATOR_JDBC_POOL_MIN_IDLE`
+|`1`
+|Idle connections the pool keeps open. The pool opens them at startup, and a background check every 30 seconds
+reopens any that were closed. Must not exceed `jdbcPoolMaxTotal`.
+
+|`citrus.test.distribution.coordinator.jdbcPoolMaxWaitMs`
+|`CITRUS_DIST_COORDINATOR_JDBC_POOL_MAX_WAIT_MS`
+|`10000`
+|How long a call waits for a free connection, in milliseconds. Must be positive, so no call waits forever.
+|===
+
+When no connection becomes free in time, the coordinator logs a `WARN` naming the active and idle connection counts.
+Until a connection is free again, later calls fail at once instead of each waiting out `jdbcPoolMaxWaitMs`.
+A call that fails this way reads or writes nothing:
+
+* REST calls answer `503 Service Unavailable` with a `Retry-After` header.
+* A worker's test result batch is not acknowledged. The worker resends it with its next heartbeat, and the delivery
+  id keeps the retry from being stored twice.
+* An SSE subscription whose replay cannot read the store ends its stream. `EventSource` clients reconnect and resume
+  after their `Last-Event-ID`.
+* The background writers keep the worker row or session summary they could not write and retry it.
+* Lease sweeps and usage samples log the failure and run again on their next interval.
+* Startup fails with a message that names the exhausted pool instead of waiting.
+
+DBCP's abandoned-connection tracking stays off. An SSE replay legitimately holds its connection for as long as the
+client takes to read the replayed events, so no timeout fits every replay, and tracking records a stack trace on every
+borrow.
+
+[[tools-test-distribution-coordinator-env]]
+==== Environment variable reference
+
+The coordinator jar reads these environment variables. Each also has the JVM system property shown, which wins over
+the variable. Command-line options win over both.
+
+.Coordinator environment variables
+[cols="3,3,1,4",options="header"]
+|===
+|Environment variable |System property |Default |Purpose
+
+|`CITRUS_DIST_TLS_CERTIFICATE`
+|`citrus.test.distribution.tlsCertificate`
+|Unset
+|PEM file with the server certificate (and its chain) for HTTPS and WSS.
+
+|`CITRUS_DIST_TLS_PRIVATE_KEY`
+|`citrus.test.distribution.tlsPrivateKey`
+|Unset
+|PEM file with the matching private key.
+
+|`CITRUS_DIST_ALLOW_INSECURE_HTTP`
+|`citrus.test.distribution.allowInsecureHttp`
+|`false`
+|`true` lets the coordinator listen on a non-loopback address without a TLS certificate and accept workers over
+plain HTTP (<<tools-test-distribution-plain-http>>).
+
+|`CITRUS_DIST_JDBC_USER`
+|`citrus.test.distribution.jdbcUser`
+|`SA`
+|Database user.
+
+|`CITRUS_DIST_JDBC_PASSWORD`
+|`citrus.test.distribution.jdbcPassword`
+|Empty
+|Database password.
+
+|`CITRUS_DIST_COORDINATOR_JDBC_POOL_MAX_TOTAL`, `_MIN_IDLE`, `_MAX_WAIT_MS`
+|`citrus.test.distribution.coordinator.jdbcPoolMaxTotal`, `jdbcPoolMinIdle`, `jdbcPoolMaxWaitMs`
+|`24`, `1`, `10000`
+|Database connection pool (<<test-distribution-coordinator-connection-pool>>).
+
+|`CITRUS_DIST_COORDINATOR_MIN_PARTITION_DURATION_MS`
+|`citrus.test.distribution.coordinator.minPartitionDurationMs`
+|`5000`
+|Target minimum duration of an adaptive LPT partition (<<tools-test-distribution-coordinator>>).
+
+|`CITRUS_DIST_COORDINATOR_MAX_WAVES_PER_WORKER`
+|`citrus.test.distribution.coordinator.maxWavesPerWorker`
+|`2`
+|Target maximum number of adaptive LPT partitions per eligible worker.
+
+|`CITRUS_DIST_COORDINATOR_REQUIRE_AGENT_POOL`
+|`citrus.test.distribution.coordinator.requireAgentPool`
+|`false`
+|Reject worker registrations without a pool ID (`POOL_REQUIRED`). The bundled worker always sends one.
+
+|`CITRUS_DIST_SESSION_LEASE_MS`
+|`citrus.test.distribution.coordinator.sessionLeaseMs`
+|`90000`
+|Lease of a build session that selected an on-demand pool (`poolId`). The Maven extension renews it during the build.
+Sessions without a selected pool have no lease.
+
+|`CITRUS_DIST_SESSION_ABANDONMENT_GRACE_MS`
+|`citrus.test.distribution.coordinator.sessionAbandonmentGraceMs`
+|`300000`
+|How long after its lease expired such a session is aborted with `LAUNCHER_LEASE_EXPIRED`.
+
+|`CITRUS_DIST_PUBLIC_ORIGIN`
+|`citrus.test.distribution.publicOrigin`
+|The coordinator's own URL
+|Public HTTPS origin, for example `https://ctd.example.org`, when the coordinator runs behind a proxy. Used for the
+GitHub sign-in callback.
+
+|`CITRUS_DIST_ENCRYPTION_KEY`
+|`citrus.test.distribution.encryptionKey`
+|Unset
+|32-byte AES key with the `base64:` prefix, for example `base64:$(openssl rand -base64 32)`. Required for GitHub
+sign-in; it encrypts the saved provider settings, so keep it stable across restarts.
+
+|`CITRUS_DIST_AUDIT_RETENTION_DAYS`
+|`citrus.test.distribution.auditRetentionDays`
+|`90`
+|Days the audit log is kept.
+
+|`CITRUS_DIST_POOL_USE_GRANTS`
+|`citrus.test.distribution.coordinator.poolUseGrants`
+|Unset
+|JSON map from pool ID to the API credential client IDs allowed to request on-demand workers from it
+(<<tools-test-distribution-pool-selection>>).
+
+|`CITRUS_DIST_GITHUB_APP_CATALOGUE`
+|-
+|Unset
+|Path to the `catalogue.json` of GitHub App credentials for on-demand GitHub Actions pools. See
+`tools/citrus-test-distribution/docker/README.md`.
+|===
+
+The coordinator jar does not read `CITRUS_DIST_JDBC_URL`, `CITRUS_DIST_CACHE_DIR`, `CITRUS_DIST_MAX_RETRIES`,
+`CITRUS_DIST_MAX_PARTITION_SIZE` or `CITRUS_DIST_DEFAULT_DURATION_MS`. Use `--jdbc-url`, `--cache-dir`,
+`--max-retries` and `--max-partition-size` instead; builds send their own duration estimate. An embedded coordinator
+created with `DistributionCoordinatorConfig.fromSettings()` reads all of them.
+
+[[tools-test-distribution-proxy]]
+=== Running behind a reverse proxy
+
+A reverse proxy gives the coordinator a public hostname and certificate. The coordinator does not read
+`X-Forwarded-*` headers, so the proxy must:
+
+* *Connect to the coordinator over HTTPS* and trust the coordinator's CA. The coordinator compares a browser's `Origin`
+  header with its own scheme and host, so sign-in fails when the proxy talks plain HTTP to it.
+* *Pass the public `Host` header* unchanged, for the same reason.
+* *Forward WebSocket upgrades* on `/ws/v1/worker` and keep those connections open. Workers stay connected for hours.
+* *Not buffer responses.* The session event streams (`/api/v1/sessions/<id>/events`) and the Web UI's live updates are
+  Server-Sent Events and must reach the client as they are written.
+* *Accept request bodies up to 256 MiB*, the coordinator's upload limit for classpath and input blobs.
+* *Allow long-lived requests.* Set read timeouts of at least an hour on event streams and WebSockets, or turn them off.
+* *Keep first-admin setup private.* Block `/api/setup/admin` and `/internal/*` from outside, and send
+  `X-CTD-Public-Proxy: 1` on every request. The coordinator then refuses first-admin setup through the proxy. To keep
+  the whole site closed until an administrator exists, ask `GET /internal/setup-ready` first: it answers `204` once
+  setup is complete and `503` before.
+
+Builds and workers use the public URL as their coordinator URL and must trust the proxy's certificate. When GitHub
+sign-in is enabled, set `CITRUS_DIST_PUBLIC_ORIGIN` to the public origin so GitHub returns users to the proxy, not to
+the coordinator's own address. Allow connections to the coordinator's port only from the proxy, for example with a
+firewall or a private container network; the coordinator listens on all interfaces by default.
+
+The Caddy configuration of the Docker stack (`tools/citrus-test-distribution/docker/Caddyfile`) does all of this.
+Caddy forwards WebSocket upgrades on its own and accepts large bodies by default:
+
+[source]
+----
+(ctd_upstream) {
+	transport http {
+		tls_trust_pool file /tls/ca.pem
+	}
+}
+
+{$CTD_PUBLIC_HOST} {
+	route {
+		@private path /api/setup/admin /api/setup/admin/* /internal/*
+		respond @private 403
+		forward_auth https://coordinator:8765 {
+			uri /internal/setup-ready
+			import ctd_upstream
+		}
+		reverse_proxy https://coordinator:8765 {
+			import ctd_upstream
+			header_up Host {http.request.hostport}
+			header_up X-CTD-Public-Proxy 1
+			flush_interval -1
+		}
+	}
+}
+----
+
+For nginx, these directives cover the same requirements except the setup gate. `proxy_ssl_name` must be a name in the
+coordinator certificate, here `coordinator`:
+
+[source,nginx]
+----
+# In the http block
+map $http_upgrade $connection_upgrade { default upgrade; '' close; }
+
+# In the server block for the public hostname
+location ~ ^/(api/setup/admin|internal/) { return 403; }
+location / {
+    proxy_pass https://coordinator:8765;
+    proxy_ssl_trusted_certificate /etc/nginx/ctd-ca.pem;
+    proxy_ssl_verify on;
+    proxy_ssl_server_name on;
+    proxy_ssl_name coordinator;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-CTD-Public-Proxy 1;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;
+    proxy_buffering off;
+    proxy_read_timeout 1h;
+    client_max_body_size 256m;
+}
+----
+
+[[tools-test-distribution-auth]]
+=== Authentication and access
+
+Until the first administrator exists, anyone who reaches the coordinator can complete the welcome page and become
+administrator. Keep it reachable only by you, for example with `--host=127.0.0.1`, open the welcome page, create the
+first local administrator and save the one-time default API credential. Grant team access after completing setup. Local sign-up activates a Member
+immediately. To close sign-up (including direct requests) use *Administration → Authentication Providers*.
+CTD always keeps at least one active local-password administrator. Visitors can use *Forgot password* to
+prepare a request for an administrator. Administrators reset local passwords in *Administration → Users*.
+
+New local passwords must have at least 15 characters and include an uppercase letter, a lowercase letter,
+a number and a symbol. This applies to setup, registration, password changes and administrator resets.
+Existing passwords continue to work for sign-in.
+
+Sign in with email and password by default. A browser session expires after 30 minutes of inactivity.
+Intentional activity extends it. Polling and live events leave the deadline intact. *Keep me signed in*
+offers explicit resume for up to 30 days. Use *Account → Sign out* to end both credentials.
+
+All active users share the dashboard, logs, history and events. Members can submit runs. Maintainers
+and administrators can also stop runs, manage workers, and create and edit pools. Administrators also manage accounts, roles,
+authentication settings, worker and pool deletion, registration keys and provisioner credentials.
+
+GitHub starts disabled. Configure a stable public origin and a coordinator-only 32-byte AES key in
+`CITRUS_DIST_ENCRYPTION_KEY` with the `base64:` prefix (JVM override `citrus.test.distribution.encryptionKey`).
+In *Administration → Authentication Providers*, save the OAuth client details and optional allowed
+organizations, register the displayed callback with GitHub and enable sign-in. GitHub requires a verified
+primary email. Disabling the provider retains saved settings and existing sessions, and cancels pending sign-ins.
+
+Builds and other integrations sign in with an API credential: a client ID and secret created in *Account → API credentials*.
+Create one per build or CI system. The build host exchanges the pair over HTTPS
+at `POST /token` using HTTP Basic and `grant_type=client_credentials`. Rotating a secret permits existing
+bearers to finish their lifetime. Revocation or parent expiry invalidates all of them immediately.
+An API credential stages inputs and reads events or outputs only for its own runs. Set
+`CITRUS_DIST_AUDIT_RETENTION_DAYS` to change the default 90-day audit retention.
+
+The coordinator accepts up to four concurrent local password sign-ins and four concurrent token exchanges.
+When either limit is reached, retry after the interval in the HTTP 503 `Retry-After` header.
+The audit records successful sign-ins, sign-outs, and changes to accounts, providers and credentials.
+
+Each provisioner has a separate pool-bound credential issued and revoked by an administrator from *Worker pools*.
+Each worker supplies its pool ID, registration key ID and key secret in the WebSocket upgrade headers.
+After registration it receives an assignment-bound transfer credential for that connection. Revoking the pool key
+stops new registrations and assignments. Existing assignments may finish within one hour of the revocation.
+The health probe and static dashboard assets are public.
+
+[[tools-test-distribution-endpoints]]
+=== Coordinator HTTP, SSE, and WebSocket Endpoints
+
+[[tools-test-distribution-rest-token]]
+==== Calling the REST API
+
+The health probe needs no token. Every other call needs either a browser session or a bearer token from an API
+credential. A token carries its credential's permissions, but the coordinator lets an API credential's token use only these
+routes: opening build sessions, and reading or working on the sessions created with the same credential. Lists of
+sessions, workers, pools and history, and administration, need a browser session. Pool credentials (provisioner
+credentials, <<tools-test-distribution-ui>>) are the exception: their tokens can also list and create pools, read and update
+the pools they are bound to, and issue registration keys for those pools.
+
+Exchange the credential's client ID and secret for a token, then send it as a bearer token:
+
+[source,bash]
+----
+TOKEN=$(curl -sS --cacert ca.pem -u "$CITRUS_DIST_CI_CLIENT_ID:$CITRUS_DIST_CI_CLIENT_SECRET" \
+  -d grant_type=client_credentials https://localhost:8765/token | jq -r .access_token)
+
+curl -sS --cacert ca.pem -H "Authorization: Bearer $TOKEN" \
+  https://localhost:8765/api/v1/sessions/<sessionId>
+----
+
+The `/token` response has `access_token`, `token_type` (`bearer`) and `expires_in` in seconds. A token lasts at most four
+hours and never longer than its credential. The endpoint accepts only form posts (`415` otherwise) and answers `503`
+with `Retry-After` when four exchanges are already running. Calls without a token get `401`; calls outside the token's
+own sessions get `403`.
+
+.Coordinator service endpoints
+[cols="2,1,4",options="header"]
+|===
+|Endpoint |Method |Description
+
+|`/health`
+|`GET`
+|Liveness probe returning `{"status":"UP"}` and, among other counters, `sseSlowClientDisconnects`: the number of SSE clients disconnected for falling more than 1 MiB behind. Such a client resumes with `Last-Event-ID`.
+
+|`/` , `/ui` , `/ui/*`
+|`GET`
+|Serves the CTD Web UI (`META-INF/resources/dist-ui/index.html`).
+
+|`/ws/v1/worker`
+|`GET` (WS)
+|Bidirectional worker control channel (`worker.register`, `worker.registered`, `worker.heartbeat`, `worker.draining`, `worker.drain`, `partition.assign`, `partition.started`, `test.event`, `partition.completed`, `partition.cancel`).
+
+|`/api/v1/sessions`
+|`POST`
+|Creates a new `RUNNING` build session with project metadata and Git changed files.
+
+|`/api/v1/sessions?limit=50`
+|`GET`
+|Lists recent build sessions ordered by start timestamp descending.
+
+|`/api/v1/sessions/:sessionId`
+|`GET`
+|Returns full `SessionDetailResponse` (session summary, changed files, all partition attempt records, and test execution records).
+
+|`/api/v1/sessions/:sessionId/work`
+|`POST`
+|Submits remote work units, blob references, capability filters, and workspace input/output declarations for scheduling.
+
+|`/api/v1/sessions/:sessionId/local-tests`
+|`POST`
+|Records `@LocalOnly` and local fallback `TestExecutionRecord` items (`partitionId="local"`) so single- and multi-module sessions reflect 100% of executed tests and captured Citrus endpoints.
+
+|`/api/v1/sessions/:sessionId/complete`
+|`POST`
+|Finalizes a session (`PASSED` or `FAILED`), deduplicating test outcomes across partition retry attempts and verifying all partitions completed or recovered.
+
+|`/api/v1/sessions/:sessionId/abort`
+|`POST`
+|Aborts a `RUNNING` session, sends `PARTITION_CANCEL` to active workers, marks in-flight or pending partitions `LOST` with the abort reason, and emits `session.aborted`.
+
+|`/api/v1/sessions/:sessionId/events`
+|`GET` (SSE)
+|Streams real-time session events (`session.created`, `work.submitted`, `partition.assigned`, `test.event`, `partition.requeued`, `partition.lost`, `partition.completed`, `session.completed`, `session.aborted`) with replay from sequence `0`.
+
+|`/api/v1/sessions/:sessionId/test-logs`
+|`GET`
+|Lists the failed test executions of a session whose captured output is stored (JSON).
+
+|`/api/v1/sessions/:sessionId/test-logs/:executionId`
+|`GET`
+|Returns the stored output of one failed test execution (JSON), or `404` if there is none.
+
+|`/api/v1/sessions/:sessionId/test-log-blobs/:sha256`
+|`PUT`, `GET`, `DELETE`
+|Uploads (limit 64 MiB), downloads or deletes a compressed per-partition log blob. Workers upload the blob and the build host downloads it to replay the output into its reports.
+
+|`/api/v1/events/stream`
+|`GET` (SSE)
+|Global live telemetry stream consumed by the Web UI across all sessions and worker state transitions (`worker.registered`, `worker.offline`, `session.*`, `partition.*`, `test.event`).
+
+|`/api/v1/sessions/:sessionId/cache/missing`
+|`POST`
+|Declare input digests as the submitting CI credential. The reply lists inputs this credential must upload for the run.
+
+|`/api/v1/sessions/:sessionId/cache/blobs/:sha256`
+|`PUT`
+|Upload a declared input. After digest verification the submitting credential can reuse the bytes across its runs while cached.
+
+|`/api/v1/sessions/:sessionId/output-blobs/:sha256`
+|`GET`
+|Download a verified output belonging to this run.
+
+|`/api/v1/workers`
+|`GET`
+|Lists registered workers with state (`IDLE`, `BUSY`, `DRAINING`, `OFFLINE`), host, heartbeat timestamp, active partition, capability tags, version, pool ID, pool display name, and pool warnings.
+
+|`/api/v1/workers/:workerId/drain`
+|`POST`
+|Marks the worker `DRAINING` and sends it `worker.drain`. The worker finishes its running partition and exits with code 0 without reconnecting. Returns 404 for an unknown or offline worker. A drain cannot be undone.
+
+|`/api/v1/agent-pools`
+|`GET` / `POST`
+|List pools in priority order or create a pool. Set `generateRegistrationKey` to `true` to receive its first key. The optional `splitAheadWorkers` (0 to 100, default 0) sets the pool's split-ahead headroom.
+
+|`/api/v1/agent-pools/:poolId`
+|`GET` / `PUT` / `DELETE`
+|Read the pool and its key metadata, replace its display name, capability map, and `splitAheadWorkers`, or delete it.
+
+|`/api/v1/agent-pools/priority`
+|`PUT`
+|Submit `{"poolIds":["first-id","second-id"]}` with every current pool ID exactly once, highest priority first.
+
+|`/api/v1/agent-pools/:poolId/keys`
+|`GET` / `POST`
+|List key metadata or generate a key with an optional `description`. Only the creation response contains `secretKey`.
+
+|`/api/v1/agent-pools/:poolId/keys/:keyId/revoke`
+|`POST`
+|Revoke one key. Workers can still use other active keys for this pool.
+
+|`/api/v1/usage?window=1h&filter=docker`
+|`GET`
+|Read fleet and per-pool usage. The optional `window` accepts `1h` (default), `24h`, or `7d`.
+The optional `filter` accepts comma-separated capabilities.
+
+|`/api/v1/tests/history?limit=100`
+|`GET`
+|Returns project-scoped cross-session `TestHistorySummary` records (`totalRuns`, `passedRuns`, `failedRuns`, `flakyRuns`, `avgDurationMs`, `maxDurationMs`, `lastStatus`).
+
+|`/api/v1/tests/history/runs`
+|`GET`
+|Lists recorded attempts for a test identified by `projectScope`, `workUnitKey`, `className`, and `testName`, with the originating session and revision.
+|===
+
+include::web-ui.adoc[leveloffset=+1]
+
+[[tools-test-distribution-workers]]
+== Test Distribution Workers
+
+A worker connects to a coordinator over an outbound WebSocket, downloads the files it needs, executes one test
+partition at a time and streams results back. The Docker image can run a second worker JVM in the same container as a
+standby slot (`CITRUS_DIST_WORKER_MAX_SLOTS=2`), which lets the container take a second partition when work is queued. The worker is a runnable jar; run it on a dedicated machine, in a CI job
+or in a container.
+
+For a pooled worker, create a <<tools-test-distribution-agent-pools,worker pool>> first and copy its ID and a
+one-time registration secret from the pool page. Open *Registration Keys* and copy the matching *Key ID*. Export all three settings before starting the worker.
+
+The worker connects only over HTTPS. If the coordinator's certificate comes from a private CA, pass a Java trust
+store that contains the CA, for example
+`java -Djavax.net.ssl.trustStore=trust.p12 -Djavax.net.ssl.trustStorePassword=changeit -jar citrus-test-distribution-worker.jar`
+(see step 2 of the <<tools-test-distribution-quickstart,quickstart>>). In the Docker image, set `CITRUS_DIST_CA_FILE`
+instead.
+
+NOTE: Some names from earlier versions still say _agent_ where they mean a worker: the `/api/v1/agent-pools`
+endpoints, the `@AgentRequirement` annotation, the `TEST_DISTRIBUTION_AGENT_*` environment aliases and the default cache
+directory `.citrus-test-distribution-agent`. Citrus Agent (`tools/agent`) is a different tool, a server that runs Citrus
+tests on request. It is not a Test Distribution worker.
+
+[[tools-test-distribution-worker-installation]]
+=== Installation
+
+[[tools-test-distribution-worker-jar]]
+==== JAR
+
+The worker needs Java 21 or later on Linux or macOS, plus whatever the tests it runs need, for example Docker for
+Testcontainers or JBang for JBang-based tests. Test Distribution is not published as a download yet, so build the
+jar from a Citrus checkout:
+
+[source,bash]
+----
+./mvnw package -pl tools/citrus-test-distribution-coordinator,tools/citrus-test-distribution-worker -am -DskipTests
+----
+
+The build writes `tools/citrus-test-distribution-worker/target/citrus-test-distribution-worker.jar` and its runtime
+dependencies to `target/lib/`. The jar's manifest finds `lib/` next to the jar, so copy both together when you
+install the worker on another machine. Start the worker with the coordinator address and the pool credentials:
+
+[source,bash]
+----
+java -jar citrus-test-distribution-worker.jar \
+  --coordinator-url=https://coordinator.example.org:8765 \
+  --pool="$CITRUS_DIST_WORKER_POOL" \
+  --registration-key-id="$CITRUS_DIST_WORKER_REGISTRATION_KEY_ID" \
+  --registration-key="$CITRUS_DIST_WORKER_REGISTRATION_KEY"
+----
+
+Once the worker has connected, it prints its ID and the coordinator address:
+
+[source,text]
+----
+Citrus Test Distribution Worker worker-c70b8209-4ef3-3f99-8607-aedbb3064c9d connected to https://coordinator.example.org:8765
+----
+
+The worker defaults to `https://localhost:8765`. In a container, use the coordinator's reachable hostname. Pass JVM
+options for the worker before `-jar`, for example `java -Xmx2g -jar citrus-test-distribution-worker.jar ...`.
+`java -jar citrus-test-distribution-worker.jar --help` lists the options.
+
+The worker exits with one of these codes:
+
+[cols="1,5",options="header"]
+|===
+|Exit code |When
+
+|`0`
+|The worker stopped: on `SIGTERM` after its running partition has finished, on `Ctrl+C`, which also interrupts the
+running tests (see <<tools-test-distribution-worker-stopping>>), after a drain request from the coordinator, after
+`--duration-seconds`, or for `--help`.
+
+|`1`
+|The options are invalid, the worker failed to start, or the coordinator rejected its registration or a renewal.
+
+|128 + signal
+|A second `SIGTERM` (`143`) or `Ctrl+C` (`130`) arrived while the worker was draining.
+|===
+
+Run the worker under a service manager such as systemd or launchd, and let it restart the worker on a nonzero exit
+only, so a drained worker stays stopped. A systemd unit could look like this:
+
+[source,ini]
+----
+[Service]
+EnvironmentFile=/etc/citrus/worker.env
+ExecStart=/usr/bin/java -jar /opt/citrus/worker/citrus-test-distribution-worker.jar
+Restart=on-failure
+KillMode=mixed
+TimeoutStopSec=10min
+----
+
+`/etc/citrus/worker.env` holds `CITRUS_DIST_COORDINATOR_URL`, `CITRUS_DIST_WORKER_POOL`, `CITRUS_DIST_WORKER_REGISTRATION_KEY_ID` and
+`CITRUS_DIST_WORKER_REGISTRATION_KEY`. `KillMode=mixed` sends `SIGTERM` to the worker process only, not to the test
+JVMs it forked, and `TimeoutStopSec` gives the worker its full drain timeout. With launchd, use `KeepAlive` with
+`SuccessfulExit` set to `false`, and an `ExitTimeOut` of at least the drain timeout.
+
+[[tools-test-distribution-worker-docker]]
+==== Docker
+
+The `worker` target of `tools/citrus-test-distribution/docker/Dockerfile` runs the same jar through an entrypoint
+script. Arguments after the image name are worker options:
+
+[source,bash]
+----
+docker build -f tools/citrus-test-distribution/docker/Dockerfile --target worker -t citrus-dist-worker .
+docker run -d --init --stop-timeout 600 citrus-dist-worker \
+  --coordinator-url=https://coordinator.example.org \
+  --pool="$CITRUS_DIST_WORKER_POOL" \
+  --registration-key-id="$CITRUS_DIST_WORKER_REGISTRATION_KEY_ID" \
+  --registration-key="$CITRUS_DIST_WORKER_REGISTRATION_KEY"
+----
+
+Instead of options, you can pass the environment variables from <<tools-test-distribution-worker-configuration>>:
+
+[source,bash]
+----
+docker run -d --init --stop-timeout 600 \
+  -e CITRUS_DIST_COORDINATOR_URL=https://coordinator.example.org \
+  -e CITRUS_DIST_WORKER_POOL -e CITRUS_DIST_WORKER_REGISTRATION_KEY -e CITRUS_DIST_WORKER_REGISTRATION_KEY_ID \
+  citrus-dist-worker
+----
+
+Export the pool ID, registration key ID and secret on the Docker host before starting the worker. The worker needs
+no published ports. `--stop-timeout 600` matches the default drain timeout of `10m`
+(see <<tools-test-distribution-worker-stopping>>).
+
+For a private CA, mount its public certificate read-only and set `CITRUS_DIST_CA_FILE` to its container path. The image
+imports it into a trust store for the worker JVM. Only the image reads `CITRUS_DIST_CA_FILE`; the plain jar needs a
+trust store (see <<tools-test-distribution-workers>>). For workloads that require another JDK or tools, extend the
+worker image with the required software.
+
+Set JVM options for the worker with `CITRUS_DIST_WORKER_JAVA_OPTS`, for example
+`-e CITRUS_DIST_WORKER_JAVA_OPTS="-Xmx2g -XX:+UseZGC"`. The entrypoint splits the value on whitespace (quoting is not
+supported) and puts it before `-jar` for the worker JVM, and for both slot JVMs when `CITRUS_DIST_WORKER_MAX_SLOTS=2`.
+It does not reach the forked test JVMs; set their options with `CITRUS_DIST_WORKER_FORK_JVM_ARGS`
+(see <<tools-test-distribution-worker-execution>>).
+
+WARNING: Do not use `JAVA_TOOL_OPTIONS` for worker JVM options. The worker passes its environment to every test JVM
+it forks, so the options would also apply to the tests.
+
+The image sets `CITRUS_DIST_WORKER_CACHE_DIR=/var/lib/citrus/cache`. For the Compose stack with a coordinator,
+PostgreSQL and eight workers, and for the settings only the image reads (`CITRUS_DIST_WORKER_MAX_SLOTS` and others), see
+`tools/citrus-test-distribution/docker/README.md`.
+
+[[tools-test-distribution-worker-configuration]]
+=== Configuration
+
+Each setting is a command-line option, an environment variable or JVM system property, or both. An option given on
+the command line wins over the environment variable and the system property. Without it, the worker uses this
+lookup order:
+
+* For coordinator URL, registration key ID, cache settings and drain timeout, the worker checks the JVM system property,
+  then the `CITRUS_DIST_*` environment variable, then uses the default. Cache settings also accept the existing
+  `TEST_DISTRIBUTION_AGENT_*` aliases listed in the *Local file cache* table
+  after the Citrus environment variable.
+* For pool ID, registration key, worker ID and capabilities, the worker checks the `CITRUS_DIST_WORKER_*`
+  environment variable before the `citrus.test.distribution.worker.*` JVM system property, then uses the
+  default. Existing environment aliases are checked after the Citrus variable and before the system property.
+  The pool and registration key aliases are `TEST_DISTRIBUTION_AGENT_POOL` and `TEST_DISTRIBUTION_AGENT_REGISTRATION_KEY`.
+
+Set system properties with `-D...` before `-jar`. Give a value that starts with `-` with an equals sign, for example
+`--registration-key=-k3y`. In the form `--registration-key -k3y`, the worker reads `-k3y` as the next option and
+reports a missing value. Blank values count as unset; invalid values stop the worker with an error.
+
+.Registration
+[cols="2,3,2,4",options="header"]
+|===
+|Option |Environment variable / system property |Default |Description
+
+|`-u`, `--coordinator-url`
+|`CITRUS_DIST_COORDINATOR_URL` / `citrus.test.distribution.coordinatorUrl`
+|`https://localhost:8765`
+|Coordinator address. Use HTTPS or WSS and trust the issuing CA. An `http://` or `ws://` address needs
+`CITRUS_DIST_ALLOW_INSECURE_HTTP=true`.
+
+|-
+|`CITRUS_DIST_ALLOW_INSECURE_HTTP` / `citrus.test.distribution.allowInsecureHttp`
+|`false`
+|`true` lets the worker connect over plain HTTP and `ws://`, sending its registration key unencrypted
+(<<tools-test-distribution-plain-http>>).
+
+|`-w`, `--worker-id`
+|`CITRUS_DIST_WORKER_ID` / `citrus.test.distribution.worker.id`
+|Generated from hostname and cache path
+|Unique worker ID. The default is stable for a given hostname and cache directory.
+
+|`-p`, `--pool`
+|`CITRUS_DIST_WORKER_POOL` / `citrus.test.distribution.worker.pool`
+|Required
+|ID of the pool to join.
+
+|`-k`, `--registration-key`
+|`CITRUS_DIST_WORKER_REGISTRATION_KEY` / `citrus.test.distribution.worker.registrationKey`
+|Required
+|Secret of the registration key issued by that pool.
+
+|`--registration-key-id`
+|`CITRUS_DIST_WORKER_REGISTRATION_KEY_ID` / `citrus.test.distribution.worker.registrationKeyId`
+|Required
+|ID of the registration key presented on the WebSocket upgrade.
+|===
+
+.Capabilities
+[cols="2,3,2,4",options="header"]
+|===
+|Option |Environment variable / system property |Default |Description
+
+|`-C`, `--capabilities`
+|`CITRUS_DIST_WORKER_CAPABILITIES` / `citrus.test.distribution.worker.capabilities`
+|Detected capabilities
+|Comma-separated capability tags, such as `zone=east,large-fixtures`. See <<tools-test-distribution-worker-capabilities>>.
+|===
+
+.Local file cache
+[cols="2,3,2,4",options="header"]
+|===
+|Option |Environment variable / system property |Default |Description
+
+|`--cache-dir`
+|`CITRUS_DIST_WORKER_CACHE_DIR` (alias `TEST_DISTRIBUTION_AGENT_CACHE_DIR`) / `citrus.test.distribution.worker.cacheDir`
+|`${user.home}/.citrus-test-distribution-agent/file-cache`
+|Worker's local file cache directory.
+
+|`--[no-]cache-cleanup[=true\|false]`
+|`CITRUS_DIST_WORKER_CACHE_CLEANUP` (alias `TEST_DISTRIBUTION_AGENT_CACHE_CLEANUP`) / `citrus.test.distribution.worker.cacheCleanup`
+|`true`
+|Enable or disable automatic cache eviction.
+
+|`--cache-free-space-buffer-size`
+|`CITRUS_DIST_WORKER_CACHE_FREE_SPACE_BUFFER_SIZE` (alias `TEST_DISTRIBUTION_AGENT_CACHE_FREE_SPACE_BUFFER_SIZE`) / `citrus.test.distribution.worker.cacheFreeSpaceBufferSize`
+|`2GiB`
+|Free disk space cleanup tries to keep on the cache drive: bytes, or a whole number with a `KiB`, `MiB` or `GiB` suffix.
+Each worker checks its drive on its own, so when several workers share a drive, size the buffer to also absorb the
+downloads and workspaces of the others.
+|===
+
+[[tools-test-distribution-worker-execution]]
+.Partition execution
+[cols="2,3,2,4",options="header"]
+|===
+|Option |Environment variable / system property |Default |Description
+
+|-
+|`CITRUS_DIST_WORKER_FORK_MODE` / `citrus.test.distribution.worker.forkMode`
+|`ALWAYS`
+|`ALWAYS` runs every partition in a fresh JVM, so containers, system properties, static state and threads left behind
+by one partition cannot affect the next. `AUTO` runs partitions in the shared worker JVM (faster, less isolated) and forks
+only those with inputs, outputs or `fork=true`. Test output is captured only for forked partitions (see <<tools-test-distribution-output>>).
+
+|-
+|`CITRUS_DIST_WORKER_FORK_JVM_ARGS` / `citrus.test.distribution.worker.forkJvmArgs`
+|Empty. Java determines the heap size and available processor count.
+|Whitespace-separated JVM arguments for forked partitions (quoting is not interpreted). For short partitions,
+`-XX:TieredStopAtLevel=1 -XX:+UseSerialGC` can shorten JVM startup and use fewer threads, at the cost of slower
+long-running, CPU-heavy partitions.
+
+|-
+|`CITRUS_DIST_WORKER_CWD_CHECK` / `citrus.test.distribution.worker.cwdCheck`
+|`FAIL`
+|For partitions in the shared worker JVM: `FAIL` the partition, only `WARN`, or turn the check `OFF` when tests write
+into the worker's working directory (new entries, writes into existing top-level directories, and new or changed files below
+`target/` and `src/`; changes to files that already existed at the top level, such as the worker's own log, are
+ignored). Use `WARN` when several
+daemons share a directory.
+
+|-
+|`citrus.test.distribution.worker.handshakeTimeoutMs`
+|`15000`
+|How long a forked JVM may take to connect back to its worker.
+|===
+
+.Lifecycle
+[cols="2,3,2,4",options="header"]
+|===
+|Option |Environment variable / system property |Default |Description
+
+|-
+|`CITRUS_DIST_WORKER_DRAIN_TIMEOUT` / `citrus.test.distribution.worker.drainTimeout`
+|`10m`
+|How long a stopping worker waits for its running partition. Takes a duration such as `90s`, `10m` or `1h30m`:
+numbers, optionally with a fraction, followed by `h`, `m`, `s`, `ms`, `us` (or `µs`) or `ns`, or `0`. A number without a
+unit or a negative value stops the worker at startup. Use at least 2 minutes. See <<tools-test-distribution-worker-stopping>>.
+
+|`--duration-seconds`
+|-
+|`0`
+|Run for the given number of seconds, then drain. `0` runs until stopped.
+
+|`-h`, `--help`
+|-
+|-
+|Print the options and exit.
+|===
+
+The output capture mode (`CITRUS_DIST_OUTPUT_CAPTURE`) is not a worker setting. The build host sends it to the worker with each partition.
+
+[[tools-test-distribution-worker-capabilities]]
+=== Worker capabilities
+
+The worker detects `os`, `arch`, `jdk` (Java feature version), `cpuCores` (available processors) and `memoryMb`
+(maximum JVM heap in MiB). It advertises workspace support by default with `citrus.workspace.v1`,
+`citrus.workspace.quarkus.v1`, `citrus.workspace.jvm-options.v1` and `citrus.workspace.jvm-layout.v1`, each set to `true`.
+The coordinator checks `jdk` and these workspace capabilities against the worker only, so the worker's pool does not
+need to declare them (<<pool-capabilities>>).
+
+Use `CITRUS_DIST_WORKER_CAPABILITIES` or its system property to add or override tags. A bare tag means `true`.
+The worker merges `-C` / `--capabilities` entries over the inherited tags. For example, with
+`CITRUS_DIST_WORKER_CAPABILITIES=zone=east,large-fixtures`, passing `-C zone=west` advertises `zone=west`
+and `large-fixtures=true`. The worker always reports its actual `jdk` and sets the protocol marker `citrus-worker=true`.
+
+=== Local file cache
+
+The worker keeps downloaded classpath JARs and declared inputs across partitions, sessions and restarts. Set
+`--cache-dir` to choose a directory. The default is `${user.home}/.citrus-test-distribution-agent/file-cache`.
+The worker verifies files before reuse, removes corrupt files and downloads them again. A download that receives
+no data for 60 seconds fails the partition and removes the partial file.
+
+With cleanup enabled, the worker checks free space at startup, before each download and after each partition.
+When space falls below `--cache-free-space-buffer-size`, it evicts the least recently used files first and preserves
+files in use by the running partition. Specify the buffer in bytes or whole `KiB`, `MiB` or `GiB` (case-insensitive).
+If eviction cannot restore the buffer, the worker warns and continues. A full disk can fail the partition.
+On small disks, lower the buffer to avoid repeatedly emptying the cache.
+
+Use `--no-cache-cleanup` or `--cache-cleanup false` to let the cache grow without automatic eviction. The worker
+accepts a space-separated boolean or an equals sign. If a cleanup flag is repeated, the last value wins.
+The worker validates cache flags even with `--help` or `-h`.
+
+Each worker holds an exclusive `<cacheDir>/.lock` on a local filesystem that supports file locking. Give every worker
+on a host its own cache directory. A worker refuses a directory locked by another worker or marked for use by a
+coordinator or build host.
+
+NOTE: Older versions used `.citrus-dist/cache/worker` under the working directory. After upgrading, you can delete
+the unused old directory. Workers running under the same account now share the default path, so set a distinct
+`--cache-dir` for each.
+
+[[tools-test-distribution-worker-host]]
+=== Several workers on one host
+
+A worker JVM runs one partition at a time; run several worker daemons per machine for more parallelism (tests that bind
+fixed ports can then still collide across daemons on the same machine; use capabilities or separate hosts for them).
+Each daemon needs its own `--cache-dir`: a worker locks its local file cache directory, so a second daemon using the same
+(default) directory refuses to start (see <<tools-test-distribution-workers>>). Cancelling a
+partition (lease expiry, lost connection, worker shutdown) kills the forked JVM and every process it started; nothing is
+uploaded from a cancelled or crashed run. The forked JVM's `java.io.tmpdir` is a short `/tmp/cdtmp-*` directory on POSIX
+systems so Unix domain socket paths stay within platform limits.
+Slots and extra daemons add overlap, not processors. In a full Citrus build, eight workers with two slots each on
+one 6-CPU Docker host kept 6 to 7 of their 16 slots busy on average, with short peaks at 14 to 16. Partitions that
+wait on containers or the network benefit from more slots; partitions that compete for CPU need more hosts. Two
+slots of one Docker worker share the container's network, so tests that bind fixed ports collide there too.
+
+A worker removes leftover partition workspaces of a killed worker JVM when it restarts with the same cache and
+temporary directories (see <<tools-test-distribution-internals-cleanup>>).
+
+=== Registration and shutdown
+
+Every worker authenticates the WebSocket upgrade with its pool ID, registration key ID and secret.
+The coordinator confirms the pool and issues the connection credential before assigning work. The worker
+renews its registration hourly over the authenticated connection.
+See <<tools-test-distribution-registration-keys>> for key rotation and grace periods.
+
+[cols="2,3",options="header"]
+|===
+|Registration rejection |What to check
+
+|`POOL_REQUIRED`, `POOL_NOT_FOUND` |Supply the ID of an existing pool.
+|`INVALID_REGISTRATION_KEY`, `REVOKED_REGISTRATION_KEY` |Use an active key issued for that pool.
+|`MISSING_POOL_CAPABILITIES` |Compare the worker's advertised tags with the pool's mandatory capabilities.
+|`INVALID_WORKER_METADATA` |Use at most 128 characters for the worker ID and 255 for the hostname.
+|`ALREADY_REGISTERED` |The same connection attempted to register twice.
+|`POOL_NOT_CONFIRMED` |The worker could not confirm its configured pool. Check the coordinator version and pool ID.
+|`WORKER_REJECTED` |The worker received a rejection without a specific reason. Check the coordinator logs.
+|===
+
+On registration rejection, the worker reports the reason and exits with `1`. Check the coordinator's worker list to
+verify registration.
+
+[[tools-test-distribution-worker-stopping]]
+==== Stopping gracefully
+
+Stop a worker by sending `SIGTERM` to its process: `kill <pid>`, `docker stop`, `docker compose stop` or a service
+manager. The worker tells the coordinator to stop assigning it new partitions. It waits for its
+running partition for up to `CITRUS_DIST_WORKER_DRAIN_TIMEOUT` (default `10m`) minus a margin of min(20 seconds,
+timeout / 4). It then cancels the partition if it is still running, closes the connection, releases the cache lock and
+exits with `0`. The coordinator retries a cancelled partition on another worker. Keep the drain timeout at 2 minutes or
+more.
+
+Set the stop timeout of whatever stops the worker to at least the drain timeout, otherwise the worker is killed while
+it waits: `stop_grace_period` in Compose (the bundled `compose.yaml` uses the drain timeout),
+`--stop-timeout` for `docker run`, `TimeoutStopSec` in systemd, `ExitTimeOut` in launchd.
+
+`Ctrl+C` in a terminal also stops the worker with exit code `0`, but the terminal sends it to the whole process group,
+including the forked test JVMs, so the running tests are interrupted rather than finished. Prefer `SIGTERM` to the
+worker's process ID. A second `SIGTERM` or `Ctrl+C` stops the worker without waiting: forked test JVMs are ended at
+once and their partition is retried on another worker; the exit code is 128 + signal number (`143` or `130`). A partition that
+runs in the shared worker JVM (`forkMode=AUTO`) is still waited for, up to the drain timeout. To stop at once
+in every case, use `kill -9`, `docker kill`, or `docker compose kill`.
+
+To retire a worker without stopping its process from outside, call `POST /api/v1/workers/:workerId/drain` or use the
+*Drain* button in the Workers view. The worker finishes its partition (within the drain
+timeout) and exits with code 0 without reconnecting. A worker with two slots
+(`CITRUS_DIST_WORKER_MAX_SLOTS=2`) registers both slots under one worker ID, so the drain reaches both, and the process
+exits once both slots have finished. A drain cannot be undone.
+
+[[tools-test-distribution-output]]
+== Per-test Output
+
+Test output is captured on the worker and shown in the build, in the Surefire/Failsafe reports and in the Web UI.
+
+=== Capture on workers
+
+A partition that runs in its own JVM (`forkMode=ALWAYS`, or `AUTO` for partitions with inputs, outputs or `fork=true`) captures the stdout and stderr of every test. The worker writes one gzip log per partition and uploads it once to the coordinator after the partition finishes. The upload has a 30 second limit, and a failed upload never fails the partition. stdout no longer reaches the worker's own output; stderr still feeds the 50-line crash tail of a failed partition.
+
+Limits:
+
+* 1 MiB per test. A longer output keeps its beginning and end and contains `[output truncated, N bytes dropped]` in between.
+* 50 MiB compressed per partition. Past it no more output is kept; the build output and the first class report of that partition say `[output limit for this batch reached; later output was not kept]`.
+
+Output printed outside a running test is attached to its test class. A thread started during class setup (for example by a container, an endpoint or a lazily loaded context) prints into the test of its class that is running at that moment, when exactly one is.
+
+Batches that run inside the worker JVM (`forkMode=AUTO`) are not captured. Their reports carry the note `output capture is not available for tests run inside the worker (forkMode=AUTO)`.
+
+=== Choosing what is captured
+
+Set `citrus.test.distribution.output.capture` (environment variable `CITRUS_DIST_OUTPUT_CAPTURE`) on the build host:
+
+[cols="1,4",options="header"]
+|===
+|Value |Effect
+|`ALL` (default) |Capture the output of every test.
+|`FAILED` |Capture every test but keep the output of failed tests only.
+|`NONE` |Capture nothing.
+|===
+
+=== Build reports
+
+With the Maven extension, the build downloads the logs and replays the output into Surefire, so it lands in the `system-out` and `system-err` elements of the `TEST-*.xml` reports. Without the extension, the report writer writes those elements itself, and unexpected exceptions count as `<error>` instead of `<failure>`.
+
+Local tests on the build host keep Surefire's own capture. The trimmed output (first 32 KiB and last 32 KiB) of a failed local test is also sent to the coordinator, so the Web UI can show it.
+
+=== Coordinator storage
+
+* Log blobs are stored under `<cacheDir>/test-logs/<sessionId>/`, separate from the blob cache. They are deleted after the build downloads them, when the session finishes or is deleted, and at coordinator startup.
+* The output of failed tests (first 32 KiB and last 32 KiB per test, at most 1 MiB per partition) is stored compressed in the database table `dist_test_failure_output` and is deleted with the session. This is what the Web UI shows once the blobs are gone. The coordinator trims what a client sends to the same 64 KiB before storing it.
+* All blob uploads stream to disk instead of being buffered in memory. The worker WebSocket accepts frames and messages of up to 2 MiB.
+
+A worker of this version connected to an older coordinator, which does not advertise test output when it registers the worker, sends test results without output and uploads no log blob. Tests then run and report as before, without captured output.
+
+[[tools-test-distribution-annotations]]
+== Placement Annotations
+
+* `@LocalOnly` — Pins a test class or method to the build host JVM by default. Local executions are reported under `partitionId="local"`.
+* `@RemoteOnly` — Requires execution on a remote worker and fails fast when the coordinator is unreachable regardless of `fallbackLocal`.
+* `@AgentRequirement(key = "docker", value = "true")` — Repeatable capability filter matched against registered worker capabilities. Supports exact string matching (`os=linux`, `docker=true`) and numeric threshold expressions (`memoryMb>=4096`, `cpuCores>=4`, `jdk>=21`).
+
+`@Nested` test classes are distributed as work units of their own and inherit these annotations from the classes enclosing them.
+
+[source,java]
+----
+@CitrusSupport
+@AgentRequirement(key = "docker", value = "true")
+@AgentRequirement(key = "memoryMb", value = ">=4096")
+class KafkaTestcontainersIT implements TestActionSupport {
+
+    @Test
+    @CitrusTest
+    void shouldConsumeOrderEvents() {
+        // Scheduled only on workers advertising docker=true and memoryMb >= 4096
+    }
+
+    @Test
+    @LocalOnly
+    void shouldInspectDeveloperLocalKeystore() {
+        // Runs on the build host by default
+    }
+}
+----
+
+Declarative XML and YAML tests produced via `@CitrusTestFactory` are also split into individual distributable work units so large declarative test suites scale across workers automatically.
+
+=== Opting local tests into worker execution
+
+Use these JVM properties on a distribution-enabled Maven invocation. Scope each invocation to the intended module
+with `-pl` so supplemental classpath entries apply only where needed.
+
+* `citrus.test.distribution.remoteLocalOnlyClasses` takes comma-separated fully qualified class names.
+  It clears the class-level pin for each selected class.
+* `citrus.test.distribution.remoteLocalOnlyMethods` takes comma-separated selectors such as
+  `com.example.ExampleTest#shouldRun`. For methods with parameters, use the signature, for example
+  `com.example.ExampleTest#run(java.lang.String,int)`. A class or enclosing class can still pin the method locally.
+* `citrus.test.distribution.additionalWorkerClasspath` takes existing host directories and JARs separated by the
+  host's Java classpath separator (`:` on Unix and `;` on Windows). Distribution transfers the entries, appends them
+  to the worker classpath and forks the partition JVM. It does not change the build host classpath.
+
+An opt-in makes a test eligible for distribution. Normal placement rules, including local bypass and local
+fallback, still apply. For a worker-only verification, disable local fallback and set both local bypass thresholds
+(`minRemoteDurationMs` and `minRemoteColdUnits`) to zero. A test with an effective `@RemoteOnly` requirement is
+ineligible for local execution.
+
+A nested launcher stays on the host when it runs on a thread executing the local test plan. When a test submits its
+embedded JUnit launch to a separate executor, set the per-request configuration parameter
+`citrus.junit.jupiter.embeddedLauncher=true` on its discovery request. Independent launches, including direct calls
+to the Citrus Jupiter engine, use normal placement rules.
+
+
+[[tools-test-distribution-external-resources]]
+== External Test Resources
+
+Remote workers receive the module's test classpath (compiled classes, copied test resources, and dependency jars).
+Tests that read or write files outside the classpath, or that change JVM-wide state, need a few module settings so they
+behave on a worker exactly as they do locally.
+
+[[tools-test-distribution-external-resources-settings]]
+=== Module settings
+
+All settings are plain Maven properties, so `./mvnw test` behaves the same with and without the distribution extension.
+
+[cols="2,4,1",options="header"]
+|===
+|Property |Meaning |Default
+|`citrus.test.distribution.inputs`
+|Comma-separated paths, relative to the module directory, copied into the worker workspace before the tests run.
+A `?` before or after a path marks it optional (skipped when absent); a missing required path fails the build before
+anything is submitted.
+|none
+|`citrus.test.distribution.outputs`
+|Comma-separated paths, relative to the module directory. Files the tests create or change under them on the worker
+are copied back into the module afterwards (see <<tools-test-distribution-external-resources-outputs>>). The optional
+marker `?` is not allowed here.
+|none
+|`citrus.test.distribution.fork`
+|`true` forks the module's partitions even on workers started with `forkMode=AUTO`. Workers fork every partition by
+default (`forkMode=ALWAYS`), so the setting matters only for `AUTO` workers. Declaring inputs or outputs implies a fork.
+|`false`
+|`citrus.test.distribution.partitionPolicy`
+|`LPT` chooses one or more partitions for each Surefire or Failsafe submission. Select `AVAILABLE_WORKERS` to spread
+work over the matching workers available at submission. `SINGLE` is a deprecated alias of `LPT`. See
+<<tools-test-distribution-partition-policies>>.
+|`LPT`
+|`citrus.test.distribution.skip`
+|`true` keeps the module's tests local, exactly as without Test Distribution. Set it to `false` on the command
+line to override a module's skip setting for an opt-in run. The value is taken from the command line, then the
+module's `<properties>`, then the environment variable `CITRUS_DIST_SKIP`.
+|`false`
+|===
+
+[source,xml]
+----
+<properties>
+  <citrus.test.distribution.inputs>target/generated-test-sources,?src/test/data</citrus.test.distribution.inputs>
+  <citrus.test.distribution.fork>true</citrus.test.distribution.fork>
+</properties>
+----
+
+Paths use `/` (a `\` is converted); a leading `./` and a trailing `/` are dropped, and a path below another declared
+path is covered by it.
+
+Each setting is taken from the first of these that defines it; lower levels are replaced, never merged (levels 2 and 3
+are applied by the Maven extension; without it, the test JVM sees the system property and the environment variable):
+
+. The Maven command line (`-Dcitrus.test.distribution.inputs=...`).
+. An explicit `<systemPropertyVariables>` value of the Surefire or Failsafe configuration.
+. The module's `<properties>` (inherited from parent POMs as usual).
+. The environment variables `CITRUS_DIST_INPUTS`, `CITRUS_DIST_OUTPUTS`, `CITRUS_DIST_FORK`, `CITRUS_DIST_PARTITION_POLICY`.
+. The default.
+
+The value `none` clears a path list at any level, for example to drop paths inherited from a parent POM. Empty values
+count as unset. With the Maven extension, an empty command-line value (`-Dcitrus.test.distribution.inputs=`) also
+clears the setting; without it, use `none`. Invalid `fork` or `partitionPolicy` values fail the build at startup with
+the module and the source of the value.
+
+[[tools-test-distribution-external-resources-when]]
+=== Choosing settings
+
+* *Files read from disk, not from the classpath:* declare them as `inputs`. Anything under `src/test/resources` is
+copied to `target/test-classes`, which is on the classpath, and needs no declaration when read through the classpath.
+On a worker, classpath directories are unpacked to a different location than locally: tests must not derive file paths
+from a class or resource location (for example `getResource(...).getFile()` followed by string replacements). Use
+`System.getProperty("basedir")` to locate module files instead.
+* *Files written relative to the working directory, temporary files with fixed names, JVM-wide changes* (Log4j levels,
+default locale or time zone, static caches) *or servers on fixed ports:* set `fork=true` so the partition is forked even
+on workers running with `forkMode=AUTO`. In the shared worker JVM a
+read-only check of the worker's working directory fails the partition when a test wrote there (see `cwdCheck` in <<tools-test-distribution-worker-execution>>);
+nothing is ever deleted.
+* *Generated files needed on the developer machine after the tests:* declare them as `outputs`.
+* *Tests that depend on the developer machine itself* (installed tools, the local Maven repository, an application
+started locally): annotate them with `@LocalOnly` (test-scoped dependency
+`org.citrusframework:citrus-test-distribution-protocol`).
+
+[[tools-test-distribution-external-resources-workspace]]
+=== Working directory, basedir and path rewriting
+
+A forked partition runs in a private workspace that mirrors the module directory: inputs are materialized at their
+module-relative paths and `target/` exists from the start. The test JVM starts in the same relative working directory as
+the local one — `target/` for Surefire tests in the Citrus build, the module directory for Failsafe tests — and the
+`basedir` system property points at the workspace root.
+
+System properties forwarded to workers that contain the module path (for example `project.build.directory` or a
+configured file path) are rewritten to the workspace: the module path is replaced by the token `${citrus.dist.workspace}`
+on the host and expanded on the worker. Only whole path segments are replaced (a sibling such as `/work/app-other` stays
+untouched), including inside `file:` URIs, JDBC URLs, path lists and `@argument` files. Windows path separators inside
+matched paths are normalized for transfer. URL-encoded paths and embedded path-list delimiters retain their original
+form.
+
+Citrus Test Distribution forwards assertion settings, portable module-access options and `--enable-preview` from
+the build test JVM to a compatible forked worker. Module paths and patched modules are rebuilt from transferred
+artifacts. Workers must meet the minimum Java release of the transferred bytecode, and tests using preview features
+require the same Java release. Configure worker-specific JVM options such as heap limits and agent paths with
+`citrus.test.distribution.worker.forkJvmArgs`. Maven reactor directory entries use their effective output directories
+and artifact IDs when available.
+
+When the effective Maven build directory is outside the module, its class outputs, forwarded system properties
+and the test JVM's working directory are mapped into a private area of the worker workspace.
+
+[[tools-test-distribution-external-resources-outputs]]
+=== Outputs
+
+Output files are collected from every partition and written into the module only after all partitions finished:
+
+* Only files new or changed during the run are copied; unchanged inputs are not.
+* Files outside the declared output paths, and files under the distribution staging directory or host cache, are rejected.
+* The same file produced with identical content by several partitions is written once. Different content, or names that
+differ only in letter case, is a conflict: the build fails and nothing is written.
+* Before writing, every destination is checked (no symbolic links or junctions, no directory in the way). Replaced files
+are backed up and their permissions kept; if any step fails, all changes are rolled back. Commits to the same module are
+serialized within the JVM and across JVMs using the staging directory’s `commit.lock`.
+* A partition that crashed or did not complete fails the build, even when it reported no test results.
+
+Staging uses `.citrus-dist-outputs/tx-*` and is removed afterwards. Downloaded blobs are kept in
+`.citrus-dist/cache` under the Maven build directory (configurable with `citrus.test.distribution.cacheDir`; a relative value is resolved below
+the module’s build directory) and are not evicted automatically. `citrus.test.distribution.cacheDir` sets the build host's
+cache; an embedded coordinator reads it too, while the coordinator jar uses `--cache-dir`. Workers keep their own local file cache, by default in
+`${user.home}/.citrus-test-distribution-agent/file-cache` (see <<tools-test-distribution-workers>>).
+
+[[tools-test-distribution-workspace-lease]]
+=== Workspace leases for background helpers
+
+Set the test JVM system property `citrus.dist.workspace.lease.enabled=true` to let same-host Java helpers hold a
+partition workspace after the partition ends. The enabled worker publishes an opaque local ticket as
+`citrus.dist.workspace.lease.ticket` in the forked or isolated partition. Send the helper only this ticket, and wait for
+it to acknowledge acquisition before allowing the partition to finish or forwarding any workspace path. A helper that
+receives the ticket after cleanup starts may fail to acquire it and should stop the operation.
+
+Use `org.citrusframework:citrus-test-distribution-protocol` on the helper's classpath. With the ticket as its first
+argument, the helper can acquire the lease and get the workspace path as follows.
+
+[source,java]
+----
+import java.nio.file.Path;
+import org.citrusframework.distribution.workspace.WorkspaceLease;
+
+try (WorkspaceLease lease = WorkspaceLease.acquire(Path.of(args[0]))) {
+    Path workspace = lease.workspace();
+    // Keep the lease open through every idle period and every use of the path.
+}
+----
+
+Each helper acquires its own lease. The ticket and lease are local to the worker host and must be used by cooperating
+processes under the worker's account on a filesystem with atomic file moves and cross-process file locking. Keep the
+ticket private and close the lease when finished. The lease extends the lifetime of the workspace and its fork temp
+directory. A helper that needs to survive a forked partition must run independently of its process tree. The worker
+can terminate fork descendants on successful completion or cancellation.
+
+If a helper exits abruptly, the operating system releases its lock. Cleanup closes admission to new leases. On Linux
+and macOS, a later worker startup can reclaim deferred workspaces once the leases and filesystem references have
+cleared. Startup recovery on other platforms retains orphaned workspaces.
+
+[[tools-test-distribution-external-resources-compat]]
+=== Requirements and caveats
+
+* Partitions with inputs, outputs or `fork=true`, and partitions whose forwarded system properties contain the module
+path, are only assigned to workers of this version (capability `citrus.workspace.v1`). With only older workers they wait
+until the session times out.
+* For host-specific Surefire JVM options and environment variables, configure the worker through
+`forkJvmArgs` or system properties.
+* A working directory under the configured Maven build directory retains its location in the worker workspace.
+  Other working directories outside the module map to the workspace root.
+* Without the Maven extension, invalid `fork` or `partitionPolicy` values are reported when the module runs distributed
+rather than at build start.
+* The forked JVM uses the worker's copy of the distribution protocol classes; keep hosts and workers on the same Citrus
+version.
+* Tests of a partition that crashed are missing from the Surefire reports; the build fails with the crash diagnostic.
+* A test class the worker cannot find in the partition's classpath fails the partition (`Test class not found`) after
+the partition's other tests have run.
+* TestNG data-provider and invocation-count methods run on workers with either fork mode. With `AUTO`, the
+  partition loads TestNG and its engine together from the module’s test classpath.
+* In the shared worker JVM (`forkMode=AUTO`) the JUnit Platform, SLF4J and the Log4j API come from the worker; the tests
+see no other worker classes except those of the worker's own `-javaagent` jars (for example a JaCoCo runtime).
+* Worker cache eviction is exact least-recently-used ordering while a worker runs. After a restart, files last used
+within the same file system timestamp interval are evicted in a fixed (deterministic) order, so the order across
+restarts is only approximately least recently used.
+
+[[tools-test-distribution-external-resources-limits]]
+=== Limits
+
+* The same limits apply to classpath directories such as `target/test-classes` (packaged for every distributed module):
+no symbolic links or special files, valid names, at most 50,000 entries.
+* Each blob (a file, or a directory packaged as ZIP) is at most 256 MiB compressed; an archive holds at most 50,000
+entries, 256 MiB per entry and 2 GiB uncompressed in total.
+* Symbolic links and Windows junctions in inputs or outputs are rejected, as are absolute paths, `..`, `:` and Windows
+reserved names such as `CON` or `aux.json` (on every operating system, so workspaces stay portable).
+* Forked partitions require JUnit Platform 6 on the module's test classpath. Because workers fork every partition by
+default, modules on an older JUnit Platform need workers started with `forkMode=AUTO`.
+
+[[tools-test-distribution-troubleshooting]]
+== Troubleshooting
+
+[cols="2,3",options="header"]
+|===
+|Symptom |What to check
+
+|The build stops with `CI credentials require an HTTPS coordinator URL`, or a worker with
+`CITRUS_DIST_COORDINATOR_URL must use HTTPS`.
+|Use an `https://` coordinator URL. To use plain HTTP on a trusted network, set
+`CITRUS_DIST_ALLOW_INSECURE_HTTP=true` for the coordinator and the worker, and
+`-Dcitrus.test.distribution.allowInsecureHttp=true` for the build (<<tools-test-distribution-plain-http>>).
+
+|The coordinator stops with `Non-loopback listeners require a TLS certificate and private key`.
+|Set `CITRUS_DIST_TLS_CERTIFICATE` and `CITRUS_DIST_TLS_PRIVATE_KEY`, bind to `127.0.0.1`, or set
+`CITRUS_DIST_ALLOW_INSECURE_HTTP=true` to serve plain HTTP (<<tools-test-distribution-plain-http>>).
+
+|A worker on an `http://` URL stops with `Worker upgrade credentials were rejected; over plain HTTP the coordinator
+must also set CITRUS_DIST_ALLOW_INSECURE_HTTP=true`.
+|The coordinator refuses workers without TLS. Restart it with `CITRUS_DIST_ALLOW_INSECURE_HTTP=true`, or check the pool
+ID, key ID and secret if it already has the setting (<<tools-test-distribution-plain-http>>).
+
+|A worker keeps logging connection warnings and never appears in the *Workers* view.
+|The worker cannot reach the coordinator or does not trust its certificate. Check the URL and pass a trust store with
+the issuing CA (<<tools-test-distribution-workers>>).
+
+|A worker exits with code `1` and a registration rejection such as `INVALID_REGISTRATION_KEY`.
+|See the rejection table in <<tools-test-distribution-workers>>.
+
+|The coordinator is unreachable when the build starts.
+|With `fallbackLocal=true` (the default) the tests run on the build host. With `false`, or for `@RemoteOnly` tests,
+the build fails.
+
+|A partition is shown as `LOST`.
+|Its worker disconnected or stopped renewing its lease. The coordinator retries it up to `maxRetries` times; after that
+the build host runs it locally when `fallbackLocal` is `true`. Check the worker's log and exit code.
+
+|A module waits and then fails after `sessionTimeoutMs` (10 minutes by default).
+|No worker could take its partitions: no worker matches the required capabilities, the selected pool has no capacity,
+or other sessions keep the workers busy. Compare the partition's required capabilities with the *Workers* view. A
+requirement other than `jdk` and `citrus.workspace.*`, such as `docker=true`, must also be declared on the worker's
+pool, not only advertised by the worker (<<pool-capabilities>>).
+
+|Dependent modules are skipped after a test failure.
+|Deferred test failures need `--fail-at-end` and `verify` as the only goal
+(<<tools-test-distribution-deferred-failures>>).
+
+|An integration test passes locally but cannot find the packaged jar, `target/lib` or another build output on a worker.
+|Workers receive the test classpath, not the module directory. Declare the files as `inputs`, for example
+`target/my-app.jar,target/lib` (<<tools-test-distribution-external-resources-settings>>).
+
+|A test fails on a worker with a port already in use.
+|Two partitions on the same host bound the same fixed port: two slots of one worker, or several daemons on one machine.
+Let the operating system choose the port (port `0`), or separate the tests with a capability.
+
+|Tests with short timeouts or sleeps fail on workers but pass locally.
+|A worker host often runs several partitions at once (two slots, or several daemons) and is busier than a developer machine. Raise the timeouts, or keep
+the tests local with `@LocalOnly`.
+
+|A worker cannot connect through a reverse proxy.
+|Check that the proxy forwards WebSocket upgrades on `/ws/v1/worker` and allows long read timeouts
+(<<tools-test-distribution-proxy>>).
+
+|The Web UI shows *Polling* instead of *Live SSE*, and views update only every few seconds.
+|The event stream (`/api/v1/events/stream`) does not get through. Turn off response buffering and compression for it
+in the proxy and raise its read timeout (<<tools-test-distribution-proxy>>).
+
+|Signing in through a reverse proxy fails although the password is right.
+|The proxy talks plain HTTP to the coordinator or rewrites the `Host` header (<<tools-test-distribution-proxy>>).
+
+|Sign-in or the token exchange answers `503` with `Retry-After`.
+|Four sign-ins or four token exchanges were already running. Retry after the given interval.
+
+|The coordinator refuses to start after an upgrade with a migration error.
+|A schema migration failed or differs from the applied one. Restore the backup and try the upgrade on a copy
+(<<tools-test-distribution-upgrade>>).
+|===
+
+[[tools-test-distribution-internals]]
+[appendix]
+== Internals
+
+These details explain behaviour you may see in logs or the database. You do not need them to use CTD.
+
+=== Lending preferences after a restart
+
+The lending preference of each queued extra LPT partition is stored with its submission in the
+`dist_lending_preferences` table, which the coordinator creates on startup on HSQLDB and PostgreSQL. After a restart,
+an extra partition still waits while an initial partition of its submission is pending or running. It goes only to a fully
+idle worker that was busy at submission or that has received another assignment since the restart. Once all initial
+partitions have finished, the extra partitions drain normally. Deleting a session also deletes its preferences.
+
+=== Event batching
+
+When the coordinator advertises batch support, the worker groups events already available from a forked test JVM.
+It sends the first event immediately. If the input pauses during a burst, the worker waits up to two milliseconds
+for additional events before sending a partial batch. Full batches are sent immediately. The coordinator commits each batch in one JDBC
+transaction, preserving the order of the individual events for reports and live subscribers. A worker reconnecting
+after a lost acknowledgment can replay the whole batch using its original delivery ID.
+
+[[tools-test-distribution-internals-cleanup]]
+=== Workspace cleanup
+
+When a worker starts with the same cache directory and temporary directory settings, it also tries to remove the
+private partition workspaces left by a worker JVM that was forcibly killed or called `Runtime.halt()`.
+Recovery checks a matching ownership record and the identities of the worker and partition JVMs on the same host.
+Workspaces are left in place if either JVM is still alive, a fork launch could not be confirmed, or ownership cannot be
+verified. On Linux, recovery also requires the same boot and process namespace.
+
+On Linux and macOS, the worker checks both directories for current filesystem references before removing a partition
+workspace. An open file or working directory can keep both directories in place even after the worker and partition JVMs
+exit. Linux uses `/proc` to check visible processes running under the worker's user identity and macOS uses the
+system `lsof` command. On a clean forked workspace close, macOS checks surviving processes started at or after the
+partition launch with targeted `lsof -p` calls and skips the full-host scan when none survive. This check excludes
+processes that predate the launch. Use <<tools-test-distribution-workspace-lease,workspace leases>> for existing
+long-lived helpers that use a workspace. Startup recovery, leased workspaces, in-process runs, and inconclusive targeted
+checks still use full `lsof +D` scans. Cleanup is deferred if the check cannot complete. On Linux, a process that denies inspection
+defers cleanup unless comparable kernel start times show that it predates the worker that created the workspace.
+Such older processes are outside the check when they deny inspection. Unix socket paths are retained when the worker
+cannot establish whether a listener still owns them.
+On other platforms, the worker defers startup recovery and uses the platform's filesystem behavior during normal cleanup.
+A process that only retains a path for future use has no current filesystem reference for the worker to check.
+
+[[tools-test-distribution-citrus-suites]]
+[appendix]
+== Developing Citrus with CTD
+
+This appendix is for contributors building the Citrus repository itself with distribution enabled.
+
+=== Shards and profiling
+
+`.github/scripts/test-shards.py` splits the Citrus reactor into CI shards named after the top-level directories. Its
+`SPLIT` rule moves selected modules between shards using measured reactor wall times. Update those times when a
+shard becomes the slowest one. In December 2026 the full suite ran about 19,500 tests, 10 of them expected skips; a
+distributed run of the whole reactor should report the same number.
+
+To profile a diagnostic run, `tools/citrus-test-distribution/docker/capture-jfr.sh` attaches Java Flight Recorder to
+one JVM in a running container without restarting it, for example
+`capture-jfr.sh citrus-test-distribution-coordinator-1 7 60 target/coordinator.jfr` for process 7 over 60 seconds.
+Profiling slows the run, so keep it out of wall-time measurements.
+
+=== Citrus suites that require workers
+
+With distribution enabled, the Citrus JBang CLI `RunTest`, the four external-process methods in
+`JBangTestEngineTest`, and the Quarkus `DemoApplicationTest` require workers through `@RemoteOnly`.
+Normal Maven builds with distribution disabled can run these tests locally.
+
+The JBang CLI test classpath includes its Groovy and Cucumber modules. Reactor builds require workers that preserve
+module names in classpath directory entries. The connector workers need Java and JBang.
+Set `CITRUS_JBANG_EXECUTABLE` on a worker to select a provisioned executable. Workers need access to the JBang app
+catalog and its dependencies or an already populated cache. Distribution serializes partitions containing Jupiter
+`@Isolated` classes or their nested tests that share the same JVM user home, including local distribution fallback.
+
+Quarkus tests require workers advertising `citrus.workspace.quarkus.v1=true`. The build host reads the model path
+supplied by Quarkus, transfers the generated model and its dependencies, and remaps their paths in the forked
+worker workspace. Quarkus versions with JSON model support can use either JSON or Java serialization on the build host.
+Custom Quarkus class output directories still need to be supported by the Quarkus test launcher, including
+`TEST_TO_MAIN_MAPPINGS` where applicable.
+
+[source,bash]
+----
+./mvnw test -pl runtime/citrus-quarkus/citrus-quarkus-it -Dtest=DemoApplicationTest \
+  -Dcitrus.test.distribution.enabled=true
+----
+
+[[tools-test-distribution-modules]]
+[appendix]
+== Modules
+
+Citrus Test Distribution ships as these artifacts.
+
+* `org.citrusframework:citrus-test-distribution-protocol` — Shared WebSocket/REST protocol DTOs, SHA-256 content-addressed blob cache, Citrus endpoint telemetry collector, capability matcher, and `@LocalOnly` / `@RemoteOnly` / `@AgentRequirement` annotations.
+* `org.citrusframework:citrus-test-distribution-ui` — Zero-Node monitoring Web UI served at `/ui/` (overview KPIs, live SVG Gantt partition waterfall, workspace/resource inspector, worker health, test history/flakiness, and failing test / partition crash diagnostics).
+* `org.citrusframework:citrus-test-distribution-coordinator` — Vert.x HTTP/WebSocket coordinator, Longest-Processing-Time (LPT) scheduler, SSE event hub, and JDBC persistence (file-backed `HSQLDB` or `PostgreSQL`). Runnable jar: `java -jar citrus-test-distribution-coordinator.jar` (see <<tools-test-distribution-coordinator-run>>).
+* `org.citrusframework:citrus-test-distribution-worker` — Standalone Java worker runtime that runs partitions in forked JVMs or, with `forkMode=AUTO`, in the shared worker JVM, and finishes the running partition on `SIGTERM` within the drain timeout. Runnable jar: `java -jar citrus-test-distribution-worker.jar` (see <<tools-test-distribution-worker-installation>>).
+* `org.citrusframework:citrus-test-distribution` — JUnit Platform launcher interceptor, `@LocalOnly` / lost-partition local fallback executor, Surefire XML writer, and `@CitrusTestFactory` declarative source splitter.
+* `org.citrusframework.mvn:citrus-test-distribution-maven-extension` — Opt-in Maven Core Extension (`-Dcitrus.test.distribution.enabled=true`) coordinating reactor-wide build sessions.

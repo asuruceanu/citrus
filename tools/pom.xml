@@ -24,6 +24,7 @@
     <module>jbang</module>
     <module>agent</module>
     <module>citrus-test-distribution-protocol</module>
+    <module>citrus-test-distribution-manual</module>
     <module>citrus-test-distribution-ui</module>
     <module>citrus-test-distribution-provisioning-spi</module>
     <module>citrus-test-distribution-provisioner-github-actions</module>

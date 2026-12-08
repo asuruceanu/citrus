@@ -112,4 +112,15 @@ class DistributionCoordinatorMainTest {
         assertThat(output.toString(StandardCharsets.UTF_8))
                 .contains("Invalid Citrus Test Distribution Coordinator options: Unknown option: --nope");
     }
+
+    @Test
+    void shouldReportTheRootCauseOfAStartupFailure() {
+        var cause = new IllegalArgumentException("Non-loopback listeners require a TLS certificate and private key");
+        var failure = new IllegalStateException("Failed to start DistributionCoordinatorServer",
+                new java.util.concurrent.ExecutionException(cause));
+        assertThat(DistributionCoordinatorMain.describeFailure(failure)).isEqualTo(
+                "Failed to start DistributionCoordinatorServer: Non-loopback listeners require a TLS certificate and private key");
+        assertThat(DistributionCoordinatorMain.describeFailure(new IllegalStateException("Port in use")))
+                .isEqualTo("Port in use");
+    }
 }
