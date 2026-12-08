@@ -26,9 +26,10 @@ import org.citrusframework.distribution.provisioning.WorkerProvisioner;
 import org.citrusframework.distribution.provisioning.WorkerReservation;
 
 /** External state survives a simulated coordinator restart. The test controls cancellation confirmation. */
-public final class FakeWorkerProvisioner implements WorkerProvisioner {
+public class FakeWorkerProvisioner implements WorkerProvisioner {
     final Map<String, WorkerReservation.State> jobs = new HashMap<>();
     int dispatches;
+    int releases;
     long now;
     boolean loseNextReply;
     boolean retryCredentials;
@@ -76,6 +77,7 @@ public final class FakeWorkerProvisioner implements WorkerProvisioner {
 
     @Override
     public WorkerReservation.Result release(WorkerReservation.Lookup lookup) {
+        releases++;
         return lookup(lookup);
     }
 }

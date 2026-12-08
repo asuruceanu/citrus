@@ -27,6 +27,7 @@ import org.citrusframework.distribution.model.CoordinatorEvent;
 import org.citrusframework.distribution.model.PartitionRecord;
 import org.citrusframework.distribution.model.PartitionState;
 import org.citrusframework.distribution.model.SessionStatus;
+import org.citrusframework.distribution.model.SessionSummary;
 import org.citrusframework.distribution.model.SubmitWorkRequest;
 import org.citrusframework.distribution.model.SubmitWorkResponse;
 import org.citrusframework.distribution.model.WorkerDemandRequest;
@@ -220,6 +221,41 @@ class WorkerProvisioningServiceTest {
         }
     }
 
+    @Test
+    void finishedHostedWorkerGetsTimeToExitBeforeCancellation() {
+        for (boolean responsive : List.of(true, false)) {
+            try (var db = database("github-actions")) {
+                var drains = new java.util.ArrayList<String>();
+                var ledger = db.workerReservations();
+                var service = new WorkerProvisioningService(ledger, id -> provider,
+                        new PoolUsePolicy(Map.of("pool", Set.of("launcher"))), () -> provider.now, 60_000, drains::add);
+                service.prewarm("a");
+                service.reconcile();
+                var slot = ledger.outstanding().getFirst();
+                String id = slot.reservation().reservationId();
+                String verifier = org.citrusframework.distribution.auth.SessionService.digest("secret");
+                assertThat(ledger.authorizeRegistration(id, "pool", slot.handle(), "1", verifier,
+                        provider.now + 1000, provider.now)).isTrue();
+                var payload = new org.citrusframework.distribution.model.WorkerRegisterPayload("w", "host", "v", "pool",
+                        null, Map.of("os", "linux"), null, false, null, id, "a", "secret", "a".repeat(64));
+                assertThat(ledger.register("pool", payload, provider.now)).isNotNull();
+                var finished = new CoordinatorEvent(0, "session.completed", "a", null, null, provider.now, Map.of());
+                db.finishSession(finished, SessionStatus.PASSED, new SessionSummary(1, 1, 0, 0, 0, 0, 1, 1), null);
+                service.reconcile();
+                assertThat(drains).containsExactly(id);
+                assertThat(provider.releases).isZero();
+                if (responsive) provider.jobs.put(id, WorkerReservation.State.TERMINAL);
+                provider.now += 5_000;
+                service.reconcile();
+                assertThat(provider.releases).isZero();
+                provider.now += 60_000;
+                service.reconcile();
+                assertThat(provider.releases).isEqualTo(responsive ? 0 : 1);
+                provider.releases = 0;
+            }
+        }
+    }
+
     private void submit(JdbcDistributionStore db, String session, String submission, WorkerDemandRequest demand) {
         var partitions = new java.util.ArrayList<PartitionRecord>();
         for (var group : demand.groups()) {
@@ -236,7 +272,7 @@ class WorkerProvisioningServiceTest {
 
     private WorkerProvisioningService service(JdbcDistributionStore database) {
         return new WorkerProvisioningService(database.workerReservations(), id -> provider,
-                new PoolUsePolicy(Map.of("pool", Set.of("launcher"))), () -> provider.now, 60_000);
+                new PoolUsePolicy(Map.of("pool", Set.of("launcher"))), () -> provider.now, 60_000, ignored -> {});
     }
 
     private static WorkerDemandRequest demand() {
@@ -244,11 +280,15 @@ class WorkerProvisioningServiceTest {
     }
 
     private static JdbcDistributionStore database() {
+        return database("fake");
+    }
+
+    private static JdbcDistributionStore database(String providerId) {
         var database = new JdbcDistributionStore("jdbc:hsqldb:mem:" + UUID.randomUUID(), "SA", "");
         database.initialize();
         database.upsertAgentPool(new AgentPoolRecord("pool", "Workers", Map.of(), 1, 1, 1));
         var ledger = database.workerReservations();
-        ledger.configure("pool", 0, new JdbcWorkerReservationStore.Configuration("fake", "small", 1,
+        ledger.configure("pool", 0, new JdbcWorkerReservationStore.Configuration(providerId, "small", 1,
                 Map.of("os", "linux"), Map.of(), 1, 600_000));
         for (String session : List.of("a", "b")) {
             database.saveSession(new BuildSessionRecord(session, session, "main", "abc", SessionStatus.RUNNING,

@@ -16,6 +16,7 @@
 
 package org.citrusframework.distribution.coordinator;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -23,6 +24,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 
@@ -41,19 +43,22 @@ import org.slf4j.LoggerFactory;
 final class WorkerProvisioningService {
 
     private static final Logger LOG = LoggerFactory.getLogger(WorkerProvisioningService.class);
+    private static final long WORKFLOW_EXIT_GRACE_MS = Duration.ofMinutes(1).toMillis();
     private final JdbcWorkerReservationStore ledger;
     private final Function<String, WorkerProvisioner> providers;
     private final PoolUsePolicy policy;
     private final LongSupplier clock;
     private final long grace;
+    private final Consumer<String> drainReservation;
 
     WorkerProvisioningService(JdbcWorkerReservationStore ledger, Function<String, WorkerProvisioner> providers,
-                              PoolUsePolicy policy, LongSupplier clock, long grace) {
+                              PoolUsePolicy policy, LongSupplier clock, long grace, Consumer<String> drainReservation) {
         this.ledger = ledger;
         this.providers = providers;
         this.policy = policy;
         this.clock = clock;
         this.grace = grace;
+        this.drainReservation = drainReservation;
     }
 
     ManagedSessionReceipt receipt(String session) {
@@ -130,7 +135,13 @@ final class WorkerProvisioningService {
         try {
             var provider = providers.apply(slot.providerId());
             if (slot.releaseRequested() && !slot.cancellationAccepted()) {
-                observation = provider.release(lookup);
+                if ("github-actions".equals(slot.providerId()) && slot.sessionCompleted() && slot.registeredAt() != null
+                        && now - slot.releaseRequestedAt() < WORKFLOW_EXIT_GRACE_MS) {
+                    drainReservation.accept(slot.reservation().reservationId());
+                    observation = provider.lookup(lookup);
+                } else {
+                    observation = provider.release(lookup);
+                }
             } else if (slot.dispatchClaimed()) {
                 observation = provider.lookup(lookup);
             } else {

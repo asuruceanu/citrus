@@ -151,7 +151,7 @@ public final class SessionCoordinator {
                        WorkerProvisionerRegistry providers) {
         this.providers = providers;
         this.provisioning = new WorkerProvisioningService(store.workerReservations(), providers::require,
-                config.poolUsePolicy(), config.clock(), config.sessionAbandonmentGraceMs());
+                config.poolUsePolicy(), config.clock(), config.sessionAbandonmentGraceMs(), this::drainReservation);
         this.config = config;
         this.store = store;
         this.eventHub = eventHub;
@@ -1011,6 +1011,15 @@ public final class SessionCoordinator {
         sessionIds.forEach(this::notifySessionFinished);
         eventHub.publish("session.deleted", null, null, null, eventData);
         return Deletion.DELETED;
+    }
+
+    private synchronized void drainReservation(String reservationId) {
+        for (WorkerConnection conn : workers.values()) {
+            if (reservationId.equals(conn.reservationId) && conn.state == WorkerState.IDLE && !slotOccupied(conn)) {
+                conn.sender.accept(new WorkerWsMessage(WorkerWsMessage.WORKER_DRAIN, Map.of("workerId", conn.workerId)));
+                markDraining(conn);
+            }
+        }
     }
 
     private void markDraining(WorkerConnection conn) {
