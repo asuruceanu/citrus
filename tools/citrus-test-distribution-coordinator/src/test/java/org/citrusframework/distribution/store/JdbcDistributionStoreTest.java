@@ -76,6 +76,10 @@ class JdbcDistributionStoreTest {
             try (var conn = store.connection()) {
                 JdbcAccountStore.update(conn, "INSERT INTO dist_sessions(session_id,status) VALUES ('legacy','PASSED')");
                 JdbcAccountStore.update(conn, """
+                        INSERT INTO dist_partitions(partition_id, session_id, attempt, state, started_at, finished_at)
+                        VALUES ('old-attempt', 'legacy', 1, 'COMPLETED', 100, 140)
+                        """);
+                JdbcAccountStore.update(conn, """
                         INSERT INTO dist_agent_pools(pool_id,display_name,capabilities_json,priority_order,created_at,updated_at)
                         VALUES ('old-pool','Existing pool','{}',1,1,1)
                         """);
@@ -84,6 +88,10 @@ class JdbcDistributionStoreTest {
                         """);
             }
             store.initialize();
+            assertThat(store.listPartitions("legacy")).singleElement().satisfies(attempt -> {
+                assertThat(attempt.finishedAt() - attempt.startedAt()).isEqualTo(40);
+                assertThat(attempt.timing()).isNull();
+            });
             assertThat(store.findSession("legacy").orElseThrow().submissionOrigin()).isNull();
             assertThat(store.findAgentPool("old-pool").orElseThrow().provisioningRevision()).isNull();
             var sample = store.listUsageSamples(1, 20).getFirst();

@@ -178,6 +178,7 @@ class DistributedLauncherHostedIT {
                     "-Djavax.net.ssl.trustStore=" + trust, "-Djavax.net.ssl.trustStorePassword=changeit", "-jar", jar.toString())
                     .directory(tempDir.toFile()).redirectErrorStream(true).redirectOutput(tempDir.resolve("supervisor.log").toFile());
             worker.environment().put("CITRUS_DIST_HOSTED_BOOTSTRAP", bootstrap.toString());
+            worker.environment().put("CITRUS_DIST_WORKER_CACHE_DIR", tempDir.resolve("supervisor-cache").toString());
             worker.environment().put("CITRUS_DIST_COORDINATOR_URL", server.baseUrl());
             var running = worker.start();
             try {
@@ -201,6 +202,19 @@ class DistributedLauncherHostedIT {
                     assertThat(tempDir.resolve("reports/TEST-" + fixture.getName() + ".xml")).isRegularFile();
                 }
                 var originalPartitions = server.store().listPartitions(session.sessionId());
+                assertThat(client.getSessionDetail(session.sessionId()).partitions()).singleElement().satisfies(partition -> {
+                    var timing = partition.timing();
+                    assertThat(timing).isNotNull();
+                    assertThat(timing.downloads()).isPositive();
+                    assertThat(timing.downloadBytes()).isPositive();
+                    assertThat(timing.preparationMs()).isNotNegative();
+                    assertThat(timing.executorStartupMs()).isPositive();
+                    assertThat(timing.reusedJvm()).isFalse();
+                    assertThat(timing.junitStartupMs()).isNotNegative();
+                    assertThat(timing.executionMs()).isNotNegative();
+                    assertThat(timing.testSumMs()).isNotNegative();
+                    assertThat(timing.reportingMs()).isNotNegative();
+                });
                 String remoteKey = RemoteSampleFixture.class.getName();
                 assertThat(client.findHistoricalDurations(List.of(remoteKey), 10, "key:managed-fixture").orElseThrow().get(remoteKey))
                         .isBetween(0L, 4999L);

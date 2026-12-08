@@ -60,6 +60,15 @@ class HostedPartitionRunnerTest {
     }
 
     @Test
+    void missingOrUnreadableTimingLeavesTheResultUsable() throws IOException {
+        assertThat(HostedPartitionRunner.readTiming(work)).isNull();
+        Files.writeString(work.resolve("timing.json"), "{");
+        assertThat(HostedPartitionRunner.readTiming(work)).isNull();
+        Files.writeString(work.resolve("timing.json"), "{\"executionMs\":0}");
+        assertThat(HostedPartitionRunner.readTiming(work).executionMs()).isZero();
+    }
+
+    @Test
     void executorHasTwoScopedMountsAndAnUnprivilegedIdentity() {
         var command = HostedPartitionRunner.command("fixture","image",work.resolve("in"),work.resolve("out"));
         assertThat(command).contains("--network=none","--read-only","--cap-drop=ALL","--user=10002:10002");
@@ -135,7 +144,12 @@ class HostedPartitionRunnerTest {
                     ForkedPartitionRunnerTest.unit(Workload.class, "writesReport"));
             try (var cache = WorkerFileCache.open(work.resolve("cache"), false, 0)) {
                 PartitionBlobs blobs = new PartitionBlobs() {
-                    public Path ensureCached(ArtifactRef ref) throws java.io.IOException { return cache.verifyOrInvalidate(ref.sha256()); }
+                    public Path ensureCached(ArtifactRef ref, WorkerInputMetrics metrics) throws IOException {
+                        Path verified = cache.verifyOrInvalidate(ref.sha256());
+                        assertThat(verified).isNotNull();
+                        metrics.cacheHits(1);
+                        return verified;
+                    }
                     public void uploadMissing(List<String> digests) throws java.io.IOException {
                         for (String id : digests) assertThat(cache.verifyOrInvalidate(id)).isRegularFile();
                     }
@@ -143,8 +157,19 @@ class HostedPartitionRunnerTest {
                 };
                 var runner = new HostedPartitionRunner(work, System.getenv("CTD_TEST_WORKER_IMAGE"), cache, blobs);
                 var events = new ArrayList<WorkerTestEventPayload>();
-                var result = runner.execute(assignment, CancellationToken.disabled(), events::add);
+                var timing = new WorkerAttemptTiming();
+                var result = runner.execute(assignment, CancellationToken.disabled(), events::add, timing);
                 assertThat(result.success()).as(result.errorMessage()).isTrue();
+                var measured = timing.snapshot();
+                assertThat(measured.reusedJvm()).isFalse();
+                assertThat(measured.executorStartupMs()).isPositive();
+                assertThat(measured.junitStartupMs()).isNotNull();
+                assertThat(measured.executionMs()).isNotNull();
+                assertThat(measured.reportingMs()).isNotNull();
+                assertThat(measured.downloadBytes()).isZero();
+                assertThat(measured.downloads()).isZero();
+                assertThat(measured.cacheHits()).isEqualTo(assignment.classpathArtifacts().stream()
+                        .map(ArtifactRef::sha256).distinct().count());
                 assertThat(events).anyMatch(e -> e.status().name().equals("PASSED"));
                 assertThat(result.outputArtifacts()).hasSize(outputs.size());
             }

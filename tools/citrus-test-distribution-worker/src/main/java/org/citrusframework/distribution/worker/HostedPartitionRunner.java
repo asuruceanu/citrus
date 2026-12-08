@@ -68,11 +68,12 @@ final class HostedPartitionRunner implements PartitionRunner {
 
     @Override
     public PartitionExecutionResult execute(PartitionAssignPayload assignment, CancellationToken cancel,
-                                            Consumer<WorkerTestEventPayload> sink) {
+                                            Consumer<WorkerTestEventPayload> sink, WorkerAttemptTiming timing) {
         String name = "ctd-partition-" + UUID.randomUUID();
         Path root = null;
         Process process = null;
         try {
+            timing.inputs.beginPreparation();
             root = Files.createTempDirectory(exchange, "partition-");
             Path input = Files.createDirectory(root.resolve("inputs"));
             Path output = Files.createDirectory(root.resolve("outputs"));
@@ -85,18 +86,33 @@ final class HostedPartitionRunner implements PartitionRunner {
                 if (!digest.matches("[0-9a-f]{64}")) throw new IOException("Invalid artifact digest");
                 Path destination = input.resolve(digest);
                 if (!Files.exists(destination)) {
-                    Files.copy(blobs.ensureCached(artifact), destination);
+                    Files.copy(blobs.ensureCached(artifact, timing.inputs), destination);
                     Files.setPosixFilePermissions(destination, PosixFilePermissions.fromString("r--r--r--"));
                 }
             }
             Files.setPosixFilePermissions(Files.writeString(input.resolve("assignment.json"), DistributionJson.toJson(assignment)),
                     PosixFilePermissions.fromString("r--r--r--"));
+            Files.createFile(input.resolve("measure-startup"));
+            timing.inputs.finishPreparation();
+            timing.hostedFinished(null);
+            long launchStart = System.nanoTime();
             process = new ProcessBuilder(command(name, image, input, output))
                     .redirectOutput(ProcessBuilder.Redirect.DISCARD).redirectError(ProcessBuilder.Redirect.DISCARD).start();
+            // The workload waits for our acknowledgement before staging local files or launching JUnit.
+            // This keeps container startup on the supervisor clock, separate from child-local durations.
+            while (process.isAlive() && !Files.isRegularFile(output.resolve("executor-ready"), LinkOption.NOFOLLOW_LINKS)) {
+                if (cancel.isCancellationRequested()) throw new IOException("Partition cancelled");
+                process.waitFor(10, TimeUnit.MILLISECONDS);
+            }
+            if (process.isAlive()) {
+                timing.hostedReady(launchStart);
+                Files.createFile(input.resolve("startup-recorded"));
+            }
             while (!process.waitFor(250, TimeUnit.MILLISECONDS)) {
                 if (cancel.isCancellationRequested()) throw new IOException("Partition cancelled");
             }
             if (process.exitValue() != 0) throw new IOException("Isolated executor exited with status " + process.exitValue());
+            timing.hostedFinished(readTiming(output));
             var result = DistributionJson.fromJson(Files.readString(regular(output, "result.json", 4L << 20)), PartitionExecutionResult.class);
             try (var events = Files.newBufferedReader(regular(output, "events.jsonl", 256L << 20))) {
                 replayEvents(events, assignment, sink);
@@ -217,6 +233,20 @@ final class HostedPartitionRunner implements PartitionRunner {
         }
     }
 
+    // Older workload images omit this optional file. A damaged timing report must not discard test results.
+    static PartitionTiming readTiming(Path output) {
+        try {
+            if (Files.exists(output.resolve("timing.json"), LinkOption.NOFOLLOW_LINKS)) {
+                return DistributionJson.fromJson(Files.readString(regular(output, "timing.json", 4096)),
+                        PartitionTiming.class);
+            }
+        } catch (IOException | RuntimeException e) {
+            System.getLogger(HostedPartitionRunner.class.getName()).log(System.Logger.Level.WARNING,
+                    "Ignoring invalid partition timing report");
+        }
+        return null;
+    }
+
     private static Path regular(Path directory, String name, long limit) throws IOException {
         Path file = directory.resolve(name);
         if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || Files.size(file) > limit) throw new IOException("Invalid partition output");
@@ -236,12 +266,22 @@ final class HostedPartitionRunner implements PartitionRunner {
     public static void main(String[] args) throws Exception {
         Path input = Path.of("/inputs");
         Path output = Path.of("/outputs");
+        if (Files.exists(input.resolve("measure-startup"))) {
+            Files.createFile(output.resolve("executor-ready"));
+            long waitStart = System.nanoTime();
+            while (!Files.exists(input.resolve("startup-recorded"))) {
+                if (System.nanoTime() - waitStart > TimeUnit.MINUTES.toNanos(1)) {
+                    throw new IOException("Supervisor did not acknowledge executor startup");
+                }
+                TimeUnit.MILLISECONDS.sleep(5);
+            }
+        }
         var assignment = DistributionJson.fromJson(Files.readString(input.resolve("assignment.json")), PartitionAssignPayload.class);
         var config = DistributionWorkerConfig.builder().cacheDir(Path.of("/tmp/ctd-cache")).build();
         try (var cache = WorkerFileCache.open(config.cacheDir(), false, 0);
              var events = Files.newBufferedWriter(output.resolve("events.jsonl"))) {
             PartitionBlobs files = new PartitionBlobs() {
-                public Path ensureCached(ArtifactRef artifact) throws IOException {
+                public Path ensureCached(ArtifactRef artifact, WorkerInputMetrics metrics) throws IOException {
                     Path existing = cache.verifyOrInvalidate(artifact.sha256());
                     if (existing != null) return existing;
                     Path temp = cache.newDownloadTempFile();
@@ -263,6 +303,7 @@ final class HostedPartitionRunner implements PartitionRunner {
                 }
             };
             var executor = new ForkedPartitionRunner(config, cache, files);
+            var timing = new WorkerAttemptTiming();
             var result = executor.execute(assignment, CancellationToken.disabled(), event -> {
                 try {
                     events.write(DistributionJson.toJson(event));
@@ -270,7 +311,8 @@ final class HostedPartitionRunner implements PartitionRunner {
                 } catch (IOException e) {
                     throw new java.io.UncheckedIOException(e);
                 }
-            });
+            }, timing);
+            Files.writeString(output.resolve("timing.json"), DistributionJson.toJson(timing.snapshot()));
             Files.writeString(output.resolve("result.json"), DistributionJson.toJson(result));
         }
     }

@@ -79,9 +79,11 @@ Select a bar or partition ID for the attempt number, assigned worker, required c
 [.ctd-guide-shot]
 image::ctd/partition.png[Partition detail showing assignment and work units,link={imagesdir}/ctd/partition.png]
 
-*Where the time went* splits the partition into *Shared input wait* (when the partition waited for compiled classes and resources), *Before first test* or *Other startup* (the private workspace, the JVM start and test discovery, estimated from the first test result), *Tests* with the sum of the individual test times, and *Wrap-up*.
+*Where the time went* shows coordinator elapsed time from assignment to completion. The worker reports input download time, bytes received from the coordinator, download count, local cache hits, file preparation, executor and JUnit startup, test execution, and reporting. A worker that reuses its JVM can report zero JVM startup time. Managed executor startup includes launching the isolated container and its test JVM. Reporting includes worker-side teardown, output collection, and hosted event replay. Completion journaling and delivery occur after the worker takes its final reading.
+Test execution spans the first test start through the last finish. The sum of individual test durations can exceed this span when tests run concurrently.
+Unattributed time is the remainder after measured phases are counted once, allowing for overlap. Missing measurements appear as *Unavailable*, including on older workers and unfinished attempts. A historical attempt can still show the sum of its recorded test durations.
 
-The partition detail window shows the state, attempt number, worker, required capabilities, the failure or eviction reason (`errorMessage`), the work units and the tests that ran. Under *Workspace & External Test Resources* it lists the module (`moduleName`), the isolation mode (`forkWorkspace`), `workingDirectory`, the materialized `inputPaths`, the declared `outputPaths` and the collected `producedOutputs`.
+The partition detail window shows the state, attempt number, worker, required capabilities, the failure or eviction reason (`errorMessage`), the work units and the tests that ran. Under *Workspace & External Test Resources* it lists the module (`moduleName`), the recorded isolation mode, `workingDirectory`, the materialized `inputPaths`, the declared `outputPaths` and the collected `producedOutputs`.
 
 === Test Executions
 

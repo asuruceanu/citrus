@@ -610,14 +610,15 @@ public final class DistributionWorkerClient implements AutoCloseable {
                                 "partitionId", assign.partitionId(),
                                 "sessionId", assign.sessionId(),
                                 "attempt", assign.attempt()));
+                        var timing = new WorkerAttemptTiming();
                         IsolatedPartitionRunner.PartitionExecutionResult result = token.isCancellationRequested()
                                 ? new IsolatedPartitionRunner.PartitionExecutionResult(false, "Partition cancelled before it started")
                                 : runner.execute(assign, token, supportsEventBatches
-                                    ? (ForkedPartitionRunner.BatchSink) this::sendTestEvents : this::sendTestEvent);
+                                    ? (ForkedPartitionRunner.BatchSink) this::sendTestEvents : this::sendTestEvent, timing);
                         PartitionCompletedPayload completed = new PartitionCompletedPayload(assign.partitionId(),
                                 assign.sessionId(), assign.attempt(), result.success(), result.errorMessage(),
                                 result.outputArtifacts(), result.inputPreparation(), result.testLogs(),
-                                result.outputCapture());
+                                result.outputCapture(), timing.snapshot());
                         @SuppressWarnings("unchecked")
                         Map<String, Object> completedMap = DistributionJson.convert(completed, Map.class);
                         var durableCompletion = resultOutbox.persist(WorkerWsMessage.PARTITION_COMPLETED, completedMap);

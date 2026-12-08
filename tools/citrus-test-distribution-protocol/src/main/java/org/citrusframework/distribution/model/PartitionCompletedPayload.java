@@ -33,8 +33,16 @@ public record PartitionCompletedPayload(
         List<WorkspaceFileSet> outputArtifacts,
         InputPreparation inputPreparation,
         @JsonInclude(JsonInclude.Include.NON_NULL) ArtifactRef testLogs,
-        @JsonInclude(JsonInclude.Include.NON_NULL) TestOutputState outputCapture
+        @JsonInclude(JsonInclude.Include.NON_NULL) TestOutputState outputCapture,
+        @JsonInclude(JsonInclude.Include.NON_NULL) PartitionTiming timing
 ) {
+
+    public PartitionCompletedPayload(String partitionId, String sessionId, int attempt, boolean success,
+                                     String errorMessage, List<WorkspaceFileSet> outputArtifacts,
+                                     InputPreparation inputPreparation, ArtifactRef testLogs, TestOutputState outputCapture) {
+        this(partitionId, sessionId, attempt, success, errorMessage, outputArtifacts, inputPreparation,
+                testLogs, outputCapture, null);
+    }
 
     public PartitionCompletedPayload(String partitionId,
                                      String sessionId,

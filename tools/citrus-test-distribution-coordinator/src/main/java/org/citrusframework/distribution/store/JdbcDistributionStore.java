@@ -56,6 +56,7 @@ import org.apache.commons.dbcp2.BasicDataSource;
 import org.citrusframework.distribution.TestExecutionIdentity;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.model.InputPreparation;
+import org.citrusframework.distribution.model.PartitionTiming;
 import org.citrusframework.distribution.model.AgentPoolRecord;
 import org.citrusframework.distribution.model.BuildSessionRecord;
 import org.citrusframework.distribution.model.MavenSubmission;
@@ -218,7 +219,7 @@ public class JdbcDistributionStore implements DistributionStore {
                         col("working_directory", "VARCHAR(1024)"), col("inputs_json", longText),
                         col("outputs_json", longText), col("produced_outputs_json", longText),
                         col("error_message", "VARCHAR(4096)"), col("input_preparation_json", longText),
-                        UpsertStatement.Column.keepIfNull("worker_origin", "VARCHAR(128)")));
+                        UpsertStatement.Column.keepIfNull("worker_origin", "VARCHAR(128)"), col("timing_json", longText)));
         this.upsertWorkSubmissionSql = UpsertStatement.sql(dialect, "dist_work_submissions",
                 List.of(col("session_id", "VARCHAR(64)"), col("submission_id", "VARCHAR(128)")),
                 List.of(col("response_json", longText), col("recorded_at", "BIGINT")));
@@ -1325,6 +1326,7 @@ public class JdbcDistributionStore implements DistributionStore {
             ps.setString(17, truncate(p.errorMessage(), 4096));
             ps.setString(18, preparation);
             ps.setString(19, p.workerOrigin());
+            ps.setString(20, p.timing() == null ? null : DistributionJson.toJson(p.timing()));
             ps.executeUpdate();
         }
     }
@@ -1451,7 +1453,7 @@ public class JdbcDistributionStore implements DistributionStore {
     public List<PartitionRecord> listPartitions(String sessionId) {
         String sql = "SELECT partition_id, session_id, worker_id, state, attempt, estimated_duration_ms, " +
                 "started_at, finished_at, required_caps_json, work_units_json, module_name, fork_workspace, " +
-                "working_directory, inputs_json, outputs_json, produced_outputs_json, error_message, input_preparation_json, worker_origin " +
+                "working_directory, inputs_json, outputs_json, produced_outputs_json, error_message, input_preparation_json, worker_origin, timing_json " +
                 "FROM dist_partitions WHERE session_id=? " +
                 "ORDER BY CASE WHEN started_at > 0 THEN 0 ELSE 1 END ASC, started_at ASC, partition_id ASC, attempt ASC";
         List<PartitionRecord> partitions = new ArrayList<>();
@@ -1484,7 +1486,9 @@ public class JdbcDistributionStore implements DistributionStore {
                             producedRaw == null || producedRaw.isBlank() ? List.of() : DistributionJson.fromJson(producedRaw, STRING_LIST_TYPE),
                             rs.getString("error_message"),
                             rs.getString("input_preparation_json") == null ? null : DistributionJson.fromJson(
-                                    rs.getString("input_preparation_json"), InputPreparation.class), rs.getString("worker_origin")
+                                    rs.getString("input_preparation_json"), InputPreparation.class), rs.getString("worker_origin"),
+                            rs.getString("timing_json") == null ? null : DistributionJson.fromJson(
+                                    rs.getString("timing_json"), PartitionTiming.class)
                     ));
                 }
             }

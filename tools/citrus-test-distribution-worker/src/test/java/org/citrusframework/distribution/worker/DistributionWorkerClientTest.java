@@ -599,6 +599,16 @@ class DistributionWorkerClientTest {
                 SessionDetailResponse detail = awaitPartitionCompletion(coordinator.baseUrl(), "worker-secret", session.sessionId());
                 assertThat(detail.partitions()).hasSize(1);
                 assertThat(detail.partitions().get(0).state()).isEqualTo(PartitionState.COMPLETED);
+                var timing = detail.partitions().getFirst().timing();
+                assertThat(timing).isNotNull();
+                assertThat(timing.downloadBytes()).isEqualTo(packaged.bytes().length);
+                assertThat(timing.downloads()).isOne();
+                assertThat(timing.cacheHits()).isZero();
+                assertThat(timing.reusedJvm()).isTrue();
+                assertThat(timing.executorStartupMs()).isZero();
+                assertThat(timing.junitStartupMs()).isNotNegative();
+                assertThat(timing.executionMs()).isEqualTo(timing.testSumMs());
+                assertThat(timing.reportingMs()).isNotNegative();
                 assertThat(detail.tests()).anySatisfy(rec -> {
                     assertThat(rec.className()).isEqualTo(SampleRemoteTest.class.getName());
                     assertThat(rec.status()).isEqualTo(TestOutcomeStatus.PASSED);

@@ -24,7 +24,7 @@ import org.citrusframework.distribution.model.ArtifactRef;
 
 /** Input and output transfer for one executing partition. */
 interface PartitionBlobs {
-    Path ensureCached(ArtifactRef artifact) throws IOException, InterruptedException;
+    Path ensureCached(ArtifactRef artifact, WorkerInputMetrics metrics) throws IOException, InterruptedException;
     void uploadMissing(List<String> digests) throws IOException, InterruptedException;
     ArtifactRef uploadTestLog(String sessionId, Path file) throws IOException, InterruptedException;
 }

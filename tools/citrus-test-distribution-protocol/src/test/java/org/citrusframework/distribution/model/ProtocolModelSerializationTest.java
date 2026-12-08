@@ -31,6 +31,18 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class ProtocolModelSerializationTest {
 
     @Test
+    void distinguishesMeasuredZeroFromMissingTiming() {
+        String json = """
+                {"partitionId":"p","sessionId":"s","attempt":2,"success":true,"timing":{"downloadBytes":0}}
+                """;
+        var completion = DistributionJson.fromJson(json, PartitionCompletedPayload.class);
+        assertThat(completion.timing().downloadBytes()).isZero();
+        assertThat(completion.timing().executionMs()).isNull();
+        assertRoundTrip(completion, PartitionCompletedPayload.class);
+        assertThat(new PartitionCompletedPayload("p", "s", true, null).timing()).isNull();
+    }
+
+    @Test
     void boundsMavenPropertiesAndKeepsDisplayableSettingsAheadOfHiddenNames() {
         var properties = new java.util.LinkedHashMap<String, String>();
         for (int i = 0; i < 100; i++) properties.put("custom." + i, "private");

@@ -111,9 +111,13 @@ final class CoordinatorBlobClient implements AutoCloseable, PartitionBlobs {
      * @throws IOException if the declared size exceeds {@link ClasspathPackager#MAX_BLOB_BYTES}, or the blob cannot be
      *                     downloaded, stored or verified
      */
+    Path ensureCached(ArtifactRef artifact) throws IOException, InterruptedException {
+        return ensureCached(artifact, new WorkerInputMetrics());
+    }
+
     @Override
-    public Path ensureCached(ArtifactRef artifact) throws IOException, InterruptedException {
-        return ensureCached(artifact.sha256(), artifact.sizeBytes());
+    public Path ensureCached(ArtifactRef artifact, WorkerInputMetrics metrics) throws IOException, InterruptedException {
+        return ensureCached(artifact.sha256(), artifact.sizeBytes(), metrics);
     }
 
     /**
@@ -121,10 +125,10 @@ final class CoordinatorBlobClient implements AutoCloseable, PartitionBlobs {
      * from the response.
      */
     Path ensureCached(String sha256) throws IOException, InterruptedException {
-        return ensureCached(sha256, 0L);
+        return ensureCached(sha256, 0L, new WorkerInputMetrics());
     }
 
-    private Path ensureCached(String sha256, long sizeBytes) throws IOException, InterruptedException {
+    private Path ensureCached(String sha256, long sizeBytes, WorkerInputMetrics metrics) throws IOException, InterruptedException {
         BlobCacheDirectory.validateDigest(sha256);
         if (sizeBytes > maxBlobBytes) {
             throw new IOException("Blob " + sha256 + " declares " + sizeBytes + " bytes, more than the maximum of "
@@ -132,16 +136,17 @@ final class CoordinatorBlobClient implements AutoCloseable, PartitionBlobs {
         }
         Path cached = cache.verifyOrInvalidate(sha256);
         if (cached != null) {
+            metrics.cacheHits(1);
             return cached;
         }
         long expectedBytes = Math.clamp(sizeBytes, 0L, maxBlobBytes);
         cache.ensureFreeSpaceForDownload(expectedBytes);
         try {
-            return download(sha256, expectedBytes);
+            return download(sha256, expectedBytes, metrics);
         } catch (DigestMismatchException first) {
             LOG.warn("Blob {} failed verification after download, retrying once", sha256);
             try {
-                return download(sha256, expectedBytes);
+                return download(sha256, expectedBytes, metrics);
             } catch (DigestMismatchException second) {
                 second.addSuppressed(first);
                 throw new IOException("Blob " + sha256 + " failed verification twice after download", second);
@@ -223,7 +228,17 @@ final class CoordinatorBlobClient implements AutoCloseable, PartitionBlobs {
      *
      * @throws DigestMismatchException if the downloaded content does not match {@code sha256}
      */
-    private Path download(String sha256, long expectedBytes) throws IOException, InterruptedException {
+    private Path download(String sha256, long expectedBytes, WorkerInputMetrics metrics) throws IOException, InterruptedException {
+        metrics.beginDownload();
+        try {
+            return receiveBlob(sha256, expectedBytes, metrics);
+        } finally {
+            metrics.finishDownload();
+        }
+    }
+
+    private Path receiveBlob(String sha256, long expectedBytes, WorkerInputMetrics metrics)
+            throws IOException, InterruptedException {
         downloadRequests.incrementAndGet();
         HttpRequest.Builder download = request("/api/v1/cache/blobs/" + sha256);
         // Avoid h2c upgrades for streamed blobs on cleartext coordinator connections.
@@ -238,15 +253,15 @@ final class CoordinatorBlobClient implements AutoCloseable, PartitionBlobs {
                 if (closed.get()) {
                     throw new IOException("Blob client closed during download of " + sha256);
                 }
-                return storeResponse(response, body, sha256, expectedBytes);
+                return storeResponse(response, body, sha256, expectedBytes, metrics);
             } finally {
                 openBodies.remove(body);
             }
         }
     }
 
-    private Path storeResponse(HttpResponse<InputStream> response, InputStream body, String sha256, long expectedBytes)
-            throws IOException {
+    private Path storeResponse(HttpResponse<InputStream> response, InputStream body, String sha256, long expectedBytes,
+                               WorkerInputMetrics metrics) throws IOException {
         if (response.statusCode() != 200) {
             throw new IOException("Failed to download blob " + sha256 + " from coordinator: HTTP " + response.statusCode());
         }
@@ -268,11 +283,13 @@ final class CoordinatorBlobClient implements AutoCloseable, PartitionBlobs {
             int read;
             while ((read = readWithIdleTimeout(body, buffer, sha256)) != -1) {
                 total += read;
+                metrics.received(read);
                 if (total > maxBlobBytes) {
                     throw new IOException("Blob " + sha256 + " exceeds the maximum of " + maxBlobBytes + " bytes");
                 }
                 staging.write(buffer, read);
             }
+            metrics.finishDownload();
             try {
                 return staging.promote(sha256);
             } catch (IllegalArgumentException e) {
