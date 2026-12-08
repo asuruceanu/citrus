@@ -16,6 +16,8 @@
 
 package org.citrusframework.playwright.endpoint;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -32,6 +34,7 @@ import com.microsoft.playwright.BrowserContext;
 import com.microsoft.playwright.BrowserType;
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.Playwright;
+import com.microsoft.playwright.PlaywrightException;
 import com.microsoft.playwright.Tracing;
 
 import java.lang.reflect.Proxy;
@@ -68,6 +71,78 @@ class PlaywrightBrowserLifecycleTest {
         assertEquals(1, browser.browserCreated.get());
         assertEquals(1, browser.browserClosed.get());
         assertEquals(1, browser.playwrightClosed.get());
+    }
+
+    @Test
+    void shouldMaskCdpEndpointInFailedStart() {
+        ConnectionModeBrowser browser = new ConnectionModeBrowser();
+        browser.connectFailure = new PlaywrightException(
+                "Call log: - <ws preparing> retrieving websocket url from http://127.0.0.1:9333/v1/SECRET-TOKEN");
+        browser.getEndpointConfiguration().setConnectOverCdpEndpoint("http://127.0.0.1:9333/v1/SECRET-TOKEN");
+
+        CitrusRuntimeException exception = assertThrows(CitrusRuntimeException.class, browser::start);
+
+        assertTrue(exception.getMessage().contains("http://127.0.0.1:9333/"));
+        assertFalse(exception.getMessage().contains("SECRET-TOKEN"));
+        assertNull(exception.getCause());
+        assertArrayEquals(browser.connectFailure.getStackTrace(), exception.getStackTrace());
+        assertEquals(1, browser.cdpConnects.get());
+        assertEquals(1, browser.playwrightClosed.get());
+    }
+
+    @Test
+    void shouldMaskWsEndpointInFailedStart() {
+        ConnectionModeBrowser browser = new ConnectionModeBrowser();
+        browser.connectFailure = new PlaywrightException("Failed to connect to ws://127.0.0.1:9333/session/SECRET-TOKEN");
+        browser.getEndpointConfiguration().setConnectWsEndpoint("ws://127.0.0.1:9333/session/SECRET-TOKEN");
+
+        CitrusRuntimeException exception = assertThrows(CitrusRuntimeException.class, browser::start);
+
+        assertFalse(exception.getMessage().contains("SECRET-TOKEN"));
+    }
+
+    @Test
+    void shouldRethrowStartFailureWithoutEndpointUnchanged() {
+        ConnectionModeBrowser browser = new ConnectionModeBrowser();
+        browser.connectFailure = new PlaywrightException("context creation failed");
+        browser.getEndpointConfiguration().setConnectOverCdpEndpoint("http://127.0.0.1:9333/v1/SECRET-TOKEN");
+
+        RuntimeException thrown = assertThrows(PlaywrightException.class, browser::start);
+
+        assertSame(browser.connectFailure, thrown);
+    }
+
+    @Test
+    void shouldRethrowLocalStartFailureUnchanged() {
+        ConnectionModeBrowser browser = new ConnectionModeBrowser();
+        browser.connectFailure = new PlaywrightException("launch failed for build=abc123");
+        browser.getEndpointConfiguration().setSecretPatterns(List.of("abc123"));
+
+        RuntimeException thrown = assertThrows(PlaywrightException.class, browser::start);
+
+        assertSame(browser.connectFailure, thrown);
+    }
+
+    @Test
+    void shouldRethrowStartFailureWithNullMessage() {
+        ConnectionModeBrowser browser = new ConnectionModeBrowser();
+        browser.connectFailure = new PlaywrightException((String) null);
+        browser.getEndpointConfiguration().setConnectOverCdpEndpoint("http://127.0.0.1:9333/v1/SECRET-TOKEN");
+
+        RuntimeException thrown = assertThrows(PlaywrightException.class, browser::start);
+
+        assertSame(browser.connectFailure, thrown);
+    }
+
+    @Test
+    void shouldRethrowStartFailureWithUnparseableEndpoint() {
+        ConnectionModeBrowser browser = new ConnectionModeBrowser();
+        browser.connectFailure = new PlaywrightException("context creation failed");
+        browser.getEndpointConfiguration().setConnectOverCdpEndpoint("not a url");
+
+        RuntimeException thrown = assertThrows(PlaywrightException.class, browser::start);
+
+        assertSame(browser.connectFailure, thrown);
     }
 
     @Test
@@ -236,6 +311,29 @@ class PlaywrightBrowserLifecycleTest {
         assertEquals(0, browser.connects.get());
         assertEquals(1, browser.cdpConnects.get());
         assertEquals(0, browser.launches.get());
+    }
+
+    @Test
+    void shouldUseOwnContextAndPageOnRemoteConnection() {
+        ConnectionModeBrowser browser = new ConnectionModeBrowser();
+        browser.getEndpointConfiguration().setConnectOverCdpEndpoint("http://127.0.0.1:9333");
+
+        browser.start();
+
+        assertEquals(1, browser.cdpConnects.get());
+        assertEquals(0, browser.launches.get());
+        assertEquals(1, browser.contextsCreated.get());
+        assertEquals(1, browser.pagesCreated.get());
+        assertNotNull(browser.getCurrentContext());
+        assertNotNull(browser.getCurrentPage());
+
+        browser.stop();
+
+        // the remote browser is disconnected, not terminated: Citrus closes only what it created
+        assertEquals(1, browser.contextsClosed.get());
+        assertEquals(1, browser.browserClosed.get());
+        assertEquals(1, browser.playwrightClosed.get());
+        assertFalse(browser.isStarted());
     }
 
     @Test
@@ -458,8 +556,12 @@ class PlaywrightBrowserLifecycleTest {
         final AtomicInteger connects = new AtomicInteger();
         final AtomicInteger cdpConnects = new AtomicInteger();
         final AtomicInteger launches = new AtomicInteger();
+        final AtomicInteger contextsCreated = new AtomicInteger();
+        final AtomicInteger contextsClosed = new AtomicInteger();
+        final AtomicInteger pagesCreated = new AtomicInteger();
         String connectionMode;
         String connectionEndpoint;
+        RuntimeException connectFailure;
 
         @Override
         protected Playwright createPlaywright(PlaywrightBrowserConfiguration config) {
@@ -468,17 +570,26 @@ class PlaywrightBrowserLifecycleTest {
                     connects.incrementAndGet();
                     connectionMode = "connect";
                     connectionEndpoint = String.valueOf(args[0]);
+                    if (connectFailure != null) {
+                        throw connectFailure;
+                    }
                     return browserProxy();
                 }
                 if ("connectOverCDP".equals(method)) {
                     cdpConnects.incrementAndGet();
                     connectionMode = "connectOverCDP";
                     connectionEndpoint = String.valueOf(args[0]);
+                    if (connectFailure != null) {
+                        throw connectFailure;
+                    }
                     return browserProxy();
                 }
                 if ("launch".equals(method)) {
                     launches.incrementAndGet();
                     connectionMode = "launch";
+                    if (connectFailure != null) {
+                        throw connectFailure;
+                    }
                     return browserProxy();
                 }
                 return null;
@@ -496,11 +607,18 @@ class PlaywrightBrowserLifecycleTest {
 
         @Override
         protected BrowserContext createBrowserContext(Browser browser, PlaywrightBrowserConfiguration config) {
-            return proxy(BrowserContext.class, (method, args) -> null);
+            contextsCreated.incrementAndGet();
+            return proxy(BrowserContext.class, (method, args) -> {
+                if ("close".equals(method)) {
+                    contextsClosed.incrementAndGet();
+                }
+                return null;
+            });
         }
 
         @Override
         protected Page createPage(BrowserContext context) {
+            pagesCreated.incrementAndGet();
             return proxy(Page.class, (method, args) -> {
                 if ("isClosed".equals(method)) {
                     return false;

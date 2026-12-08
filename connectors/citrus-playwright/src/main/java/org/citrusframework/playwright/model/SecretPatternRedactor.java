@@ -16,6 +16,8 @@
 
 package org.citrusframework.playwright.model;
 
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -23,6 +25,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import org.citrusframework.log.CitrusLogSettings;
@@ -139,6 +142,75 @@ public class SecretPatternRedactor {
             sanitized = pattern.matcher(sanitized).replaceAll(MASK);
         }
         return sanitized;
+    }
+
+    /**
+     * Masks user info, path, query and fragment of every URL in a diagnostic message that
+     * has the host and port of the given connection endpoint. Scheme, host and port stay
+     * readable, so the failing endpoint can still be told apart from other URLs. The
+     * {@code http} and {@code ws} schemes of the same host and port are treated as the same
+     * endpoint.
+     *
+     * @param message diagnostic message
+     * @param endpoint configured connection endpoint
+     * @return sanitized message, or the original message when it is null, the endpoint is
+     * not a URL, or the endpoint has no user info, path, query or fragment
+     */
+    public String sanitizeEndpoint(String message, String endpoint) {
+        if (message == null || message.isBlank() || endpoint == null || endpoint.isBlank()) {
+            return message;
+        }
+        URI uri;
+        try {
+            uri = new URI(endpoint.trim());
+        } catch (URISyntaxException e) {
+            return message;
+        }
+        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+        if (!List.of("http", "https", "ws", "wss").contains(scheme)) {
+            return message;
+        }
+        String host = uri.getHost();
+        int port = uri.getPort();
+        if (host == null) {
+            // registry-based authority, for example a Docker service name with an underscore
+            String authority = uri.getRawAuthority();
+            if (authority == null) {
+                return message;
+            }
+            String registry = authority.substring(authority.lastIndexOf('@') + 1);
+            int colon = registry.startsWith("[") ? registry.indexOf(']', 1) + 1 : registry.lastIndexOf(':');
+            if (colon > 0 && colon < registry.length() - 1 && registry.substring(colon + 1).chars().allMatch(Character::isDigit)) {
+                host = registry.substring(0, colon);
+                port = Integer.parseInt(registry.substring(colon + 1));
+            } else {
+                host = registry;
+            }
+        }
+        boolean secretFree = uri.getUserInfo() == null
+                && (uri.getPath() == null || uri.getPath().isEmpty() || "/".equals(uri.getPath()))
+                && uri.getQuery() == null
+                && uri.getFragment() == null;
+        if (secretFree) {
+            return message;
+        }
+        // the default port of the scheme may be written in the endpoint or in the message only
+        boolean secure = "https".equals(scheme) || "wss".equals(scheme);
+        int defaultPort = secure ? 443 : 80;
+        String portPattern = port < 0 || port == defaultPort ? "(?::" + defaultPort + ")?" : ":" + port;
+        String authority = host + (portPattern.startsWith("(?:") ? "" : portPattern);
+        Pattern endpointUrl = Pattern.compile(
+                "(https?|wss?)://((?:[^\\s/@]*@)?" + Pattern.quote(host) + portPattern + ")"
+                        + "(?![\\w.\\-:\\]])[^\\s.,;)\\]}\"']*",
+                Pattern.CASE_INSENSITIVE);
+        Matcher matcher = endpointUrl.matcher(message);
+        StringBuilder sanitized = new StringBuilder();
+        while (matcher.find()) {
+            String replacement = matcher.group(1).toLowerCase(Locale.ROOT) + "://" + authority + "/" + MASK;
+            matcher.appendReplacement(sanitized, Matcher.quoteReplacement(replacement));
+        }
+        matcher.appendTail(sanitized);
+        return sanitized.toString();
     }
 
     /**

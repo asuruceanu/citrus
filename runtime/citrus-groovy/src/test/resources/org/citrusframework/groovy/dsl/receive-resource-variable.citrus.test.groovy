@@ -1,5 +1,4 @@
 /*
- * Copyright 2016 Atlassian Pty Ltd
  * Copyright the original author or authors.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,13 +12,23 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
- *
- * Derived from com.atlassian.oai:openapi-request-validator-core 3.0.0
- * (https://github.com/atlassian/openapi-request-validator).
- * Modified by the Citrus project:
- * - moved from package com.atlassian.oai.validator to org.citrusframework.openapi.validator
  */
-@ParametersAreNonnullByDefault
-package org.citrusframework.openapi.validator.interaction.request;
 
-import javax.annotation.ParametersAreNonnullByDefault;
+package org.citrusframework.groovy.dsl
+
+name "ReceiveResourceVariableTest"
+author "Christoph"
+status "FINAL"
+
+variables {
+    bodyFile = "classpath:org/citrusframework/groovy/test-request-payload.xml"
+}
+
+actions {
+    $(receive()
+        .endpoint(helloEndpoint)
+        .message()
+        .body()
+        .resource('${bodyFile}')
+    )
+}
