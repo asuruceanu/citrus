@@ -10,6 +10,7 @@ import { citrusLogoSvg, brandWords } from './brand.js';
 
 import { client } from './auth/client.js';
 import { startNavigation, accountMenu, dashboardPermissions } from './auth/navigation.js';
+import { sessionTiming } from './session-timing.js';
 import { html } from './vendor/htm-mini.js';
 import { openPicker } from './search-picker.js';
 import { submissionButton } from './maven-submission.js';
@@ -1406,7 +1407,7 @@ function toggleWaterfall() {
   document.querySelector('[data-focus-id="waterfall-toggle"]')?.focus();
 }
 
-function renderModuleLegend(modules, filters) {
+function renderModuleLegend(modules, filters, hasWait) {
   function select(module) {
     filters.module = filters.module === module ? '' : module;
     renderApp();
@@ -1438,6 +1439,7 @@ function renderModuleLegend(modules, filters) {
         ${choices()}
       </div>
       <div class="waterfall-legend">
+        ${hasWait ? html`<span class="legend-item"><span class="legend-swatch" style="background:#fbbf24"></span>Waiting for first assignment</span>` : null}
         <span class="legend-item legend-outline"><span class="legend-swatch legend-swatch-outline" style="border-color:#ef4444"></span> Failed</span>
         <span class="legend-item legend-outline"><span class="legend-swatch legend-swatch-outline" style="border-color:#3b82f6;border-style:dashed"></span> Running</span>
         <span class="legend-item legend-outline"><span class="legend-swatch legend-swatch-outline" style="border-color:#f59e0b;border-style:dashed"></span> Lost / Requeued</span>
@@ -1447,28 +1449,22 @@ function renderModuleLegend(modules, filters) {
   `;
 }
 
-function renderWaterfallSvg(session, partitions, modules, selectedModule) {
-  if (!partitions || partitions.length === 0) {
-    return html`<div class="empty-state">${selectedModule ? 'No partitions recorded for this module.' : 'No partitions recorded for this session yet.'}</div>`;
-  }
+function secondsLabel(ms) {
+  return ms < 1000 ? formatDuration(ms) : (ms / 1000).toFixed(1) + 's';
+}
 
-  const minStart = Math.min(...partitions.map(p => p.startedAt > 0 ? p.startedAt : session.startedAt));
-  const nowMs = Date.now();
-  const estOf = p => Math.max(300, p.estimatedDurationMs || 1000);
-  const startOf = p => p.startedAt > 0 ? p.startedAt : minStart;
-  const endOf = p => p.finishedAt > 0
-    ? p.finishedAt
-    : ((p.state === 'RUNNING' || p.state === 'ASSIGNED') ? Math.max(startOf(p), nowMs) : startOf(p) + estOf(p));
-  const maxEnd = Math.max(
-    minStart + 1000,
-    !selectedModule && session.finishedAt > 0 ? session.finishedAt : 0,
-    ...partitions.map(endOf)
-  );
-  const totalSpan = Math.max(1000, maxEnd - minStart);
+function renderWaterfallSvg(session, partitions, modules, selectedModule, timing) {
+  const minStart = timing.opened;
+  const startOf = p => p.startedAt;
+  const endOf = p => p.finishedAt || (session.status === 'RUNNING'
+    && (p.state === 'RUNNING' || p.state === 'ASSIGNED') ? timing.end : null);
+  const timed = p => minStart > 0 && startOf(p) >= minStart && endOf(p) >= startOf(p);
+  const allEnds = (state.sessionDetail?.partitions || []).map(endOf).filter(t => t > 0);
+  const totalSpan = timing.total ?? Math.max(0, Math.max(minStart, ...allEnds, ...timing.phases.map(p => p.finish)) - minStart);
 
   // Group partitions by worker swimlane
   const lanes = new Map();
-  for (const p of partitions) {
+  for (const p of partitions.filter(timed)) {
     const laneKey = p.workerId ? JSON.stringify([p.workerId, p.workerOrigin || null]) : null;
     if (!lanes.has(laneKey)) lanes.set(laneKey, []);
     lanes.get(laneKey).push(p);
@@ -1483,13 +1479,8 @@ function renderWaterfallSvg(session, partitions, modules, selectedModule) {
     }
     // Session history records the worker and interval, but no physical slot identifier.
     const tracks = [];
-    const untimed = [];
     for (const part of parts.sort((a, b) => startOf(a) - startOf(b)
         || a.partitionId.localeCompare(b.partitionId) || a.attempt - b.attempt)) {
-      if (!(part.startedAt > 0) || !(part.finishedAt > 0 || part.state === 'RUNNING')) {
-        untimed.push(part);
-        continue;
-      }
       const track = tracks.find(items => endOf(items[items.length - 1]) <= startOf(part));
       if (track) track.push(part);
       else tracks.push([part]);
@@ -1507,9 +1498,10 @@ function renderWaterfallSvg(session, partitions, modules, selectedModule) {
     const liveWorker = session.status === 'RUNNING' && state.workers.find(worker => worker.workerId === workerId);
     const labelSlots = tracks.length > 1 || liveWorker?.connectedSlots > 1;
     tracks.forEach((parts, index) => laneEntries.push({ workerId, workerOrigin, parts, slot: labelSlots ? index + 1 : null }));
-    if (untimed.length) laneEntries.push({ workerId, workerOrigin, parts: untimed, untimed: true });
   }
   const notes = [];
+  if (!partitions.length) notes.push(selectedModule ? 'No partitions recorded for this module.' : 'No partitions recorded for this session yet.');
+  else if (partitions.some(p => !timed(p))) notes.push('Partitions without a recorded interval appear in the breakdown below.');
   if (laneEntries.some(lane => lane.slot)) {
     notes.push('Slot lanes are inferred from partition times. Bars aligned vertically on the same worker show concurrent work.');
   }
@@ -1525,10 +1517,11 @@ function renderWaterfallSvg(session, partitions, modules, selectedModule) {
     if (!testsByPartition.has(test.partitionId)) testsByPartition.set(test.partitionId, []);
     testsByPartition.get(test.partitionId).push(test);
   }
-  const buildGaps = state.showMavenBuildTime ? mavenBuildGaps(partitions, endOf) : [];
-  const headerHeight = buildGaps.length > 0 ? 60 : 34;
+  const buildGaps = state.showMavenBuildTime ? mavenBuildGaps(partitions.filter(timed), endOf) : [];
+  const phaseY = buildGaps.length > 0 ? 60 : 34;
+  const headerHeight = phaseY + 25;
   const svgHeight = headerHeight + laneEntries.length * rowHeight + 16;
-  const timeToX = time => labelWidth + ((time - minStart) / totalSpan) * chartWidth;
+  const timeToX = time => labelWidth + ((time - minStart) / (totalSpan || 1)) * chartWidth;
   let lastGapLabelEnd = labelWidth;
 
   // Fill shows the module; the outline shows the state.
@@ -1542,7 +1535,7 @@ function renderWaterfallSvg(session, partitions, modules, selectedModule) {
     }
   };
 
-  const ticks = [0, 0.25, 0.5, 0.75, 1];
+  const ticks = totalSpan ? [0, 0.25, 0.5, 0.75, 1] : [0];
 
   return html`
     <div>
@@ -1554,9 +1547,24 @@ function renderWaterfallSvg(session, partitions, modules, selectedModule) {
               <rect x="14" width=${labelWidth - 84} height=${svgHeight} />
             </clipPath>
           </defs>
+          <text x="14" y="20" font-size="12" fill="currentColor">Session elapsed</text>
+          <text x="14" y=${phaseY + 13} font-size="12" fill="currentColor">Session phases</text>
+          ${timing.phases.map(phase => {
+            const width = timeToX(phase.finish) - timeToX(phase.start);
+            const label = phase.label + ' · ' + formatDuration(phase.finish - phase.start);
+            return html`<g role="img" aria-label=${label}><title>${label}</title>
+              ${phase.label === 'Time to first assignment' ? html`<g pointer-events="none">
+                <rect x=${timeToX(phase.start)} y=${headerHeight} width=${width} height=${svgHeight - headerHeight - 8} fill=${phase.color} fill-opacity="0.07" />
+                <line x1=${timeToX(phase.finish)} x2=${timeToX(phase.finish)} y1=${phaseY} y2=${svgHeight - 8}
+                    stroke=${phase.color} stroke-opacity="0.6" stroke-dasharray="4,4" />
+              </g>` : null}
+              <rect x=${timeToX(phase.start)} y=${phaseY} width=${width} height="18" rx="3" fill=${phase.color} />
+              ${width > label.length * 7 ? html`<text x=${timeToX(phase.start) + 5} y=${phaseY + 13} font-size="11" fill="#101820">${label}</text>` : null}
+            </g>`;
+          })}
           ${ticks.map((t, tIdx) => {
             const x = labelWidth + Math.round(t * chartWidth);
-            const label = formatDuration(Math.round(t * totalSpan));
+            const label = secondsLabel(Math.round(t * totalSpan));
             const anchor = tIdx === ticks.length - 1 ? 'end' : 'middle';
             return html`
               <g>
@@ -1595,11 +1603,11 @@ function renderWaterfallSvg(session, partitions, modules, selectedModule) {
             `;
           })}
 
-          ${laneEntries.map(({ workerId, workerOrigin, parts: laneParts, slot, preparations, untimed }, idx) => {
+          ${laneEntries.map(({ workerId, workerOrigin, parts: laneParts, slot, preparations }, idx) => {
             const y = headerHeight + idx * rowHeight;
             const workerLabel = workerId || 'Unassigned';
             const first = idx === 0 || laneEntries[idx - 1].workerId !== workerId || laneEntries[idx - 1].workerOrigin !== workerOrigin;
-            const slotLabel = preparations ? 'Inputs' : slot ? `Slot ${slot}` : untimed ? 'Untimed' : '';
+            const slotLabel = preparations ? 'Inputs' : slot ? `Slot ${slot}` : '';
             const laneLabel = [workerLabel, slotLabel, workerId ? 'Worker origin · ' + originLabel([workerOrigin]) : ''].filter(Boolean).join(' · ');
             return html`
               <g>
@@ -1941,9 +1949,9 @@ function renderSessionDetail() {
     tests.filter(t => t.flaky).map(t => `${t.className || ''}#${t.testName || ''}`)
   ).size;
   const cachePct = session.totalBlobs > 0 ? Math.round((session.cachedBlobs / session.totalBlobs) * 100) : 0;
-  const wallValue = session.wallDurationMs > 0
-    ? formatDuration(session.wallDurationMs)
-    : (session.status === 'RUNNING' ? `Live · ${formatDuration(Math.max(0, Date.now() - session.startedAt))}` : '—');
+  const timing = sessionTiming(session, partitions, state.sessionDetail.firstSubmittedAt);
+  const displayTime = (value, live) => value === null ? '—' : (live ? 'Live · ' : '') + secondsLabel(value);
+  const wallValue = timing.total === null ? '—' : (session.status === 'RUNNING' ? 'Live · ' : '') + formatDuration(timing.total);
 
   const executionCounts = countTestExecutions(tests);
   const localCount = executionCounts.local;
@@ -2037,7 +2045,7 @@ function renderSessionDetail() {
           <div class="kpi-meta">Passed after partition retry</div>
         </div>
         <div class="kpi-card accent-blue">
-          <div class="kpi-label">Wall vs Serial Time</div>
+          <div class="kpi-label">Total session time</div>
           <div class="kpi-value">${wallValue}</div>
           <div class="kpi-meta">Serial sum: ${formatDuration(session.serialDurationMs)}</div>
         </div>
@@ -2088,7 +2096,12 @@ function renderSessionDetail() {
                   setView('session-detail', 'tests');
                 }}>View local results <span aria-hidden="true">→</span></button>
               </div>` : null}
-              ${renderModuleLegend(modules, partitionFilters)}
+              <div class="session-timing">
+                <span>Total session time <strong>${displayTime(timing.total, session.status === 'RUNNING')}</strong></span>
+                <span>Time to first assignment <strong>${displayTime(timing.wait, timing.waiting)}</strong></span>
+                <span>Partition execution time <strong>${displayTime(timing.execution, timing.running)}</strong></span>
+              </div>
+              ${renderModuleLegend(modules, partitionFilters, timing.wait !== null)}
               <label class="waterfall-build-toggle">
                 <input type="checkbox" data-focus-id="waterfall-build-time" checked=${state.showMavenBuildTime}
                     onChange=${event => {
@@ -2097,7 +2110,7 @@ function renderSessionDetail() {
                     }} />
                 Show Maven build time (estimated)
               </label>
-              ${renderWaterfallSvg(session, waterfallPartitions, modules, selectedModule)}
+              ${timing.opened > 0 ? renderWaterfallSvg(session, waterfallPartitions, modules, selectedModule, timing) : html`<p>Session opening time unavailable.</p>`}
             </div>
           </div>
 

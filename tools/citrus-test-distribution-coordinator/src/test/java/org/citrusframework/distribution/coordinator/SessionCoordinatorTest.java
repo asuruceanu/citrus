@@ -630,6 +630,7 @@ class SessionCoordinatorTest {
         assertThat(DistributionJson.fromJson(
                 "{\"submissionId\":\"legacy\",\"partitionsCreated\":0,\"partitionIds\":[],\"cachedBlobs\":0,\"uploadedBlobs\":0}",
                 org.citrusframework.distribution.model.SubmitWorkResponse.class).afterSequence()).isZero();
+        Long firstSubmittedAt;
         SubmitWorkRequest request = new SubmitWorkRequest("stable-submission", "module", List.of(),
                 Map.of("test.setting", "durable"), List.of(unit("pkg.First"), unit("pkg.Second")), 0, 0);
         try (var running = new JdbcDistributionStore(jdbcUrl, username(), password())) {
@@ -637,7 +638,10 @@ class SessionCoordinatorTest {
             coordinator = newCoordinator(config, running, new CoordinatorEventStreamHub(running));
             sessionId = coordinator.createSession(new CreateSessionRequest("citrus", "main", "abc", List.of(), 1, 2))
                     .sessionId();
+            assertThat(coordinator.getSessionDetail(sessionId).orElseThrow().firstSubmittedAt()).isNull();
             var initial = coordinator.submitWork(sessionId, request);
+            firstSubmittedAt = coordinator.getSessionDetail(sessionId).orElseThrow().firstSubmittedAt();
+            assertThat(firstSubmittedAt).isNotNull().isEqualTo(initial.acceptedAt());
             assertThat(initial.afterSequence()).isPositive();
             assertThat(coordinator.submitWork(sessionId, request)).isEqualTo(initial);
             assertThat(running.findWorkSubmission(sessionId, request.submissionId())).contains(initial);
@@ -651,6 +655,7 @@ class SessionCoordinatorTest {
             coordinator = newCoordinator(config, persisted, new CoordinatorEventStreamHub(persisted));
             coordinator.restorePendingWork();
             assertThat(coordinator.submitWork(sessionId, request).partitionIds()).hasSize(2);
+            assertThat(coordinator.getSessionDetail(sessionId).orElseThrow().firstSubmittedAt()).isEqualTo(firstSubmittedAt);
             Worker recovered = register("new-connection", "worker-a", Map.of());
             var test = new WorkerTestEventPayload(interrupted.partitionId(), sessionId, 1, "key", "pkg.Test", "one",
                     TestOutcomeStatus.PASSED, 10L, null, null, List.of());

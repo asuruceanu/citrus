@@ -1617,6 +1617,34 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     @Override
+    public Long firstSubmittedAt(String sessionId) {
+        String sql = "SELECT recorded_at, response_json FROM dist_work_submissions WHERE session_id=? ORDER BY recorded_at, submission_id";
+        try (Connection conn = connection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, sessionId);
+            ps.setMaxRows(1);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) return null;
+                long recordedAt = rs.getLong(1);
+                // Older coordinators wrote the row a few milliseconds after the submission event.
+                var submission = DistributionJson.fromJson(rs.getString(2), SubmitWorkResponse.class);
+                if (submission.acceptedAt() != null) return submission.acceptedAt();
+                if (submission.afterSequence() > 0) {
+                    try (var event = conn.prepareStatement("SELECT event_json FROM dist_events WHERE session_id=? AND sequence_id=?")) {
+                        event.setString(1, sessionId);
+                        event.setLong(2, submission.afterSequence());
+                        try (var rows = event.executeQuery()) {
+                            if (rows.next()) return DistributionJson.fromJson(rows.getString(1), CoordinatorEvent.class).timestamp();
+                        }
+                    }
+                }
+                return recordedAt;
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to read first submission time for " + sessionId, e);
+        }
+    }
+
+    @Override
     public Optional<SubmitWorkResponse> findWorkSubmission(String sessionId, String submissionId) {
         if (sessionId == null || submissionId == null) {
             return Optional.empty();

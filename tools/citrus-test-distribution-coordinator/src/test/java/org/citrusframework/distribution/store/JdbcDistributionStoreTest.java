@@ -337,6 +337,7 @@ class JdbcDistributionStoreTest {
         }
         try (DistributionStore store = new JdbcDistributionStore(url, username(), password())) {
             store.initialize();
+            assertThat(store.firstSubmittedAt("s")).isEqualTo(1L);
             assertThat(store.listLendingPreferences("s")).containsExactly(preference);
             assertThat(store.listLendingPreferences("other")).isEmpty();
             store.updateSessionStatus("s", SessionStatus.ABORTED, 2, new SessionSummary(0, 0, 0, 0, 0, 0, 0L, 0L), "done");

@@ -235,6 +235,8 @@ public interface DistributionStore extends AutoCloseable {
 
     List<RecoverableWork> listRecoverableWork();
 
+    Long firstSubmittedAt(String sessionId);
+
     Optional<SubmitWorkResponse> findWorkSubmission(String sessionId, String submissionId);
 
     default long appendEvent(CoordinatorEvent event) {

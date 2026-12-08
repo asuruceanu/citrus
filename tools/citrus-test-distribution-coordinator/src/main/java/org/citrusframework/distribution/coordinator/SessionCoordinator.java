@@ -901,7 +901,8 @@ public final class SessionCoordinator {
         return store.findSession(sessionId).map(session -> withRunningSummary(session, unwritten)).map(session -> {
             List<WorkspaceChange> changes = store.findWorkspaceChanges(sessionId);
             return new SessionDetailResponse(session, changes.stream().map(WorkspaceChange::path).toList(),
-                    store.listPartitions(sessionId), store.listTestExecutions(sessionId), changes, provisioning.receipt(sessionId));
+                    store.listPartitions(sessionId), store.listTestExecutions(sessionId), changes,
+                    provisioning.receipt(sessionId), store.firstSubmittedAt(sessionId));
         });
     }
 
