@@ -187,6 +187,9 @@ public interface DistributionStore extends AutoCloseable {
 
     List<WorkerRecord> listWorkers();
 
+    /** Includes reservation lifecycle data for the Workers view. */
+    List<WorkerRecord> listWorkersWithReservationStatus();
+
     void savePartition(PartitionRecord partition);
 
     List<PartitionRecord> listPartitions(String sessionId);

@@ -1059,7 +1059,7 @@ public final class SessionCoordinator {
     public List<WorkerRecord> listWorkers() {
         // Snapshot the unwritten rows before reading the store; see latestWorkerRows. Store I/O stays outside the monitor.
         Map<String, WorkerRecord> unwritten = Map.copyOf(latestWorkerRows);
-        List<WorkerRecord> stored = store.listWorkers();
+        List<WorkerRecord> stored = store.listWorkersWithReservationStatus();
         synchronized (this) {
             return currentWorkerRows(unwritten, stored).stream().map(worker -> {
                 var connections = connectionsByWorker.get(worker.workerId());
@@ -1083,7 +1083,6 @@ public final class SessionCoordinator {
         unwritten.forEach((id, pending) -> {
             WorkerRecord persisted = rows.get(id);
             if (persisted != null && persisted.reservationTerminated() && pending.state() == WorkerState.OFFLINE
-                    && persisted.registeredAt() == pending.registeredAt()
                     && Objects.equals(persisted.poolId(), pending.poolId()) && Objects.equals(persisted.origin(), pending.origin())) {
                 rows.put(id, pending.withTerminatedReservation());
             } else {

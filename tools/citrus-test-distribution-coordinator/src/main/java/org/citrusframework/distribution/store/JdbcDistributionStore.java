@@ -1175,7 +1175,12 @@ public class JdbcDistributionStore implements DistributionStore {
 
     @Override
     public List<WorkerRecord> listWorkers() {
-        String sql = """
+        return readWorkers("SELECT w.*, FALSE AS reservation_terminated FROM dist_workers w ORDER BY w.registered_at");
+    }
+
+    @Override
+    public List<WorkerRecord> listWorkersWithReservationStatus() {
+        return readWorkers("""
                 SELECT w.*, (w.worker_origin='github-actions' AND w.pool_id IS NOT NULL AND
                     (finished.worker_id IS NOT NULL OR pool.pool_id IS NULL)) AS reservation_terminated
                 FROM dist_workers w
@@ -1188,7 +1193,10 @@ public class JdbcDistributionStore implements DistributionStore {
                 ) finished ON finished.pool_id=w.pool_id
                     AND finished.worker_id=w.worker_id
                 ORDER BY w.registered_at ASC
-                """;
+                """);
+    }
+
+    private List<WorkerRecord> readWorkers(String sql) {
         List<WorkerRecord> workers = new ArrayList<>();
         try (Connection conn = connection();
              PreparedStatement ps = conn.prepareStatement(sql);

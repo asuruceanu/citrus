@@ -19,6 +19,7 @@ package org.citrusframework.distribution.coordinator;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -36,9 +37,11 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.IntStream;
 
+import org.citrusframework.distribution.auth.SessionService;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.model.InputPreparation;
+import org.citrusframework.distribution.model.AgentPoolRecord;
 import org.citrusframework.distribution.model.ArtifactKind;
 import org.citrusframework.distribution.model.ArtifactRef;
 import org.citrusframework.distribution.model.BuildSessionRecord;
@@ -63,6 +66,7 @@ import org.citrusframework.distribution.model.TestOutputState;
 import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.model.WorkerCacheStats;
 import org.citrusframework.distribution.model.WorkerHeartbeatPayload;
+import org.citrusframework.distribution.model.WorkerReconnectPayload;
 import org.citrusframework.distribution.model.WorkerRecord;
 import org.citrusframework.distribution.model.WorkerRegisterPayload;
 import org.citrusframework.distribution.model.WorkerState;
@@ -70,8 +74,10 @@ import org.citrusframework.distribution.model.WorkerTestEventPayload;
 import org.citrusframework.distribution.model.WorkerWarningCode;
 import org.citrusframework.distribution.model.WorkerWsMessage;
 import org.citrusframework.distribution.model.WorkspaceFileSet;
+import org.citrusframework.distribution.provisioning.WorkerReservation;
 import org.citrusframework.distribution.store.DistributionStore;
 import org.citrusframework.distribution.store.JdbcDistributionStore;
+import org.citrusframework.distribution.store.JdbcWorkerReservationStore;
 import org.citrusframework.distribution.store.StoreUnavailableException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -3011,6 +3017,55 @@ class SessionCoordinatorTest {
         assertThat(coordinator.listWorkers()).hasSize(21)
                 .filteredOn(worker -> worker.state() != WorkerState.OFFLINE)
                 .extracting(WorkerRecord::workerId).containsExactly("still-connected");
+    }
+
+    @Test
+    void retainsTerminationWhileReconnectAndDisconnectWritesArePending() {
+        try (var gated = useGatedStore()) {
+            var key = AgentPoolRegistry.issueKey("pool", "", 1);
+            gated.insertAgentPool(new AgentPoolRecord("pool", "Hosted", Map.of(), 1, 1, 1), key.stored(),
+                    new JdbcWorkerReservationStore.Configuration("github-actions", "small", 1, Map.of(), Map.of(), 1, 600_000));
+            var clock = useControlledClock(false);
+            long start = clock.get();
+            String session = newSession(1);
+            var ledger = gated.workerReservations();
+            ledger.bindSession(session, "pool", 1, "launcher", "verifier", start + 60_000, start);
+            gated.provisioningAudit().open("operation", "pool", session, "launcher", "DEMAND", start);
+            assertThat(ledger.reserve("r", session, "operation", "ACCEPTED", Map.of(), start)).isTrue();
+            assertThat(ledger.claimDispatch("r", start)).isTrue();
+            ledger.observe("r", "queued", new WorkerReservation.Result(WorkerReservation.State.QUEUED, "job", "", Instant.ofEpochMilli(start)));
+            assertThat(ledger.authorizeRegistration("r", "pool", "job", "1", SessionService.digest("credential"),
+                    start + 60_000, start)).isTrue();
+            var continuity = RegistrationKeyCrypto.generateSecret();
+            var registration = new WorkerRegisterPayload("worker-r", "host", "1", "pool", null, Map.of(),
+                    null, false, null, "r", session, "credential", continuity.sha256Hex());
+            var binding = new SessionCoordinator.WorkerBinding("pool", key.stored().metadata().keyId());
+            var first = new Worker("first");
+            coordinator.registerBoundWorker("first", binding, registration, first.received::add, () -> {});
+            coordinator.handleWorkerDisconnect("first");
+            coordinator.flushWritesForTest();
+
+            gated.block();
+            try {
+                long reconnectTime = clock.incrementAndGet();
+                var second = new Worker("second");
+                coordinator.reconnectBoundWorker("second", binding, registration,
+                        new WorkerReconnectPayload("worker-r", session, "r", continuity.secretKey()), second.received::add, () -> {});
+                assertThat(second.received).extracting(WorkerWsMessage::type).contains(WorkerWsMessage.WORKER_REGISTERED);
+                ledger.observe("r", "finished", new WorkerReservation.Result(WorkerReservation.State.TERMINAL,
+                        "job", "", Instant.ofEpochMilli(reconnectTime)));
+                coordinator.handleWorkerDisconnect("second");
+                assertThat(gated.listWorkers().getFirst().registeredAt()).isEqualTo(start);
+                assertThat(coordinator.listWorkers()).singleElement().satisfies(worker -> {
+                    assertThat(worker.registeredAt()).isEqualTo(reconnectTime);
+                    assertThat(worker.state()).isEqualTo(WorkerState.OFFLINE);
+                    assertThat(worker.reservationTerminated()).isTrue();
+                });
+            } finally {
+                gated.release();
+                coordinator.flushWritesForTest();
+            }
+        }
     }
 
     @Test
