@@ -648,7 +648,8 @@ class SessionCoordinatorTest {
             Worker recovered = register("new-connection", "worker-a", Map.of());
             var test = new WorkerTestEventPayload(interrupted.partitionId(), sessionId, 1, "key", "pkg.Test", "one",
                     TestOutcomeStatus.PASSED, 10L, null, null, List.of());
-            Map<String, Object> delivery = new java.util.LinkedHashMap<>(DistributionJson.convert(test, Map.class));
+            Map<String, Object> delivery = new java.util.LinkedHashMap<>(DistributionJson.mapper().convertValue(test,
+                    new tools.jackson.core.type.TypeReference<Map<String, Object>>() { }));
             delivery.put(WorkerWsMessage.DELIVERY_ID, "0000000000000000001-00000000-0000-0000-0000-000000000001");
             recovered.send(WorkerWsMessage.TEST_EVENT, delivery);
             recovered.send(WorkerWsMessage.TEST_EVENT, delivery);
@@ -2660,6 +2661,36 @@ class SessionCoordinatorTest {
         assertThat(row("worker").warnings()).isEmpty();
         assertThat(fallback.lastAssignment().attempt()).isEqualTo(2);
         assertThat(fallback.lastAssignment().partitionId()).isEqualTo(assigned.partitionId());
+    }
+
+    @Test
+    void revokedKeyStopsNewAssignmentsImmediatelyWhileBusyWorkerFinishesItsPartition() {
+        useControlledClock(false);
+        var pool = coordinator.createAgentPool("A", JDK, true, null);
+        String id = pool.pool().poolId();
+        String secret = pool.generatedKey().secretKey();
+        var busy = join("busy", id, secret, JDK);
+        String running = newSession(1);
+        demand(running, "running", JDK);
+        var current = busy.lastAssignment();
+        startTest(busy, current, "T", "running");
+        var idle = join("idle", id, secret, JDK);
+
+        coordinator.revokeRegistrationKey(id, pool.generatedKey().metadata().keyId());
+        String queued = newSession(1);
+        demand(queued, "queued", JDK);
+
+        assertThat(idle.assignments()).isEmpty();
+        assertThat(idle.closed).isFalse();
+        assertThat(busy.closed).isFalse();
+        assertThat(row("busy").activePartitionId()).isEqualTo(current.partitionId());
+        var fallback = join("fallback", null, null, JDK);
+        assertThat(fallback.lastAssignment().sessionId()).isEqualTo(queued);
+
+        busy.complete(current, current.attempt(), List.of());
+        assertThat(partition(running).state()).isEqualTo(PartitionState.COMPLETED);
+        assertThat(busy.assignments()).containsExactly(current);
+        assertThat(row("busy").activePartitionId()).isNull();
     }
 
     @Test

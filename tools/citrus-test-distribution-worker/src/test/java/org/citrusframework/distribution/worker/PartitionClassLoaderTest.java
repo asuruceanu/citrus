@@ -177,6 +177,8 @@ class PartitionClassLoaderTest {
     }
 
     @Test
+    // JUnit deprecated the Vintage engine, but workers still run JUnit 4 suites through it.
+    @SuppressWarnings("deprecation")
     void shouldKeepVintageAndJUnit4SharingTheWorkerTypes() throws Exception {
         URL junit4 = org.junit.Test.class.getProtectionDomain().getCodeSource().getLocation();
         URL vintage = VintageTestEngine.class.getProtectionDomain().getCodeSource().getLocation();

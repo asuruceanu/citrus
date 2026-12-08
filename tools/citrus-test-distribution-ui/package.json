@@ -3,12 +3,13 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --experimental-vm-modules ./node_modules/jest/bin/jest.js --runInBand",
+    "test": "node --experimental-vm-modules --disable-warning=ExperimentalWarning ./node_modules/jest/bin/jest.js --runInBand",
     "test:e2e": "playwright test"
   },
   "devDependencies": {
     "jest": "30.5.2",
-    "jest-environment-jsdom": "30.5.2",
+    "@jest/environment-jsdom-abstract": "30.5.2",
+    "jsdom": "31.0.1",
     "@playwright/test": "1.64.1",
     "@serenity-js/core": "3.49.0",
     "@serenity-js/assertions": "3.49.0",
@@ -16,5 +17,8 @@
     "@serenity-js/playwright-test": "3.49.0",
     "@serenity-js/web": "3.49.0",
     "typescript": "6.0.3"
+  },
+  "overrides": {
+    "test-exclude": "8.0.0"
   }
 }

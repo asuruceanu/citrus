@@ -875,7 +875,8 @@ class DistributedLauncherTest {
                                     "shouldRunOnRemoteWorker()", status, 1L, null, null, List.of(), TEST_ID);
                             sse.append(sseFrame(new org.citrusframework.distribution.model.CoordinatorEvent(seq++,
                                     "test.event", SESSION_ID, "p1", "w1", 0L,
-                                    DistributionJson.convert(payload, Map.class))));
+                                    DistributionJson.mapper().convertValue(payload,
+                                            new tools.jackson.core.type.TypeReference<Map<String, Object>>() { }))));
                         }
                         Map<String, Object> completed = new java.util.HashMap<>();
                         completed.put("state", "COMPLETED");

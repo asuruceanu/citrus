@@ -83,6 +83,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import tools.jackson.core.type.TypeReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -92,6 +93,9 @@ import static org.citrusframework.distribution.coordinator.WorkerTestClient.post
 import static org.citrusframework.distribution.coordinator.WorkerTestClient.sendWs;
 
 class DistributionCoordinatorServerTest {
+
+    private static final TypeReference<Map<String, Object>> JSON_OBJECT = new TypeReference<>() { };
+    private static final TypeReference<List<Map<String, Object>>> JSON_ARRAY = new TypeReference<>() { };
 
     @TempDir
     Path tempDir;
@@ -670,7 +674,7 @@ class DistributionCoordinatorServerTest {
                     HttpResponse.BodyHandlers.ofString());
             assertThat(health.statusCode()).isEqualTo(200);
             assertThat(health.body()).contains("UP");
-            assertThat(DistributionJson.fromJson(health.body(), Map.class)).containsEntry("sseSlowClientDisconnects", 0);
+            assertThat(DistributionJson.fromJson(health.body(), JSON_OBJECT)).containsEntry("sseSlowClientDisconnects", 0);
 
             HttpResponse<String> unauth = httpClient.send(
                     HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/sessions")).GET().build(),
@@ -846,7 +850,7 @@ class DistributionCoordinatorServerTest {
 
             HttpResponse<String> upload = putBlob(server, sha256, HttpRequest.BodyPublishers.ofByteArray(payload));
             assertThat(upload.statusCode()).as(upload.body()).isEqualTo(201);
-            assertThat(DistributionJson.fromJson(upload.body(), Map.class))
+            assertThat(DistributionJson.fromJson(upload.body(), JSON_OBJECT))
                     .containsEntry("sha256", sha256)
                     .containsEntry("sizeBytes", payload.length);
             assertThat(java.nio.file.Files.readAllBytes(new BlobCacheDirectory(cacheDir).resolveBlobPath(sha256)))
@@ -966,7 +970,7 @@ class DistributionCoordinatorServerTest {
             assignLogWorker(server,sessionId);
             HttpResponse<String> upload = logRequest(url, "PUT", HttpRequest.BodyPublishers.ofByteArray(log));
             assertThat(upload.statusCode()).as(upload.body()).isEqualTo(201);
-            assertThat(DistributionJson.fromJson(upload.body(), Map.class))
+            assertThat(DistributionJson.fromJson(upload.body(), JSON_OBJECT))
                     .containsEntry("sha256", sha256)
                     .containsEntry("sizeBytes", log.length);
             assertThat(cacheDir.resolve("test-logs").resolve(sessionId).resolve(sha256 + ".gz")).exists();
@@ -1060,7 +1064,7 @@ class DistributionCoordinatorServerTest {
 
             HttpResponse<String> list = logRequest(logs, "GET", HttpRequest.BodyPublishers.noBody());
             assertThat(list.statusCode()).as(list.body()).isEqualTo(200);
-            List<Map<String, Object>> summaries = DistributionJson.fromJson(list.body(), List.class);
+            List<Map<String, Object>> summaries = DistributionJson.fromJson(list.body(), JSON_ARRAY);
             assertThat(summaries).singleElement().satisfies(summary -> assertThat(summary)
                     .containsOnlyKeys("executionId", "state", "totalBytes", "keptBytes", "truncated")
                     .containsEntry("state", "CAPTURED").containsEntry("totalBytes", 22)
@@ -1069,7 +1073,7 @@ class DistributionCoordinatorServerTest {
 
             HttpResponse<String> detail = logRequest(logs + "/" + executionId, "GET", HttpRequest.BodyPublishers.noBody());
             assertThat(detail.statusCode()).as(detail.body()).isEqualTo(200);
-            Map<String, Object> record = DistributionJson.fromJson(detail.body(), Map.class);
+            Map<String, Object> record = DistributionJson.fromJson(detail.body(), JSON_OBJECT);
             assertThat(record).containsEntry("executionId", executionId)
                     .containsEntry("reportFile", "TEST-org.example.LocalIT.xml");
             assertThat(record.get("chunks")).isEqualTo(List.of(
@@ -1079,7 +1083,7 @@ class DistributionCoordinatorServerTest {
 
             HttpResponse<String> missing = logRequest(logs + "/unknown", "GET", HttpRequest.BodyPublishers.noBody());
             assertThat(missing.statusCode()).isEqualTo(404);
-            assertThat(DistributionJson.fromJson(missing.body(), Map.class)).containsKey("error");
+            assertThat(DistributionJson.fromJson(missing.body(), JSON_OBJECT)).containsKey("error");
             assertThat(logRequest(server.baseUrl() + "/api/v1/sessions/sess-unknown/test-logs", "GET",
                     HttpRequest.BodyPublishers.noBody()).body()).isEqualTo("[]");
 
@@ -1133,7 +1137,7 @@ class DistributionCoordinatorServerTest {
                 HttpResponse<String> logs = logRequest(server.baseUrl() + "/api/v1/sessions/" + session.sessionId()
                         + "/test-logs", "GET", HttpRequest.BodyPublishers.noBody());
                 assertThat(logs.statusCode()).as(logs.body()).isEqualTo(200);
-                List<Map<String, Object>> summaries = DistributionJson.fromJson(logs.body(), List.class);
+                List<Map<String, Object>> summaries = DistributionJson.fromJson(logs.body(), JSON_ARRAY);
                 assertThat(summaries).singleElement().satisfies(summary ->
                         assertThat(summary).containsEntry("keptBytes", 64 * 1024));
             } finally {

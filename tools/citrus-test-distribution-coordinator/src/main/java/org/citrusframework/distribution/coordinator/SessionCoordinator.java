@@ -2451,6 +2451,8 @@ public final class SessionCoordinator {
         return (conn.state == WorkerState.IDLE || conn.state == WorkerState.BUSY)
                 && conn.cancelledPartitionId == null
                 && !conn.warnings.containsKey(WorkerWarningCode.POOL_DELETED)
+                // A revoked key stops new work at once; the grace period only lets a busy worker finish its partition.
+                && !conn.warnings.containsKey(WorkerWarningCode.KEY_REVOKED)
                 && (conn.transferHash == null || now < conn.transferExpiry)
                 && conn.lastHeartbeatAt >= now - config.leaseTimeoutMs()
                 && conn.expiredWarning(now) == null
