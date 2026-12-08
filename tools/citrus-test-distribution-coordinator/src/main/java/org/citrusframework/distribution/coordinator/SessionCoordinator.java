@@ -32,6 +32,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.ToIntFunction;
 
 import org.citrusframework.distribution.TestExecutionIdentity;
 import org.citrusframework.distribution.config.DistributionJson;
@@ -480,6 +481,26 @@ public final class SessionCoordinator {
             }
         }
 
+        ToIntFunction<Map<String, String>> capacity = spread ? this::countAvailableWorkers : this::countEligibleOnlineWorkers;
+        if (selectedPool != null) {
+            var placement = store.workerReservations().placement(sessionId);
+            config.poolUsePolicy().require(placement.receipt().poolId(), placement.launcherId());
+            var missing = units.stream().map(WorkUnitSpec::requiredCapabilities).distinct()
+                    .filter(caps -> !CapabilityMatcher.matches(caps, placement.config().capabilities())).toList();
+            if (!missing.isEmpty()) {
+                throw new IllegalArgumentException("UNSATISFIABLE_POOL_CAPABILITIES: " + missing);
+            }
+            int runnerLimit = selectedPool.maxConcurrentWorkers();
+            long slotLimit = (long) runnerLimit * placement.config().maxSlotsPerWorker();
+            Set<Map<String, String>> isolatedGroups = new HashSet<>();
+            for (WorkUnitSpec unit : units) {
+                if (unit.isolated()) {
+                    isolatedGroups.add(unit.requiredCapabilities() == null ? Map.of() : unit.requiredCapabilities());
+                }
+            }
+            capacity = caps -> isolatedGroups.contains(caps) ? runnerLimit : (int) Math.min(Integer.MAX_VALUE, slotLimit);
+        }
+
         // Validate shared workspace requirements before recording the submission.
         List<PartitionRecord> scheduled = session.requestedMaxPartitionSize <= 0 && !request.outputPaths().isEmpty()
                 ? scheduler.scheduleSharedOutputs(sessionId, units, historicalDurations, config.defaultDurationMs())
@@ -492,22 +513,12 @@ public final class SessionCoordinator {
                 request.partitionPolicy(),
                 adaptive ? config.minPartitionDurationMs() : 0L,
                 adaptive ? config.maxWavesPerWorker() : 0,
-                selectedPool != null ? caps -> selectedPool.maxConcurrentWorkers()
-                        : spread ? this::countAvailableWorkers : this::countEligibleOnlineWorkers,
+                capacity,
                 session.selectedPoolId == null && adaptive && request.partitionPolicy() == PartitionPolicy.LPT && config.minPartitionDurationMs() > 0
                         ? group -> measuredLptWidth(session,
                         measuredWalls.getOrDefault(group.getFirst().requiredCapabilities(), OptionalLong.empty()),
                         group, initialWidths, busyWorkers) : null);
 
-        if (session.selectedPoolId != null) {
-            var placement = store.workerReservations().placement(sessionId);
-            config.poolUsePolicy().require(placement.receipt().poolId(), placement.launcherId());
-            var missing = units.stream().map(WorkUnitSpec::requiredCapabilities).distinct()
-                    .filter(caps -> !CapabilityMatcher.matches(caps, placement.config().capabilities())).toList();
-            if (!missing.isEmpty()) {
-                throw new IllegalArgumentException("UNSATISFIABLE_POOL_CAPABILITIES: " + missing);
-            }
-        }
         session.cachedBlobs += Math.max(0, request.cachedBlobs());
         session.uploadedBlobs += Math.max(0, request.uploadedBlobs());
         session.submittedUnitCount += units.size();
@@ -1014,10 +1025,10 @@ public final class SessionCoordinator {
     }
 
     private synchronized void drainReservation(String reservationId) {
-        for (WorkerConnection conn : workers.values()) {
-            if (reservationId.equals(conn.reservationId) && conn.state == WorkerState.IDLE && !slotOccupied(conn)) {
-                conn.sender.accept(new WorkerWsMessage(WorkerWsMessage.WORKER_DRAIN, Map.of("workerId", conn.workerId)));
+        for (WorkerConnection conn : List.copyOf(workers.values())) {
+            if (reservationId.equals(conn.reservationId) && conn.state != WorkerState.DRAINING) {
                 markDraining(conn);
+                conn.sender.accept(new WorkerWsMessage(WorkerWsMessage.WORKER_DRAIN, Map.of("workerId", conn.workerId)));
             }
         }
     }
@@ -1037,8 +1048,11 @@ public final class SessionCoordinator {
         if (connections == null) {
             return Optional.empty();
         }
+        var connected = List.copyOf(connections);
+        connected.stream().map(conn -> conn.reservationId).filter(Objects::nonNull).distinct()
+                .forEach(store.workerReservations()::drainWorkerReservation);
         boolean known = false;
-        for (WorkerConnection conn : List.copyOf(connections)) {
+        for (WorkerConnection conn : connected) {
             if (conn.state == WorkerState.IDLE || conn.state == WorkerState.BUSY) {
                 known = true;
                 markDraining(conn);
@@ -1414,7 +1428,8 @@ public final class SessionCoordinator {
         if (!ledger.authorizeRegistration(reservationId, binding.poolId(), identity.handle(), identity.attempt(),
                 org.citrusframework.distribution.auth.SessionService.digest(secret),
                 Math.min(now + 60_000, identity.expiresAt().toEpochMilli()), now)) throw new JdbcBrowserSessionStore.Forbidden();
-        return Map.of("sessionId", slot.reservation().sessionId(), "registrationCredential", secret);
+        return Map.of("sessionId", slot.reservation().sessionId(), "registrationCredential", secret,
+                "maxSlotsPerWorker", slot.reservation().settings().getOrDefault("maxSlotsPerWorker", "1"));
     }
 
     synchronized void reconnectBoundWorker(String connectionId, WorkerBinding binding, WorkerRegisterPayload reg,
@@ -1480,7 +1495,7 @@ public final class SessionCoordinator {
             }
         }
         boolean managed = pool != null && pool.provisioningRevision() != null;
-        if ((managed && (binding == null || payload.reservationId() == null || payload.overflowSlot()))
+        if ((managed && (binding == null || payload.reservationId() == null))
                 || (!managed && (payload.reservationId() != null || payload.sessionId() != null))) {
             failure = RegistrationFailure.INVALID_REGISTRATION_KEY;
         }
@@ -1506,8 +1521,17 @@ public final class SessionCoordinator {
             conn.reservationId = payload.reservationId();
             conn.origin = admission.providerId();
             conn.generation = admission.generation();
+            if (admission.draining()) {
+                conn.state = WorkerState.DRAINING;
+            }
             for (var old : List.copyOf(workers.values())) {
-                if (conn.reservationId.equals(old.reservationId)) {
+                if (!conn.reservationId.equals(old.reservationId)) {
+                    continue;
+                }
+                if (old.state == WorkerState.DRAINING) {
+                    conn.state = WorkerState.DRAINING;
+                }
+                if (conn.overflowSlot == old.overflowSlot) {
                     old.closer.run();
                     handleWorkerDisconnect(old.connectionId);
                 }
@@ -1541,6 +1565,9 @@ public final class SessionCoordinator {
             acknowledgement.put("connectionCredential", "ctdw_" + connectionId + "." + secret.secretKey());
         }
         sender.accept(new WorkerWsMessage(WorkerWsMessage.WORKER_REGISTERED, acknowledgement));
+        if (conn.state == WorkerState.DRAINING) {
+            conn.sender.accept(new WorkerWsMessage(WorkerWsMessage.WORKER_DRAIN, Map.of("workerId", workerId)));
+        }
         eventHub.publish("worker.registered", null, null, workerId, Map.of("host", conn.host,
                 "capabilities", conn.capabilities));
         dispatchPendingPartitions();
@@ -2129,11 +2156,11 @@ public final class SessionCoordinator {
     private boolean mayReplay(WorkerConnection conn, PartitionRecord partition, int attempt) {
         if (!conn.workerId.equals(partition.workerId())) return false;
         if (conn.boundSession != null && (!conn.boundSession.equals(partition.sessionId())
-                || !store.workerReservations().assignable(conn.reservationId, conn.boundSession, conn.workerId, conn.generation))) return false;
+                || !store.workerReservations().mayReport(conn.reservationId, conn.boundSession, conn.workerId, conn.generation, conn.overflowSlot))) return false;
         if (conn.transferHash == null) return true;
         if (!conn.warnings.isEmpty()) return false;
         return store.hasAssignment(partition.sessionId(), partition.partitionId(), attempt, conn.workerId,
-                conn.poolId(), conn.key.metadata().keyId());
+                conn.poolId(), conn.key.metadata().keyId(), conn.reservationId, conn.overflowSlot);
     }
 
     private static boolean validDeliveryId(String id) {
@@ -2348,6 +2375,10 @@ public final class SessionCoordinator {
             if (matchingWorker.transferHash != null) {
                 assigned.put("poolId", matchingWorker.poolId());
                 assigned.put("registrationKeyId", matchingWorker.key.metadata().keyId());
+                if (matchingWorker.reservationId != null) {
+                    assigned.put("reservationId", matchingWorker.reservationId);
+                    assigned.put("overflowSlot", matchingWorker.overflowSlot);
+                }
             }
             eventHub.publish("partition.assigned", pr.record.sessionId(), pr.record.partitionId(), matchingWorker.workerId,
                     assigned, null, null, List.of(pr.record));
@@ -2619,7 +2650,7 @@ public final class SessionCoordinator {
             return false;
         }
         if (candidate.boundSession != null && !store.workerReservations().assignable(candidate.reservationId, candidate.boundSession,
-                candidate.workerId, candidate.generation)) {
+                candidate.workerId, candidate.generation, candidate.overflowSlot)) {
             return false;
         }
         var siblings = connectionsByWorker.get(candidate.workerId);
@@ -2680,6 +2711,7 @@ public final class SessionCoordinator {
             }
             if (!sibling.overflowSlot && sibling.activePartitionId != null
                     && sibling.host.equals(candidate.host) && Objects.equals(sibling.poolId(), candidate.poolId())
+                    && Objects.equals(sibling.reservationId, candidate.reservationId)
                     && eligible(sibling, requirements, now)) {
                 primaryBusy = true;
             }

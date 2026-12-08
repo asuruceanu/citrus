@@ -1710,7 +1710,8 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     @Override
-    public boolean hasAssignment(String sessionId, String partitionId, int attempt, String workerId, String poolId, String keyId) {
+    public boolean hasAssignment(String sessionId, String partitionId, int attempt, String workerId, String poolId, String keyId,
+                          String reservationId, boolean overflowSlot) {
         try (var conn = connection(); var query = conn.prepareStatement(
                 "SELECT event_json FROM dist_events WHERE session_id=? AND partition_id=? AND is_assignment=TRUE")) {
             query.setString(1, sessionId);
@@ -1718,7 +1719,12 @@ public class JdbcDistributionStore implements DistributionStore {
             try (var rows = query.executeQuery()) {
                 while (rows.next()) {
                     var event = DistributionJson.fromJson(rows.getString(1), CoordinatorEvent.class);
-                    if ("partition.assigned".equals(event.type()) && workerId.equals(event.workerId())
+                    // Old managed assignments were primary-only. Unmanaged journals retain their worker-level scope.
+                    Object assignedReservation = event.data().get("reservationId");
+                    boolean sameSlot = assignedReservation == null
+                            ? reservationId == null || !overflowSlot
+                            : assignedReservation.equals(reservationId) && Boolean.valueOf(overflowSlot).equals(event.data().get("overflowSlot"));
+                    if (sameSlot && "partition.assigned".equals(event.type()) && workerId.equals(event.workerId())
                             && event.data().get("attempt") instanceof Number number && number.intValue() == attempt
                             && poolId.equals(event.data().get("poolId")) && keyId.equals(event.data().get("registrationKeyId"))) return true;
                 }

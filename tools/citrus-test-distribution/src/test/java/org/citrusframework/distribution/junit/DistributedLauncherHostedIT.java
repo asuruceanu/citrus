@@ -21,11 +21,13 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
+import org.citrusframework.distribution.annotations.RemoteOnly;
 import org.citrusframework.distribution.coordinator.AuthenticatedTestCluster;
 import org.citrusframework.testsupport.PostgresTestDatabase;
 import org.citrusframework.distribution.coordinator.DistributionCoordinatorServer;
@@ -93,16 +95,22 @@ class DistributedLauncherHostedIT {
     @Test
     @org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named = "CTD_TEST_WORKER_IMAGE", matches = ".+")
     void managedBuildReportsLocalAndIsolatedRemoteResults() throws Exception {
-        verifyManagedBuild("local");
+        verifyManagedBuild("local", 1);
     }
 
     @Test
     @org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named = "CTD_TEST_WORKER_IMAGE", matches = ".+")
     void managedActionsBuildReportsLocalAndIsolatedRemoteResults() throws Exception {
-        verifyManagedBuild("github-actions");
+        verifyManagedBuild("github-actions", 1);
     }
 
-    private void verifyManagedBuild(String origin) throws Exception {
+    @Test
+    @org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named = "CTD_TEST_WORKER_IMAGE", matches = ".+")
+    void oneReservationRunsTwoConcurrentPartitionsAndReturnsBothReports() throws Exception {
+        verifyManagedBuild("local", 2);
+    }
+
+    private void verifyManagedBuild(String origin, int slotCount) throws Exception {
         String image = System.getenv("CTD_TEST_WORKER_IMAGE");
         var builder = AuthenticatedTestCluster.configuration().port(0).cacheDir(tempDir.resolve("cache"))
                 .jdbcUrl(PostgresTestDatabase.newDatabaseUrl()).jdbcUsername(PostgresTestDatabase.username())
@@ -116,8 +124,10 @@ class DistributedLauncherHostedIT {
             pool = created.pool().poolId();
             setup.store().workerReservations().configure(pool, 0,
                     new org.citrusframework.distribution.store.JdbcWorkerReservationStore.Configuration("fake", "small", 1,
-                            Map.of("jdk", "21", "citrus.workspace.jvm-layout.v1", "true"),
-                            Map.of("registrationKeyId", created.generatedKey().metadata().keyId()), 1, 60_000));
+                            Map.of("jdk", "21", "citrus.workspace.v1", "true", "citrus.workspace.jvm-layout.v1", "true"),
+                            slotCount == 1 ? Map.of("registrationKeyId", created.generatedKey().metadata().keyId())
+                                    : Map.of("registrationKeyId", created.generatedKey().metadata().keyId(), "maxSlotsPerWorker", "2"),
+                            1, 60_000));
         }
         ClassLoader parent = Thread.currentThread().getContextClassLoader();
         var services = Files.createDirectories(tempDir.resolve("META-INF/services"));
@@ -155,6 +165,8 @@ class DistributedLauncherHostedIT {
                     .POST(HttpRequest.BodyPublishers.ofString("test-identity-" + slot.handle())).build();
             var response = AuthenticatedTestCluster.http.send(request, HttpResponse.BodyHandlers.ofString());
             assertThat(response.statusCode()).isEqualTo(200);
+            assertThat(DistributionJson.mapper().readTree(response.body()).path("maxSlotsPerWorker").asString())
+                    .isEqualTo(Integer.toString(slotCount));
             var bootstrap = tempDir.resolve("bootstrap.json");
             var exchange = Files.createDirectory(tempDir.resolve("exchange"));
             Files.writeString(bootstrap, DistributionJson.toJson(Map.of("reservationId", id, "sessionId", session.sessionId(), "poolId", pool,
@@ -169,30 +181,44 @@ class DistributedLauncherHostedIT {
             var importCa = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin/keytool").toString(), "-importcert", "-noprompt",
                     "-alias", "ctd", "-file", builder.build().tlsCertificate().toString(), "-keystore", trust.toString(), "-storepass", "changeit").start();
             assertThat(importCa.waitFor()).isZero();
-            var worker = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin/java").toString(),
-                    "-Djavax.net.ssl.trustStore=" + trust, "-Djavax.net.ssl.trustStorePassword=changeit", "-jar", jar.toString())
-                    .directory(tempDir.toFile()).redirectErrorStream(true).redirectOutput(tempDir.resolve("supervisor.log").toFile());
-            worker.environment().put("CITRUS_DIST_HOSTED_BOOTSTRAP", bootstrap.toString());
-            worker.environment().put("CITRUS_DIST_COORDINATOR_URL", server.baseUrl());
-            var running = worker.start();
+            var workers = new ArrayList<Process>();
             try {
+                for (int index = 0; index < slotCount; index++) {
+                    Path dir = Files.createDirectory(tempDir.resolve("supervisor-" + index));
+                    var worker = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin/java").toString(),
+                            "-Djavax.net.ssl.trustStore=" + trust, "-Djavax.net.ssl.trustStorePassword=changeit",
+                            "-Dcitrus.test.distribution.worker.overflowSlot=" + (index == 1), "-jar", jar.toString(),
+                            "--cache-dir=" + dir.resolve("cache"))
+                            .directory(dir.toFile()).redirectErrorStream(true).redirectOutput(dir.resolve("supervisor.log").toFile());
+                    worker.environment().put("CITRUS_DIST_HOSTED_BOOTSTRAP", bootstrap.toString());
+                    worker.environment().put("CITRUS_DIST_COORDINATOR_URL", server.baseUrl());
+                    workers.add(worker.start());
+                }
                 long expires = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
-                while (running.isAlive() && ledger.outstanding().getFirst().registeredAt() == null && System.nanoTime() < expires) Thread.sleep(100);
-                assertThat(ledger.outstanding().getFirst().registeredAt()).as("supervisor registration").isNotNull();
-                LocalPinnedFixture.EXECUTED_ON_LAUNCHER_HOST.set(false);
-                RemoteSampleFixture.EXECUTED_ON_LAUNCHER_HOST.set(false);
-                assertThat(run(LocalPinnedFixture.class, RemoteSampleFixture.class)).isEqualTo(new Outcome(2, 0));
-                assertThat(LocalPinnedFixture.EXECUTED_ON_LAUNCHER_HOST).isTrue();
-                assertThat(RemoteSampleFixture.EXECUTED_ON_LAUNCHER_HOST).isFalse();
-                assertThat(run(SiblingFailingFixture.class)).isEqualTo(new Outcome(0, 1));
+                while (workers.stream().allMatch(Process::isAlive) && registeredSlots(server, id) < slotCount
+                        && System.nanoTime() < expires) Thread.sleep(100);
+                assertThat(registeredSlots(server, id)).as("supervisor registrations").isEqualTo(slotCount);
+                assertThat(ledger.outstanding()).hasSize(1);
+                if (slotCount == 2) {
+                    verifyConcurrentReports(server, session.sessionId());
+                } else {
+                    LocalPinnedFixture.EXECUTED_ON_LAUNCHER_HOST.set(false);
+                    RemoteSampleFixture.EXECUTED_ON_LAUNCHER_HOST.set(false);
+                    assertThat(run(LocalPinnedFixture.class, RemoteSampleFixture.class)).isEqualTo(new Outcome(2, 0));
+                    assertThat(LocalPinnedFixture.EXECUTED_ON_LAUNCHER_HOST).isTrue();
+                    assertThat(RemoteSampleFixture.EXECUTED_ON_LAUNCHER_HOST).isFalse();
+                    assertThat(run(SiblingFailingFixture.class)).isEqualTo(new Outcome(0, 1));
+                }
                 assertThat(server.store().findSession(session.sessionId()).orElseThrow().submissionOrigin()).isEqualTo(origin);
                 assertThat(server.store().listPartitions(session.sessionId())).allMatch(p -> ("worker-" + id).equals(p.workerId()));
                 assertThat(server.store().provisioningAudit().events(slot.operationId(), 0, 100))
                         .filteredOn(e -> e.step().name().equals("FIRST_ASSIGNMENT")).hasSize(1);
                 assertThat(tempDir.resolve("reports")).isDirectory();
             } finally {
-                running.destroy();
-                if (!running.waitFor(10, TimeUnit.SECONDS)) running.destroyForcibly();
+                workers.forEach(Process::destroy);
+                for (Process worker : workers) {
+                    if (!worker.waitFor(10, TimeUnit.SECONDS)) worker.destroyForcibly().waitFor();
+                }
             }
         } finally {
             Thread.currentThread().setContextClassLoader(parent);
@@ -201,4 +227,44 @@ class DistributedLauncherHostedIT {
         }
     }
 
+    private static int registeredSlots(DistributionCoordinatorServer server, String reservationId) {
+        var events = new ArrayList<org.citrusframework.distribution.model.CoordinatorEvent>();
+        server.store().replayEvents(null, 0, 100, events::add);
+        return (int) events.stream().filter(e -> "worker.registered".equals(e.type())
+                && ("worker-" + reservationId).equals(e.workerId())).count();
+    }
+
+    private void verifyConcurrentReports(DistributionCoordinatorServer server, String sessionId) throws Exception {
+        var module = Files.createDirectory(tempDir.resolve("module"));
+        System.setProperty(DistributionSettings.BASEDIR_PROPERTY, module.toString());
+        System.setProperty(DistributionSettings.OUTPUTS_PROPERTY, "target/reports");
+        System.setProperty(DistributionSettings.MAX_PARTITION_SIZE_PROPERTY, "1");
+        assertThat(run(PrimaryReportFixture.class, SiblingReportFixture.class)).isEqualTo(new Outcome(2, 0));
+        var partitions = server.store().listPartitions(sessionId);
+        assertThat(partitions).hasSize(2);
+        var first = partitions.getFirst();
+        var second = partitions.getLast();
+        assertThat(Math.max(first.startedAt(), second.startedAt())).as("both partitions started before either finished")
+                .isLessThan(Math.min(first.finishedAt(), second.finishedAt()));
+        assertThat(module.resolve("target/reports/first.txt")).hasContent("first");
+        assertThat(module.resolve("target/reports/second.txt")).hasContent("second");
+    }
+
+    @RemoteOnly
+    public static class PrimaryReportFixture {
+        @Test
+        void writesFirstReport() throws Exception {
+            Files.createDirectories(Path.of("target/reports"));
+            Files.writeString(Path.of("target/reports/first.txt"), "first");
+        }
+    }
+
+    @RemoteOnly
+    public static class SiblingReportFixture {
+        @Test
+        void writesSecondReport() throws Exception {
+            Files.createDirectories(Path.of("target/reports"));
+            Files.writeString(Path.of("target/reports/second.txt"), "second");
+        }
+    }
 }

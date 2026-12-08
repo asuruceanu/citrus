@@ -91,7 +91,12 @@ final class WorkerProvisioningService {
         }
 
         Map<String, Integer> desired = new HashMap<>();
-        demands.forEach(d -> desired.merge(d.session(), d.count(), Math::addExact));
+        Map<String, Integer> isolated = new HashMap<>();
+        for (Demand d : demands) {
+            desired.merge(d.session(), d.count(), Math::addExact);
+            isolated.merge(d.session(), d.isolatedCount(), Math::addExact);
+        }
+        desired.replaceAll((session, count) -> runnersNeeded(count, isolated.get(session), live.get(session)));
         var held = new HashMap<String, Integer>();
         for (Slot slot : ledger.outstanding()) {
             String session = slot.reservation().sessionId();
@@ -105,7 +110,7 @@ final class WorkerProvisioningService {
         List<Slot> existing = ledger.outstanding();
         // Lookup or cancel previously sent jobs before sizing the next round.
         existing.stream().filter(Slot::dispatchClaimed).filter(slot -> now >= slot.nextRetryAt()).forEach(slot -> observe(slot, now));
-        allocate(demands, live, now);
+        allocate(demands, live, isolated, now);
         for (Slot slot : ledger.outstanding()) {
             if (now < slot.nextRetryAt() || slot.dispatchClaimed() || !live.containsKey(slot.reservation().sessionId())) continue;
             WorkerProvisioner provider;
@@ -135,7 +140,7 @@ final class WorkerProvisioningService {
         try {
             var provider = providers.apply(slot.providerId());
             if (slot.releaseRequested() && !slot.cancellationAccepted()) {
-                if ("github-actions".equals(slot.providerId()) && slot.sessionCompleted() && slot.registeredAt() != null
+                if (slot.sessionCompleted() && slot.registeredAt() != null
                         && now - slot.releaseRequestedAt() < WORKFLOW_EXIT_GRACE_MS) {
                     drainReservation.accept(slot.reservation().reservationId());
                     observation = provider.lookup(lookup);
@@ -155,32 +160,24 @@ final class WorkerProvisioningService {
         ledger.observe(slot.reservation().reservationId(), UUID.randomUUID().toString(), observation);
     }
 
-    private void allocate(List<Demand> demands, Map<String, Placement> sessions, long now) {
-        // An existing slot belongs to one build. Adopt it against that build's highest-priority demand first.
-        var slots = ledger.outstanding();
-        Map<String, java.util.Deque<Slot>> reusable = new HashMap<>();
-        slots.stream().filter(s -> !s.releaseRequested()).forEach(s ->
-                reusable.computeIfAbsent(s.reservation().sessionId(), key -> new java.util.ArrayDeque<>()).add(s));
-        var pending = new ArrayList<Demand>();
-        demands.sort(Comparator.comparingInt((Demand d) -> priority(d.tier())).thenComparingLong(Demand::since)
-                .thenComparing(Demand::session).thenComparing(Demand::operation));
-        for (Demand demand : demands) {
-            var available = reusable.get(demand.session());
-            int adopted = available == null ? 0 : Math.min(demand.count(), available.size());
-            for (int n = 0; n < adopted; n++) ledger.linkReused(available.removeFirst(), demand.operation(), now);
-            if (demand.count() > adopted) {
-                pending.add(new Demand(demand.session(), demand.operation(), demand.tier(), demand.count() - adopted,
-                        demand.since(), demand.requirements()));
+    private void allocate(List<Demand> demands, Map<String, Placement> sessions, Map<String, Integer> isolated, long now) {
+        Map<String, List<RunnerCapacity>> reusable = new HashMap<>();
+        for (Slot slot : ledger.outstanding()) {
+            if (!slot.releaseRequested()) {
+                var reservation = slot.reservation();
+                addRunner(reusable, isolated, reservation.sessionId(), reservation.reservationId(), slot.operationId(),
+                        WorkerReservation.maxSlotsPerWorker(reservation.settings()));
             }
         }
         for (String tier : List.of("ACCEPTED", "ESTIMATED", "PREWARM")) {
-            var round = new ArrayList<>(pending.stream().filter(d -> d.tier().equals(tier)).toList());
+            var round = new ArrayList<>(demands.stream().filter(d -> d.tier().equals(tier)).toList());
             if (round.isEmpty()) continue;
             var last = ledger.lastAdmissions(tier);
             round.sort(Comparator.comparingLong((Demand d) -> Math.max(d.since(), last.getOrDefault(d.session(), 0L)))
                     .thenComparing(d -> last.containsKey(d.session())).thenComparingLong(Demand::since)
                     .thenComparing(Demand::session).thenComparing(Demand::operation));
             var blocked = new HashMap<String, Integer>();
+            var blockedIsolated = new HashMap<String, Integer>();
             while (!round.isEmpty()) {
                 var next = new ArrayList<Demand>();
                 var visited = new java.util.HashSet<String>();
@@ -189,17 +186,84 @@ final class WorkerProvisioningService {
                         next.add(d);
                         continue;
                     }
-                    if (ledger.reserve(UUID.randomUUID().toString(), d.session(), d.operation(), tier, d.requirements(), now)) {
-                        if (d.count() > 1) {
-                            next.add(new Demand(d.session(), d.operation(), tier, d.count() - 1, d.since(), d.requirements()));
+                    Placement session = sessions.get(d.session());
+                    var runners = reusable.computeIfAbsent(d.session(), key -> new ArrayList<>());
+                    int remaining = d.count();
+                    int remainingIsolated = d.isolatedCount();
+                    for (RunnerCapacity runner : runners) {
+                        int isolatedTaken = runner.takeIsolated(remainingIsolated);
+                        int taken = isolatedTaken + runner.takeOrdinary(remaining - remainingIsolated);
+                        if (taken > 0 && !runner.operation.equals(d.operation())) {
+                            ledger.linkReused(runner.id, d.operation(), now);
+                        }
+                        remaining -= taken;
+                        remainingIsolated -= isolatedTaken;
+                        if (remaining == 0) break;
+                    }
+                    if (remaining == 0) continue;
+                    String id = UUID.randomUUID().toString();
+                    if (ledger.reserve(id, d.session(), d.operation(), tier, d.requirements(), now)) {
+                        var runner = addRunner(reusable, isolated, d.session(), id, d.operation(), session.config().maxSlotsPerWorker());
+                        int isolatedTaken = runner.takeIsolated(remainingIsolated);
+                        remaining -= isolatedTaken + runner.takeOrdinary(remaining - remainingIsolated);
+                        if (remaining > 0) {
+                            next.add(new Demand(d.session(), d.operation(), tier, remaining, d.since(),
+                                    d.requirements(), remainingIsolated - isolatedTaken));
                         }
                     } else if ("ACCEPTED".equals(tier)) {
-                        blocked.merge(sessions.get(d.session()).receipt().poolId(), d.count(), Math::addExact);
+                        blocked.merge(d.session(), remaining, Math::addExact);
+                        blockedIsolated.merge(d.session(), remainingIsolated, Math::addExact);
                     }
                 }
                 round = next;
             }
-            blocked.forEach((pool, count) -> reclaim(pool, count, demands, now));
+            var blockedByPool = new HashMap<String, Integer>();
+            blocked.forEach((id, count) -> {
+                var session = sessions.get(id);
+                blockedByPool.merge(session.receipt().poolId(), runnersNeeded(count, blockedIsolated.get(id), session), Math::addExact);
+            });
+            blockedByPool.forEach((pool, count) -> reclaim(pool, count, demands, now));
+        }
+    }
+
+    private static int runnersNeeded(int batches, int isolated, Placement session) {
+        return Math.max(isolated, Math.ceilDiv(batches, session.config().maxSlotsPerWorker()));
+    }
+
+    private static RunnerCapacity addRunner(Map<String, List<RunnerCapacity>> bySession, Map<String, Integer> isolated,
+                                            String session, String id, String operation, int slots) {
+        var runners = bySession.computeIfAbsent(session, key -> new ArrayList<>());
+        // Leave room for one isolated batch on each of the first N runners. Otherwise an
+        // ordinary module visited first could fill both slots and inflate the runner count.
+        int isolatedSlots = runners.size() < isolated.getOrDefault(session, 0) ? 1 : 0;
+        var runner = new RunnerCapacity(id, operation, isolatedSlots, slots - isolatedSlots);
+        runners.add(runner);
+        return runner;
+    }
+
+    private static final class RunnerCapacity {
+        final String id;
+        final String operation;
+        int isolated;
+        int ordinary;
+
+        RunnerCapacity(String id, String operation, int isolated, int ordinary) {
+            this.id = id;
+            this.operation = operation;
+            this.isolated = isolated;
+            this.ordinary = ordinary;
+        }
+
+        int takeIsolated(int count) {
+            int taken = Math.min(isolated, count);
+            isolated -= taken;
+            return taken;
+        }
+
+        int takeOrdinary(int count) {
+            int taken = Math.min(ordinary, count);
+            ordinary -= taken;
+            return taken;
         }
     }
 

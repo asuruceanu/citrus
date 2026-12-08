@@ -37,8 +37,8 @@ if [ "${CITRUS_DIST_COMPOSE_WORKER:-}" = true ]; then
 fi
 
 if [ -n "${CITRUS_DIST_HOSTED_BOOTSTRAP:-}" ]; then
-    [[ -r "$CITRUS_DIST_HOSTED_BOOTSTRAP" && "${CITRUS_DIST_WORKER_MAX_SLOTS:-1}" == 1 ]] || {
-        echo 'Hosted supervisor requires its private bootstrap and exactly one slot' >&2
+    [[ -f "$CITRUS_DIST_HOSTED_BOOTSTRAP" && -r "$CITRUS_DIST_HOSTED_BOOTSTRAP" ]] || {
+        echo 'Hosted supervisor requires a readable bootstrap file' >&2
         exit 2
     }
 fi
@@ -59,8 +59,10 @@ case "${CITRUS_DIST_WORKER_MAX_SLOTS:-1}" in
 esac
 
 # Each slot has its own JVM, working directory, cache lock and durable result journal.
-# Both register under the same Compose worker ID and drain on container shutdown.
-: "${CITRUS_DIST_WORKER_ID:?Two slots require a stable worker ID}"
+# Hosted supervisors derive the shared worker ID from the reservation in the bootstrap.
+if [[ -z "${CITRUS_DIST_HOSTED_BOOTSTRAP:-}" ]]; then
+    : "${CITRUS_DIST_WORKER_ID:?Two slots require a stable worker ID}"
+fi
 overflow_dir="$PWD/overflow-slot"
 mkdir -p "$overflow_dir"
 children=()
@@ -80,5 +82,13 @@ children+=("$!")
 children+=("$!")
 status=0
 wait -n || status=$?
-stop_slots
+if [[ -n "${CITRUS_DIST_HOSTED_BOOTSTRAP:-}" && "$status" == 0 ]]; then
+    # The coordinator may release an idle slot while its sibling is still
+    # running a partition. Each hosted slot receives its own drain request.
+    for child in "${children[@]}"; do
+        wait "$child" || status=$?
+    done
+else
+    stop_slots
+fi
 exit "$status"

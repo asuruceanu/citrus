@@ -55,6 +55,8 @@ Create an on-demand pool in the dashboard using the credential alias and a prote
 
 All pools running the same workflow revision use the image pinned in `CTD_IMAGE` in `.github/workflows/ctd-worker.yml`. To upgrade them, publish the worker with the **Publish reviewed CTD worker** workflow and copy the full `ghcr.io/…/ctd-worker@sha256:…` reference from its run summary into a pull request updating that pin.
 
+After pinning a worker image with hosted two-slot support, choose **Execution slots per worker → 2** in the pool’s provisioning settings. New sessions use the saved limit for every runner. The default is one. The coordinator returns this value when the workflow exchanges its identity. Both slots share one reservation and each runs its partition in a separate child container.
+
 From a private operator client issue a registration key for this pool. Install its three fields in the protected environment secret `CTD_POOL_KEY` as a single JSON object with keys `poolId`, `keyId` and `secret`. Save only the expected key ID in the pool configuration. For rotation, stage the new key, update the environment secret and binding, then retire the prior key after its jobs drain. Keep old App aliases available until every reservation using their revisions is terminal. If a job's state cannot be verified, restore the original alias's access to the repository and workflow. The reservation occupies capacity until the coordinator can verify the outcome.
 
 ## Coordinator

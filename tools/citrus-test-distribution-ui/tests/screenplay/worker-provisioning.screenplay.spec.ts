@@ -126,6 +126,9 @@ it('creates a pool on demand, preserves the draft across Back and checks both in
   await it.expect(page.getByLabel('Pool name')).toHaveValue('Integration workers');
   await page.getByRole('button',{name:/Continue to provider/}).click();
   await page.getByRole('combobox',{name:'Provider',exact:true}).selectOption('fake');
+  const slots = page.getByRole('combobox',{name:'Execution slots per worker',exact:true});
+  await it.expect(slots).toHaveValue('1');
+  await slots.selectOption('2');
   await page.getByRole('spinbutton',{name:'Maximum concurrent workers',exact:true}).fill('3');
   await page.getByRole('button',{name:'Check configuration'}).click();
   await it.expect(page.getByText('Configuration verified.')).toBeVisible();
@@ -135,6 +138,7 @@ it('creates a pool on demand, preserves the draft across Back and checks both in
   await row.getByRole('button',{name:'Manage'}).click();
   await page.getByRole('button',{name:'Configure provisioning'}).click();
   await it.expect(page.getByRole('spinbutton',{name:'Maximum concurrent workers',exact:true})).toHaveValue('3');
+  await it.expect(slots).toHaveValue('2');
   await it.expect(page.getByRole('combobox',{name:'Provider',exact:true})).toHaveCount(0);
   await page.getByRole('spinbutton',{name:'Maximum concurrent workers',exact:true}).fill('9');
   await page.getByRole('button',{name:'Cancel',exact:true}).click();

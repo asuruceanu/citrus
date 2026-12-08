@@ -55,7 +55,7 @@ jobs:
           trap 'rm -rf "$DOCKER_CONFIG"' EXIT
           printf '%s' "$PACKAGE_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker pull "$CTD_IMAGE"
-      - name: Exchange the workflow identity for one registration
+      - name: Exchange the workflow identity for the reservation credential
         env:
           POOL_KEY: ${{ secrets.CTD_POOL_KEY }}
         shell: python
@@ -90,6 +90,11 @@ jobs:
                   if error.code not in (403, 503) or attempt == 11:
                       raise SystemExit("Worker identity exchange failed (HTTP %d)" % error.code)
                   time.sleep(5)
+          slots = receipt.pop("maxSlotsPerWorker", "1")
+          if slots not in ("1", "2"):
+              raise SystemExit("Invalid reservation slot limit")
+          with open(env["GITHUB_ENV"], "a") as output:
+              print("CITRUS_DIST_WORKER_MAX_SLOTS=" + slots, file=output)
           os.umask(0o077)
           root = pathlib.Path(env["RUNNER_TEMP"]) / "ctd-supervisor"
           root.mkdir()
@@ -108,4 +113,4 @@ jobs:
             -v /var/run/docker.sock:/var/run/docker.sock \
             -v "$root/bootstrap.json:/run/ctd/bootstrap.json:ro" -v "$root/exchange:$root/exchange" \
             -e CITRUS_DIST_HOSTED_BOOTSTRAP=/run/ctd/bootstrap.json \
-            -e CITRUS_DIST_COORDINATOR_URL="$CTD_ORIGIN" -e CITRUS_DIST_WORKER_MAX_SLOTS=1 "$CTD_IMAGE"
+            -e CITRUS_DIST_COORDINATOR_URL="$CTD_ORIGIN" -e CITRUS_DIST_WORKER_MAX_SLOTS "$CTD_IMAGE"

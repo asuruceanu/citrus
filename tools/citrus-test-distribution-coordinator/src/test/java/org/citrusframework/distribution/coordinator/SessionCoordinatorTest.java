@@ -3020,6 +3020,138 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void managedLptPlansTwoSlotsPerRunnerAndKeepsIsolatedGroupsAtRunnerWidth() {
+        store.insertAgentPool(new AgentPoolRecord("pool", "Managed", Map.of(), 1, 1, 1), null,
+                new JdbcWorkerReservationStore.Configuration("example-provider", "small", 1, Map.of(),
+                        Map.of("maxSlotsPerWorker", "2"), 1, 600_000));
+        String session = coordinator.createSession(new CreateSessionRequest("project", "main", "abc", List.of(), 0, 1)).sessionId();
+        long now = fixtureClock.get();
+        store.workerReservations().bindSession(session, "pool", 1, "launcher", "verifier", now + 60_000, now);
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder().clock(fixtureClock::get)
+                .defaultMaxPartitionSize(1).maxWavesPerWorker(1).minPartitionDurationMs(1)
+                .poolUseGrants(Map.of("pool", Set.of("launcher"))).build(), store, hub);
+
+        for (boolean isolated : List.of(false, true)) {
+            var units = IntStream.range(0, 4).mapToObj(i -> new WorkUnitSpec("test" + i, "Test" + i, null,
+                    null, Map.of(), 100L, List.of(), isolated)).toList();
+            var response = coordinator.submitWork(session, new SubmitWorkRequest("batch-" + isolated, "module",
+                    List.of(), Map.of(), units, 0, 0));
+            assertThat(response.partitionsCreated()).isEqualTo(isolated ? 1 : 2);
+        }
+    }
+
+    @Test
+    void operatorDrainSurvivesLateSlotAdmissionAndReconnectWithoutLiveSiblings() {
+        String session = newSession(1);
+        var binding = reserveTwoSlotWorker(session);
+        var continuity = RegistrationKeyCrypto.generateSecret();
+        var primary = new WorkerRegisterPayload("runner", "host", "1", "pool", null, Map.of(), null, false,
+                null, "r", session, "credential", continuity.sha256Hex());
+        var overflow = new WorkerRegisterPayload("runner", "host", "1", "pool", null, Map.of(), null, true,
+                null, "r", session, "credential", continuity.sha256Hex());
+        var first = new Worker("first");
+        coordinator.registerBoundWorker("first", binding, primary, first.received::add, () -> {});
+        submit(session, "module", List.of(), List.of(), false, unit("orders"), unit("payments"));
+        var assignment = first.lastAssignment();
+        assertThat(coordinator.drainWorker("runner")).isPresent();
+        first.complete(assignment, assignment.attempt(), List.of());
+        coordinator.handleWorkerDisconnect("first");
+
+        var late = new Worker("late");
+        coordinator.registerBoundWorker("late", binding, overflow, late.received::add, () -> {});
+        assertThat(late.received).extracting(WorkerWsMessage::type)
+                .containsExactly(WorkerWsMessage.WORKER_REGISTERED, WorkerWsMessage.WORKER_DRAIN);
+        coordinator.handleWorkerDisconnect("late");
+        var resumed = new Worker("resumed");
+        coordinator.reconnectBoundWorker("resumed", binding, primary,
+                new WorkerReconnectPayload("runner", session, "r", continuity.secretKey()), resumed.received::add, () -> {});
+        assertThat(resumed.received).extracting(WorkerWsMessage::type)
+                .containsExactly(WorkerWsMessage.WORKER_REGISTERED, WorkerWsMessage.WORKER_DRAIN);
+        String delivery = "0000000000000000001-00000000-0000-0000-0000-000000000001";
+        resumed.send(WorkerWsMessage.TEST_EVENTS, passedBatch(assignment, delivery, "completedDuringDrain"));
+        assertThat(store.hasDelivery(delivery)).isTrue();
+        assertThat(store.listPartitions(session)).extracting(PartitionRecord::state)
+                .containsExactlyInAnyOrder(PartitionState.COMPLETED, PartitionState.PENDING);
+    }
+
+    private SessionCoordinator.WorkerBinding reserveTwoSlotWorker(String session) {
+        var key = AgentPoolRegistry.issueKey("pool", "", 1);
+        store.insertAgentPool(new AgentPoolRecord("pool", "Managed", Map.of(), 1, 1, 1), key.stored(),
+                new JdbcWorkerReservationStore.Configuration("example-provider", "small", 1, Map.of(),
+                        Map.of("maxSlotsPerWorker", "2"), 1, 600_000));
+        long now = fixtureClock.get();
+        var ledger = store.workerReservations();
+        ledger.bindSession(session, "pool", 1, "launcher", "verifier", now + 60_000, now);
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder().clock(fixtureClock::get)
+                .poolUseGrants(Map.of("pool", Set.of("launcher"))).build(), store, hub);
+        store.provisioningAudit().open("operation", "pool", session, "launcher", "DEMAND", now);
+        assertThat(ledger.reserve("r", session, "operation", "ACCEPTED", Map.of(), now)).isTrue();
+        assertThat(ledger.claimDispatch("r", now)).isTrue();
+        ledger.observe("r", "queued", new WorkerReservation.Result(WorkerReservation.State.QUEUED, "job", "",
+                Instant.ofEpochMilli(now)));
+        assertThat(ledger.authorizeRegistration("r", "pool", "job", "1", SessionService.digest("credential"),
+                now + 60_000, now)).isTrue();
+        return new SessionCoordinator.WorkerBinding("pool", key.stored().metadata().keyId());
+    }
+
+    @Test
+    void managedSlotsRunDistinctModulesAndReconnectAndDrainIndependently() {
+        String session = newSession(1);
+        var binding = reserveTwoSlotWorker(session);
+        var continuity = RegistrationKeyCrypto.generateSecret();
+        var primary = new Worker("primary");
+        var overflow = new Worker("overflow");
+        var reg = new WorkerRegisterPayload("runner", "host", "1", "pool", null, Map.of(), null, true,
+                null, "r", session, "credential", continuity.sha256Hex());
+        coordinator.registerBoundWorker("overflow", binding, reg, overflow.received::add, () -> overflow.closed = true);
+        coordinator.registerBoundWorker("primary", binding,
+                new WorkerRegisterPayload("runner", "host", "1", "pool", null, Map.of(), null, false,
+                        null, "r", session, "credential", continuity.sha256Hex()),
+                primary.received::add, () -> primary.closed = true);
+        for (String module : List.of("orders", "payments")) {
+            coordinator.submitWork(session, new SubmitWorkRequest(module, module, List.of(), Map.of(),
+                    List.of(unit(module + ".ServiceIT")), 0, 0));
+        }
+        var first = primary.lastAssignment();
+        var second = overflow.lastAssignment();
+        assertThat(first.partitionId()).isNotEqualTo(second.partitionId());
+        assertThat(coordinator.listWorkers()).singleElement().satisfies(worker -> {
+            assertThat(worker.connectedSlots()).isEqualTo(2);
+            assertThat(worker.activePartitionIds()).containsExactlyInAnyOrder(first.partitionId(), second.partitionId());
+        });
+
+        var replacement = new Worker("replacement");
+        coordinator.reconnectBoundWorker("replacement", binding, reg,
+                new WorkerReconnectPayload("runner", session, "r", continuity.secretKey()), replacement.received::add,
+                () -> replacement.closed = true);
+        assertThat(overflow.closed).isTrue();
+        assertThat(primary.closed).isFalse();
+        var retry = replacement.lastAssignment();
+        assertThat(retry.partitionId()).isEqualTo(second.partitionId());
+        assertThat(retry.attempt()).isEqualTo(second.attempt() + 1);
+
+        String delivery = "0000000000000000001-00000000-0000-0000-0000-000000000001";
+        var pendingReport = passedBatch(second, delivery, "paymentsRetried");
+        primary.send(WorkerWsMessage.TEST_EVENTS, pendingReport);
+        assertThat(store.hasDelivery(delivery)).isFalse();
+        replacement.send(WorkerWsMessage.TEST_EVENTS, pendingReport);
+        assertThat(store.hasDelivery(delivery)).isTrue();
+
+        coordinator.drainWorker("runner");
+        assertThat(primary.messagesOfType(WorkerWsMessage.WORKER_DRAIN)).hasSize(1);
+        assertThat(replacement.messagesOfType(WorkerWsMessage.WORKER_DRAIN)).hasSize(1);
+        primary.complete(first, first.attempt(), List.of());
+        replacement.complete(retry, retry.attempt(), List.of());
+        assertThat(store.listPartitions(session)).extracting(PartitionRecord::partitionId, PartitionRecord::attempt,
+                        PartitionRecord::state).containsExactlyInAnyOrder(
+                tuple(first.partitionId(), first.attempt(), PartitionState.COMPLETED),
+                tuple(second.partitionId(), second.attempt(), PartitionState.LOST),
+                tuple(retry.partitionId(), retry.attempt(), PartitionState.COMPLETED));
+        assertThat(coordinator.listWorkers()).singleElement().satisfies(worker ->
+                assertThat(worker.state()).isEqualTo(WorkerState.DRAINING));
+    }
+
+    @Test
     void retainsTerminationWhileReconnectAndDisconnectWritesArePending() {
         verifyTerminationWithPendingWrites(true);
     }

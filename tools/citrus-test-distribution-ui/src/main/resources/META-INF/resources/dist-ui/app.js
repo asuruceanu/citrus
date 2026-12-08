@@ -2894,7 +2894,7 @@ function provisioningCard() {
     const name = state.providerCatalogue.find(provider => provider.id === saved.providerId)?.displayName || originLabel([saved.providerId]);
     return html`<section class="card"><div class="card-header"><h2>Worker provisioning</h2></div>
       <div class="card-body"><strong class="provider-identity">${originIcon(originLabel([saved.providerId]))} ${name} · On demand</strong>
-      <p>Maximum ${saved.maxConcurrentWorkers} workers · Registration timeout ${saved.registrationTimeoutMs / 60000} min</p>
+      <p>Maximum ${saved.maxConcurrentWorkers} workers · Slots per worker ${saved.settings?.maxSlotsPerWorker ?? saved.maxSlotsPerWorker ?? 1} · Registration timeout ${saved.registrationTimeoutMs / 60000} min</p>
       ${permissions().admin ? html`<button class="btn" onClick=${() => {
         current.configuring = true; current.edited = true; renderApp();
       }}>Configure provisioning</button>` : html`<p>An administrator can update provisioning settings.</p>`}</div></section>`;

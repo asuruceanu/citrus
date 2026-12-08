@@ -447,6 +447,17 @@ from 14m 24s to 12m 10s.
 [[tools-test-distribution-pool-selection]]
 === Selecting an on-demand worker pool
 
+Each runner starts with one execution slot. To opt in for new sessions, open the pool's *Manage* → *Configure provisioning*
+and set *Execution slots per worker* to *2*. The provisioning API accepts the numeric field `maxSlotsPerWorker` alongside
+`maxConcurrentWorkers`. The latter counts runners: a limit of three runners with two slots allows up to six concurrent
+partitions. Modules in the same Maven build session can use the two slots concurrently. Partitions marked isolated
+each require a separate runner from other isolated partitions.
+
+The coordinator binds the setting to the session's pool revision and returns it in the reservation identity receipt.
+Use a supervisor image that supports two hosted slots before enabling the setting. For GitHub Actions, publish the
+updated worker image and update the reviewed workflow digest as described in the Docker operator guide.
+Independently managed workers continue to select their slot count with `CITRUS_DIST_WORKER_MAX_SLOTS`.
+
 Use the stable pool ID from *Worker Pools*. The build's API credential needs run submission permission, and the coordinator must allow its client ID to use the pool. Set `CITRUS_DIST_POOL_USE_GRANTS` on the coordinator to a JSON map from pool ID to the allowed client IDs, for example `{"abcd1234":["build-client-id"]}`, and restart it.
 The Maven extension passes the selection to both Surefire and Failsafe in every module.
 

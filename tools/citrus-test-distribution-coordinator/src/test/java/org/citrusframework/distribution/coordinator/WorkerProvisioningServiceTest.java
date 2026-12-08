@@ -30,7 +30,9 @@ import org.citrusframework.distribution.model.SessionStatus;
 import org.citrusframework.distribution.model.SessionSummary;
 import org.citrusframework.distribution.model.SubmitWorkRequest;
 import org.citrusframework.distribution.model.SubmitWorkResponse;
+import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.model.WorkerDemandRequest;
+import org.citrusframework.distribution.model.WorkerRegisterPayload;
 import org.citrusframework.distribution.model.WorkerStartupState;
 import org.citrusframework.distribution.provisioning.WorkerReservation;
 import org.citrusframework.distribution.store.DistributionStore;
@@ -156,6 +158,23 @@ class WorkerProvisioningServiceTest {
     }
 
     @Test
+    void sizesReservationsAcrossModuleSubmissions() {
+        for (int slots : List.of(1, 2)) {
+            provider.dispatches = 0;
+            try (var db = database("fake", Map.of("maxSlotsPerWorker", Integer.toString(slots)), 3)) {
+                var service = service(db);
+                submit(db, "a", "module-a", demand());
+                submit(db, "a", "module-b", demand());
+                service.reconcile();
+                assertThat(provider.dispatches).isEqualTo(slots == 2 ? 1 : 2);
+                submit(db, "a", "module-c", demand());
+                service.reconcile();
+                assertThat(provider.dispatches).isEqualTo(slots == 2 ? 2 : 3);
+            }
+        }
+    }
+
+    @Test
     void recordsBorrowedCapacityOnceAndAuditsOperatorReconciliation() {
         try (var db = database()) {
             var service = service(db);
@@ -179,6 +198,7 @@ class WorkerProvisioningServiceTest {
             assertThat(ledger.authorizeRegistration(id, "pool", slot.handle(), "1", verifier, provider.now + 1000, provider.now)).isTrue();
             var payload = new org.citrusframework.distribution.model.WorkerRegisterPayload("w", "host", "v", "pool",
                     null, Map.of("os", "linux"), null, false, null, id, "a", "secret", "a".repeat(64));
+            assertThat(ledger.register("pool", registration(id, true, "w", "a".repeat(64)), provider.now)).isNull();
             assertThat(ledger.register("pool", payload, provider.now)).isNotNull();
             assertThat(audit.operations(null, null, null, module.id(), 0, 1))
                     .singleElement().extracting(o -> o.operationOutcome()).isEqualTo("PASSED");
@@ -188,6 +208,69 @@ class WorkerProvisioningServiceTest {
             assertThat(audit.operations("pool", "a", null, 0, 100)).anyMatch(o -> o.initiator().equals("operator"));
             assertThat(provider.dispatches).isEqualTo(1);
         }
+    }
+
+    @Test
+    void countsIsolatedPartitionsInAcceptedDemand() {
+        try (var db = database("fake", Map.of("maxSlotsPerWorker", "2"), 4)) {
+            Map<String, String> linux = Map.of("os", "linux");
+            var isolated = new WorkUnitSpec("first", "Example", null, null, linux, 10, List.of(), true);
+            var ordinary = new WorkUnitSpec("second", "Example", null, null, linux, 10);
+            var partitions = List.of(
+                    new PartitionRecord("p1", "a", null, PartitionState.PENDING, 0, 20, 0, 0, linux, List.of(isolated, ordinary)),
+                    new PartitionRecord("p2", "a", null, PartitionState.PENDING, 0, 10, 0, 0, linux, List.of(ordinary)));
+            saveSubmission(db, "a", "module", partitions);
+            var ledger = db.workerReservations();
+            assertThat(ledger.demand(ledger.placement("a"), provider.now)).singleElement().satisfies(group -> {
+                assertThat(group.count()).isEqualTo(2);
+                assertThat(group.isolatedCount()).isEqualTo(1);
+            });
+            saveSubmission(db, "a", "other-module", List.of(
+                    new PartitionRecord("p3", "a", null, PartitionState.PENDING, 0, 10, 0, 0, linux, List.of(ordinary)),
+                    new PartitionRecord("p4", "a", null, PartitionState.PENDING, 0, 10, 0, 0, linux, List.of(isolated))));
+            service(db).reconcile();
+            assertThat(provider.dispatches).isEqualTo(2);
+        }
+    }
+
+    @Test
+    void authenticatesBothSlotsOnceAndFencesOnlyTheReconnectedSlot() {
+        for (boolean overflowFirst : List.of(true, false)) {
+            try (var db = database("fake", Map.of("maxSlotsPerWorker", "2"))) {
+                var service = service(db);
+                submit(db, "a", "tests", demand());
+                service.reconcile();
+                var ledger = db.workerReservations();
+                var slot = ledger.outstanding().getFirst();
+                String id = slot.reservation().reservationId();
+                String verifier = "a".repeat(64);
+                String credential = org.citrusframework.distribution.auth.SessionService.digest("secret");
+                assertThat(ledger.authorizeRegistration(id, "pool", slot.handle(), "1", credential,
+                        provider.now + 1000, provider.now)).isTrue();
+                var first = registration(id, overflowFirst, "w", verifier);
+                var second = registration(id, !overflowFirst, "w", verifier);
+                assertThat(ledger.register("pool", first, provider.now)).isNotNull();
+                assertThat(ledger.register("pool", first, provider.now)).isNull();
+                assertThat(ledger.reconnect("pool", second, verifier, provider.now)).isNull();
+                assertThat(ledger.register("pool", registration(id, !overflowFirst, "other", verifier), provider.now)).isNull();
+                assertThat(ledger.register("pool", registration(id, !overflowFirst, "w", "b".repeat(64)), provider.now)).isNull();
+                assertThat(ledger.register("pool", second, provider.now)).isNotNull();
+                assertThat(ledger.register("pool", second, provider.now)).isNull();
+                assertThat(ledger.reconnect("pool", first, verifier, provider.now).generation()).isEqualTo(2);
+                assertThat(ledger.assignable(id, "a", "w", 1, overflowFirst)).isFalse();
+                assertThat(ledger.assignable(id, "a", "w", 2, overflowFirst)).isTrue();
+                assertThat(ledger.assignable(id, "a", "w", 1, !overflowFirst)).isTrue();
+                ledger.requestRelease(id, provider.now);
+                assertThat(ledger.assignable(id, "a", "w", 1, !overflowFirst)).isFalse();
+                assertThat(ledger.reconnect("pool", second, verifier, provider.now)).isNull();
+            }
+        }
+    }
+
+    private static WorkerRegisterPayload registration(
+            String id, boolean overflow, String worker, String verifier) {
+        return new WorkerRegisterPayload(worker, "host", "v", "pool",
+                null, Map.of("os", "linux"), null, overflow, null, id, "a", "secret", verifier);
     }
 
     @Test
@@ -224,7 +307,7 @@ class WorkerProvisioningServiceTest {
     @Test
     void finishedHostedWorkerGetsTimeToExitBeforeCancellation() {
         for (boolean responsive : List.of(true, false)) {
-            try (var db = database("github-actions")) {
+            try (var db = database("fake")) {
                 var drains = new java.util.ArrayList<String>();
                 var ledger = db.workerReservations();
                 var service = new WorkerProvisioningService(ledger, id -> provider,
@@ -264,6 +347,10 @@ class WorkerProvisioningServiceTest {
                         0, 100, 0, 0, group.requirements(), List.of()));
             }
         }
+        saveSubmission(db, session, submission, partitions);
+    }
+
+    private void saveSubmission(JdbcDistributionStore db, String session, String submission, List<PartitionRecord> partitions) {
         var req = new SubmitWorkRequest(submission, "module", List.of(), Map.of(), List.of(), 0, 0);
         var receipt = new SubmitWorkResponse(submission, partitions.size(), partitions.stream().map(PartitionRecord::partitionId).toList(), 0, 0);
         var event = new CoordinatorEvent(0, "work.submitted", session, null, null, provider.now, Map.of());
@@ -284,12 +371,20 @@ class WorkerProvisioningServiceTest {
     }
 
     private static JdbcDistributionStore database(String providerId) {
+        return database(providerId, Map.of());
+    }
+
+    private static JdbcDistributionStore database(String providerId, Map<String, String> settings) {
+        return database(providerId, settings, 1);
+    }
+
+    private static JdbcDistributionStore database(String providerId, Map<String, String> settings, int runnerLimit) {
         var database = new JdbcDistributionStore("jdbc:hsqldb:mem:" + UUID.randomUUID(), "SA", "");
         database.initialize();
         database.upsertAgentPool(new AgentPoolRecord("pool", "Workers", Map.of(), 1, 1, 1));
         var ledger = database.workerReservations();
         ledger.configure("pool", 0, new JdbcWorkerReservationStore.Configuration(providerId, "small", 1,
-                Map.of("os", "linux"), Map.of(), 1, 600_000));
+                Map.of("os", "linux"), settings, runnerLimit, 600_000));
         for (String session : List.of("a", "b")) {
             database.saveSession(new BuildSessionRecord(session, session, "main", "abc", SessionStatus.RUNNING,
                     1, 0, 0, 0, 0, 0, 0, 0, 0, 0));

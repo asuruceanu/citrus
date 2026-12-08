@@ -51,6 +51,11 @@ class WorkerProvisioningRoutesIT extends AccountHttpFixture {
         try (var server = new DistributionCoordinatorServer(config())) {
             server.start();
             var admin = adminHeaders(server);
+            var invalidLimit = browser("POST", "/api/v1/provisioning/validate", admin[0], """
+                    {"providerId":"github-actions","maxSlotsPerWorker":3}
+                    """, "Content-Type", "application/json", "X-CSRF-Token", admin[1]);
+            assertThat(invalidLimit.statusCode()).isEqualTo(400);
+            assertThat(invalidLimit.body()).contains("maxSlotsPerWorker");
             var response = browser("POST", "/api/v1/provisioning/validate?details=true", admin[0], """
                     {"providerId":"github-actions","runnerProfile":"linux-jdk21","settings":{"credentialRef":"missing-fixture",
                     "repository":"fixture/repo","workflow":"worker.yml","ref":"main"},"maxConcurrentWorkers":1}

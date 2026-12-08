@@ -20,6 +20,7 @@ import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -30,6 +31,7 @@ import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.model.CoordinatorEvent;
 import org.citrusframework.distribution.model.ManagedSessionReceipt;
 import org.citrusframework.distribution.model.PartitionRecord;
+import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.model.WorkerDemandRequest;
 import org.citrusframework.distribution.model.WorkerStartupState;
 import org.citrusframework.distribution.provisioning.WorkerReservation;
@@ -53,6 +55,10 @@ public final class JdbcWorkerReservationStore {
             capabilities = Map.copyOf(capabilities);
             settings = Map.copyOf(settings);
         }
+
+        public int maxSlotsPerWorker() {
+            return WorkerReservation.maxSlotsPerWorker(settings);
+        }
     }
 
     public record Slot(WorkerReservation reservation, String providerId, String operationId, String handle,
@@ -62,6 +68,7 @@ public final class JdbcWorkerReservationStore {
     }
 
     private static final TypeReference<Map<String, String>> REQUIREMENTS = new TypeReference<>() {};
+    private static final TypeReference<List<WorkUnitSpec>> WORK_UNITS = new TypeReference<>() {};
     private final JdbcDistributionStore store;
 
     JdbcWorkerReservationStore(JdbcDistributionStore store) {
@@ -400,7 +407,11 @@ public final class JdbcWorkerReservationStore {
         });
     }
 
-    public record Demand(String session, String operation, String tier, int count, long since, Map<String, String> requirements) {
+    public record Demand(String session, String operation, String tier, int count, long since,
+                         Map<String, String> requirements, int isolatedCount) {
+        public Demand(String session, String operation, String tier, int count, long since, Map<String, String> requirements) {
+            this(session, operation, tier, count, since, requirements, 0);
+        }
     }
 
     /** Persist round-robin position across sweeps and coordinator restarts. */
@@ -443,14 +454,25 @@ public final class JdbcWorkerReservationStore {
             String session = placement.sessionId();
             var demands = new ArrayList<Demand>();
             Map<String, Map<String, String>> runnable = new java.util.HashMap<>();
+            var isolated = new HashSet<String>();
+            boolean sharing = placement.config().maxSlotsPerWorker() > 1;
             try (var parts = conn.prepareStatement("""
-                    SELECT p.partition_id,p.required_caps_json FROM dist_partitions p
+                    SELECT p.partition_id,p.required_caps_json%s FROM dist_partitions p
                     WHERE p.session_id=? AND p.state IN ('PENDING','ASSIGNED','RUNNING')
                     AND NOT EXISTS (SELECT 1 FROM dist_partitions newer WHERE newer.partition_id=p.partition_id AND newer.attempt>p.attempt)
-                    """)) {
+                    """.formatted(sharing ? ",p.work_units_json" : ""))) {
                 parts.setString(1, session);
                 try (var rows = parts.executeQuery()) {
-                    while (rows.next()) runnable.put(rows.getString(1), DistributionJson.fromJson(rows.getString(2), REQUIREMENTS));
+                    while (rows.next()) {
+                        String id = rows.getString(1);
+                        runnable.put(id, DistributionJson.fromJson(rows.getString(2), REQUIREMENTS));
+                        if (sharing) {
+                            String units = rows.getString(3);
+                            if (units != null && !units.isBlank() && DistributionJson.fromJson(units, WORK_UNITS).stream().anyMatch(WorkUnitSpec::isolated)) {
+                                isolated.add(id);
+                            }
+                        }
+                    }
                 }
             }
             try (var stmt = conn.prepareStatement("""
@@ -465,19 +487,21 @@ public final class JdbcWorkerReservationStore {
                     while (rows.next()) {
                         String submission = rows.getString("submission_id");
                         var groups = DistributionJson.fromJson(rows.getString("groups_json"), WorkerDemandRequest.class).groups();
+                        Map<Map<String, String>, Integer> isolatedCounts = new LinkedHashMap<>();
                         if ("ACCEPTED".equals(rows.getString("state"))) {
                             var response = DistributionJson.fromJson(rows.getString("response_json"),
                                     org.citrusframework.distribution.model.SubmitWorkResponse.class);
                             Map<Map<String, String>, Integer> counts = new LinkedHashMap<>();
                             for (String id : response.partitionIds()) {
                                 if (runnable.containsKey(id)) counts.merge(runnable.get(id), 1, Integer::sum);
+                                if (isolated.contains(id)) isolatedCounts.merge(runnable.get(id), 1, Integer::sum);
                             }
                             groups = counts.entrySet().stream().map(e -> new WorkerDemandRequest.Group(e.getKey(), e.getValue())).toList();
                         }
                         for (var g : groups) {
                             if (CapabilityMatcher.matches(g.requirements(), placement.config().capabilities())) {
                                 demands.add(new Demand(session, operationId(session, "DEMAND", submission), rows.getString("state"),
-                                        g.parallelBatches(), rows.getLong("created_at"), g.requirements()));
+                                        g.parallelBatches(), rows.getLong("created_at"), g.requirements(), isolatedCounts.getOrDefault(g.requirements(), 0)));
                             }
                         }
                     }
@@ -557,7 +581,7 @@ public final class JdbcWorkerReservationStore {
         });
     }
 
-    public record Admission(String providerId, long generation) {
+    public record Admission(String providerId, long generation, boolean draining) {
     }
 
     /** Attribute HTTP handshake evidence only after the pool key and reservation binding match. */
@@ -607,14 +631,23 @@ public final class JdbcWorkerReservationStore {
             lockSession(conn, worker.sessionId());
             Placement p = placement(conn, worker.sessionId());
             if (p == null || p.closed() || !pool.equals(p.receipt().poolId()) || waitingExpired(p, now)) return null;
-            // Authenticate the reservation before acting on a capability discrepancy.
+            boolean twoSlots = p.config().maxSlotsPerWorker() == 2;
+            if (worker.overflowSlot() && !twoSlots) return null;
+            String generation = generationColumn(worker.overflowSlot());
+            String sibling = generationColumn(!worker.overflowSlot());
+            // Keep the launch credential until every authorized slot has redeemed it. The
+            // first slot binds the reservation to this worker and shared reconnect verifier.
             int redeemed = update(conn, """
-                    UPDATE dist_worker_reservations SET registration_verifier=NULL,registered_at=?,reconnect_verifier=?,
-                        worker_id=?,connection_generation=1 WHERE reservation_id=? AND session_id=? AND pool_id=?
-                        AND registration_verifier=? AND registration_expires_at>? AND registered_at IS NULL
-                        AND terminated_at IS NULL AND cancel_requested_at IS NULL
-                    """, now, worker.reconnectVerifier(), worker.workerId(), worker.reservationId(), worker.sessionId(), pool,
-                    org.citrusframework.distribution.auth.SessionService.digest(worker.registrationCredential()), now);
+                    UPDATE dist_worker_reservations SET
+                        registration_verifier=CASE WHEN CAST(? AS BOOLEAN) AND %s=0 THEN registration_verifier ELSE NULL END,
+                        registered_at=COALESCE(registered_at,CAST(? AS BIGINT)),reconnect_verifier=?,worker_id=?,%s=1
+                    WHERE reservation_id=? AND session_id=? AND pool_id=? AND registration_verifier=?
+                        AND registration_expires_at>? AND %s=0 AND terminated_at IS NULL AND cancel_requested_at IS NULL
+                        AND (registered_at IS NULL OR (worker_id=? AND reconnect_verifier=?))
+                    """.formatted(sibling, generation, generation), twoSlots, now, worker.reconnectVerifier(), worker.workerId(),
+                    worker.reservationId(), worker.sessionId(), pool,
+                    org.citrusframework.distribution.auth.SessionService.digest(worker.registrationCredential()), now,
+                    worker.workerId(), worker.reconnectVerifier());
             String operation = value(conn, "SELECT operation_id FROM dist_worker_reservations WHERE reservation_id=? AND session_id=? AND pool_id=?",
                     worker.reservationId(), worker.sessionId(), pool);
             if (redeemed == 0) {
@@ -654,8 +687,8 @@ public final class JdbcWorkerReservationStore {
                         now, worker.sessionId());
                 startupEvent(conn, events, worker.sessionId(), WorkerStartupState.READY, now);
             }
-            event(conn, operation, worker.reservationId(), JdbcProvisioningAuditStore.Step.REGISTERED, now);
-            return new Admission(p.config().providerId(), 1);
+            evidenceOnce(conn, operation, worker.reservationId(), JdbcProvisioningAuditStore.Step.REGISTERED, false, now);
+            return admission(conn, p.config().providerId(), worker.reservationId(), generation);
         });
     }
 
@@ -666,24 +699,60 @@ public final class JdbcWorkerReservationStore {
             Placement p = placement(conn, worker.sessionId());
             if (p == null || p.closed() || waitingExpired(p, now) || !pool.equals(p.receipt().poolId())
                     || !CapabilityMatcher.matches(p.config().capabilities(), worker.capabilities())) return null;
+            String generation = generationColumn(worker.overflowSlot());
             int changed = update(conn, """
-                    UPDATE dist_worker_reservations SET connection_generation=connection_generation+1
+                    UPDATE dist_worker_reservations SET %s=%s+1
                     WHERE reservation_id=? AND session_id=? AND pool_id=? AND worker_id=? AND reconnect_verifier=?
-                    AND registered_at IS NOT NULL AND terminated_at IS NULL AND cancel_requested_at IS NULL
-                    """, worker.reservationId(), worker.sessionId(), pool, worker.workerId(), verifier);
+                    AND %s>0 AND registered_at IS NOT NULL AND terminated_at IS NULL AND cancel_requested_at IS NULL
+                    """.formatted(generation, generation, generation), worker.reservationId(), worker.sessionId(), pool,
+                    worker.workerId(), verifier);
             if (changed == 0) return null;
-            return new Admission(p.config().providerId(), Long.parseLong(value(conn,
-                    "SELECT connection_generation FROM dist_worker_reservations WHERE reservation_id=?", worker.reservationId())));
+            return admission(conn, p.config().providerId(), worker.reservationId(), generation);
         });
     }
 
+    private static Admission admission(Connection conn, String providerId, String reservation, String generationColumn)
+            throws SQLException {
+        try (var query = conn.prepareStatement("SELECT " + generationColumn
+                + ", operator_draining FROM dist_worker_reservations WHERE reservation_id=?")) {
+            query.setString(1, reservation);
+            try (var row = query.executeQuery()) {
+                row.next();
+                return new Admission(providerId, row.getLong(1), row.getBoolean(2));
+            }
+        }
+    }
+
+    public void drainWorkerReservation(String reservation) {
+        store.transact("drain worker reservation", conn -> update(conn,
+                "UPDATE dist_worker_reservations SET operator_draining=TRUE WHERE reservation_id=?", reservation));
+    }
+
+    private static String generationColumn(boolean overflowSlot) {
+        return overflowSlot ? "overflow_generation" : "connection_generation";
+    }
+
     public boolean assignable(String reservation, String session, String worker, long generation) {
-        return store.transact("check worker assignment binding", conn -> value(conn, """
+        return assignable(reservation, session, worker, generation, false);
+    }
+
+    public boolean assignable(String reservation, String session, String worker, long generation, boolean overflowSlot) {
+        return currentBinding(reservation, session, worker, generation, overflowSlot, false);
+    }
+
+    public boolean mayReport(String reservation, String session, String worker, long generation, boolean overflowSlot) {
+        return currentBinding(reservation, session, worker, generation, overflowSlot, true);
+    }
+
+    private boolean currentBinding(String reservation, String session, String worker, long generation, boolean overflowSlot,
+                                   boolean allowDraining) {
+        return generation > 0 && store.transact("check worker assignment binding", conn -> value(conn, """
                 SELECT r.reservation_id FROM dist_worker_reservations r JOIN dist_session_placement p ON r.session_id=p.session_id
-                WHERE r.reservation_id=? AND r.session_id=? AND r.worker_id=? AND r.connection_generation=?
+                WHERE r.reservation_id=? AND r.session_id=? AND r.worker_id=? AND r.%s=?
                     AND r.registered_at IS NOT NULL AND r.terminated_at IS NULL AND r.cancel_requested_at IS NULL
                     AND NOT p.admission_closed AND p.startup_state='READY'
-                """, reservation, session, worker, generation) != null);
+                    AND (CAST(? AS BOOLEAN) OR NOT r.operator_draining)
+                """.formatted(generationColumn(overflowSlot)), reservation, session, worker, generation, allowDraining) != null);
     }
 
     public boolean claimDispatch(Slot slot, boolean keyRequired, long now) {
@@ -833,10 +902,8 @@ public final class JdbcWorkerReservationStore {
         return operation;
     }
 
-    public void linkReused(Slot slot, String borrowingOperation, long now) {
-        if (slot.operationId().equals(borrowingOperation)) return;
+    public void linkReused(String reservation, String borrowingOperation, long now) {
         store.transact("link reused worker capacity", conn -> {
-            String reservation = slot.reservation().reservationId();
             String owner = lockReservation(conn, reservation);
             String event = UUID.nameUUIDFromBytes(("reuse:" + reservation + ":" + borrowingOperation)
                     .getBytes(StandardCharsets.UTF_8)).toString();
