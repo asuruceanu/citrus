@@ -31,6 +31,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import org.citrusframework.distribution.cache.BlobCacheDirectory;
@@ -192,8 +193,22 @@ public class DistributedLauncher implements Launcher {
             projectKey = "workspace:" + ClasspathPackager.sha256Hex(
                     workspace.hostBaseDir().toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
         }
-        var extracted = placeByDuration(discovered, workspace, client,
-                DistributionSettings.historyScope(projectKey, projectName), managed);
+        String moduleName = System.getProperty(DistributionSettings.MODULE_NAME_PROPERTY, "default");
+        String execution = System.getProperty(DistributionSettings.MAVEN_TEST_EXECUTION_PROPERTY);
+        String submission = submissionId(ownsSession ? null : externalSessionId, moduleName, discovered.remoteUnits());
+        String scope = DistributionSettings.historyScope(projectKey, projectName);
+        Supplier<Set<String>> chooseLocal = () ->
+                durationLocalKeys(discovered, workspace, client, scope, managed);
+        Set<String> localKeys = !ownsSession && execution != null && !execution.isBlank()
+                ? LocalResultDelivery.rememberPlacement(client, externalSessionId, submission, chooseLocal)
+                : chooseLocal.get();
+        List<WorkUnitSpec> local = new ArrayList<>(discovered.localUnits());
+        List<WorkUnitSpec> remote = new ArrayList<>();
+        for (WorkUnitSpec unit : discovered.remoteUnits()) {
+            (localKeys.contains(unit.key()) ? local : remote).add(unit);
+        }
+        var extracted = new DiscoveredWorkExtractor.ExtractedWork(local, remote, discovered.hasRemoteOnlyUnits(),
+                discovered.durationEligibleKeys());
         if (Thread.currentThread().isInterrupted()) {
             throw new IllegalStateException("Citrus Test Distribution interrupted before test execution");
         }
@@ -286,8 +301,6 @@ public class DistributedLauncher implements Launcher {
                 uploadable.putIfAbsent(input.artifact().sha256(), new ClasspathPackager.PackagedArtifact(
                         input.artifact(), workspace.cache().resolveBlobPath(input.artifact().sha256()), null));
             }
-            String moduleName = System.getProperty(DistributionSettings.MODULE_NAME_PROPERTY, "default");
-            String submission = submissionId(ownsSession ? null : sessionId, moduleName, remoteUnits);
             SubmitWorkResponse submitted;
             try (var notice = managed ? new DiscoveryNotice(client, sessionId, java.util.UUID.randomUUID().toString()) : null) {
                 if (notice != null) notice.start(remoteUnits, workspace.outputPaths().isEmpty());
@@ -349,6 +362,7 @@ public class DistributedLauncher implements Launcher {
                     localDelivery.flush();
                     localStats = LocalFallbackExecutor.executeLocally(delegate, extracted.localUnits(),
                             new TestExecutionListener[] {replayer.liveListener()}, localDelivery);
+                    if (retainedLogs != null) localStats.executions().forEach(reportWriter::record);
                     replayer.localUnitsDone(keysOf(extracted.localUnits()));
                     localDelivery.flush();
                     if (!pendingPartitions.isEmpty()) {
@@ -370,6 +384,7 @@ public class DistributedLauncher implements Launcher {
                         fallbackDelivery.flush();
                         lostStats = LocalFallbackExecutor.executeLocally(delegate, lostUnits,
                                 new TestExecutionListener[] {replayer.liveListener()}, fallbackDelivery);
+                        if (retainedLogs != null) lostStats.executions().forEach(reportWriter::record);
                         replayer.localUnitsDone(keysOf(lostUnits));
                         fallbackDelivery.flush();
                     }
@@ -488,33 +503,31 @@ public class DistributedLauncher implements Launcher {
         DistributionLauncherInterceptor.runLocally(listeners, scoped -> delegate.execute(testPlan, scoped));
     }
 
-    private static DiscoveredWorkExtractor.ExtractedWork placeByDuration(
+    private static Set<String> durationLocalKeys(
             DiscoveredWorkExtractor.ExtractedWork work, WorkspaceSettings workspace, CoordinatorHttpClient client,
             String historyScope, boolean managed) {
         // An explicit worker fork is compatible with local execution inside Maven's own test fork.
         // Worker-only classpaths and private workspace inputs/outputs still require the worker path.
         if (workspace.requiresWorkerWorkspace()
                 || (workspace.explicitFork() && System.getProperty("surefire.real.class.path") == null)) {
-            return work;
+            return Set.of();
         }
         long threshold = DistributionSettings.getMinRemoteDurationMs();
-        Map<String, Long> history = threshold > 0 && !work.durationEligibleKeys().isEmpty()
-                ? client.findHistoricalDurations(List.copyOf(work.durationEligibleKeys()), 10, historyScope)
-                        .orElse(Map.of()) : Map.of();
         boolean allowColdPlacement = !managed && !workspace.forkWorkspace() && !work.hasRemoteOnlyUnits()
                 && work.remoteUnits().size() <= DistributionSettings.getMinRemoteColdUnits()
                 && work.remoteUnits().stream().allMatch(unit -> unit.requiredCapabilities().isEmpty());
-        List<WorkUnitSpec> local = new ArrayList<>(work.localUnits());
-        List<WorkUnitSpec> remote = new ArrayList<>();
+        List<String> lookupKeys = allowColdPlacement ? keysOf(work.remoteUnits()) : List.copyOf(work.durationEligibleKeys());
+        Map<String, Long> history = threshold > 0 && !lookupKeys.isEmpty()
+                ? client.findHistoricalDurations(lookupKeys, 10, historyScope).orElse(Map.of()) : Map.of();
+        Set<String> local = new HashSet<>();
         for (WorkUnitSpec unit : work.remoteUnits()) {
             Long duration = history.get(unit.key());
             boolean shortClass = work.durationEligibleKeys().contains(unit.key())
                     && duration != null && duration >= 0 && duration < threshold;
             boolean cold = allowColdPlacement && (duration == null || duration < 0);
-            (shortClass || cold ? local : remote).add(unit);
+            if (shortClass || cold) local.add(unit.key());
         }
-        return new DiscoveredWorkExtractor.ExtractedWork(local, remote, work.hasRemoteOnlyUnits(),
-                work.durationEligibleKeys());
+        return local;
     }
 
     private static void completeOwnedSessionOnFailure(

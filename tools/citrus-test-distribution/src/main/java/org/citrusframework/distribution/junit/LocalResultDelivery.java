@@ -19,12 +19,15 @@ package org.citrusframework.distribution.junit;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.function.Supplier;
 import java.util.function.Consumer;
 
 import org.citrusframework.distribution.config.DistributionJson;
@@ -139,6 +142,50 @@ public final class LocalResultDelivery implements Consumer<WorkerTestEventPayloa
                 throw new IllegalStateException("Interrupted while sending recorded local results", e);
             }
         });
+    }
+
+    /** Publish the first placement before executing or submitting work. Concurrent forks read the same decision. */
+    static Set<String> rememberPlacement(CoordinatorHttpClient client, String sessionId, String submission,
+                                         Supplier<Set<String>> chooseLocal) {
+        Path directory = sessionDirectory(client, sessionId);
+        Path receipt = directory.resolve("placement-" + submission + ".json");
+        try {
+            if (!Files.exists(receipt)) {
+                Set<String> local = chooseLocal.get();
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new IllegalStateException("Interrupted before saving test placement");
+                }
+                Files.createDirectories(directory);
+                Path staged = Files.createTempFile(directory, "placement-", ".tmp");
+                try {
+                    Files.writeString(staged, DistributionJson.toJson(local));
+                    try {
+                        Files.createLink(receipt, staged);
+                        return local;
+                    } catch (FileAlreadyExistsException concurrentFork) {
+                        // Another fork published the original decision.
+                    }
+                } finally {
+                    Files.deleteIfExists(staged);
+                }
+            }
+            return Set.of(DistributionJson.fromJson(Files.readString(receipt), String[].class));
+        } catch (IOException e) {
+            throw new UncheckedIOException("Cannot retain placement for submission " + submission, e);
+        }
+    }
+
+    static void clearPlacement(CoordinatorHttpClient client, String sessionId) {
+        Path directory = sessionDirectory(client, sessionId);
+        if (Files.isDirectory(directory)) {
+            try (var receipts = Files.newDirectoryStream(directory, "placement-*")) {
+                for (Path receipt : receipts) {
+                    Files.deleteIfExists(receipt);
+                }
+            } catch (IOException e) {
+                LOG.log(System.Logger.Level.WARNING, "Failed to remove placement records for session " + sessionId, e);
+            }
+        }
     }
 
     private static Path sessionDirectory(CoordinatorHttpClient client, String sessionId) {

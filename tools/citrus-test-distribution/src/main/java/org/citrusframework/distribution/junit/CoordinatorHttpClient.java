@@ -395,6 +395,7 @@ public class CoordinatorHttpClient {
             throws IOException, InterruptedException {
         HttpResponse<String> resp = sendJsonPost("/api/v1/sessions/" + sessionId + "/complete", request);
         ensureSuccess(resp, "completeSession");
+        LocalResultDelivery.clearPlacement(this, sessionId);
         return DistributionJson.fromJson(resp.body(), BuildSessionResponse.class);
     }
 
@@ -423,6 +424,7 @@ public class CoordinatorHttpClient {
                 "/api/v1/sessions/" + sessionId + "/abort",
                 java.util.Map.of("reason", reason != null ? reason : "Aborted"));
         ensureSuccess(resp, "abortSession");
+        LocalResultDelivery.clearPlacement(this, sessionId);
     }
 
     /**

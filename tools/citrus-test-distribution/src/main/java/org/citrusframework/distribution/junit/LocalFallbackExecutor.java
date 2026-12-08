@@ -23,7 +23,6 @@ import java.io.UncheckedIOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -93,25 +92,13 @@ public final class LocalFallbackExecutor {
             return new LocalExecutionStats(0, 0, 0, 0L, List.of());
         }
 
-        Map<String, String> unitKeysByMethod = new LinkedHashMap<>();
-        Map<String, String> unitKeysByClass = new LinkedHashMap<>();
-        for (WorkUnitSpec unit : units) {
-            unitKeysByClass.putIfAbsent(unit.className(), unit.key());
-            if (unit.methodName() != null && !unit.methodName().isBlank()
-                    && (unit.dynamicSourceName() == null || unit.dynamicSourceName().isBlank())) {
-                unitKeysByMethod.putIfAbsent(unit.className() + "#" + unit.methodName(), unit.key());
-                if (unit.methodName().endsWith("()")) {
-                    String bare = unit.methodName().substring(0, unit.methodName().length() - 2);
-                    unitKeysByMethod.putIfAbsent(unit.className() + "#" + bare, unit.key());
-                }
-            }
-        }
-
-        AtomicReference<String> activeDynamicUnitKey = new AtomicReference<>();
+        Map<String, List<WorkUnitSpec>> unitsByClass = units.stream()
+                .collect(Collectors.groupingBy(WorkUnitSpec::className));
+        AtomicReference<WorkUnitSpec> activeDynamicUnit = new AtomicReference<>();
         return collectExecutions(units, additionalListeners, resultSink, (plan, identifier) -> {
-            String className = resolveClassName(identifier, unitKeysByClass);
-            return new ExecutionUnit(className, resolveWorkUnitKey(
-                    identifier, className, activeDynamicUnitKey.get(), unitKeysByMethod, unitKeysByClass));
+            WorkUnitSpec dynamic = activeDynamicUnit.get();
+            return dynamic == null ? resolvePlanUnit(plan, identifier, unitsByClass)
+                    : new ExecutionUnit(dynamic.className(), dynamic.key());
         }, merged -> {
             List<DiscoverySelector> regularSelectors = new ArrayList<>();
             List<WorkUnitSpec> dynamicUnits = new ArrayList<>();
@@ -132,7 +119,7 @@ public final class LocalFallbackExecutor {
             }
 
             for (WorkUnitSpec dynamicUnit : dynamicUnits) {
-                activeDynamicUnitKey.set(dynamicUnit.key());
+                activeDynamicUnit.set(dynamicUnit);
                 CitrusJupiterSupport.allowSources(new LinkedHashSet<>(Set.of(dynamicUnit.dynamicSourceName())));
                 try {
                     LauncherDiscoveryRequest req = LauncherDiscoveryRequestBuilder.request()
@@ -141,7 +128,7 @@ public final class LocalFallbackExecutor {
                     delegate.execute(req, merged);
                 } finally {
                     CitrusJupiterSupport.clearAllowedSources();
-                    activeDynamicUnitKey.set(null);
+                    activeDynamicUnit.set(null);
                 }
             }
         });
@@ -361,48 +348,6 @@ public final class LocalFallbackExecutor {
         }
         long durationMs = Math.max(1L, (System.nanoTime() - startNs) / 1_000_000L);
         return new LocalExecutionStats(passed.get(), failed.get(), skipped.get(), durationMs, executions);
-    }
-
-    private static String resolveClassName(TestIdentifier identifier, Map<String, String> unitKeysByClass) {
-        TestSource source = identifier.getSource().orElse(null);
-        if (source instanceof MethodSource ms) {
-            return ms.getClassName();
-        }
-        if (source instanceof ClassSource cs) {
-            return cs.getClassName();
-        }
-        return unitKeysByClass.keySet().stream().findFirst().orElse("local");
-    }
-
-    private static String resolveWorkUnitKey(
-            TestIdentifier identifier,
-            String className,
-            String activeDynamicKey,
-            Map<String, String> unitKeysByMethod,
-            Map<String, String> unitKeysByClass) {
-        if (activeDynamicKey != null && !activeDynamicKey.isBlank()) {
-            return activeDynamicKey;
-        }
-        TestSource source = identifier.getSource().orElse(null);
-        if (source instanceof MethodSource ms) {
-            if (!ms.getMethodParameterTypes().isBlank()) {
-                String overloaded = unitKeysByMethod.get(
-                        className + "#" + ms.getMethodName() + "(" + ms.getMethodParameterTypes() + ")");
-                if (overloaded != null) {
-                    return overloaded;
-                }
-            } else {
-                String withParens = unitKeysByMethod.get(className + "#" + ms.getMethodName() + "()");
-                if (withParens != null) {
-                    return withParens;
-                }
-                String exact = unitKeysByMethod.get(className + "#" + ms.getMethodName());
-                if (exact != null) {
-                    return exact;
-                }
-            }
-        }
-        return unitKeysByClass.getOrDefault(className, className);
     }
 
     private static String formatStackTrace(Throwable throwable) {

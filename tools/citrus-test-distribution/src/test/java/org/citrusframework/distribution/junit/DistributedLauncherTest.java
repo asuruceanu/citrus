@@ -723,6 +723,30 @@ class DistributedLauncherTest {
         }
     }
 
+    @Test
+    void knownMethodStaysRemoteWhenColdPlacementIsEnabled() throws Exception {
+        try (Cluster cluster = Cluster.start(tempDir)) {
+            System.setProperty(DistributionSettings.PROJECT_NAME_PROPERTY, "citrus");
+            System.setProperty(DistributionSettings.COORDINATOR_URL_PROPERTY, cluster.coordinator.baseUrl());
+            System.setProperty(DistributionSettings.MIN_REMOTE_DURATION_MS_PROPERTY, "5000");
+            System.setProperty(DistributionSettings.MIN_REMOTE_COLD_UNITS_PROPERTY, "1");
+            String previous = cluster.createSession();
+            String fixture = SplitFixture.class.getName();
+            String key = fixture + "#onWorker";
+            cluster.client.reportLocalTests(previous, new ReportLocalTestsRequest("local-host", List.of(
+                    new WorkerTestEventPayload("local", previous, 1, key, fixture, "onWorker",
+                            TestOutcomeStatus.PASSED, 6000, null, null, List.of(), key))));
+            String session = cluster.createSession();
+            System.setProperty(DistributionSettings.SESSION_ID_PROPERTY, session);
+            assertThat(run(SplitFixture.class)).isEqualTo(new Outcome(2, 0));
+            assertThat(cluster.coordinator.store().listTestExecutions(session))
+                    .filteredOn(e -> key.equals(e.workUnitKey())).singleElement()
+                    .satisfies(e -> assertThat(e.partitionId()).isNotEqualTo("local"));
+        } finally {
+            System.clearProperty(DistributionSettings.PROJECT_NAME_PROPERTY);
+        }
+    }
+
     public static class AtThresholdFixture {
         @Test
         void runs() {}
@@ -1211,6 +1235,10 @@ class DistributedLauncherTest {
                     }
                 }
         });
+
+        var selectedNested = LocalFallbackExecutor.executeLocally(launcher, units.subList(2, 4), new TestExecutionListener[0]);
+        assertThat(selectedNested.executions()).extracting(WorkerTestEventPayload::workUnitKey)
+                .containsExactlyInAnyOrder("first-nested", "second-nested");
 
         assertThat(runningPlans).singleElement().satisfies(running -> assertThat(running.getRoots()).isEqualTo(plan.getRoots()));
         assertThat(stats.passed()).isEqualTo(6);

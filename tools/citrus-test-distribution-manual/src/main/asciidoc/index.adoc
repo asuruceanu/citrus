@@ -606,7 +606,8 @@ running session ID from the log or dashboard:
 ----
 
 Keep the same coordinator URL and local user account. Maven reuses the existing remote submissions for each test plugin
-execution and reads their stored events to recreate test reports. Results of tests that ran locally are journaled under
+execution and reads their stored events to recreate test reports. The launcher saves the placement decision alongside
+the local result journal before dispatch, so new timing history cannot move a previously submitted class onto the host on resume. Results of tests that ran locally are journaled under
 `${user.home}/.citrus/distribution-local-results` until accepted. A deliberate session abort remains terminal.
 
 Event replay is available for events written after the upgrade. Existing session, partition, and test result records stay
