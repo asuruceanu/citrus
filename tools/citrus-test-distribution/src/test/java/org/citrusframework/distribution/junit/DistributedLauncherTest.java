@@ -47,6 +47,7 @@ import java.util.stream.Stream;
 
 import com.sun.net.httpserver.HttpServer;
 import org.citrusframework.testsupport.PostgresTestDatabase;
+import org.citrusframework.distribution.annotations.AgentRequirement;
 import org.citrusframework.distribution.annotations.LocalOnly;
 import org.citrusframework.distribution.annotations.RemoteOnly;
 import org.citrusframework.distribution.coordinator.DistributionCoordinatorConfig;
@@ -58,6 +59,7 @@ import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.workspace.WorkspaceLease;
 import org.citrusframework.distribution.model.ArtifactRef;
 import org.citrusframework.distribution.model.CreateSessionRequest;
+import org.citrusframework.distribution.model.ReportLocalTestsRequest;
 import org.citrusframework.distribution.model.PartitionPolicy;
 import org.citrusframework.distribution.model.SubmitWorkRequest;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
@@ -488,6 +490,7 @@ class DistributedLauncherTest {
         assertThat(settings.inputArtifacts()).isEmpty();
         assertThat(settings.cache().getRootDir()).doesNotExist();
         assertThat(settings.forkWorkspace()).as("declaring inputs implies a forked JVM").isTrue();
+        assertThat(settings.requiresWorkerWorkspace()).isTrue();
     }
 
     record Outcome(int passed, int failed) {
@@ -684,6 +687,80 @@ class DistributedLauncherTest {
             assertThat(Files.readString(reportDir.resolve("TEST-" + key + ".xml")))
                     .contains("shouldRunOnRemoteWorker");
         }
+    }
+
+    static void seedDuration(CoordinatorHttpClient client, String session, Class<?> fixture, long duration) throws Exception {
+        String key = fixture.getName();
+        client.reportLocalTests(session, new ReportLocalTestsRequest("local-host", List.of(
+                new WorkerTestEventPayload("local", session, 1, key, key, "previousRun",
+                        TestOutcomeStatus.PASSED, duration, null, null, List.of(), key))));
+    }
+
+    @Test
+    void placesWarmClassesIndependentlyInOneForkedModuleSubmission() throws Exception {
+        try (Cluster cluster = Cluster.start(tempDir)) {
+            System.setProperty(DistributionSettings.PROJECT_NAME_PROPERTY, "citrus");
+            System.setProperty(DistributionSettings.COORDINATOR_URL_PROPERTY, cluster.coordinator.baseUrl());
+            System.setProperty(DistributionSettings.MIN_REMOTE_DURATION_MS_PROPERTY, "5000");
+            System.setProperty(DistributionSettings.FORK_PROPERTY, "true");
+            String prior = cluster.createSession();
+            seedDuration(cluster.client, prior, RemoteSampleFixture.class, 4999);
+            seedDuration(cluster.client, prior, AtThresholdFixture.class, 5000);
+            seedDuration(cluster.client, prior, CapabilityFixture.class, 1);
+            String session = cluster.createSession();
+            System.setProperty(DistributionSettings.SESSION_ID_PROPERTY, session);
+            assertThat(run(RemoteSampleFixture.class, AtThresholdFixture.class, UnknownDurationFixture.class,
+                    CapabilityFixture.class, StrictRemoteOnlyFixture.class))
+                    .isEqualTo(new Outcome(5, 0));
+            assertThat(cluster.coordinator.store().listTestExecutions(session))
+                    .extracting(e -> e.className() + ":" + "local".equals(e.partitionId()))
+                    .containsExactlyInAnyOrder(RemoteSampleFixture.class.getName() + ":true",
+                            AtThresholdFixture.class.getName() + ":false", UnknownDurationFixture.class.getName() + ":false",
+                            CapabilityFixture.class.getName() + ":false", StrictRemoteOnlyFixture.class.getName() + ":false");
+        } finally {
+            System.clearProperty(DistributionSettings.PROJECT_NAME_PROPERTY);
+            System.clearProperty(DistributionSettings.FORK_PROPERTY);
+        }
+    }
+
+    @Test
+    void knownMethodStaysRemoteWhenColdPlacementIsEnabled() throws Exception {
+        try (Cluster cluster = Cluster.start(tempDir)) {
+            System.setProperty(DistributionSettings.PROJECT_NAME_PROPERTY, "citrus");
+            System.setProperty(DistributionSettings.COORDINATOR_URL_PROPERTY, cluster.coordinator.baseUrl());
+            System.setProperty(DistributionSettings.MIN_REMOTE_DURATION_MS_PROPERTY, "5000");
+            System.setProperty(DistributionSettings.MIN_REMOTE_COLD_UNITS_PROPERTY, "1");
+            String previous = cluster.createSession();
+            String fixture = SplitFixture.class.getName();
+            String key = fixture + "#onWorker";
+            cluster.client.reportLocalTests(previous, new ReportLocalTestsRequest("local-host", List.of(
+                    new WorkerTestEventPayload("local", previous, 1, key, fixture, "onWorker",
+                            TestOutcomeStatus.PASSED, 6000, null, null, List.of(), key))));
+            String session = cluster.createSession();
+            System.setProperty(DistributionSettings.SESSION_ID_PROPERTY, session);
+            assertThat(run(SplitFixture.class)).isEqualTo(new Outcome(2, 0));
+            assertThat(cluster.coordinator.store().listTestExecutions(session))
+                    .filteredOn(e -> key.equals(e.workUnitKey())).singleElement()
+                    .satisfies(e -> assertThat(e.partitionId()).isNotEqualTo("local"));
+        } finally {
+            System.clearProperty(DistributionSettings.PROJECT_NAME_PROPERTY);
+        }
+    }
+
+    public static class AtThresholdFixture {
+        @Test
+        void runs() {}
+    }
+
+    @AgentRequirement(key = "citrus.workspace.v1")
+    public static class CapabilityFixture {
+        @Test
+        void runs() {}
+    }
+
+    public static class UnknownDurationFixture {
+        @Test
+        void runs() {}
     }
 
     @Test
@@ -1158,6 +1235,10 @@ class DistributedLauncherTest {
                     }
                 }
         });
+
+        var selectedNested = LocalFallbackExecutor.executeLocally(launcher, units.subList(2, 4), new TestExecutionListener[0]);
+        assertThat(selectedNested.executions()).extracting(WorkerTestEventPayload::workUnitKey)
+                .containsExactlyInAnyOrder("first-nested", "second-nested");
 
         assertThat(runningPlans).singleElement().satisfies(running -> assertThat(running.getRoots()).isEqualTo(plan.getRoots()));
         assertThat(stats.passed()).isEqualTo(6);
