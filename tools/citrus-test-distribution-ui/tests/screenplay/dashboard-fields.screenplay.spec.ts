@@ -63,3 +63,30 @@ it('selecting dashboard filters keeps keyboard focus on the selected control', a
     await it.expect(filter).toBeFocused();
   }
 });
+
+it('keeps the open sort menu usable when test history arrives', async ({coordinator: c, actorCalled, page}) => {
+  const actor = actorCalled(administrator);
+  await actor.attemptsTo(setup(c.url, c.admin), signIn(c.url, c.admin), open(c.url, 'history'));
+  await it.expect(page.getByText('No test records match these filters.')).toBeVisible();
+  let releaseHistory!: () => void;
+  const waiting = new Promise<void>(resolve => { releaseHistory = resolve; });
+  const history = '**/api/v1/tests/history?*';
+  await page.route(history, async route => {
+    await waiting;
+    await route.fulfill({ json: [] });
+  });
+
+  const request = page.waitForRequest(history);
+  await page.getByRole('button', { name: 'Test History & Flakiness' }).click();
+  await request;
+  const sort = page.getByRole('combobox', { name: 'Sort tests' });
+  const response = page.waitForResponse(history);
+  try {
+    await sort.click();
+  } finally {
+    releaseHistory();
+  }
+  await (await response).finished();
+  await page.getByRole('option', { name: 'Slowest first' }).click({ timeout: 5000 });
+  await it.expect(sort).toHaveValue('duration');
+});

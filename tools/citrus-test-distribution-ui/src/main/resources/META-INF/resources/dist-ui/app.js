@@ -4098,6 +4098,7 @@ function renderMainView() {
 }
 
 let renderedRoute;
+let renderAfterPicker;
 
 function applyPendingLogView(root) {
   const logBody = pendingLogScroll && root.querySelector('#test-log-body');
@@ -4132,6 +4133,12 @@ export function renderApp() {
   // A test window or a change of history filter keeps focus and scroll on the underlying page.
   const route = state.view === 'history' ? '#history' : detailRouteOf(buildHash());
   const samePage = route === renderedRoute;
+  // Replacing the select dismisses its platform picker, even if focus is restored.
+  clearTimeout(renderAfterPicker);
+  if (samePage && !state.authError && window.CSS?.supports('selector(select:open)') && root.querySelector('select:open')) {
+    renderAfterPicker = setTimeout(renderApp, 250);
+    return;
+  }
   const pageX = window.scrollX;
   const pageY = window.scrollY;
   const offsets = new Map();
