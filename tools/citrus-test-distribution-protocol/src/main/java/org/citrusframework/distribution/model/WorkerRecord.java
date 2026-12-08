@@ -38,8 +38,19 @@ public record WorkerRecord(
         List<WorkerWarning> warnings,
         int connectedSlots,
         List<String> activePartitionIds,
-        String origin
+        String origin,
+        boolean reservationTerminated
 ) {
+
+    public WorkerRecord(String workerId, String host, String version, String poolId, String poolDisplayName,
+                        Map<String, String> capabilities, WorkerState state, String activePartitionId,
+                        String activeTestDisplay, long stateUpdatedAt, long lastHeartbeatAt, long registeredAt,
+                        WorkerCacheStats cacheStats, List<WorkerWarning> warnings, int connectedSlots,
+                        List<String> activePartitionIds, String origin) {
+        this(workerId, host, version, poolId, poolDisplayName, capabilities, state, activePartitionId,
+                activeTestDisplay, stateUpdatedAt, lastHeartbeatAt, registeredAt, cacheStats, warnings,
+                connectedSlots, activePartitionIds, origin, false);
+    }
 
     public WorkerRecord(String workerId, String host, String version, String poolId, String poolDisplayName,
                         Map<String, String> capabilities, WorkerState state, String activePartitionId,
@@ -73,10 +84,16 @@ public record WorkerRecord(
                 state == WorkerState.OFFLINE ? 0 : 1, activePartitionId == null ? List.of() : List.of(activePartitionId));
     }
 
+    public WorkerRecord withTerminatedReservation() {
+        return new WorkerRecord(workerId, host, version, poolId, poolDisplayName, capabilities, state,
+                activePartitionId, activeTestDisplay, stateUpdatedAt, lastHeartbeatAt, registeredAt,
+                cacheStats, warnings, connectedSlots, activePartitionIds, origin, true);
+    }
+
     public WorkerRecord withSlots(int count, List<String> partitions) {
         return new WorkerRecord(workerId, host, version, poolId, poolDisplayName, capabilities, state,
                 activePartitionId, activeTestDisplay, stateUpdatedAt, lastHeartbeatAt, registeredAt,
-                cacheStats, warnings, count, partitions, origin);
+                cacheStats, warnings, count, partitions, origin, reservationTerminated);
     }
 
     public WorkerRecord(String workerId, String host, Map<String, String> capabilities, WorkerState state,

@@ -1175,9 +1175,7 @@ public class JdbcDistributionStore implements DistributionStore {
 
     @Override
     public List<WorkerRecord> listWorkers() {
-        String sql = "SELECT worker_id, host, capabilities_json, state, active_partition_id, " +
-                "last_heartbeat_at, registered_at, cache_stats_json, version, pool_id, pool_display_name, " +
-                "active_test_display, state_updated_at, warnings_json, worker_origin FROM dist_workers ORDER BY registered_at ASC";
+        String sql = "SELECT * FROM dist_workers ORDER BY registered_at";
         List<WorkerRecord> workers = new ArrayList<>();
         try (Connection conn = connection();
              PreparedStatement ps = conn.prepareStatement(sql);
@@ -1208,6 +1206,47 @@ public class JdbcDistributionStore implements DistributionStore {
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to list workers", e);
         }
+    }
+
+    private static boolean needsReservationStatus(WorkerRecord worker) {
+        return worker.state() == WorkerState.OFFLINE && "github-actions".equals(worker.origin()) && worker.poolId() != null;
+    }
+
+    @Override
+    public List<WorkerRecord> withReservationStatus(List<WorkerRecord> workers) {
+        if (workers.stream().noneMatch(JdbcDistributionStore::needsReservationStatus)) {
+            return workers;
+        }
+        String sql = """
+                SELECT p.pool_id, finished.worker_id FROM dist_agent_pools p
+                LEFT JOIN (
+                    SELECT pool_id, worker_id FROM dist_worker_reservations
+                    WHERE provider_id='github-actions' AND worker_id IS NOT NULL
+                    GROUP BY pool_id, worker_id HAVING COUNT(*)=COUNT(terminated_at)
+                ) finished ON finished.pool_id=p.pool_id
+                """;
+        Map<String, Set<String>> finishedByPool = new HashMap<>();
+        try (Connection conn = connection(); PreparedStatement stmt = conn.prepareStatement(sql);
+             ResultSet rs = stmt.executeQuery()) {
+            while (rs.next()) {
+                Set<String> finished = finishedByPool.computeIfAbsent(rs.getString("pool_id"), id -> new HashSet<>());
+                String workerId = rs.getString("worker_id");
+                if (workerId != null) {
+                    finished.add(workerId);
+                }
+            }
+        } catch (SQLException | StoreUnavailableException e) {
+            LOG.warn("Could not read worker reservation status; returning connection states", e);
+            return workers;
+        }
+        return workers.stream().map(worker -> {
+            if (!needsReservationStatus(worker)) {
+                return worker;
+            }
+            Set<String> finished = finishedByPool.get(worker.poolId());
+            // Pools can only be deleted after all of their reservations terminate.
+            return finished == null || finished.contains(worker.workerId()) ? worker.withTerminatedReservation() : worker;
+        }).toList();
     }
 
     private static Map<String, String> readWorkerCapabilities(String json, String workerId) {

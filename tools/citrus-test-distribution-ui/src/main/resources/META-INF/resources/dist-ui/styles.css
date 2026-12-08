@@ -728,7 +728,7 @@ select:disabled { opacity: 0.65; cursor: not-allowed; }
   color: var(--amber-text);
 }
 
-.badge-aborted, .badge-skipped, .badge-offline {
+.badge-aborted, .badge-skipped, .badge-offline, .badge-finished {
   background: var(--slate-bg);
   color: var(--slate-text);
 }

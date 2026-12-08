@@ -24,6 +24,7 @@ it('shows each recorded origin across the overview, workers and retried waterfal
   await worker.press('Enter');
   await it.expect(worker).toHaveAttribute('aria-expanded','true');
   await it.expect(page.getByText('Worker origin',{exact:true})).toBeVisible();
+  await page.getByRole('button',{name:'OFFLINE',exact:true}).click();
   await it.expect(page.getByRole('button',{name:/Details for old-worker .*Unknown/})).toBeVisible();
   await actor.attemptsTo(open(c.url,'session/sess-origin/waterfall'));
   await it.expect(page.locator('.waterfall-worker-label[aria-label*="Local"]').first()).toBeVisible();
