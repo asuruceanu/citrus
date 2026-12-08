@@ -56,7 +56,8 @@ public final class JdbcWorkerReservationStore {
     }
 
     public record Slot(WorkerReservation reservation, String providerId, String operationId, String handle,
-                       WorkerReservation.State providerState, Long dispatchClaimedAt, boolean releaseRequested, String tier, long createdAt, Long registeredAt, long nextRetryAt, boolean cancellationAccepted) {
+                       WorkerReservation.State providerState, Long dispatchClaimedAt, Long releaseRequestedAt, boolean sessionCompleted, String tier, long createdAt, Long registeredAt, long nextRetryAt, boolean cancellationAccepted) {
+        public boolean releaseRequested() { return releaseRequestedAt != null; }
         public boolean dispatchClaimed() { return dispatchClaimedAt != null; }
     }
 
@@ -867,10 +868,11 @@ public final class JdbcWorkerReservationStore {
     public List<Slot> outstanding() {
         return store.transact("recover outstanding worker reservations", conn -> {
             try (var stmt = conn.prepareStatement("""
-                    SELECT r.*, c.configuration_json, EXISTS (SELECT 1 FROM dist_provisioning_events e
+                    SELECT r.*, c.configuration_json, s.status AS session_status, EXISTS (SELECT 1 FROM dist_provisioning_events e
                         WHERE e.event_id = r.reservation_id || '/cancel-accepted') AS cancellation_accepted
                     FROM dist_worker_reservations r JOIN dist_worker_pool_revisions c
                     ON c.pool_id=r.pool_id AND c.revision=r.configuration_revision
+                    LEFT JOIN dist_sessions s ON s.session_id=r.session_id
                     WHERE r.terminated_at IS NULL ORDER BY r.created_at,r.reservation_id
                     """); var rows = stmt.executeQuery()) {
                 var slots = new ArrayList<Slot>();
@@ -881,7 +883,9 @@ public final class JdbcWorkerReservationStore {
                             DistributionJson.fromJson(rows.getString("requirements_json"), REQUIREMENTS));
                     slots.add(new Slot(reservation, rows.getString("provider_id"), rows.getString("operation_id"),
                             rows.getString("provider_handle"), WorkerReservation.State.valueOf(rows.getString("provider_state")),
-                            (Long) rows.getObject("dispatch_claimed_at"), rows.getObject("cancel_requested_at") != null, rows.getString("demand_tier"),
+                            (Long) rows.getObject("dispatch_claimed_at"), (Long) rows.getObject("cancel_requested_at"),
+                            "PASSED".equals(rows.getString("session_status")) || "FAILED".equals(rows.getString("session_status")),
+                            rows.getString("demand_tier"),
                             rows.getLong("created_at"), (Long) rows.getObject("registered_at"), rows.getLong("next_retry_at"), rows.getBoolean("cancellation_accepted")));
                 }
                 return List.copyOf(slots);

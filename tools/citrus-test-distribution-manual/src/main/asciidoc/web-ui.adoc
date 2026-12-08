@@ -177,6 +177,8 @@ image::ctd/provisioned-pool.png[Pool provisioning settings and runner profile,li
 
 Build Sessions shows where Maven submitted the build. Workers and the session waterfall show where each worker or assignment attempt ran. A workstation submission can have Actions attempts, including a retry on another worker. Older records can lack an origin.
 
+When a session finishes, the coordinator asks its idle GitHub Actions worker to drain and exit. The coordinator allows one minute for the workflow to exit. At the next scheduled provider check after that deadline, it requests cancellation if the run is still active. The session records the test outcomes even when the worker workflow needs cancellation.
+
 Administrators can open *Administration → Provisioning audit log*, search by pool, session or request ID, and select an operation. The operations list shows 20 matches per page. Open an operation to page through its reservations (10 per page) and observed steps (25 per page) independently. Expand a reservation for worker and provider details, or select its ID in the step filter to show its history alongside operation-wide events. Failed operations show the first failure even when that step is on a later page. A queued run alone does not establish a quota problem.
 
 ==== Pool capabilities

@@ -16,13 +16,16 @@
 
 package org.citrusframework.distribution.coordinator;
 
+import java.io.IOException;
 import java.net.URI;
+import java.net.URL;
 import java.net.URLClassLoader;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.WebSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Enumeration;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -33,6 +36,7 @@ import java.util.concurrent.TimeUnit;
 import org.citrusframework.distribution.cache.ClasspathPackager;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.model.*;
+import org.citrusframework.distribution.provisioning.ProviderDescriptor;
 import org.citrusframework.distribution.store.JdbcDistributionStore;
 import org.citrusframework.distribution.store.JdbcWorkerReservationStore;
 import org.junit.jupiter.api.Test;
@@ -111,21 +115,27 @@ class ProvisionedWorkerRegistrationIT {
 
     @Test
     @org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named = "CTD_TEST_WORKER_IMAGE", matches = ".+")
-    void packagedSupervisorRedeemsOneRegistrationInACleanContainer() throws Exception {
+    void packagedSupervisorExitsSuccessfullyWhenItsSessionCompletes() throws Exception {
         var services = Files.createDirectories(root.resolve("META-INF/services"));
-        Files.writeString(services.resolve("org.citrusframework.distribution.provisioning.WorkerProvisioner"), FakeWorkerProvisioner.class.getName());
+        Files.writeString(services.resolve("org.citrusframework.distribution.provisioning.WorkerProvisioner"), FakeGitHubActionsProvisioner.class.getName());
         var config = AuthenticatedTestCluster.configuration().port(0).cacheDir(root.resolve("cache"))
                 .jdbcUrl("jdbc:hsqldb:file:" + root.resolve("database") + ";shutdown=true")
                 .poolUseGrants(Map.of("pool", Set.of("launcher"))).build();
         var key = AgentPoolRegistry.issueKey("pool", "", System.currentTimeMillis());
         String keyId = key.stored().metadata().keyId();
         ClassLoader parent = Thread.currentThread().getContextClassLoader();
-        try (var providers = new URLClassLoader(new java.net.URL[]{root.toUri().toURL()}, parent)) {
+        try (var providers = new URLClassLoader(new URL[]{root.toUri().toURL()}, parent) {
+            @Override
+            public Enumeration<URL> getResources(String name) throws IOException {
+                return name.equals("META-INF/services/org.citrusframework.distribution.provisioning.WorkerProvisioner")
+                        ? findResources(name) : super.getResources(name);
+            }
+        }) {
             Thread.currentThread().setContextClassLoader(providers);
             try (var db = new JdbcDistributionStore(config.jdbcUrl(), config.jdbcUsername(), config.jdbcPassword())) {
                 db.initialize();
                 db.insertAgentPool(new AgentPoolRecord("pool", "Packaged", Map.of(), 1, 1, 1), key.stored(),
-                        new JdbcWorkerReservationStore.Configuration("fake", "small", 1, Map.of("os", "linux"),
+                        new JdbcWorkerReservationStore.Configuration("github-actions", "small", 1, Map.of("os", "linux"),
                                 Map.of("registrationKeyId", keyId), 1, 600_000));
                 try (var server = new DistributionCoordinatorServer(config)) {
                     server.start();
@@ -158,6 +168,10 @@ class ProvisionedWorkerRegistrationIT {
                             assertThat(s.registeredAt()).as("packaged worker registration").isNotNull();
                             assertThat(s.reservation().sessionId()).isEqualTo(session);
                         });
+                        server.coordinator().completeSession(session, new CompleteSessionRequest(0, 0, 0, 0L));
+                        server.coordinator().provisioning.reconcile();
+                        assertThat(process.waitFor(30, TimeUnit.SECONDS)).as("worker exited after session completion").isTrue();
+                        assertThat(process.exitValue()).as("worker container exit code").isZero();
                     } finally {
                         new ProcessBuilder("docker", "rm", "-f", name).redirectErrorStream(true)
                                 .redirectOutput(ProcessBuilder.Redirect.DISCARD).start().waitFor(15, TimeUnit.SECONDS);
@@ -167,6 +181,15 @@ class ProvisionedWorkerRegistrationIT {
             }
         } finally {
             Thread.currentThread().setContextClassLoader(parent);
+        }
+    }
+
+    public static final class FakeGitHubActionsProvisioner extends FakeWorkerProvisioner {
+        @Override
+        public ProviderDescriptor descriptor() {
+            var fake = super.descriptor();
+            return new ProviderDescriptor("github-actions", "Test GitHub Actions", fake.version(), null,
+                    List.of(), fake.profiles());
         }
     }
 
