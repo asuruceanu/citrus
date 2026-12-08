@@ -1175,28 +1175,7 @@ public class JdbcDistributionStore implements DistributionStore {
 
     @Override
     public List<WorkerRecord> listWorkers() {
-        return readWorkers("SELECT w.*, FALSE AS reservation_terminated FROM dist_workers w ORDER BY w.registered_at");
-    }
-
-    @Override
-    public List<WorkerRecord> listWorkersWithReservationStatus() {
-        return readWorkers("""
-                SELECT w.*, (w.worker_origin='github-actions' AND w.pool_id IS NOT NULL AND
-                    (finished.worker_id IS NOT NULL OR pool.pool_id IS NULL)) AS reservation_terminated
-                FROM dist_workers w
-                -- A deleted pool could only be removed after all of its reservations terminated.
-                LEFT JOIN dist_agent_pools pool ON pool.pool_id=w.pool_id
-                LEFT JOIN (
-                    SELECT pool_id, worker_id FROM dist_worker_reservations
-                    WHERE provider_id='github-actions' AND worker_id IS NOT NULL
-                    GROUP BY pool_id, worker_id HAVING COUNT(*)=COUNT(terminated_at)
-                ) finished ON finished.pool_id=w.pool_id
-                    AND finished.worker_id=w.worker_id
-                ORDER BY w.registered_at ASC
-                """);
-    }
-
-    private List<WorkerRecord> readWorkers(String sql) {
+        String sql = "SELECT * FROM dist_workers ORDER BY registered_at";
         List<WorkerRecord> workers = new ArrayList<>();
         try (Connection conn = connection();
              PreparedStatement ps = conn.prepareStatement(sql);
@@ -1220,13 +1199,54 @@ public class JdbcDistributionStore implements DistributionStore {
                         rs.getLong("registered_at"),
                         cacheStats,
                         readWorkerWarnings(rs.getString("warnings_json"), workerId),
-                        0, null, rs.getString("worker_origin"), rs.getBoolean("reservation_terminated")
+                        0, null, rs.getString("worker_origin")
                 ));
             }
             return workers;
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to list workers", e);
         }
+    }
+
+    private static boolean needsReservationStatus(WorkerRecord worker) {
+        return worker.state() == WorkerState.OFFLINE && "github-actions".equals(worker.origin()) && worker.poolId() != null;
+    }
+
+    @Override
+    public List<WorkerRecord> withReservationStatus(List<WorkerRecord> workers) {
+        if (workers.stream().noneMatch(JdbcDistributionStore::needsReservationStatus)) {
+            return workers;
+        }
+        String sql = """
+                SELECT p.pool_id, finished.worker_id FROM dist_agent_pools p
+                LEFT JOIN (
+                    SELECT pool_id, worker_id FROM dist_worker_reservations
+                    WHERE provider_id='github-actions' AND worker_id IS NOT NULL
+                    GROUP BY pool_id, worker_id HAVING COUNT(*)=COUNT(terminated_at)
+                ) finished ON finished.pool_id=p.pool_id
+                """;
+        Map<String, Set<String>> finishedByPool = new HashMap<>();
+        try (Connection conn = connection(); PreparedStatement stmt = conn.prepareStatement(sql);
+             ResultSet rs = stmt.executeQuery()) {
+            while (rs.next()) {
+                Set<String> finished = finishedByPool.computeIfAbsent(rs.getString("pool_id"), id -> new HashSet<>());
+                String workerId = rs.getString("worker_id");
+                if (workerId != null) {
+                    finished.add(workerId);
+                }
+            }
+        } catch (SQLException | StoreUnavailableException e) {
+            LOG.warn("Could not read worker reservation status; returning connection states", e);
+            return workers;
+        }
+        return workers.stream().map(worker -> {
+            if (!needsReservationStatus(worker)) {
+                return worker;
+            }
+            Set<String> finished = finishedByPool.get(worker.poolId());
+            // Pools can only be deleted after all of their reservations terminate.
+            return finished == null || finished.contains(worker.workerId()) ? worker.withTerminatedReservation() : worker;
+        }).toList();
     }
 
     private static Map<String, String> readWorkerCapabilities(String json, String workerId) {

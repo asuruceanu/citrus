@@ -3021,6 +3021,15 @@ class SessionCoordinatorTest {
 
     @Test
     void retainsTerminationWhileReconnectAndDisconnectWritesArePending() {
+        verifyTerminationWithPendingWrites(true);
+    }
+
+    @Test
+    void reportsTerminationBeforeTheFirstWorkerRowIsWritten() {
+        verifyTerminationWithPendingWrites(false);
+    }
+
+    private void verifyTerminationWithPendingWrites(boolean reconnect) {
         try (var gated = useGatedStore()) {
             var key = AgentPoolRegistry.issueKey("pool", "", 1);
             gated.insertAgentPool(new AgentPoolRecord("pool", "Hosted", Map.of(), 1, 1, 1), key.stored(),
@@ -3041,23 +3050,32 @@ class SessionCoordinatorTest {
                     null, false, null, "r", session, "credential", continuity.sha256Hex());
             var binding = new SessionCoordinator.WorkerBinding("pool", key.stored().metadata().keyId());
             var first = new Worker("first");
-            coordinator.registerBoundWorker("first", binding, registration, first.received::add, () -> {});
-            coordinator.handleWorkerDisconnect("first");
-            coordinator.flushWritesForTest();
-
-            gated.block();
+            if (!reconnect) gated.block();
             try {
-                long reconnectTime = clock.incrementAndGet();
-                var second = new Worker("second");
-                coordinator.reconnectBoundWorker("second", binding, registration,
-                        new WorkerReconnectPayload("worker-r", session, "r", continuity.secretKey()), second.received::add, () -> {});
-                assertThat(second.received).extracting(WorkerWsMessage::type).contains(WorkerWsMessage.WORKER_REGISTERED);
+                coordinator.registerBoundWorker("first", binding, registration, first.received::add, () -> {});
+                assertThat(first.received).extracting(WorkerWsMessage::type).contains(WorkerWsMessage.WORKER_REGISTERED);
+                String connection = "first";
+                if (reconnect) {
+                    coordinator.handleWorkerDisconnect("first");
+                    coordinator.flushWritesForTest();
+                    gated.block();
+                    clock.incrementAndGet();
+                    connection = "second";
+                    var second = new Worker(connection);
+                    coordinator.reconnectBoundWorker(connection, binding, registration,
+                            new WorkerReconnectPayload("worker-r", session, "r", continuity.secretKey()), second.received::add, () -> {});
+                    assertThat(second.received).extracting(WorkerWsMessage::type).contains(WorkerWsMessage.WORKER_REGISTERED);
+                }
                 ledger.observe("r", "finished", new WorkerReservation.Result(WorkerReservation.State.TERMINAL,
-                        "job", "", Instant.ofEpochMilli(reconnectTime)));
-                coordinator.handleWorkerDisconnect("second");
-                assertThat(gated.listWorkers().getFirst().registeredAt()).isEqualTo(start);
+                        "job", "", Instant.ofEpochMilli(clock.get())));
+                coordinator.handleWorkerDisconnect(connection);
+                if (reconnect) {
+                    assertThat(gated.listWorkers().getFirst().registeredAt()).isEqualTo(start);
+                } else {
+                    assertThat(gated.listWorkers()).isEmpty();
+                }
                 assertThat(coordinator.listWorkers()).singleElement().satisfies(worker -> {
-                    assertThat(worker.registeredAt()).isEqualTo(reconnectTime);
+                    assertThat(worker.registeredAt()).isEqualTo(clock.get());
                     assertThat(worker.state()).isEqualTo(WorkerState.OFFLINE);
                     assertThat(worker.reservationTerminated()).isTrue();
                 });

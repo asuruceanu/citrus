@@ -759,12 +759,14 @@ class JdbcDistributionStoreTest {
     void readsWorkerStateWhenReservationDataIsUnavailable() throws Exception {
         try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
-            var worker = new WorkerRecord("worker", "host", Map.of(), WorkerState.IDLE, null, 1, 1);
+            var worker = new WorkerRecord("worker", "host", "1", "pool", "Hosted", Map.of(),
+                    WorkerState.OFFLINE, null, null, 1, 1, 1, null, List.of(), 0, null, "github-actions");
             store.upsertWorker(worker);
             try (var conn = store.connection(); var stmt = conn.createStatement()) {
                 stmt.executeUpdate("ALTER TABLE dist_worker_reservations RENAME TO unavailable_reservations");
             }
             assertThat(store.listWorkers()).containsExactly(worker);
+            assertThat(store.withReservationStatus(store.listWorkers())).containsExactly(worker);
         }
     }
 
@@ -783,12 +785,12 @@ class JdbcDistributionStoreTest {
                             provider_id, requirements_json, demand_tier, created_at, provider_state, worker_id, cancel_requested_at)
                         VALUES ('r', 'pool', 's', 1, 'github-actions', '{}', 'ACCEPTED', 1, 'UNKNOWN', 'hosted', 2)
                         """);
-                assertThat(store.listWorkersWithReservationStatus().getFirst().reservationTerminated()).isFalse();
+                assertThat(store.withReservationStatus(store.listWorkers()).getFirst().reservationTerminated()).isFalse();
                 stmt.executeUpdate("UPDATE dist_worker_reservations SET terminated_at=3 WHERE reservation_id='r'");
-                assertThat(store.listWorkersWithReservationStatus().getFirst().reservationTerminated()).isTrue();
+                assertThat(store.withReservationStatus(store.listWorkers()).getFirst().reservationTerminated()).isTrue();
             }
             assertThat(store.deleteAgentPool("pool")).isTrue();
-            assertThat(store.listWorkersWithReservationStatus().getFirst().reservationTerminated()).isTrue();
+            assertThat(store.withReservationStatus(store.listWorkers()).getFirst().reservationTerminated()).isTrue();
         }
     }
 

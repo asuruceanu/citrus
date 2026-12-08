@@ -1059,9 +1059,10 @@ public final class SessionCoordinator {
     public List<WorkerRecord> listWorkers() {
         // Snapshot the unwritten rows before reading the store; see latestWorkerRows. Store I/O stays outside the monitor.
         Map<String, WorkerRecord> unwritten = Map.copyOf(latestWorkerRows);
-        List<WorkerRecord> stored = store.listWorkersWithReservationStatus();
+        List<WorkerRecord> rows = currentWorkerRows(unwritten, store.listWorkers());
+        rows = store.withReservationStatus(rows);
         synchronized (this) {
-            return currentWorkerRows(unwritten, stored).stream().map(worker -> {
+            return rows.stream().map(worker -> {
                 var connections = connectionsByWorker.get(worker.workerId());
                 if (connections == null) {
                     return worker;
@@ -1080,15 +1081,7 @@ public final class SessionCoordinator {
     private static List<WorkerRecord> currentWorkerRows(Map<String, WorkerRecord> unwritten, List<WorkerRecord> stored) {
         Map<String, WorkerRecord> rows = new LinkedHashMap<>();
         stored.forEach(row -> rows.put(row.workerId(), row));
-        unwritten.forEach((id, pending) -> {
-            WorkerRecord persisted = rows.get(id);
-            if (persisted != null && persisted.reservationTerminated() && pending.state() == WorkerState.OFFLINE
-                    && Objects.equals(persisted.poolId(), pending.poolId()) && Objects.equals(persisted.origin(), pending.origin())) {
-                rows.put(id, pending.withTerminatedReservation());
-            } else {
-                rows.put(id, pending);
-            }
-        });
+        rows.putAll(unwritten);
         List<WorkerRecord> merged = new ArrayList<>(rows.values());
         merged.sort(Comparator.comparingLong(WorkerRecord::registeredAt));
         return merged;
