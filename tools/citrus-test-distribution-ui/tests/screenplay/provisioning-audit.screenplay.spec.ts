@@ -9,7 +9,7 @@ it('shows administrator provisioning outcomes and reservation history', async ({
     if (request.url().includes('/audit/op-1')) detailRequests.push(request.url());
   });
   await page.route('**/api/v1/provisioning/audit?*',route=>route.fulfill({json:[
-    {id:'op-1',poolId:'pool',sessionId:'build',kind:'ACCEPTED',initiator:'launcher',requested:2,registered:1}]}));
+    {id:'op-1',poolId:'pool',sessionId:'build',kind:'ACCEPTED',operationOutcome:'WAITING',initiator:'launcher',requested:2,registered:1}]}));
   await page.route('**/api/v1/provisioning/audit/op-1/reservations?*',route=>route.fulfill({json:[
     {id:'res-2',state:'UNKNOWN',firstInconclusiveAt:50,nextRetryAt:1050},
     {id:'res-1',state:'TERMINAL',workerId:'worker-1',handle:'17',terminatedAt:120}]}));
@@ -26,6 +26,7 @@ it('shows administrator provisioning outcomes and reservation history', async ({
   await it.expect(operation).toHaveAttribute('aria-pressed','false');
   it.expect(detailRequests).toEqual([]);
   await operation.click();
+  await it.expect(page.locator('.first-failure')).toContainText('Check the saved credential');
   await it.expect(page.getByText('Requested 2 · Registered 1')).toBeVisible();
   await page.locator('.audit-step summary').filter({hasText:'Provider observed'}).click();
   await it.expect(page.getByText('Source · Provider')).toBeVisible();
@@ -54,6 +55,7 @@ it('pages operations, reservations and steps independently and resets search', a
   });
   await page.route('**/audit/op-20?*', route => {
     const q = new URL(route.request().url()).searchParams;
+    if (q.get('outcome') === 'FAILED') return route.fulfill({json:[]});
     return route.fulfill({json:steps.filter(s => s.sequence > Number(q.get('after'))).slice(0,Number(q.get('limit')))});
   });
   await actor.attemptsTo(open(c.url,'provisioning-audit'));

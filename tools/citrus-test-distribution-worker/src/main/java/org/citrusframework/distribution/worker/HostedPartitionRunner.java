@@ -149,13 +149,19 @@ final class HostedPartitionRunner implements PartitionRunner {
                              Consumer<WorkerTestEventPayload> sink) throws IOException {
         var pending = new ArrayList<WorkerTestEventPayload>();
         int pendingBytes = 0;
+        boolean missingStatus = false;
         try {
             String line;
             while ((line = events.readLine()) != null) {
                 var event = DistributionJson.fromJson(line, WorkerTestEventPayload.class);
+                if (event == null) throw new IOException("Missing partition result");
                 if (!assignment.sessionId().equals(event.sessionId()) || !assignment.partitionId().equals(event.partitionId())
                         || assignment.attempt() != event.attempt()) {
                     throw new IOException("Unrelated partition result");
+                }
+                if (event.status() == null) {
+                    missingStatus = true;
+                    continue;
                 }
                 if (sink instanceof ForkedPartitionRunner.BatchSink batches) {
                     int eventBytes = line.getBytes(StandardCharsets.UTF_8).length;
@@ -177,6 +183,7 @@ final class HostedPartitionRunner implements PartitionRunner {
                 batches.send(List.copyOf(pending));
             }
         }
+        if (missingStatus) throw new IOException("Partition returned a test event without a status");
     }
 
     // Keep the slot occupied until the engine acknowledges removal (also succeeds for an absent container).

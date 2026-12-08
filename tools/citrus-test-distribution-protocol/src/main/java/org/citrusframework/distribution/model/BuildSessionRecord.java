@@ -16,6 +16,8 @@
 
 package org.citrusframework.distribution.model;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
+
 public record BuildSessionRecord(
         String sessionId,
         String projectName,
@@ -37,7 +39,7 @@ public record BuildSessionRecord(
         String runGroup,
         ExecutionCounts executionCounts,
         String submissionOrigin,
-        MavenSubmission mavenSubmission
+        @JsonInclude(JsonInclude.Include.NON_NULL) MavenSubmission mavenSubmission
 ) {
 
     public BuildSessionRecord(String sessionId, String projectName, String gitBranch, String gitCommit,

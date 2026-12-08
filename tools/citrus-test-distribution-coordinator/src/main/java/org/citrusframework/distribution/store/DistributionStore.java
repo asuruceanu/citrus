@@ -27,6 +27,7 @@ import java.util.function.Consumer;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.model.AgentPoolRecord;
 import org.citrusframework.distribution.model.BuildSessionRecord;
+import org.citrusframework.distribution.model.MavenSubmission;
 import org.citrusframework.distribution.model.CoordinatorEvent;
 import org.citrusframework.distribution.model.FailureOutput;
 import org.citrusframework.distribution.model.PartitionRecord;
@@ -120,6 +121,8 @@ public interface DistributionStore extends AutoCloseable {
     }
 
     Optional<BuildSessionRecord> findSession(String sessionId);
+
+    Optional<MavenSubmission> findMavenSubmission(String sessionId);
 
     default List<BuildSessionRecord> listSessions(int limit) {
         return listSessions(limit, false);

@@ -4286,7 +4286,7 @@ function startDashboard() {
 
 function stopDashboard() {
   dashboardActive = false;
-  for (const dialog of document.querySelectorAll('body > dialog.record-delete-dialog')) {
+  for (const dialog of document.querySelectorAll('body > dialog:is(.record-delete-dialog, .submission-dialog)')) {
     dialog.close();
     dialog.remove();
   }

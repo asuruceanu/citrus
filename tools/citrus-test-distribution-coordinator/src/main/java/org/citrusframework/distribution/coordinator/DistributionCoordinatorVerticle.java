@@ -230,6 +230,12 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                     .onSuccess(peak -> writeJson(ctx, 200, Map.of("peak", peak)))
                     .onFailure(err -> writeError(ctx, err));
         });
+        router.get("/api/v1/sessions/:sessionId/maven-submission").handler(ctx -> {
+            String sessionId = ctx.pathParam("sessionId");
+            unordered(() -> coordinator.store().findMavenSubmission(sessionId))
+                    .onSuccess(snapshot -> writeJson(ctx, 200, snapshot.orElse(null)))
+                    .onFailure(err -> writeError(ctx, err));
+        });
         router.get("/api/v1/sessions/:sessionId/events").handler(this::handleSessionEvents);
         router.get("/api/v1/events/stream").handler(this::handleGlobalEvents);
 

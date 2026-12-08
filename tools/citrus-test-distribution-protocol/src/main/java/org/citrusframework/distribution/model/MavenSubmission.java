@@ -25,7 +25,9 @@ import java.util.regex.Pattern;
 import org.citrusframework.distribution.config.DistributionSettings;
 
 /** Displayable Maven user properties and observed CLI options at session creation. */
-public record MavenSubmission(Map<String, String> properties, String projects, boolean noTransferProgress) {
+public record MavenSubmission(Map<String, String> properties, String projects, boolean noTransferProgress, boolean truncated) {
+    private static final int MAX_PROPERTIES = 64;
+    private static final int MAX_PROPERTY_CHARS = 8192;
     private static final Pattern PROPERTY_NAME = Pattern.compile("[A-Za-z0-9_][A-Za-z0-9_.-]{0,191}");
     private static final Set<String> VISIBLE = Set.of(
             "maven.repo.local", "maven.repo.local.tail", "skipTests", "maven.test.skip", "skipITs",
@@ -38,14 +40,36 @@ public record MavenSubmission(Map<String, String> properties, String projects, b
             DistributionSettings.DEFAULT_DURATION_MS_PROPERTY, DistributionSettings.LOCAL_EXECUTORS_PROPERTY,
             DistributionSettings.FORK_PROPERTY, DistributionSettings.SKIP_PROPERTY, DistributionSettings.OUTPUT_CAPTURE_PROPERTY);
 
+    public MavenSubmission(Map<String, String> properties, String projects, boolean noTransferProgress) {
+        this(properties, projects, noTransferProgress, false);
+    }
+
     public MavenSubmission {
+        // Reserve the budget for displayable settings before retaining names with hidden values.
         var display = new TreeMap<String, String>();
+        int remaining = MAX_PROPERTY_CHARS;
         if (properties != null) {
-            properties.forEach((key, value) -> {
-                if (key != null && PROPERTY_NAME.matcher(key).matches()) {
-                    display.put(key, VISIBLE.contains(key) ? bounded(value) : "[hidden]");
+            for (String key : VISIBLE.stream().sorted().toList()) {
+                if (!properties.containsKey(key)) continue;
+                String value = bounded(properties.get(key));
+                int cost = key.length() + (value == null ? 0 : value.length());
+                if (cost > remaining) {
+                    truncated = true;
+                    continue;
                 }
-            });
+                display.put(key, value);
+                remaining -= cost;
+            }
+            for (String key : properties.keySet()) {
+                if (key == null || VISIBLE.contains(key) || !PROPERTY_NAME.matcher(key).matches()) continue;
+                int cost = key.length() + "[hidden]".length();
+                if (display.size() >= MAX_PROPERTIES || cost > remaining) {
+                    truncated = true;
+                    break;
+                }
+                display.put(key, "[hidden]");
+                remaining -= cost;
+            }
         }
         properties = Collections.unmodifiableMap(display);
         projects = bounded(projects);

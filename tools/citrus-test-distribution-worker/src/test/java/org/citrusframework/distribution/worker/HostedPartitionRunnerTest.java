@@ -93,6 +93,23 @@ class HostedPartitionRunnerTest {
     }
 
     @Test
+    void preservesValidNeighborsAndFailsReplayForAMissingStatus() {
+        var assignment = new PartitionAssignPayload("partition", "session", 1, List.of(), Map.of(), List.of());
+        var lines = new StringBuilder();
+        for (var name : List.of("before", "invalid", "after")) {
+            var event = new WorkerTestEventPayload("partition", "session", 1, "unit", "Test", name,
+                    name.equals("invalid") ? null : TestOutcomeStatus.PASSED, 1, null, null, List.of());
+            lines.append(DistributionJson.toJson(event)).append('\n');
+        }
+        var batches = new ArrayList<List<WorkerTestEventPayload>>();
+        assertThatThrownBy(() -> HostedPartitionRunner.replayEvents(new BufferedReader(new StringReader(lines.toString())),
+                assignment, (ForkedPartitionRunner.BatchSink) batches::add)).isInstanceOf(IOException.class)
+                .hasMessageContaining("without a status");
+        assertThat(batches).singleElement().satisfies(batch ->
+                assertThat(batch).extracting(WorkerTestEventPayload::testName).containsExactly("before", "after"));
+    }
+
+    @Test
     void rejectsAnotherAttemptsEventAndKeepsTheValidatedPrefix() {
         var assignment = new PartitionAssignPayload("partition", "session", 1, List.of(), Map.of(), List.of());
         var lines = new StringBuilder();

@@ -37,6 +37,7 @@ import org.citrusframework.distribution.coordinator.DistributionCoordinatorServe
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.model.BuildSessionRecord;
+import org.citrusframework.distribution.model.MavenSubmission;
 import org.citrusframework.distribution.model.CreateSessionRequest;
 import org.citrusframework.distribution.model.SessionStatus;
 import org.codehaus.plexus.util.xml.Xpp3Dom;
@@ -150,14 +151,20 @@ class TestDistributionMavenExtensionTest {
             participant.afterSessionEnd(session);
             BuildSessionRecord record = coordinator.store().findSession(sessionId).orElseThrow();
             assertThat(record.status()).isEqualTo(SessionStatus.PASSED);
-            assertThat(record.mavenSubmission().projects()).isEqualTo("core/citrus-base");
-            assertThat(record.mavenSubmission().properties())
+            assertThat(record.mavenSubmission()).isNull();
+            var uri = java.net.URI.create(coordinator.baseUrl() + "/api/v1/sessions/" + sessionId + "/maven-submission");
+            var response = AuthenticatedTestCluster.http.send(AuthenticatedTestCluster.request(uri).GET().build(),
+                    java.net.http.HttpResponse.BodyHandlers.ofString());
+            assertThat(response.statusCode()).isEqualTo(200);
+            var snapshot = DistributionJson.fromJson(response.body(), MavenSubmission.class);
+            assertThat(snapshot.projects()).isEqualTo("core/citrus-base");
+            assertThat(snapshot.properties())
                     .containsEntry("maven.repo.local", "/fixture/m2")
                     .containsEntry(DistributionSettings.ENABLED_PROPERTY, "true")
                     .containsEntry("custom.password", "[hidden]");
-            assertThat(DistributionJson.toJson(record.mavenSubmission())).doesNotContain("never-store-this", fixture.clientSecret);
+            assertThat(response.body()).doesNotContain("never-store-this", fixture.clientSecret);
             assertThat(coordinator.store().listSessions(10, true)).extracting(BuildSessionRecord::mavenSubmission)
-                    .contains(record.mavenSubmission());
+                    .containsOnlyNulls();
         }
     }
 

@@ -63,6 +63,13 @@ it('opens the submitted Maven settings for the chosen run without following the 
   await dialog.getByRole('button', {name:'Close'}).click();
   await it.expect(group).toBeFocused();
   await it.expect(page).toHaveURL(/#sessions$/);
+  await page.route('**/api/v1/sessions/sess-origin/maven-submission', async route => {
+    await page.context().clearCookies();
+    await route.fulfill({status:401});
+  });
+  await local.click();
+  await it.expect(page.locator('dialog.submission-dialog')).toHaveCount(0);
+  await it.expect(page.getByRole('heading', {name:'Sign in to your dashboard'})).toBeVisible();
 });
 
 it('creates an independently managed pool on a narrow screen in one step', async ({coordinator:c,actorCalled,page}) => {

@@ -120,14 +120,12 @@ export async function mount(root, {api}) {
     history.before(steps.nav);
     slots.reset();
     steps.reset();
-    if (entry.operationOutcome === 'FAILED') {
-      api(path + '?after=0&limit=1&outcome=FAILED').then(([firstFailure]) => {
-        if (!firstFailure || !details.isConnected) return;
-        const hint = ({REGISTRATION_TIMEOUT:'Check the worker queue and registration deadline.', ACCESS_DENIED:'Check the saved credential and repository access.',
-          IDENTITY_UNVERIFIED:'Check the workflow ref and run identity.'})[firstFailure.diagnostic] || 'Inspect the first failed step and its source.';
-        details.querySelector('.first-failure').textContent = 'First failure · ' + firstFailure.step + ' · ' + hint;
-      }).catch(error => { if (details.isConnected) reportError(error); });
-    }
+    api(path + '?after=0&limit=1&outcome=FAILED').then(([firstFailure]) => {
+      if (!firstFailure || !details.isConnected) return;
+      const hint = ({REGISTRATION_TIMEOUT:'Check the worker queue and registration deadline.', ACCESS_DENIED:'Check the saved credential and repository access.',
+        IDENTITY_UNVERIFIED:'Check the workflow ref and run identity.'})[firstFailure.diagnostic] || 'Inspect the first failed step and its source.';
+      details.querySelector('.first-failure').textContent = 'First failure · ' + firstFailure.step + ' · ' + hint;
+    }).catch(error => { if (details.isConnected) reportError(error); });
   }
   function select(entry, button) {
     for (const other of list.querySelectorAll('[aria-pressed]')) other.setAttribute('aria-pressed', String(other === button));
