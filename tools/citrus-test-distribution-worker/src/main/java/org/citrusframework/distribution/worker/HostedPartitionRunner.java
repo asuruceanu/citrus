@@ -16,12 +16,15 @@
 
 package org.citrusframework.distribution.worker;
 
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
@@ -96,13 +99,7 @@ final class HostedPartitionRunner implements PartitionRunner {
             if (process.exitValue() != 0) throw new IOException("Isolated executor exited with status " + process.exitValue());
             var result = DistributionJson.fromJson(Files.readString(regular(output, "result.json", 4L << 20)), PartitionExecutionResult.class);
             try (var events = Files.newBufferedReader(regular(output, "events.jsonl", 256L << 20))) {
-                String line;
-                while ((line = events.readLine()) != null) {
-                    var event = DistributionJson.fromJson(line, WorkerTestEventPayload.class);
-                    if (!assignment.sessionId().equals(event.sessionId()) || !assignment.partitionId().equals(event.partitionId())
-                            || assignment.attempt() != event.attempt()) throw new IOException("Unrelated partition result");
-                    sink.accept(event);
-                }
+                replayEvents(events, assignment, sink);
             }
             for (var file : result.outputArtifacts()) {
                 if (!assignment.outputPaths().contains(file.relativePath())) throw new IOException("Undeclared partition output");
@@ -144,6 +141,40 @@ final class HostedPartitionRunner implements PartitionRunner {
                 } catch (IOException e) {
                     System.getLogger(HostedPartitionRunner.class.getName()).log(System.Logger.Level.WARNING, "Could not remove partition exchange");
                 }
+            }
+        }
+    }
+
+    static void replayEvents(BufferedReader events, PartitionAssignPayload assignment,
+                             Consumer<WorkerTestEventPayload> sink) throws IOException {
+        var pending = new ArrayList<WorkerTestEventPayload>();
+        int pendingBytes = 0;
+        try {
+            String line;
+            while ((line = events.readLine()) != null) {
+                var event = DistributionJson.fromJson(line, WorkerTestEventPayload.class);
+                if (!assignment.sessionId().equals(event.sessionId()) || !assignment.partitionId().equals(event.partitionId())
+                        || assignment.attempt() != event.attempt()) {
+                    throw new IOException("Unrelated partition result");
+                }
+                if (sink instanceof ForkedPartitionRunner.BatchSink batches) {
+                    int eventBytes = line.getBytes(StandardCharsets.UTF_8).length;
+                    if (!pending.isEmpty() && (pending.size() == WorkerWsMessage.MAX_BATCH_EVENTS
+                            || pendingBytes + eventBytes > ForkedPartitionRunner.EVENT_BATCH_BYTES)) {
+                        var ready = List.copyOf(pending);
+                        pending.clear();
+                        batches.send(ready);
+                        pendingBytes = 0;
+                    }
+                    pending.add(event);
+                    pendingBytes += eventBytes;
+                } else {
+                    sink.accept(event);
+                }
+            }
+        } finally {
+            if (!pending.isEmpty() && sink instanceof ForkedPartitionRunner.BatchSink batches) {
+                batches.send(List.copyOf(pending));
             }
         }
     }

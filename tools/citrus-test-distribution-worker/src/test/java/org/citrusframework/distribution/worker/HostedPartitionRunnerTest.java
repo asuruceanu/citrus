@@ -16,6 +16,9 @@
 
 package org.citrusframework.distribution.worker;
 
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.StringReader;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -23,7 +26,11 @@ import java.util.List;
 import java.util.Map;
 
 import org.citrusframework.distribution.cache.BlobCacheDirectory;
+import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.model.ArtifactRef;
+import org.citrusframework.distribution.model.PartitionAssignPayload;
+import org.citrusframework.distribution.model.TestOutcomeStatus;
+import org.citrusframework.distribution.model.WorkerWsMessage;
 import org.citrusframework.distribution.model.WorkerTestEventPayload;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -31,6 +38,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.platform.engine.CancellationToken;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class HostedPartitionRunnerTest {
     @TempDir Path work;
@@ -57,6 +65,48 @@ class HostedPartitionRunnerTest {
         assertThat(command).contains("--network=none","--read-only","--cap-drop=ALL","--user=10002:10002");
         assertThat(command.stream().filter("--mount"::equals)).hasSize(2);
         assertThat(command.toString()).doesNotContain("docker.sock", "ctd-supervisor", "GITHUB_", "--privileged");
+    }
+
+    @Test
+    void replaysBoundedBatchesInFileOrderAndSupportsSingleEventSinks() throws Exception {
+        var assignment = new PartitionAssignPayload("partition", "session", 1, List.of(), Map.of(), List.of());
+        var events = new ArrayList<WorkerTestEventPayload>();
+        var file = new StringBuilder();
+        for (int i = 0; i < WorkerWsMessage.MAX_BATCH_EVENTS + 4; i++) {
+            // Two large UTF-8 names fit individually but exceed the byte limit together.
+            var name = i >= WorkerWsMessage.MAX_BATCH_EVENTS + 1 ? "界".repeat(10_000) + i : "test" + i;
+            var event = new WorkerTestEventPayload("partition", "session", 1, "unit", "Test", name,
+                    TestOutcomeStatus.PASSED, 1, null, null, List.of());
+            events.add(event);
+            file.append(DistributionJson.toJson(event)).append('\n');
+        }
+
+        var batches = new ArrayList<List<WorkerTestEventPayload>>();
+        HostedPartitionRunner.replayEvents(new BufferedReader(new StringReader(file.toString())), assignment,
+                (ForkedPartitionRunner.BatchSink) batches::add);
+        assertThat(batches).extracting(List::size).containsExactly(WorkerWsMessage.MAX_BATCH_EVENTS, 2, 1, 1);
+        assertThat(batches.stream().flatMap(List::stream).toList()).containsExactlyElementsOf(events);
+
+        var singles = new ArrayList<WorkerTestEventPayload>();
+        HostedPartitionRunner.replayEvents(new BufferedReader(new StringReader(file.toString())), assignment, singles::add);
+        assertThat(singles).containsExactlyElementsOf(events);
+    }
+
+    @Test
+    void rejectsAnotherAttemptsEventAndKeepsTheValidatedPrefix() {
+        var assignment = new PartitionAssignPayload("partition", "session", 1, List.of(), Map.of(), List.of());
+        var lines = new StringBuilder();
+        for (int attempt : List.of(1, 2)) {
+            var event = new WorkerTestEventPayload("partition", "session", attempt, "unit", "Test", "test",
+                    TestOutcomeStatus.PASSED, 1, null, null, List.of());
+            lines.append(DistributionJson.toJson(event)).append('\n');
+        }
+        var batches = new ArrayList<List<WorkerTestEventPayload>>();
+        var reader = new BufferedReader(new StringReader(lines.toString()));
+        assertThatThrownBy(() -> HostedPartitionRunner.replayEvents(reader, assignment,
+                (ForkedPartitionRunner.BatchSink) batches::add)).isInstanceOf(IOException.class);
+        assertThat(batches).singleElement().satisfies(batch ->
+                assertThat(batch).extracting(WorkerTestEventPayload::attempt).containsExactly(1));
     }
 
     @Test
