@@ -1082,6 +1082,11 @@ function renderLocationCounts(counts) {
   return counts?.local > 0 ? html`<div class="kpi-meta">Distinct tests · ${counts.local.toLocaleString()} local · ${counts.workers.toLocaleString()} on workers</div>` : null;
 }
 
+function gitLabel(value) {
+  const label = value?.trim();
+  return label && label.toLowerCase() !== 'unknown' ? label : '—';
+}
+
 function renderRunGroup(group, showActions) {
   const expanded = state.expandedRunGroups.has(group.runGroup);
   const shards = group.shards;
@@ -1094,8 +1099,8 @@ function renderRunGroup(group, showActions) {
   const tests = shards.reduce((sum, shard) => sum + shard.totalTests, 0);
   const startedAt = Math.min(...shards.map(s => s.startedAt));
   const finishedAt = counts.has('RUNNING') ? Date.now() : Math.max(...shards.map(s => s.finishedAt));
-  const branches = new Set(shards.map(s => s.gitBranch || 'local'));
-  const commits = new Set(shards.map(s => s.gitCommit));
+  const branches = new Set(shards.map(s => gitLabel(s.gitBranch)));
+  const commits = new Set(shards.map(s => gitLabel(s.gitCommit)));
   const action = expanded ? 'Hide' : 'Show';
   return html`<tr class="shard-group-row">
     <td>
@@ -1109,8 +1114,8 @@ function renderRunGroup(group, showActions) {
           renderApp();
         }}>${action} ${shards.length} ${shards.length === 1 ? 'shard' : 'shards'}</button>
     </td>
-    <td>${branches.size === 1 ? shards[0].gitBranch || 'local' : 'Multiple branches'}
-      <div class="shard-group-id mono">${commits.size === 1 ? (shards[0].gitCommit || '').slice(0, 10) : 'Multiple commits'}</div>
+    <td>${branches.size === 1 ? gitLabel(shards[0].gitBranch) : 'Multiple branches'}
+      <div class="shard-group-id mono">${commits.size === 1 ? gitLabel(shards[0].gitCommit).slice(0, 10) : 'Multiple commits'}</div>
     </td>
     <td><div class="shard-status-list">${[...counts].map(([status, count]) => html`
       <span class=${'badge badge-' + status.toLowerCase()}>${count} ${status.toLowerCase()}</span>
@@ -1191,8 +1196,8 @@ function renderSessionsTable(rows, showActions = false) {
                   ` : null}
                 </td>
                 <td>
-                  <div style="font-weight:600">${s.gitBranch || 'local'}</div>
-                  <div class="mono" style="font-size:11.5px;color:var(--text-muted)">${(s.gitCommit || '').slice(0, 10) || 'working-tree'}</div>
+                  <div style="font-weight:600">${gitLabel(s.gitBranch)}</div>
+                  <div class="mono" style="font-size:11.5px;color:var(--text-muted)">${gitLabel(s.gitCommit).slice(0, 10)}</div>
                 </td>
                 <td title=${s.failureReason || ''}>${statusBadge(s.status)}</td>
                 <td>
@@ -1970,7 +1975,7 @@ function renderSessionDetail() {
           </h1>
           <p class="page-subtitle">
             Project <strong>${session.projectName || 'citrus'}</strong>
-            ${Array.isArray(session.modules) && session.modules.length > 0 ? html` · <span class="session-modules" title=${session.modules.join('\n')}>${modulesLabel(session)}</span>` : null}${' '}· Branch <strong class="mono">${session.gitBranch || 'local'}</strong> · Commit <code class="mono">${session.gitCommit || 'HEAD'}</code> · Started ${formatAgo(session.startedAt)}
+            ${Array.isArray(session.modules) && session.modules.length > 0 ? html` · <span class="session-modules" title=${session.modules.join('\n')}>${modulesLabel(session)}</span>` : null}${' '}· Branch <strong class="mono">${gitLabel(session.gitBranch)}</strong> · Commit <code class="mono">${gitLabel(session.gitCommit)}</code> · Started ${formatAgo(session.startedAt)}
           </p>
         </div>
 
@@ -1988,8 +1993,8 @@ function renderSessionDetail() {
                 selected: session.sessionId, recentLimit: 8,
                 options: [...state.sessions].sort((a, b) => b.startedAt - a.startedAt).map(s => ({
                   key: s.sessionId, label: s.projectName || s.sessionId, status: s.status,
-                  detail: [s.gitBranch, s.startedAt && new Date(s.startedAt).toLocaleString(), s.sessionId].filter(Boolean).join(' · '),
-                  commit: s.gitCommit
+                  detail: [gitLabel(s.gitBranch), s.startedAt && new Date(s.startedAt).toLocaleString(), s.sessionId].filter(Boolean).join(' · '),
+                  commit: gitLabel(s.gitCommit)
                 })),
                 onSelect: id => loadSessionDetail(id)
               })}>Switch session</button>
@@ -3399,8 +3404,8 @@ function renderHistoryRuns(details) {
                     <li class="history-run-group">
                       <div class="history-run-session">
                         <div>
-                          <div class="history-run-session-title">${recent.gitBranch || 'Session'}
-                            ${recent.gitCommit ? html`<code>${recent.gitCommit.slice(0, 8)}</code>` : null}
+                          <div class="history-run-session-title">${gitLabel(recent.gitBranch)}
+                            <code>${gitLabel(recent.gitCommit).slice(0, 8)}</code>
                           </div>
                           <div class="history-test-context">${recent.recordedAt > 0 ? new Date(recent.recordedAt).toLocaleString() : ''}
                             ${recent.sessionId ? html`<span class="mono"> · ${recent.sessionId}</span>` : null}

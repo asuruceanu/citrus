@@ -9,9 +9,9 @@ export async function installTestProvisioner(directory: string) {
     'org.citrusframework.distribution.coordinator.FakeWorkerProvisioner\n');
 }
 
-export async function serveRetryOrigins(page: Page) {
+export async function serveRetryOrigins(page: Page, git: { gitBranch?: string, gitCommit?: string } = {}) {
   const at = Date.now() - 3000;
-  const session = {sessionId:'sess-origin', projectName:'Origin fixture', status:'PASSED', startedAt:at,
+  const session = {...git, sessionId:'sess-origin', projectName:'Origin fixture', status:'PASSED', startedAt:at,
     finishedAt:at+2000, submissionOrigin:'local', modules:['tests'], totalTests:1, passedTests:1};
   const workers = [{workerId:'shared-worker', origin:'github-actions', state:'IDLE', poolId:'pool', capabilities:{}, registeredAt:at},
     {workerId:'old-worker', state:'OFFLINE', poolId:'pool', capabilities:{}, registeredAt:at}];
