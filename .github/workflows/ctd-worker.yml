@@ -30,7 +30,9 @@ jobs:
 
   worker:
     needs: validate
-    environment: ctd-${{ inputs.pool }}
+    environment:
+      name: ctd-${{ inputs.pool }}
+      deployment: false
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     permissions:
