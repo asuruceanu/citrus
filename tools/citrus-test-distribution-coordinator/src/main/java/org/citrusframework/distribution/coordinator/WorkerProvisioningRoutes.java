@@ -16,6 +16,7 @@
 
 package org.citrusframework.distribution.coordinator;
 
+import java.util.HashMap;
 import java.util.Map;
 
 import io.vertx.ext.web.Router;
@@ -31,9 +32,16 @@ import org.citrusframework.distribution.store.JdbcWorkerReservationStore.Configu
 record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoordinator coordinator,
                                 DistributionCoordinatorConfig config) {
     record Binding(String providerId, String runnerProfile, Map<String, String> settings, int maxConcurrentWorkers,
-                   Long registrationTimeoutMs, long expectedRevision) {
+                   Long registrationTimeoutMs, long expectedRevision, Integer maxSlotsPerWorker) {
         Binding {
             settings = settings == null ? Map.of() : Map.copyOf(settings);
+        }
+
+        int slotLimit() {
+            if (maxSlotsPerWorker != null && maxSlotsPerWorker != 1 && maxSlotsPerWorker != 2) {
+                throw new IllegalArgumentException("maxSlotsPerWorker must be 1 or 2");
+            }
+            return maxSlotsPerWorker == null ? 1 : maxSlotsPerWorker;
         }
     }
     record Resume(String projectName, String gitCommit, String poolId) {}
@@ -105,7 +113,8 @@ record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoo
                 return Map.of("mode", "on-demand", "revision", stored.provisioningRevision(), "configuration", binding);
             }
             return Map.of("mode", "on-demand", "providerId", binding.providerId(), "maxConcurrentWorkers",
-                    binding.maxConcurrentWorkers(), "registrationTimeoutMs", binding.registrationTimeoutMs());
+                    binding.maxConcurrentWorkers(), "maxSlotsPerWorker", binding.maxSlotsPerWorker(),
+                    "registrationTimeoutMs", binding.registrationTimeoutMs());
         }));
         router.post(pool + "/validate").handler(ctx -> http.respond(ctx, 200, () -> validate(ctx)));
         router.post("/api/v1/provisioning/validate").handler(ctx -> http.respond(ctx, 200, () -> validate(ctx)));
@@ -119,6 +128,7 @@ record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoo
     private Object validate(RoutingContext ctx) {
         if (http.identity(ctx).machine()) throw new JdbcBrowserSessionStore.Forbidden();
         var binding = DistributionJson.fromJson(ctx.body().asString(), Binding.class);
+        binding.slotLimit();
         var provider = coordinator.providers.require(binding.providerId());
         var audit = coordinator.store().provisioningAudit();
         String operation = audit.beginValidation(ctx.pathParam("poolId"), http.identity(ctx).owner(), now());
@@ -128,14 +138,17 @@ record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoo
     }
 
     static Configuration configuration(WorkerProvisionerRegistry providers, Binding binding) {
+        int slots = binding.slotLimit();
         var provider = providers.require(binding.providerId());
         var descriptor = provider.descriptor();
         var profile = descriptor.profiles().get(binding.runnerProfile());
         if (profile == null) throw new IllegalArgumentException("Unknown runner profile");
         var errors = provider.validate(binding.settings());
         if (!errors.isEmpty()) throw new IllegalArgumentException("Invalid provider settings: " + errors);
+        var settings = new HashMap<>(provider.snapshot(binding.settings()));
+        settings.put("maxSlotsPerWorker", Integer.toString(slots));
         return new Configuration(descriptor.id(), binding.runnerProfile(), profile.version(), profile.capabilities(),
-                provider.snapshot(binding.settings()), binding.maxConcurrentWorkers(), binding.registrationTimeoutMs() == null ? 600_000 : binding.registrationTimeoutMs());
+                settings, binding.maxConcurrentWorkers(), binding.registrationTimeoutMs() == null ? 600_000 : binding.registrationTimeoutMs());
     }
 
     private long now() {

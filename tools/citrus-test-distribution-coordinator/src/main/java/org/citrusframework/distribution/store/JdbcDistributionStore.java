@@ -110,7 +110,7 @@ public class JdbcDistributionStore implements DistributionStore {
     /** Largest compressed failure output kept; the HSQLDB column holds exactly this much. */
     static final int MAX_OUTPUT_GZ_BYTES = 4 * 1024 * 1024;
 
-    private static final String POOL_COLUMNS = "display_name, capabilities_json, priority_order, created_at, updated_at, split_ahead_workers, pool_id";
+    private static final String POOL_COLUMNS = "display_name, capabilities_json, priority_order, created_at, updated_at, split_ahead_workers, max_slots_per_worker, pool_id";
     private static final String SELECT_POOLS = "SELECT " + POOL_COLUMNS + """
             , provisioning_revision, max_concurrent_workers,
               (SELECT r.provider_id FROM dist_worker_pool_revisions r
@@ -199,7 +199,7 @@ public class JdbcDistributionStore implements DistributionStore {
         this.upsertAgentPoolSql = UpsertStatement.sql(dialect, "dist_agent_pools", List.of(col("pool_id", "VARCHAR(64)")),
                 List.of(col("display_name", "VARCHAR(255)"), col("capabilities_json", longText),
                         col("priority_order", "INT"), col("created_at", "BIGINT"), col("updated_at", "BIGINT"),
-                        col("split_ahead_workers", "INT")));
+                        col("split_ahead_workers", "INT"), col("max_slots_per_worker", "INT")));
         this.upsertUsageSampleSql = UpsertStatement.sql(dialect, "dist_usage_samples",
                 List.of(col("sampled_at", "BIGINT")), List.of(col("payload_json", longText)));
         this.upsertWorkerSql = UpsertStatement.sql(dialect, "dist_workers", List.of(col("worker_id", "VARCHAR(128)")),
@@ -786,6 +786,7 @@ public class JdbcDistributionStore implements DistributionStore {
                 ps.setLong(5, pool.createdAt());
                 ps.setLong(6, pool.updatedAt());
                 ps.setInt(7, pool.splitAheadWorkers());
+                ps.setObject(8, pool.maxSlotsPerWorker(), java.sql.Types.INTEGER);
                 ps.executeUpdate();
             }
         });
@@ -810,7 +811,7 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     static void insertPool(Connection conn, AgentPoolRecord pool) throws SQLException {
-        writePool(conn, "INSERT INTO dist_agent_pools (" + POOL_COLUMNS + ") VALUES (?, ?, ?, ?, ?, ?, ?)", pool);
+        writePool(conn, "INSERT INTO dist_agent_pools (" + POOL_COLUMNS + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)", pool);
     }
 
     private static int writePool(Connection conn, String sql, AgentPoolRecord pool) throws SQLException {
@@ -821,7 +822,8 @@ public class JdbcDistributionStore implements DistributionStore {
             ps.setLong(4, pool.createdAt());
             ps.setLong(5, pool.updatedAt());
             ps.setInt(6, pool.splitAheadWorkers());
-            ps.setString(7, pool.poolId());
+            ps.setObject(7, pool.maxSlotsPerWorker(), java.sql.Types.INTEGER);
+            ps.setString(8, pool.poolId());
             return ps.executeUpdate();
         }
     }
@@ -859,7 +861,8 @@ public class JdbcDistributionStore implements DistributionStore {
                 DistributionJson.fromJson(rs.getString("capabilities_json"), STRING_MAP_TYPE),
                 rs.getInt("priority_order"), rs.getLong("created_at"), rs.getLong("updated_at"),
                 rs.getInt("split_ahead_workers"), (Long) rs.getObject("provisioning_revision"),
-                (Integer) rs.getObject("max_concurrent_workers"), rs.getString("provider_id"));
+                (Integer) rs.getObject("max_concurrent_workers"), rs.getString("provider_id"),
+                (Integer) rs.getObject("max_slots_per_worker"));
     }
 
     @Override
@@ -1742,7 +1745,8 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     @Override
-    public boolean hasAssignment(String sessionId, String partitionId, int attempt, String workerId, String poolId, String keyId) {
+    public boolean hasAssignment(String sessionId, String partitionId, int attempt, String workerId, String poolId, String keyId,
+                          String reservationId, boolean overflowSlot) {
         try (var conn = connection(); var query = conn.prepareStatement(
                 "SELECT event_json FROM dist_events WHERE session_id=? AND partition_id=? AND is_assignment=TRUE")) {
             query.setString(1, sessionId);
@@ -1750,7 +1754,12 @@ public class JdbcDistributionStore implements DistributionStore {
             try (var rows = query.executeQuery()) {
                 while (rows.next()) {
                     var event = DistributionJson.fromJson(rows.getString(1), CoordinatorEvent.class);
-                    if ("partition.assigned".equals(event.type()) && workerId.equals(event.workerId())
+                    // Old managed assignments were primary-only. Unmanaged journals retain their worker-level scope.
+                    Object assignedReservation = event.data().get("reservationId");
+                    boolean sameSlot = assignedReservation == null
+                            ? reservationId == null || !overflowSlot
+                            : assignedReservation.equals(reservationId) && Boolean.valueOf(overflowSlot).equals(event.data().get("overflowSlot"));
+                    if (sameSlot && "partition.assigned".equals(event.type()) && workerId.equals(event.workerId())
                             && event.data().get("attempt") instanceof Number number && number.intValue() == attempt
                             && poolId.equals(event.data().get("poolId")) && keyId.equals(event.data().get("registrationKeyId"))) return true;
                 }

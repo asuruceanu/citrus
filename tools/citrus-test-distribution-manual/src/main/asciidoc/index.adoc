@@ -447,6 +447,17 @@ from 14m 24s to 12m 10s.
 [[tools-test-distribution-pool-selection]]
 === Selecting an on-demand worker pool
 
+Each runner starts with one execution slot. To opt in for new sessions, open the pool's *Manage* → *Configure provisioning*
+and set *Execution slots per worker* to *2*. The provisioning API accepts the numeric field `maxSlotsPerWorker` alongside
+`maxConcurrentWorkers`. The latter counts runners: a limit of three runners with two slots allows up to six concurrent
+partitions. Modules in the same Maven build session can use the two slots concurrently. Partitions marked isolated
+each require a separate runner from other isolated partitions.
+
+The coordinator binds the setting to the session's pool revision and returns it in the reservation identity receipt.
+Use a supervisor image that supports two hosted slots before enabling the setting. For GitHub Actions, publish the
+updated worker image and update the reviewed workflow digest as described in the Docker operator guide.
+See <<tools-test-distribution-workers>> for the equivalent setting on independently managed pools.
+
 Use the stable pool ID from *Worker Pools*. The build's API credential needs run submission permission, and the coordinator must allow its client ID to use the pool. Set `CITRUS_DIST_POOL_USE_GRANTS` on the coordinator to a JSON map from pool ID to the allowed client IDs, for example `{"abcd1234":["build-client-id"]}`, and restart it.
 The Maven extension passes the selection to both Surefire and Failsafe in every module.
 
@@ -1202,11 +1213,11 @@ own sessions get `403`.
 
 |`/api/v1/agent-pools`
 |`GET` / `POST`
-|List pools in priority order or create a pool. Set `generateRegistrationKey` to `true` to receive its first key. The optional `splitAheadWorkers` (0 to 100, default 0) sets the pool's split-ahead headroom.
+|List pools in priority order or create a pool. Set `generateRegistrationKey` to `true` to receive its first key. The optional `splitAheadWorkers` (0 to 100, default 0) sets the pool's split-ahead headroom. For an independently managed pool, set `maxSlotsPerWorker` to `1` or `2` to override the worker environment.
 
 |`/api/v1/agent-pools/:poolId`
 |`GET` / `PUT` / `DELETE`
-|Read the pool and its key metadata, replace its display name, capability map, and `splitAheadWorkers`, or delete it.
+|Read the pool and its key metadata, replace its display name, capability map, and `splitAheadWorkers`, or delete it. On PUT, omit `maxSlotsPerWorker` to preserve the independent pool's current setting or send `null` to restore the worker fallback.
 
 |`/api/v1/agent-pools/priority`
 |`PUT`
@@ -1239,10 +1250,13 @@ include::web-ui.adoc[leveloffset=+1]
 [[tools-test-distribution-workers]]
 == Test Distribution Workers
 
-A worker connects to a coordinator over an outbound WebSocket, downloads the files it needs, executes one test
-partition at a time and streams results back. The Docker image can run a second worker JVM in the same container as a
-standby slot (`CITRUS_DIST_WORKER_MAX_SLOTS=2`), which lets the container take a second partition when work is queued. The worker is a runnable jar; run it on a dedicated machine, in a CI job
-or in a container.
+Each worker slot connects to a coordinator over an outbound WebSocket, downloads its inputs, executes one partition
+at a time and streams results back. Run the worker JAR on a dedicated machine, in a CI job or in a container.
+
+For an independently managed pool, choose *Execution slots per worker* under *Scheduling options* when creating the pool,
+or open *Manage* to edit it. An explicit *1* or *2* takes precedence over the worker environment. The default,
+*Use worker setting*, reads `CITRUS_DIST_WORKER_MAX_SLOTS` and uses one slot if the variable is unset.
+Drain and restart existing workers to pick up the saved setting. Reducing the pool limit to one stops new assignments to the second slot immediately and allows its current partition to finish. Each two-slot worker runs a second JVM under the same worker ID.
 
 For a pooled worker, create a <<tools-test-distribution-agent-pools,worker pool>> first and copy its ID and a
 one-time registration secret from the pool page. Open *Registration Keys* and copy the matching *Key ID*. Export all three settings before starting the worker.
@@ -1370,15 +1384,16 @@ worker image with the required software.
 
 Set JVM options for the worker with `CITRUS_DIST_WORKER_JAVA_OPTS`, for example
 `-e CITRUS_DIST_WORKER_JAVA_OPTS="-Xmx2g -XX:+UseZGC"`. The entrypoint splits the value on whitespace (quoting is not
-supported) and puts it before `-jar` for the worker JVM, and for both slot JVMs when `CITRUS_DIST_WORKER_MAX_SLOTS=2`.
-It does not reach the forked test JVMs; set their options with `CITRUS_DIST_WORKER_FORK_JVM_ARGS`
+supported). With two slots, both worker JVMs receive these options, except that only the primary receives JDWP
+debugger options. Relative `-javaagent` JAR paths resolve from the primary's launch directory.
+Set forked test JVM options with `CITRUS_DIST_WORKER_FORK_JVM_ARGS`
 (see <<tools-test-distribution-worker-execution>>).
 
 WARNING: Do not use `JAVA_TOOL_OPTIONS` for worker JVM options. The worker passes its environment to every test JVM
-it forks, so the options would also apply to the tests.
+it forks, so the options would also apply to the tests. If an environment-wide JVM option loads a Java agent, use an absolute path to the agent JAR because each slot has its own working directory.
 
 The image sets `CITRUS_DIST_WORKER_CACHE_DIR=/var/lib/citrus/cache`. For the Compose stack with a coordinator,
-PostgreSQL and eight workers, and for the settings only the image reads (`CITRUS_DIST_WORKER_MAX_SLOTS` and others), see
+PostgreSQL and eight workers, including image-specific environment settings, see
 `tools/citrus-test-distribution/docker/README.md`.
 
 [[tools-test-distribution-worker-configuration]]
@@ -1427,6 +1442,11 @@ reports a missing value. Blank values count as unset; invalid values stop the wo
 |`CITRUS_DIST_WORKER_POOL` / `citrus.test.distribution.worker.pool`
 |Required
 |ID of the pool to join.
+
+|-
+|`CITRUS_DIST_WORKER_MAX_SLOTS`
+|`1`
+|Execution slots for an independently managed worker when the pool uses *Use worker setting*. Accepts `1` or `2`.
 
 |`-k`, `--registration-key`
 |`CITRUS_DIST_WORKER_REGISTRATION_KEY` / `citrus.test.distribution.worker.registrationKey`
@@ -1637,7 +1657,7 @@ in every case, use `kill -9`, `docker kill`, or `docker compose kill`.
 To retire a worker without stopping its process from outside, call `POST /api/v1/workers/:workerId/drain` or use the
 *Drain* button in the Workers view. The worker finishes its partition (within the drain
 timeout) and exits with code 0 without reconnecting. A worker with two slots
-(`CITRUS_DIST_WORKER_MAX_SLOTS=2`) registers both slots under one worker ID, so the drain reaches both, and the process
+registers both slots under one worker ID, so the drain reaches both, and the process
 exits once both slots have finished. A drain cannot be undone.
 
 [[tools-test-distribution-output]]

@@ -81,11 +81,24 @@ it('creates an independently managed pool on a narrow screen in one step', async
   await page.getByLabel('Pool name').fill('Local CI');
   await page.getByText('Scheduling options',{exact:true}).click();
   await page.getByLabel('Split-ahead headroom').fill('2');
+  const slots = page.getByRole('combobox',{name:'Execution slots per worker',exact:true});
+  await it.expect(slots).toHaveValue('');
+  await slots.selectOption('2');
   await page.getByRole('button',{name:'Create pool',exact:true}).click();
   const row = page.getByRole('row').filter({hasText:'Local CI'});
   await it.expect(row.getByText('Independently managed')).toBeVisible();
   await row.getByRole('button',{name:'Manage'}).click();
   await it.expect(page.getByLabel('Split-ahead headroom')).toHaveValue('2');
+  await it.expect(slots).toHaveValue('2');
+  for (const value of ['1', '']) {
+    await slots.selectOption(value);
+    const saved = page.waitForResponse(response =>
+      response.request().method() === 'PUT' && response.url().includes('/api/v1/agent-pools/'));
+    await page.getByRole('button',{name:'Save',exact:true}).click();
+    it.expect((await saved).ok()).toBe(true);
+    await page.reload();
+    await it.expect(slots).toHaveValue(value);
+  }
 });
 
 it.use({workerProvisioning:true});
@@ -126,6 +139,9 @@ it('creates a pool on demand, preserves the draft across Back and checks both in
   await it.expect(page.getByLabel('Pool name')).toHaveValue('Integration workers');
   await page.getByRole('button',{name:/Continue to provider/}).click();
   await page.getByRole('combobox',{name:'Provider',exact:true}).selectOption('fake');
+  const slots = page.getByRole('combobox',{name:'Execution slots per worker',exact:true});
+  await it.expect(slots).toHaveValue('1');
+  await slots.selectOption('2');
   await page.getByRole('spinbutton',{name:'Maximum concurrent workers',exact:true}).fill('3');
   await page.getByRole('button',{name:'Check configuration'}).click();
   await it.expect(page.getByText('Configuration verified.')).toBeVisible();
@@ -135,6 +151,7 @@ it('creates a pool on demand, preserves the draft across Back and checks both in
   await row.getByRole('button',{name:'Manage'}).click();
   await page.getByRole('button',{name:'Configure provisioning'}).click();
   await it.expect(page.getByRole('spinbutton',{name:'Maximum concurrent workers',exact:true})).toHaveValue('3');
+  await it.expect(slots).toHaveValue('2');
   await it.expect(page.getByRole('combobox',{name:'Provider',exact:true})).toHaveCount(0);
   await page.getByRole('spinbutton',{name:'Maximum concurrent workers',exact:true}).fill('9');
   await page.getByRole('button',{name:'Cancel',exact:true}).click();

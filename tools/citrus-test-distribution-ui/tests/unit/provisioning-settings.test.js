@@ -17,6 +17,17 @@ test('restores saved settings and associates permission diagnostics with their f
   expect(editable({...provider,version:2})).toBe(false);
 });
 
+test('defaults to one execution slot and edits a saved two-slot pool', () => {
+  expect(draftBinding(provider).maxSlotsPerWorker).toBe(1);
+  const binding = draftBinding(provider, {configuration:{settings:{maxSlotsPerWorker:'2'}}});
+  const root = editor({binding},[provider],()=>{},()=>{},()=>{});
+  const select = root.querySelector('select[name=maxSlotsPerWorker]');
+  expect(select.value).toBe('2');
+  select.value = '1';
+  select.dispatchEvent(new Event('change'));
+  expect(binding.maxSlotsPerWorker).toBe(1);
+});
+
 test('reports the origins recorded with the observation', () => {
   expect(originLabel([null])).toBe('Unknown');
   expect(originLabel(['github-actions','local'])).toBe('Mixed origins');

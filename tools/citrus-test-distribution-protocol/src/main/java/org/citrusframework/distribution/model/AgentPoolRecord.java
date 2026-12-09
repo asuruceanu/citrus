@@ -28,8 +28,23 @@ public record AgentPoolRecord(
         int splitAheadWorkers,
         Long provisioningRevision,
         Integer maxConcurrentWorkers,
-        String providerId
+        String providerId,
+        Integer maxSlotsPerWorker
 ) {
+
+    public AgentPoolRecord(
+            String poolId,
+            String displayName,
+            Map<String, String> capabilities,
+            int priorityOrder,
+            long createdAt,
+            long updatedAt,
+            int splitAheadWorkers,
+            Long provisioningRevision,
+            Integer maxConcurrentWorkers, String providerId) {
+        this(poolId, displayName, capabilities, priorityOrder, createdAt,
+                updatedAt, splitAheadWorkers, provisioningRevision, maxConcurrentWorkers, providerId, null);
+    }
 
     public AgentPoolRecord(
             String poolId,
@@ -56,6 +71,9 @@ public record AgentPoolRecord(
     }
 
     public AgentPoolRecord {
+        if (maxSlotsPerWorker != null && (maxSlotsPerWorker < 1 || maxSlotsPerWorker > 2)) {
+            throw new IllegalArgumentException("maxSlotsPerWorker must be 1 or 2");
+        }
         capabilities = capabilities == null ? Map.of() : Map.copyOf(capabilities);
     }
 }

@@ -2510,6 +2510,7 @@ function newPoolDraft(pool) {
     displayName: pool?.displayName || '',
     edited: false,
     splitAheadWorkers: String(pool?.splitAheadWorkers ?? 0),
+    maxSlotsPerWorker: pool?.maxSlotsPerWorker ?? null,
     capabilities: { chips: { ...pool?.capabilities }, input: '' }
   };
 }
@@ -2701,6 +2702,7 @@ function saveAgentPool(e) {
   }
   const headroom = Number(draft.splitAheadWorkers);
   const request = { displayName, capabilities: draft.capabilities.chips, splitAheadWorkers: headroom };
+  if (state.poolDetail?.pool?.provisioningRevision == null) request.maxSlotsPerWorker = draft.maxSlotsPerWorker;
   runPoolMutation('save worker pool', async isCurrent => {
     if (!poolId) {
       await apiPost(AGENT_POOLS_API, request);
@@ -2881,7 +2883,7 @@ function provisioningCard() {
     const name = state.providerCatalogue.find(provider => provider.id === saved.providerId)?.displayName || originLabel([saved.providerId]);
     return html`<section class="card"><div class="card-header"><h2>Worker provisioning</h2></div>
       <div class="card-body"><strong class="provider-identity">${originIcon(originLabel([saved.providerId]))} ${name} · On demand</strong>
-      <p>Maximum ${saved.maxConcurrentWorkers} workers · Registration timeout ${saved.registrationTimeoutMs / 60000} min</p>
+      <p>Maximum ${saved.maxConcurrentWorkers} workers · Slots per worker ${saved.settings?.maxSlotsPerWorker ?? saved.maxSlotsPerWorker ?? 1} · Registration timeout ${saved.registrationTimeoutMs / 60000} min</p>
       ${permissions().admin ? html`<button class="btn" onClick=${() => {
         current.configuring = true; current.edited = true; renderApp();
       }}>Configure provisioning</button>` : html`<p>An administrator can update provisioning settings.</p>`}</div></section>`;
@@ -2946,6 +2948,7 @@ function renderAgentPoolForm() {
   const draft = state.poolDraft;
   const pool = state.poolDetail?.pool;
   if (!pool && draft.configure) return provisioningCard();
+  const independent = pool ? pool.provisioningRevision == null : draft.mode !== 'on-demand';
   const scheduling = html`<div class="pool-grid">
         ${renderCapabilityEditor({
           label: 'Mandatory capabilities', id: 'pool-capabilities', editor: draft.capabilities, touched: draft.touched, disabled: busy,
@@ -2958,6 +2961,16 @@ function renderAgentPoolForm() {
             onInput=${e => { draft.splitAheadWorkers = e.target.value; draft.edited = true; }} />
           <small class="muted" id="pool-split-ahead-help">Extra batches per submission for workers you plan to add. Set before the build starts. 0 = split as today.</small>
         </label>
+        ${independent ? html`<label class="dashboard-label" for="pool-slots">Execution slots per worker
+          <select id="pool-slots" class="search-input" data-focus-id="pool-slots" name="maxSlotsPerWorker" disabled=${busy}
+            onChange=${e => {
+              draft.maxSlotsPerWorker = e.target.value ? Number(e.target.value) : null;
+              draft.edited = true;
+            }}>
+            <option value="" selected=${draft.maxSlotsPerWorker == null}>Use worker setting</option>
+            ${[1, 2].map(n => html`<option value=${n} selected=${draft.maxSlotsPerWorker === n}>${n}</option>`)}
+          </select>
+        </label>` : null}
       </div>`;
   return html`
     <section class=${pool ? 'card' : 'card pool-wizard'}>

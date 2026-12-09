@@ -90,6 +90,8 @@ jobs:
           npm test
           npx playwright install --with-deps chromium
           npm run test:e2e
+      - name: Verify hosted worker slot startup and drain
+        run: bash tools/citrus-test-distribution/docker/tests/worker-slots.sh
       - name: Verify TLS, pool provisioning and worker transfers in Compose
         run: python3 tools/citrus-test-distribution/docker/tests/authentication.py
       - uses: actions/upload-artifact@v6

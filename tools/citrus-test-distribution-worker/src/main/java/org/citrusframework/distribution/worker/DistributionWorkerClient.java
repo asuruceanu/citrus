@@ -86,6 +86,8 @@ public final class DistributionWorkerClient implements AutoCloseable {
     private volatile boolean supportsTestOutput;
     private volatile ResultJournal resultOutbox;
     private final ActiveAssignmentTracker assignments = new ActiveAssignmentTracker();
+    private final CompletableFuture<Object> firstRegistrationSlotCount = new CompletableFuture<>();
+
     private volatile CountDownLatch registeredLatch = new CountDownLatch(1);
     private volatile CompletableFuture<Void> currentExecution = CompletableFuture.completedFuture(null);
 
@@ -187,6 +189,11 @@ public final class DistributionWorkerClient implements AutoCloseable {
     /** The shared blob client, or {@code null} before the first {@link #start()}. */
     CoordinatorBlobClient blobClient() {
         return blobClient;
+    }
+
+    /** Completes once with the independent pool policy, or null for a coordinator without a policy. */
+    CompletableFuture<Object> firstRegistrationSlotCount() {
+        return firstRegistrationSlotCount;
     }
 
     public boolean awaitRegistration(long timeout, TimeUnit unit) throws InterruptedException {
@@ -574,6 +581,7 @@ public final class DistributionWorkerClient implements AutoCloseable {
                                 interval, interval, TimeUnit.MILLISECONDS);
                     }
                     registeredLatch.countDown();
+                    firstRegistrationSlotCount.complete(message.payload().get("maxSlotsPerWorker"));
                     scheduler.execute(this::replayPendingResults);
                 }
             }

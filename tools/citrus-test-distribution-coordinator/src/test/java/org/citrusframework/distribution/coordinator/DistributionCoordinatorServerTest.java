@@ -301,6 +301,33 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    void independentPoolSlotsCanBeSetPreservedAndCleared() throws Exception {
+        try (var server = new DistributionCoordinatorServer(poolConfig().build())) {
+            AuthenticatedTestCluster.start(server);
+            String pools = server.baseUrl() + "/api/v1/agent-pools";
+            var created = api("POST", pools, Map.of("displayName", "Local", "maxSlotsPerWorker", 2));
+            assertThat(created.statusCode()).isEqualTo(201);
+            var pool = DistributionJson.fromJson(created.body(), SessionCoordinator.CreatedAgentPool.class).pool();
+            assertThat(pool.maxSlotsPerWorker()).isEqualTo(2);
+            String url = pools + "/" + pool.poolId();
+            var unchanged = api("PUT", url, Map.of("displayName", "Renamed"));
+            assertThat(DistributionJson.fromJson(unchanged.body(), AgentPoolSummary.class).maxSlotsPerWorker()).isEqualTo(2);
+            for (Object invalid : List.of(0, 3, "2", 1.5)) {
+                assertThat(api("PUT", url, Map.of("displayName", "Local", "maxSlotsPerWorker", invalid)).statusCode())
+                        .isEqualTo(400);
+            }
+            var lowered = api("PUT", url, Map.of("displayName", "Local", "maxSlotsPerWorker", 1));
+            assertThat(DistributionJson.fromJson(lowered.body(), AgentPoolSummary.class).maxSlotsPerWorker()).isOne();
+            var cleared = new java.util.HashMap<String, Object>();
+            cleared.put("displayName", "Local");
+            cleared.put("maxSlotsPerWorker", null);
+            assertThat(api("PUT", url, cleared).statusCode()).isEqualTo(200);
+            assertThat(DistributionJson.fromJson(api("GET", url, null).body(), SessionCoordinator.AgentPoolDetail.class)
+                    .pool().maxSlotsPerWorker()).isNull();
+        }
+    }
+
+    @Test
     void updatesSplitAheadWorkersOfAPoolWithoutChangingOtherFields() throws Exception {
         try (var server = new DistributionCoordinatorServer(poolConfig().build())) {
             AuthenticatedTestCluster.start(server);
