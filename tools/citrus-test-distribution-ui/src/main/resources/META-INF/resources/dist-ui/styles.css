@@ -2330,3 +2330,20 @@ a.brand { color: var(--nav-text); text-decoration: none; }
 .submission-rows dd { font-weight: 600; }
 .submission-rows em { font: normal .8rem/1.5 var(--font-sans, sans-serif); }
 @media (max-width: 540px) { .submission-rows > div { grid-template-columns: 1fr; gap: 2px; } }
+.session-timing {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem 1.25rem;
+  margin-bottom: .875rem;
+  padding: .625rem .75rem;
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.session-timing strong {
+  color: var(--text-primary);
+  margin-left: .35rem;
+  font-variant-numeric: tabular-nums;
+}

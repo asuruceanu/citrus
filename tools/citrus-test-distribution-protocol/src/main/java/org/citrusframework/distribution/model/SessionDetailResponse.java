@@ -24,13 +24,19 @@ public record SessionDetailResponse(
         List<PartitionRecord> partitions,
         List<TestExecutionRecord> tests,
         List<WorkspaceChange> workspaceChanges,
-        ManagedSessionReceipt placement
+        ManagedSessionReceipt placement,
+        Long firstSubmittedAt
 ) {
 
     public SessionDetailResponse(BuildSessionRecord session, List<String> changedFiles,
                                  List<PartitionRecord> partitions, List<TestExecutionRecord> tests,
                                  List<WorkspaceChange> workspaceChanges) {
         this(session, changedFiles, partitions, tests, workspaceChanges, null);
+    }
+
+    public SessionDetailResponse(BuildSessionRecord session, List<String> changedFiles, List<PartitionRecord> partitions,
+                                 List<TestExecutionRecord> tests, List<WorkspaceChange> workspaceChanges, ManagedSessionReceipt placement) {
+        this(session, changedFiles, partitions, tests, workspaceChanges, placement, null);
     }
 
     public SessionDetailResponse(BuildSessionRecord session, List<String> changedFiles, List<PartitionRecord> partitions,
