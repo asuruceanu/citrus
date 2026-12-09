@@ -397,7 +397,9 @@ public class DistributedLauncher implements Launcher {
             if (ownsSession && !sessionCompleted) {
                 completeOwnedSessionOnFailure(client, sessionId, localStats, lostStats, e);
             }
-            throw new IllegalStateException("Distributed test execution failed for session " + sessionId, e);
+            // Surefire sends the top-level message to Maven and keeps the cause chain in its fork dump.
+            throw new IllegalStateException(
+                    "Distributed test execution failed for session " + sessionId + ": " + describe(e), e);
         }
     }
 

@@ -876,6 +876,21 @@ class DistributedLauncherTest {
     }
 
     @Test
+    void reportsCoordinatorRejectionInForkFailureMessage() throws Exception {
+        try (LogStubCoordinator coordinator = LogStubCoordinator.start(false, null)) {
+            coordinator.configure(tempDir);
+            coordinator.submissionError = "UNSATISFIABLE_POOL_CAPABILITIES: citrus.workspace.quarkus.v1";
+
+            assertThatThrownBy(() -> run(RemoteSampleFixture.class))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("Distributed test execution failed for session " + LogStubCoordinator.SESSION_ID)
+                    .hasMessageContaining("Coordinator HTTP 400 during submitWork")
+                    .hasMessageContaining(coordinator.submissionError)
+                    .hasCauseInstanceOf(IOException.class);
+        }
+    }
+
+    @Test
     void submitsOutputCaptureModeToWorkers() throws Exception {
         try (LogStubCoordinator coordinator = LogStubCoordinator.start(false, null)) {
             coordinator.configure(tempDir);
@@ -964,6 +979,7 @@ class DistributedLauncherTest {
         volatile Map<String, Long> history = Map.of();
         volatile Runnable beforeCacheResponse = () -> {};
         volatile Runnable onSubmission = () -> {};
+        volatile String submissionError;
         private final HttpServer server;
 
         private LogStubCoordinator(HttpServer server) {
@@ -998,7 +1014,11 @@ class DistributedLauncherTest {
                                 new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8),
                                 SubmitWorkRequest.class));
                         stub.onSubmission.run();
-                        respond(exchange, 200, createPartition ? "{\"partitionIds\":[\"p1\"]}" : "{\"partitionIds\":[]}");
+                        if (stub.submissionError != null) {
+                            respond(exchange, 400, DistributionJson.toJson(Map.of("error", stub.submissionError)));
+                        } else {
+                            respond(exchange, 200, createPartition ? "{\"partitionIds\":[\"p1\"]}" : "{\"partitionIds\":[]}");
+                        }
                     } else if (path.endsWith("/local-tests")) {
                         exchange.sendResponseHeaders(204, -1);
                     } else if (path.endsWith("/events")) {
