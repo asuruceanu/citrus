@@ -32,6 +32,7 @@ public record MavenSubmission(Map<String, String> properties, String projects, b
     private static final Pattern PROPERTY_NAME = Pattern.compile("[A-Za-z0-9_][A-Za-z0-9_.-]{0,191}");
     private static final Set<String> VISIBLE = Set.of(
             "maven.repo.local", "maven.repo.local.tail", "skipTests", "maven.test.skip", "skipITs",
+            "aether.checksums.algorithms", "maven.javadoc.skip", "maven.source.skip", "maven.test.failure.ignore",
             DistributionSettings.ENABLED_PROPERTY, DistributionSettings.PARTITION_POLICY_PROPERTY,
             DistributionSettings.POOL_ID_PROPERTY, DistributionSettings.PROJECT_NAME_PROPERTY,
             DistributionSettings.PROJECT_KEY_PROPERTY, DistributionSettings.RUN_GROUP_PROPERTY,

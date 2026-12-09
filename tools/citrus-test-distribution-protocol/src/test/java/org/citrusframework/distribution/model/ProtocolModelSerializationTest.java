@@ -43,6 +43,22 @@ class ProtocolModelSerializationTest {
     }
 
     @Test
+    void showsSelectedMavenOptionsAndRedactsOtherPropertiesBeforeSerialization() {
+        var visible = Map.of("aether.checksums.algorithms", "SHA-256,SHA-512",
+                "maven.javadoc.skip", "true", "maven.source.skip", "false", "maven.test.failure.ignore", "true");
+        var properties = new HashMap<>(visible);
+        properties.put("maven.javadoc.skip.token", "private-token");
+        properties.put("citrus.test.distribution.ci.clientSecret", "private-secret");
+
+        var snapshot = new MavenSubmission(properties, "core/citrus-api", false);
+        assertThat(snapshot.properties()).containsAllEntriesOf(visible)
+                .containsEntry("maven.javadoc.skip.token", "[hidden]")
+                .containsEntry("citrus.test.distribution.ci.clientSecret", "[hidden]");
+        assertThat(DistributionJson.toJson(snapshot)).doesNotContain("private-token", "private-secret");
+        assertRoundTrip(snapshot, MavenSubmission.class);
+    }
+
+    @Test
     void boundsMavenPropertiesAndKeepsDisplayableSettingsAheadOfHiddenNames() {
         var properties = new java.util.LinkedHashMap<String, String>();
         for (int i = 0; i < 100; i++) properties.put("custom." + i, "private");
