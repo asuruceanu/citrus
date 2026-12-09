@@ -1172,6 +1172,22 @@ public class JdbcDistributionStore implements DistributionStore {
         }
     }
 
+    @Override
+    public boolean resetOrphanedWorker(WorkerRecord observed, long resetAt) {
+        try (Connection conn = connection()) {
+            return JdbcAccountStore.update(conn, """
+                    UPDATE dist_workers SET state='IDLE', active_partition_id=NULL, active_test_display=NULL,
+                        state_updated_at=?, warnings_json='[]'
+                    WHERE worker_id=? AND state='BUSY' AND active_partition_id=?
+                        AND COALESCE(registered_at, 0)=? AND COALESCE(state_updated_at, 0)=?
+                        AND COALESCE(last_heartbeat_at, 0)=?
+                    """, resetAt, observed.workerId(), observed.activePartitionId(), observed.registeredAt(),
+                    observed.stateUpdatedAt(), observed.lastHeartbeatAt()) == 1;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to reset orphaned worker " + observed.workerId(), e);
+        }
+    }
+
     private static String truncateWorkerText(String text, int limit) {
         if (text != null && text.length() > limit
                 && Character.isSurrogatePair(text.charAt(limit - 1), text.charAt(limit))) {

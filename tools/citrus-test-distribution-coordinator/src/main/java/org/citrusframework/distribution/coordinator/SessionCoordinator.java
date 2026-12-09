@@ -124,8 +124,8 @@ public final class SessionCoordinator {
     /** Told the id of each session that completed, aborted or was deleted; see {@link #setSessionFinishedListener}. */
     private volatile Consumer<String> sessionFinishedListener = sessionId -> { };
 
-    /** A worker row to write, and whether to announce it with {@code worker.updated} afterwards. */
-    private record WorkerUpdate(WorkerRecord row, boolean publish) {}
+    /** An orphan reset carries the observed BUSY row. Ordinary updates carry the new row. */
+    private record WorkerUpdate(WorkerRecord row, boolean publish, boolean resetOrphan) {}
 
     /*
      * Worker status and running summaries are UI telemetry written off the coordinator lock. The write functions use
@@ -157,13 +157,19 @@ public final class SessionCoordinator {
         this.eventHub = eventHub;
         this.pools = new AgentPoolRegistry(store);
         this.workerWriter = new LatestValueWriter<>("coordinator-worker-writer", this::writeWorker,
-                (older, newer) -> new WorkerUpdate(newer.row(), older.publish() || newer.publish()));
+                (older, newer) -> new WorkerUpdate(newer.row(), older.publish() || newer.publish(), newer.resetOrphan()));
         this.summaryWriter = new LatestValueWriter<>("coordinator-summary-writer", this::writeRunningSummary);
     }
 
     /** Runs on the writer thread. Must not take this coordinator's monitor. */
     private void writeWorker(String workerId, WorkerUpdate update) {
         WorkerRecord row = update.row();
+        if (update.resetOrphan()) {
+            if (store.resetOrphanedWorker(row, now())) {
+                eventHub.publish("worker.updated", null, null, workerId, Map.of("state", WorkerState.IDLE.name()));
+            }
+            return;
+        }
         store.upsertWorker(row);
         if (update.publish()) {
             eventHub.publish("worker.updated", null, row.activePartitionId(), workerId, Map.of("state", row.state().name()));
@@ -832,26 +838,28 @@ public final class SessionCoordinator {
                                              long finishedAt, SessionStatus status, SessionSummary summary,
                                              String reason, Map<String, Object> details) {
         String sessionId = session.record.sessionId();
-        Set<String> orphanedPartitions = new HashSet<>();
+        Map<String, String> orphanedAssignments = new HashMap<>();
         for (PartitionRecord attempt : attempts) {
             if ((attempt.state() == PartitionState.ASSIGNED || attempt.state() == PartitionState.RUNNING)
                     && attempt.workerId() != null && !connectionsByWorker.containsKey(attempt.workerId())) {
-                orphanedPartitions.add(attempt.partitionId());
+                orphanedAssignments.put(attempt.partitionId(), attempt.workerId());
             }
         }
         // Only a session with disconnected, persisted attempts needs the worker projections.
-        List<WorkerRecord> orphanedWorkers = orphanedPartitions.isEmpty() ? List.of()
-                : currentWorkerRows(Map.copyOf(latestWorkerRows), store.listWorkers()).stream()
+        List<WorkerRecord> orphanedWorkers = orphanedAssignments.isEmpty() ? List.of()
+                : store.listWorkers().stream()
                         .filter(worker -> worker.state() == WorkerState.BUSY && worker.activePartitionId() != null
-                                && orphanedPartitions.contains(worker.activePartitionId())
-                                && !connectionsByWorker.containsKey(worker.workerId()))
+                                && worker.workerId().equals(orphanedAssignments.get(worker.activePartitionId()))
+                                && !connectionsByWorker.containsKey(worker.workerId())
+                                && !latestWorkerRows.containsKey(worker.workerId()))
                         .toList();
 
         // Closing admission and ending all unfinished attempts commit together. Keep the live runtime intact
         // if that transaction fails; only a committed finish may interrupt a worker or drop queued work.
         eventHub.finishSession(event, sessionId, finishedAt, status, summary, reason, details, List.of());
         discardSessionRuntime(session);
-        orphanedWorkers.forEach(worker -> resetPersistedWorker(worker, WorkerState.IDLE));
+        // A conditional reset must not shadow a newer assignment while it waits for the writer.
+        orphanedWorkers.forEach(worker -> workerWriter.submit(worker.workerId(), new WorkerUpdate(worker, true, true)));
         notifySessionFinished(sessionId);
         if (status == SessionStatus.ABORTED) dispatchPendingPartitions();
         return store.findSession(sessionId).orElse(session.record);
@@ -2869,7 +2877,7 @@ public final class SessionCoordinator {
     /** Call under this monitor: {@link #deleteWorker} relies on submissions never racing its flush. */
     private void submitWorkerRow(WorkerRecord row, boolean publish) {
         latestWorkerRows.put(row.workerId(), row);
-        workerWriter.submit(row.workerId(), new WorkerUpdate(row, publish));
+        workerWriter.submit(row.workerId(), new WorkerUpdate(row, publish, false));
     }
 
     private void refreshRunningSessionSummary(SessionRuntime session) {

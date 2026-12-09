@@ -2492,6 +2492,49 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void finishingAnOrphanedSessionPreservesAReplacementWorkerAssignment() {
+        try (var gated = useGatedStore()) {
+            String session = newSession(1);
+            long now = fixtureClock.get();
+            var old = new WorkerRecord("shared", "old", Map.of(), WorkerState.BUSY, "old-part", now, now);
+            gated.upsertWorker(old);
+            gated.savePartition(new PartitionRecord("old-part", session, old.workerId(), PartitionState.RUNNING,
+                    1, 200, now, 0, Map.of(), List.of(unit("Test"))));
+            var successor = new WorkerRecord("shared", "new", Map.of(), WorkerState.BUSY, "next-part", now + 1, now + 1);
+            WorkerRecord visibleBeforeFlush;
+            gated.block();
+            try {
+                // Occupy the writer with an unrelated worker so the orphan reset remains queued.
+                register("blocker", "blocker", Map.of());
+                coordinator.completeSession(session, null);
+                gated.upsertFromPeer(successor);
+                visibleBeforeFlush = coordinator.listWorkers().stream().filter(w -> w.workerId().equals("shared"))
+                        .findFirst().orElseThrow();
+            } finally {
+                gated.release();
+            }
+            coordinator.flushWritesForTest();
+            assertThat(gated.listWorkers()).filteredOn(w -> w.workerId().equals("shared")).containsExactly(successor);
+            assertThat(visibleBeforeFlush).isEqualTo(successor);
+            List<CoordinatorEvent> journal = new ArrayList<>();
+            gated.replayEvents(null, 0, 100, journal::add);
+            assertThat(journal).noneMatch(e -> "worker.updated".equals(e.type()) && old.workerId().equals(e.workerId()));
+        }
+    }
+
+    @Test
+    void samePartitionOnANewWorkerRegistrationDoesNotMatchAnOrphanReset() {
+        long now = fixtureClock.get();
+        var previous = new WorkerRecord("worker", "host", Map.of(), WorkerState.BUSY, "partition", now, now);
+        var reconnected = new WorkerRecord("worker", "host", Map.of(), WorkerState.BUSY, "partition", now, now + 1);
+        store.upsertWorker(previous);
+        store.upsertWorker(reconnected);
+
+        assertThat(store.resetOrphanedWorker(previous, now + 2)).isFalse();
+        assertThat(store.listWorkers()).containsExactly(reconnected);
+    }
+
+    @Test
     void shouldPreserveWorkerCacheStatsWhenAbortingASessionResetsAnOrphanedBusyWorker() {
         WorkerCacheStats stats = new WorkerCacheStats(true, 100L, 2, 300L, 400L, 6L, false);
         long now = fixtureClock.get();
@@ -3419,6 +3462,10 @@ class SessionCoordinatorTest {
 
         void release() {
             gate.countDown();
+        }
+
+        void upsertFromPeer(WorkerRecord worker) {
+            super.upsertWorker(worker);
         }
 
         @Override

@@ -189,6 +189,9 @@ public interface DistributionStore extends AutoCloseable {
 
     void upsertWorker(WorkerRecord worker);
 
+    /** Clears only the BUSY assignment and registration observed during orphan cleanup. */
+    boolean resetOrphanedWorker(WorkerRecord observed, long resetAt);
+
     record RunGroupMember(SessionStatus status, long results) {}
 
     Map<String, RunGroupMember> findRunGroupMembers(String runGroup);
