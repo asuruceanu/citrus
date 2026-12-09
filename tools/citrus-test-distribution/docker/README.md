@@ -180,6 +180,12 @@ Use `-all` to run `verify` across the reactor.
 ./tools/citrus-test-distribution/docker/run-tests.sh -all
 ```
 
+To pass Maven options through to the distributed invocation, place them after `--`. For example:
+
+```bash
+tools/citrus-test-distribution/docker/run-tests.sh -all -- -pl core/citrus-api,core/citrus-base -am -Dcitrus.test.distribution.partitionPolicy=LPT
+```
+
 Use `-name` with either mode to set the display name shown in the Sessions UI. Quote names
 that contain spaces. The script passes the name to Maven as `citrus.test.distribution.projectName`.
 

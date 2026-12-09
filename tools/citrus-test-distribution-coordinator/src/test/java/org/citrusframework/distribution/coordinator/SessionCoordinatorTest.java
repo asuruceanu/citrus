@@ -142,6 +142,34 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void exposesTimingOnlyFromTheAssignedAttemptAndKeepsCoordinatorElapsed() {
+        AtomicLong clock = useControlledClock(false, LEASE_MS);
+        String sessionId = newSession(1);
+        Worker worker = register("conn-1", "worker-1", Map.of());
+        submit(sessionId, "sub-1", List.of(), List.of(), false, unit("pkg.BaseTest"));
+        var assignment = worker.lastAssignment();
+        long assignedAt = partition(sessionId).startedAt();
+        clock.addAndGet(120);
+        var completion = new java.util.HashMap<String, Object>();
+        completion.put("partitionId", assignment.partitionId());
+        completion.put("sessionId", sessionId);
+        completion.put("attempt", 2);
+        completion.put("success", true);
+        completion.put("timing", Map.of("executionMs", 70, "downloadBytes", 0, "reusedJvm", true));
+        worker.send(WorkerWsMessage.PARTITION_COMPLETED, completion);
+        assertThat(partition(sessionId).timing()).isNull();
+        completion.put("attempt", 1);
+        worker.send(WorkerWsMessage.PARTITION_COMPLETED, completion);
+        var record = coordinator.getSessionDetail(sessionId).orElseThrow().partitions().getFirst();
+        assertThat(record.finishedAt() - record.startedAt()).isEqualTo(120);
+        assertThat(record.startedAt()).isEqualTo(assignedAt);
+        assertThat(record.timing().executionMs()).isEqualTo(70);
+        assertThat(record.timing().downloadBytes()).isZero();
+        assertThat(record.timing().reportingMs()).isNull();
+        assertThat(store.listPartitions(sessionId).getFirst().timing()).isEqualTo(record.timing());
+    }
+
+    @Test
     void observedPeakCountsDistinctOverlappingUnitsInOneAttempt() {
         String session = newSession(1);
         recordTestEvent(session, "A", "first", "STARTED", 1);

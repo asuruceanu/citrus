@@ -76,6 +76,14 @@ class JdbcDistributionStoreTest {
             try (var conn = store.connection()) {
                 JdbcAccountStore.update(conn, "INSERT INTO dist_sessions(session_id,status) VALUES ('legacy','PASSED')");
                 JdbcAccountStore.update(conn, """
+                        INSERT INTO dist_work_submissions(session_id, submission_id, response_json, recorded_at, request_json)
+                        VALUES ('legacy','first','{}',1,'{"systemProperties":{"skipITs":"true","private.setting":"secret"}}')
+                        """);
+                JdbcAccountStore.update(conn, """
+                        INSERT INTO dist_partitions(partition_id, session_id, attempt, state, started_at, finished_at)
+                        VALUES ('old-attempt', 'legacy', 1, 'COMPLETED', 100, 140)
+                        """);
+                JdbcAccountStore.update(conn, """
                         INSERT INTO dist_agent_pools(pool_id,display_name,capabilities_json,priority_order,created_at,updated_at)
                         VALUES ('old-pool','Existing pool','{}',1,1,1)
                         """);
@@ -84,6 +92,14 @@ class JdbcDistributionStoreTest {
                         """);
             }
             store.initialize();
+            assertThat(store.findMavenSubmission("legacy")).hasValueSatisfying(snapshot -> {
+                assertThat(snapshot.workSubmissionId()).isEqualTo("first");
+                assertThat(snapshot.properties()).containsEntry("skipITs", "true").containsEntry("private.setting", "[hidden]");
+            });
+            assertThat(store.listPartitions("legacy")).singleElement().satisfies(attempt -> {
+                assertThat(attempt.finishedAt() - attempt.startedAt()).isEqualTo(40);
+                assertThat(attempt.timing()).isNull();
+            });
             assertThat(store.findSession("legacy").orElseThrow().submissionOrigin()).isNull();
             assertThat(store.findAgentPool("old-pool").orElseThrow().provisioningRevision()).isNull();
             var sample = store.listUsageSamples(1, 20).getFirst();
@@ -318,6 +334,23 @@ class JdbcDistributionStoreTest {
                     1_000, 31_000, Map.of(), units, null, false, null, List.of(), List.of(), List.of(), null));
             assertThat(store.recentPartitionWallMs("key:project", null, false, null, units)).hasValue(30_000);
             assertThat(store.recentPartitionWallMs("key:project", "core", false, null, units)).isEmpty();
+        }
+    }
+
+    @Test
+    void showsRecordedWorkPropertiesWhenTheMavenSnapshotIsMissing() {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:work_submission_properties", "SA", "")) {
+            store.initialize();
+            store.saveSession(new BuildSessionRecord("s", "core", "main", "abc", SessionStatus.RUNNING,
+                    1, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+            var request = new org.citrusframework.distribution.model.SubmitWorkRequest("sub", "module", List.of(),
+                    Map.of("skipITs", "true", "private.setting", "secret"), List.of(unit("A", 1L)), 0, 0);
+            var response = new org.citrusframework.distribution.model.SubmitWorkResponse("sub", 1, List.of("p"), 0, 0);
+            store.saveWorkSubmission(new DistributionStore.RecoverableWork("s", request, response, 1), List.of(),
+                    List.of(), new CoordinatorEvent(0, "work.submitted", "s", null, null, 1, Map.of()));
+            assertThat(store.findMavenSubmission("s")).hasValueSatisfying(snapshot ->
+                    assertThat(snapshot.properties()).containsEntry("skipITs", "true")
+                            .containsEntry("private.setting", "[hidden]"));
         }
     }
 

@@ -15,7 +15,7 @@
 ALTER TABLE dist_partitions ADD COLUMN borrowed_overflow_slot BOOLEAN;
 ALTER TABLE dist_partitions ADD COLUMN borrowed_recovery_until BIGINT;
 
--- V14 recorded the slot in the assignment event. Active attempts have the latest assignment for their partition.
+-- V16 recorded the slot in the assignment event. Active attempts have the latest assignment for their partition.
 UPDATE dist_partitions SET borrowed_overflow_slot=(
     SELECT CASE WHEN e.event_json LIKE '%"overflowSlot":true%' THEN TRUE ELSE FALSE END
     FROM dist_events e

@@ -10,6 +10,7 @@ import { citrusLogoSvg, brandWords } from './brand.js';
 
 import { client } from './auth/client.js';
 import { startNavigation, accountMenu, dashboardPermissions } from './auth/navigation.js';
+import { renderPartitionTiming } from './partition-timing.js';
 import { sessionTiming } from './session-timing.js';
 import { html } from './vendor/htm-mini.js';
 import { openPicker } from './search-picker.js';
@@ -502,8 +503,7 @@ async function loadSessionDetail(sessionId, switchView = true) {
         p => p.partitionId === state.selectedPartition.partitionId
           && p.attempt === state.selectedPartition.attempt
       );
-      const fallback = detail.partitions.find(p => p.partitionId === state.selectedPartition.partitionId);
-      state.selectedPartition = exact || fallback || null;
+      state.selectedPartition = exact || null;
     }
     if (state.selectedTestExecution && Array.isArray(detail.tests)) {
       const refreshed = detail.tests.find(t => t.id === state.selectedTestExecution.id);
@@ -544,8 +544,9 @@ function ensurePollingLoop() {
     } else if (shouldPollWorkers()) {
       // Heartbeats update worker telemetry without publishing a lifecycle event.
       pollWorkers();
-    } else if (state.view === 'sessions' && state.sessions.some(s => s.status === 'RUNNING')) {
-      renderApp();
+    } else if (state.sseConnected && !state.authError && !refreshInFlight && state.view === 'sessions'
+        && state.sessions.some(s => s.status === 'RUNNING')) {
+      refreshAll(false);
     }
   }, POLL_INTERVAL_MS);
 }
@@ -1341,26 +1342,6 @@ function paginate(key, items, pageSize = 25, context = '') {
   };
 }
 
-// Where a partition's time went: before its first test (worker setup: classpath, JVM or class loader, JUnit and
-// framework bootstrap), running tests, and after its last test (reporting, workspace cleanup). Derived from the
-// recorded test timestamps; null when no test of the partition has finished yet.
-function partitionTiming(p, tests) {
-  if (!(p.startedAt > 0)) return null;
-  const end = p.finishedAt > 0 ? p.finishedAt : Date.now();
-  const own = (tests || []).filter(t => t.partitionId === p.partitionId && (!t.attempt || t.attempt === p.attempt)
-    && t.status !== 'STARTED' && t.recordedAt > 0);
-  if (own.length === 0) return null;
-  const firstStart = Math.max(p.startedAt, Math.min(...own.map(t => t.recordedAt - (t.durationMs || 0))));
-  const lastEnd = Math.min(end, Math.max(...own.map(t => t.recordedAt)));
-  return {
-    total: end - p.startedAt,
-    setup: Math.max(0, firstStart - p.startedAt),
-    tests: Math.max(0, lastEnd - firstStart),
-    wrapUp: Math.max(0, end - lastEnd),
-    testTime: own.reduce((sum, t) => sum + (t.durationMs || 0), 0)
-  };
-}
-
 // Bar labels always stay inside their bar: shortened with an ellipsis to fit, or omitted when nothing readable fits.
 // The full partition id is always in the bar's tooltip.
 const BAR_LABEL_CHAR_PX = 6.8;
@@ -1512,11 +1493,6 @@ function renderWaterfallSvg(session, partitions, modules, selectedModule, timing
   const chartWidth = 760;
   const svgWidth = labelWidth + chartWidth + 30;
   const rowHeight = 46;
-  const testsByPartition = new Map();
-  for (const test of state.sessionDetail?.tests || []) {
-    if (!testsByPartition.has(test.partitionId)) testsByPartition.set(test.partitionId, []);
-    testsByPartition.get(test.partitionId).push(test);
-  }
   const buildGaps = state.showMavenBuildTime ? mavenBuildGaps(partitions.filter(timed), endOf) : [];
   const phaseY = buildGaps.length > 0 ? 60 : 34;
   const headerHeight = phaseY + 25;
@@ -1637,14 +1613,13 @@ function renderWaterfallSvg(session, partitions, modules, selectedModule, timing
                   const barLabel = `${p.partitionId} ${p.attempt > 1 ? `(#${p.attempt})` : p.state === 'LOST' ? `(LOST #${p.attempt || 1})` : ''}`.trim();
                   const shownLabel = fitBarLabel(barLabel, width);
                   const outline = outlineFor(p.state);
-                  const timing = partitionTiming(p, testsByPartition.get(p.partitionId));
                   const tooltip = [
                     `${p.moduleName || 'default'} · ${p.partitionId}${p.attempt > 1 ? ` (attempt ${p.attempt})` : ''}`,
                     `${laneLabel} · ${p.state}`,
                     `${(p.workUnits || []).length} work unit(s) · ${formatDuration(Math.max(0, pEnd - pStart))}`,
                     p.inputPreparation ? `Shared input wait ${formatDuration(p.inputPreparation.waitMs)}` : null,
-                    timing ? `Before first test (estimated) ${formatDuration(timing.setup)} · tests ${formatDuration(timing.tests)} · wrap-up ${formatDuration(timing.wrapUp)}` : null,
-                    p.forkWorkspace ? 'Forked JVM workspace' : 'In worker JVM',
+                    p.timing?.executionMs != null ? `Test execution ${formatDuration(p.timing.executionMs)}` : null,
+                    p.timing?.reusedJvm === true ? 'Reused worker JVM' : p.timing?.reusedJvm === false ? 'Isolated executor' : null,
                     p.errorMessage ? `Error: ${p.errorMessage}` : null
                   ].filter(Boolean).join('\n');
                   return html`
@@ -3927,7 +3902,7 @@ function renderModals() {
     const p = state.selectedPartition;
     const workUnits = p.workUnits || [];
     const partTests = (state.sessionDetail?.tests || []).filter(
-      t => t.partitionId === p.partitionId && (!t.attempt || t.attempt === p.attempt)
+      t => t.partitionId === p.partitionId && t.attempt === p.attempt
     );
     const inputPaths = p.inputPaths || [];
     const outputPaths = p.outputPaths || [];
@@ -3954,7 +3929,7 @@ function renderModals() {
                 <span class="tag">${workUnits.length} scheduled work ${workUnits.length === 1 ? 'unit' : 'units'}</span>
               </div>
               <div style="font-size:12px;color:var(--text-muted);margin-top:3px">
-                Assigned worker: <strong class="mono">${p.workerId || 'unassigned'}</strong> · Est. ${formatDuration(p.estimatedDurationMs)}
+                Assigned worker: <strong class="mono">${p.workerId || 'unassigned'}</strong> ${p.workerId ? originIndicator([p.workerOrigin], 'Assignment origin') : null} · Est. ${formatDuration(p.estimatedDurationMs)}
               </div>
               <div title="Peak number of distinct work units with tests in progress, from the start and finish events received for this attempt when the dialog opened.">
                 Observed peak: <strong>${partitionPeakLabel}</strong>
@@ -3963,34 +3938,7 @@ function renderModals() {
             <button class="btn btn-sm" onClick=${() => { state.selectedPartition = null; renderApp(); }}>✕ Close</button>
           </div>
           <div class="modal-body" data-scroll-key=${`partition-${p.partitionId}-${p.attempt}`}>
-            ${(() => {
-              const timing = partitionTiming(p, partTests);
-              const wait = p.inputPreparation?.waitMs;
-              if (!timing) return wait == null ? null : html`<p>Shared input wait <strong>${formatDuration(wait)}</strong></p>`;
-              const startup = Math.max(0, timing.setup - (wait || 0));
-              const pct = v => `${Math.max(0, Math.min(100, (v / Math.max(1, timing.total)) * 100)).toFixed(1)}%`;
-              return html`
-                <h3 style="margin:0 0 8px;font-size:13px;text-transform:uppercase;color:var(--text-muted)">Where the time went</h3>
-                <div class="partition-timing">
-                  <div class="partition-timing-bar">
-                    ${wait > 0 ? html`<span style=${`background:#f59e0b;width:${pct(Math.min(wait, timing.setup))}`}></span>` : null}
-                    <span style=${`background:#818cf8;width:${pct(startup)}`}></span>
-                    <span class="timing-tests" style=${`width:${pct(timing.tests)}`}></span>
-                    <span class="timing-wrapup" style=${`width:${pct(timing.wrapUp)}`}></span>
-                  </div>
-                  <div class="partition-timing-legend">
-                    ${wait != null ? html`<span><span class="timing-swatch timing-setup"></span> Shared input wait ${formatDuration(wait)}</span>` : null}
-                    <span><span class="timing-swatch" style="background:#818cf8"></span> ${wait == null ? 'Before first test' : 'Other startup'} (estimated) ${formatDuration(startup)}</span>
-                    <span><span class="timing-swatch timing-tests"></span> Tests ${formatDuration(timing.tests)} (sum of test times ${formatDuration(timing.testTime)})</span>
-                    <span><span class="timing-swatch timing-wrapup"></span> Wrap-up ${formatDuration(timing.wrapUp)}</span>
-                  </div>
-                  <div style="font-size:12px;color:var(--text-muted);margin-top:6px">
-                    ${wait == null ? 'The first test timestamp gives an estimate of partition startup.' :
-                      'Shared input wait measures how long this partition waited for compiled classes and resources. Other startup includes the private workspace, JVM and test framework.'}
-                  </div>
-                </div>
-              `;
-            })()}
+            ${renderPartitionTiming(p, partTests)}
             ${p.errorMessage ? html`
               <div class=${`alert-banner ${p.state === 'FAILED' ? 'alert-banner-rose' : 'alert-banner-amber'}`}>
                 ${p.errorMessage}
@@ -4014,7 +3962,7 @@ function renderModals() {
                   </div>
                   <div class="kv-box">
                     <div class="kv-label">Isolation Mode</div>
-                    <div class="kv-val">${p.forkWorkspace ? 'Isolated JVM' : 'Worker JVM'}</div>
+                    <div class="kv-val">${p.timing?.reusedJvm === true ? 'Worker JVM' : p.timing?.reusedJvm === false ? 'Isolated JVM' : 'Unavailable'}</div>
                   </div>
                   <div class="kv-box">
                     <div class="kv-label">Working Directory</div>

@@ -17,7 +17,7 @@
 set -eu
 
 usage() {
-    printf 'Usage: %s (-all | -module <artifactId-or-module-path> | -shards <pool-id>) [-name <session-display-name>]\n' "${0##*/}"
+    printf 'Usage: %s (-all | -module <artifactId-or-module-path> | -shards <pool-id>) [-name <session-display-name>] [-- <Maven options>...]\n' "${0##*/}"
 }
 
 usage_error() {
@@ -31,6 +31,7 @@ shard_pool=
 session_name=
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --) shift; break ;;
         -h|--help)
             usage
             exit 0
@@ -103,20 +104,12 @@ case "$version" in
 esac
 
 extension_id=citrus-test-distribution-maven-extension
-bootstrap_projects=":$extension_id"
-if [ -n "$selector" ]; then
-    bootstrap_projects="$bootstrap_projects,$selector"
-fi
-
-# Maven loads core extensions before it builds the reactor.
 if [ -n "$shard_pool" ]; then
-    # Each independent -pl reactor needs its upstream artifacts installed first.
-    set --
+    # Each independent -pl reactor needs all of its upstream artifacts installed.
+    "$script_dir/bootstrap-maven-extension.sh" "$local_repo" --all
 else
-    set -- -pl "$bootstrap_projects" -am
+    "$script_dir/bootstrap-maven-extension.sh" "$local_repo" "$selector"
 fi
-maven "$repo_dir" "$@" install -DskipTests \
-    -Dmaven.source.skip=true -Dmaven.javadoc.skip=true -Dcitrus.test.distribution.enabled=false
 
 # Use an invocation-specific descriptor so the checkout's Maven config stays untouched.
 settings_dir=$(mktemp -d "${TMPDIR:-/tmp}/citrus-dist-maven.XXXXXX")
@@ -140,14 +133,12 @@ if [ -n "$shard_pool" ]; then
     MAVEN_BASEDIR="$settings_dir" python3 .github/scripts/test-shards.py --launch-managed "$shard_pool" \
         -B -ntp --fail-at-end verify "-Dmaven.repo.local=$local_repo" "-Dmaven.repo.local.tail=$HOME/.m2/repository" \
         "-Dcitrus.test.distribution.coordinatorUrl=$coordinator_url" -Dcitrus.test.distribution.fallbackLocal=false \
-        -Dcitrus.test.distribution.minRemoteDurationMs=0 -Dcitrus.test.distribution.minRemoteColdUnits=0
+        -Dcitrus.test.distribution.minRemoteDurationMs=0 -Dcitrus.test.distribution.minRemoteColdUnits=0 "$@"
     exit $?
 fi
 
 if [ -n "$selector" ]; then
-    set -- -pl "$selector"
-else
-    set --
+    set -- -pl "$selector" "$@"
 fi
 
 if [ -n "$session_name" ]; then
@@ -157,12 +148,12 @@ fi
 # Maven's fail-never mode visits downstream projects, but suppresses its failure exit code.
 # Preserve both the live console output and the reactor outcome.
 verify_log="$settings_dir/verify.log"
-{ maven "$settings_dir" "$@" --fail-never -Dstyle.color=never verify \
+{ maven "$settings_dir" --fail-never -Dstyle.color=never verify \
     -Dcitrus.test.distribution.enabled=true \
     "-Dcitrus.test.distribution.coordinatorUrl=$coordinator_url" \
     -Dcitrus.test.distribution.fallbackLocal=false \
     -Dcitrus.test.distribution.minRemoteDurationMs=0 \
-    -Dcitrus.test.distribution.minRemoteColdUnits=0 || echo failed > "$settings_dir/maven-failed"; } | tee "$verify_log"
+    -Dcitrus.test.distribution.minRemoteColdUnits=0 "$@" || echo failed > "$settings_dir/maven-failed"; } | tee "$verify_log"
 if [ -f "$settings_dir/maven-failed" ] || grep -Fqx '[INFO] Build failures were ignored.' "$verify_log" ||
     grep -Fqx '[INFO] BUILD FAILURE' "$verify_log" || ! grep -Fqx '[INFO] BUILD SUCCESS' "$verify_log"; then
     exit 1

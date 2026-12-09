@@ -29,14 +29,15 @@ function details(session, snapshot) {
   const properties = Object.entries(snapshot?.properties || {}).sort(([a], [b]) => a.localeCompare(b));
   return html`<section class="submission-details">
     <div class="submission-context"><span>${originIcon(origin)}${origin}</span><code>${session.sessionId}</code></div>
-    ${!snapshot ? html`<p class="submission-note">Maven options and properties were not recorded for this session.</p>
+    ${!snapshot || snapshot.workSubmissionId ? html`<p class="submission-note">${snapshot ? 'The Maven command line was not recorded. Showing test JVM properties from work submission ' + snapshot.workSubmissionId + '.' : 'Maven options and properties were not recorded for this session.'}</p>
       ${rows([['Project', session.projectName], ['Run group', session.runGroup], ['Modules run', session.modules?.join(', ')]]
-        .filter(([, value]) => value))}` : html`
+        .filter(([, value]) => value))}` : null}
+    ${snapshot ? html`
       ${options.length ? html`<h3>Maven options</h3>${rows(options)}` : null}
-      <h3>User properties <span>(-D)</span></h3>
+      <h3>${snapshot.workSubmissionId ? 'Test JVM properties' : 'User properties (-D)'}</h3>
       ${properties.length ? rows(properties.map(([key, value]) => ['-D' + key, value]))
         : html`<p class="submission-note">No user properties were recorded.</p>`}
-      ${snapshot.truncated ? html`<p class="submission-note">Additional properties exceeded the recording limit.</p>` : null}`}
+      ${snapshot.truncated ? html`<p class="submission-note">Additional properties exceeded the recording limit.</p>` : null}` : null}
   </section>`;
 }
 

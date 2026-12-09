@@ -158,9 +158,9 @@ public final class IsolatedPartitionRunner implements PartitionRunner {
     public PartitionExecutionResult execute(
             PartitionAssignPayload assignment,
             CancellationToken cancellationToken,
-            Consumer<WorkerTestEventPayload> eventSink) {
+            Consumer<WorkerTestEventPayload> eventSink, WorkerAttemptTiming timing) {
         if (sharedCache != null) {
-            return execute(assignment, cancellationToken, eventSink, sharedCache, sharedBlobs)
+            return execute(assignment, cancellationToken, eventSink, sharedCache, sharedBlobs, timing)
                     .withTestOutput(null, inProcessOutputState(assignment));
         }
         WorkerFileCache cache;
@@ -171,7 +171,7 @@ public final class IsolatedPartitionRunner implements PartitionRunner {
             return new PartitionExecutionResult(false, e.getMessage() != null ? e.getMessage() : e.getClass().getName());
         }
         try (cache; CoordinatorBlobClient blobs = new CoordinatorBlobClient(config, cache)) {
-            return execute(assignment, cancellationToken, eventSink, cache, blobs)
+            return execute(assignment, cancellationToken, eventSink, cache, blobs, timing)
                     .withTestOutput(null, inProcessOutputState(assignment));
         }
     }
@@ -194,14 +194,16 @@ public final class IsolatedPartitionRunner implements PartitionRunner {
             CancellationToken cancellationToken,
             Consumer<WorkerTestEventPayload> eventSink,
             WorkerFileCache cache,
-            CoordinatorBlobClient blobs) {
+            CoordinatorBlobClient blobs, WorkerAttemptTiming timing) {
         WorkerWorkspaceRegistry.Workspace workspace = null;
         ThreadScopedProperties systemProps = null;
         Properties previousScope = null;
         boolean workerScopeEntered = false;
+        WorkerInputMetrics inputMetrics = timing.inputs;
         WorkerFileCache.PinLease pins = null;
 
         try {
+            inputMetrics.beginPreparation();
             List<ArtifactRef> classpathArtifacts = assignment.classpathArtifacts() != null
                     ? assignment.classpathArtifacts() : List.of();
             pins = cache.pinAll(classpathArtifacts.stream().map(ArtifactRef::sha256).toList());
@@ -214,9 +216,11 @@ public final class IsolatedPartitionRunner implements PartitionRunner {
             List<URL> urls = new ArrayList<>();
             for (ArtifactRef artifact : classpathArtifacts) {
                 // ensureCached returns a verified blob: materializing it hashes nothing again
-                Path verified = blobs.ensureCached(artifact);
+                Path verified = blobs.ensureCached(artifact, inputMetrics);
                 urls.add(cache.materializeForClasspath(artifact, verified, partitionRoot).toUri().toURL());
             }
+
+            inputMetrics.finishPreparation();
 
             Map<String, String> overrides = partitionOverrides(assignment.systemProperties(), workspaceDir);
             String assertions = overrides.remove(ForkedJvmOptions.ASSERTIONS_PROPERTY);
@@ -241,9 +245,11 @@ public final class IsolatedPartitionRunner implements PartitionRunner {
                 if (assertions != null) {
                     partitionCl.setDefaultAssertionStatus(Boolean.parseBoolean(assertions));
                 }
+                timing.reuseJvm();
                 summary = PartitionJUnitLauncher.executeWorkUnits(assignment.partitionId(), assignment.sessionId(),
                         assignment.attempt(), assignment.workUnits(), partitionCl, cancellationToken, eventSink,
                         PartitionJUnitLauncher.uncapturedOutput(inProcessOutputState(assignment)));
+                timing.junitFinished(summary.timing());
             }
             if (!summary.success()) {
                 LOG.debug("Partition {} failed during execution: {}", assignment.partitionId(), summary.errorMessage());

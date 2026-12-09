@@ -47,7 +47,7 @@ import org.junit.platform.engine.CancellationToken;
  * Entry point of a forked partition JVM started by {@link ForkedPartitionRunner}.
  * <p>
  * Usage: {@code ForkedPartitionMain <assignment.bin> <port>}. Connects to the worker on the loopback port,
- * authenticates with {@code HELLO <token>}, applies the partition's system properties, runs the work units with
+ * prepares its capture and system properties, authenticates with {@code HELLO <token>}, then runs the work units with
  * {@link PartitionJUnitLauncher} streaming {@code EVENT <json>} lines, sends {@code RESULT <json>} and exits.
  * The working directory is the partition workspace, set by the parent.
  * <p>
@@ -70,9 +70,11 @@ public final class ForkedPartitionMain {
     }
 
     /** Final line sent by the child. */
-    public record ForkedExecutionSummary(boolean success, String errorMessage, int eventCount) {
+    public record ForkedExecutionSummary(boolean success, String errorMessage, int eventCount,
+                                         PartitionJUnitLauncher.JUnitMeasurements timing) {
     }
 
+    static final int LAUNCH_ACK = 1;
     static final String HELLO = "HELLO ";
     static final String EVENT = "EVENT ";
     static final String RESULT = "RESULT ";
@@ -98,11 +100,14 @@ public final class ForkedPartitionMain {
         try (Socket socket = new Socket(InetAddress.getLoopbackAddress(), Integer.parseInt(args[1]));
              Writer out = new BufferedWriter(new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8))) {
             try {
-                send(out, HELLO + request.authToken());
-                haltWhenParentDisappears(socket);
                 applySystemProperties(request.systemProperties());
                 capture = ChildCapture.start(request);
 
+                send(out, HELLO + request.authToken());
+                if (socket.getInputStream().read() != LAUNCH_ACK) {
+                    throw new IOException("Worker disconnected before starting JUnit");
+                }
+                haltWhenParentDisappears(socket);
                 AtomicInteger events = new AtomicInteger();
                 PartitionJUnitLauncher.ExecutionSummary summary = PartitionJUnitLauncher.executeWorkUnits(
                         request.partitionId(), request.sessionId(), request.attempt(), request.workUnits(),
@@ -110,12 +115,19 @@ public final class ForkedPartitionMain {
                             events.incrementAndGet();
                             sendQuietly(out, EVENT + ForkEventJson.event(event));
                         }, capture.hooks());
+                long cleanupStart = System.nanoTime();
                 // Complete the log before the result: the parent reads it once this JVM has exited.
                 capture.close();
                 // The parent may close its end as soon as it reads the result.
                 finishing = true;
+                var timing = summary.timing();
+                if (timing.reportingMs() != null) {
+                    timing = new PartitionJUnitLauncher.JUnitMeasurements(timing.startupMs(), timing.executionMs(),
+                            timing.testSumMs(), timing.reportingMs() + TimeUnit.NANOSECONDS
+                                    .toMillis(System.nanoTime() - cleanupStart));
+                }
                 send(out, RESULT + ForkEventJson.result(
-                        new ForkedExecutionSummary(summary.success(), summary.errorMessage(), events.get())));
+                        new ForkedExecutionSummary(summary.success(), summary.errorMessage(), events.get(), timing)));
             } finally {
                 // Before the socket closes on either path: from here on, System.exit and its hooks do the cleanup.
                 finishing = true;
@@ -132,14 +144,14 @@ public final class ForkedPartitionMain {
     }
 
     /**
-     * The parent never writes to the socket, so end of stream means the worker went away: stop instead of running
-     * the rest of the partition for nobody.
+     * After its startup acknowledgment the parent never writes to the socket. End of stream means the worker
+     * went away, so the child stops execution.
      */
     private static void haltWhenParentDisappears(Socket socket) {
         Thread watcher = new Thread(() -> {
             try {
                 while (socket.getInputStream().read() != -1) {
-                    // Ignore: the protocol is one-way.
+                    // Only end of stream signals worker loss.
                 }
             } catch (IOException ignored) {
                 // Closed or reset: treat like end of stream.

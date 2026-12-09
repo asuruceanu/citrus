@@ -63,7 +63,8 @@ class ForkStartupCodecTest {
                 TestOutcomeStatus.FAILED, 0, "message", "trace", null, null,
                 TestFailureKind.ERROR, FailureOutput.of(TestOutputState.EMPTY));
         assertSameJson(failure, ForkEventJson.event(failure));
-        var summary = new ForkedPartitionMain.ForkedExecutionSummary(false, "failure\n", 20);
+        var summary = new ForkedPartitionMain.ForkedExecutionSummary(false, "failure\n", 20,
+                new PartitionJUnitLauncher.JUnitMeasurements(null, null, 0, null));
         assertSameJson(summary, ForkEventJson.result(summary));
     }
 

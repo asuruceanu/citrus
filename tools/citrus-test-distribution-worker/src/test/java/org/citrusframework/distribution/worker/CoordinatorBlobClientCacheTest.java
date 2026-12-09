@@ -152,15 +152,35 @@ class CoordinatorBlobClientCacheTest {
     void shouldServeWarmBlobFromStampWithoutHttpRequestAndReDownloadAfterExternalCorruption() throws Exception {
         byte[] content = "warm blob content".getBytes(StandardCharsets.UTF_8);
         ArtifactRef ref = ref(content);
-        blobHandler = exchange -> respond(exchange, 200, content);
+        blobHandler = exchange -> {
+            sleep(25);
+            respond(exchange, 200, content);
+        };
 
         try (WorkerFileCache cache = WorkerFileCache.open(tempDir.resolve("cache"), true, 0L);
              CoordinatorBlobClient blobs = new CoordinatorBlobClient(config(tempDir.resolve("cache")), cache)) {
-            Path first = blobs.ensureCached(ref);
+            var cold = new WorkerInputMetrics();
+            cold.beginPreparation();
+            Path first = blobs.ensureCached(ref, cold);
+            cold.finishPreparation();
+            assertThat(cold.downloadedBytes()).isEqualTo((long) content.length);
+            assertThat(cold.downloads()).isEqualTo(1L);
+            assertThat(cold.cacheHits()).isZero();
+            assertThat(cold.downloadMs()).isGreaterThanOrEqualTo(25L);
+            assertThat(cold.preparationMs()).isNotNegative();
             assertThat(blobGets).hasValue(1);
             assertThat(first).hasBinaryContent(content);
 
-            Path second = blobs.ensureCached(ref);
+            var warm = new WorkerInputMetrics();
+            assertThat(warm.downloadedBytes()).isNull();
+            assertThat(warm.preparationMs()).isNull();
+            warm.beginPreparation();
+            Path second = blobs.ensureCached(ref, warm);
+            warm.finishPreparation();
+            assertThat(warm.downloadedBytes()).isZero();
+            assertThat(warm.downloadMs()).isZero();
+            assertThat(warm.downloads()).isZero();
+            assertThat(warm.cacheHits()).isEqualTo(1L);
             assertThat(second).isEqualTo(first);
             assertThat(blobGets).as("warm blob is served from its verification stamp").hasValue(1);
 
@@ -266,7 +286,12 @@ class CoordinatorBlobClientCacheTest {
             blobGets.set(0);
             AtomicInteger calls = new AtomicInteger();
             blobHandler = exchange -> respond(exchange, 200, calls.getAndIncrement() == 0 ? corrupt : content);
-            assertThat(blobs.ensureCached(sha)).hasBinaryContent(content);
+            var retried = new WorkerInputMetrics();
+            retried.beginPreparation();
+            assertThat(blobs.ensureCached(ref(content), retried)).hasBinaryContent(content);
+            retried.finishPreparation();
+            assertThat(retried.downloads()).isEqualTo(2L);
+            assertThat(retried.downloadedBytes()).isEqualTo((long) corrupt.length + content.length);
             assertThat(blobGets).hasValue(2);
             assertThat(tmpFiles(cache)).isEmpty();
         }

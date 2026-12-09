@@ -641,12 +641,26 @@ class ForkedPartitionRunnerTest {
                 });
              CoordinatorBlobClient blobs = new CoordinatorBlobClient(config, cache)) {
             ForkedPartitionRunner runner = new ForkedPartitionRunner(config, cache, blobs);
-            IsolatedPartitionRunner.PartitionExecutionResult first = runner.execute(cold, CancellationToken.create(), e -> { });
+            var timing = new WorkerAttemptTiming();
+            IsolatedPartitionRunner.PartitionExecutionResult first = runner.execute(cold, CancellationToken.create(), e -> { }, timing);
+            var measured = timing.snapshot();
+            assertThat(measured.reusedJvm()).isFalse();
+            assertThat(measured.executorStartupMs()).isNotNegative();
+            assertThat(measured.junitStartupMs()).isNotNegative();
+            assertThat(measured.executionMs()).isNotNegative();
+            assertThat(measured.testSumMs()).isNotNegative();
+            assertThat(measured.reportingMs()).isNotNegative();
             assertThat(first.success()).as(first.errorMessage()).isTrue();
             assertThat(hashes).as("each blob found on disk is verified once")
                     .hasValue(cold.classpathArtifacts().size() + inputs.size());
 
-            IsolatedPartitionRunner.PartitionExecutionResult second = runner.execute(warm, CancellationToken.create(), e -> { });
+            var warmTiming = new WorkerAttemptTiming();
+            IsolatedPartitionRunner.PartitionExecutionResult second = runner.execute(warm, CancellationToken.create(), e -> { }, warmTiming);
+            var warmInputs = warmTiming.snapshot();
+            assertThat(warmInputs.downloadBytes()).isZero();
+            assertThat(warmInputs.downloads()).isZero();
+            assertThat(warmInputs.cacheHits()).isPositive();
+            assertThat(warmInputs.preparationMs()).isNotNegative();
             assertThat(second.success()).as(second.errorMessage()).isTrue();
             assertThat(hashes).as("a warm partition re-hashes nothing")
                     .hasValue(cold.classpathArtifacts().size() + inputs.size());
