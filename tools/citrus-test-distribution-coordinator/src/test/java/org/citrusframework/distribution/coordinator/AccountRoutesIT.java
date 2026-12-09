@@ -23,8 +23,11 @@ import java.net.http.HttpResponse;
 import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.UnaryOperator;
@@ -33,6 +36,7 @@ import java.util.concurrent.TimeUnit;
 import io.vertx.core.Vertx;
 import io.vertx.ext.web.Router;
 import org.citrusframework.distribution.auth.AccountService;
+import org.citrusframework.distribution.auth.ApiCredentialService;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -42,6 +46,44 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 class AccountRoutesIT extends AccountHttpFixture {
+    @Test
+    void acceptsSixSimultaneousTokenExchangesAndReleasesCapacity() throws Exception {
+        int limit = 6;
+        var entered = new CountDownLatch(limit);
+        var release = new CountDownLatch(1);
+        var credentials = mock(ApiCredentialService.class);
+        when(credentials.exchange(null, "client_credentials")).thenAnswer(invocation -> {
+            entered.countDown();
+            if (!release.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("Exchange timed out");
+            return Map.of("access_token", "fixture");
+        });
+
+        var vertx = Vertx.vertx();
+        try {
+            var router = Router.router(vertx);
+            new AccountRoutes(null, mock(BrowserSessionRoutes.class), credentials, null, null, null, limit).mount(router);
+            var server = vertx.createHttpServer().requestHandler(router).listen(0, "127.0.0.1")
+                    .toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
+            var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + server.actualPort() + "/token"))
+                    .timeout(Duration.ofSeconds(10)).header("Content-Type", "application/x-www-form-urlencoded")
+                    .POST(HttpRequest.BodyPublishers.ofString("grant_type=client_credentials")).build();
+            var pending = new ArrayList<CompletableFuture<HttpResponse<String>>>();
+            for (int i = 0; i < limit; i++) {
+                pending.add(client.sendAsync(request, HttpResponse.BodyHandlers.ofString()));
+            }
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+            var busy = client.send(request, HttpResponse.BodyHandlers.ofString());
+            assertThat(busy.statusCode()).isEqualTo(503);
+            assertThat(busy.headers().firstValue("Retry-After")).contains("1");
+            release.countDown();
+            for (var response : pending) assertThat(response.get(10, TimeUnit.SECONDS).statusCode()).isEqualTo(200);
+            assertThat(client.send(request, HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(200);
+        } finally {
+            release.countDown();
+            vertx.close().toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
+        }
+    }
+
     @Test
     void registrationCapacityIsReleasedEvenWhenAnAccountCannotBeCreated() throws Exception {
         var accounts = mock(AccountService.class);
@@ -55,7 +97,7 @@ class AccountRoutesIT extends AccountHttpFixture {
         var vertx = Vertx.vertx();
         try {
             var router = Router.router(vertx);
-            new AccountRoutes(accounts, mock(BrowserSessionRoutes.class), null, null, null, null).mount(router);
+            new AccountRoutes(accounts, mock(BrowserSessionRoutes.class), null, null, null, null, 4).mount(router);
             var server = vertx.createHttpServer().requestHandler(router).listen(0, "127.0.0.1")
                     .toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
             var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + server.actualPort() + "/api/register"))

@@ -52,10 +52,12 @@ final class AccountRoutes {
     private final GitHubLoginService github;
     private final org.citrusframework.distribution.store.JdbcProvisionerStore provisioners;
     private final Semaphore registrationSlots = new Semaphore(2);
-    private final Semaphore exchangeSlots = new Semaphore(4);
+    private final Semaphore exchangeSlots;
 
     AccountRoutes(AccountService accounts, BrowserSessionRoutes browserSessions, ApiCredentialService credentials,
-                  ProviderSettingsService providers, GitHubLoginService github, org.citrusframework.distribution.store.JdbcProvisionerStore provisioners) {
+                  ProviderSettingsService providers, GitHubLoginService github, org.citrusframework.distribution.store.JdbcProvisionerStore provisioners,
+                  int maxConcurrentTokenExchanges) {
+        this.exchangeSlots = new Semaphore(maxConcurrentTokenExchanges);
         this.provisioners = provisioners;
         this.providers = providers;
         this.github = github;

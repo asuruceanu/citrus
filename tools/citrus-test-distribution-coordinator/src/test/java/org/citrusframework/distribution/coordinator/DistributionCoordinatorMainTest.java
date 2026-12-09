@@ -39,13 +39,15 @@ class DistributionCoordinatorMainTest {
     void shouldUseConfiguredJdbcCredentialsAndRejectLegacyAuthToken() {
         var settings = Map.of(DistributionSettings.JDBC_USER_PROPERTY, "citrus",
                 DistributionSettings.JDBC_PASSWORD_PROPERTY, "db-password",
-                "citrus.test.distribution.authToken", "shared-token");
+                "citrus.test.distribution.authToken", "shared-token",
+                "citrus.test.distribution.coordinator.maxConcurrentTokenExchanges", "6");
         var saved = new HashMap<String, String>();
         settings.forEach((key, value) -> saved.put(key, System.setProperty(key, value)));
         try {
             String jdbcUrl = "jdbc:postgresql://postgres:5432/citrus";
             var config = DistributionCoordinatorMain.parse(new String[]{"--jdbc-url", jdbcUrl}).config();
             assertThat(config.jdbcUrl()).isEqualTo(jdbcUrl);
+            assertThat(config.maxConcurrentTokenExchanges()).isEqualTo(6);
             assertThat(config.jdbcUsername()).isEqualTo("citrus");
             assertThat(config.jdbcPassword()).isEqualTo("db-password");
             org.assertj.core.api.Assertions.assertThatThrownBy(() -> DistributionCoordinatorMain.parse(

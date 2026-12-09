@@ -1108,7 +1108,11 @@ bearers to finish their lifetime. Revocation or parent expiry invalidates all of
 An API credential stages inputs and reads events or outputs only for its own runs. Set
 `CITRUS_DIST_AUDIT_RETENTION_DAYS` to change the default 90-day audit retention.
 
-The coordinator accepts up to four concurrent local password sign-ins and four concurrent token exchanges.
+The coordinator accepts up to four concurrent local password sign-ins. The separate limit for simultaneous
+`POST /token` exchanges defaults to 4 per coordinator. To allow six exchanges at once, set
+`CITRUS_DIST_MAX_CONCURRENT_TOKEN_EXCHANGES=6` in the coordinator's Compose environment file and recreate
+the coordinator service. For a standalone JVM, use `-Dcitrus.test.distribution.coordinator.maxConcurrentTokenExchanges=6`.
+The value must be a positive integer. An exchange releases its slot as soon as credential verification and token issuance finish.
 When either limit is reached, retry after the interval in the HTTP 503 `Retry-After` header.
 The audit records successful sign-ins, sign-outs, and changes to accounts, providers and credentials.
 
@@ -1144,7 +1148,8 @@ curl -sS --cacert ca.pem -H "Authorization: Bearer $TOKEN" \
 
 The `/token` response has `access_token`, `token_type` (`bearer`) and `expires_in` in seconds. A token lasts at most four
 hours and never longer than its credential. The endpoint accepts only form posts (`415` otherwise) and answers `503`
-with `Retry-After` when four exchanges are already running. Calls without a token get `401`; calls outside the token's
+with `Retry-After` when concurrent exchanges reach the configured limit. The Maven launcher waits for the requested interval and
+retries the token exchange up to three times within the request deadline. Calls without a token get `401`; calls outside the token's
 own sessions get `403`.
 
 .Coordinator service endpoints
@@ -2052,7 +2057,7 @@ in the proxy and raise its read timeout (<<tools-test-distribution-proxy>>).
 |The proxy talks plain HTTP to the coordinator or rewrites the `Host` header (<<tools-test-distribution-proxy>>).
 
 |Sign-in or the token exchange answers `503` with `Retry-After`.
-|Four sign-ins or four token exchanges were already running. Retry after the given interval.
+|The limit for concurrent sign-ins or token exchanges was reached. Retry after the given interval.
 
 |The coordinator refuses to start after an upgrade with a migration error.
 |A schema migration failed or differs from the applied one. Restore the backup and try the upgrade on a copy
