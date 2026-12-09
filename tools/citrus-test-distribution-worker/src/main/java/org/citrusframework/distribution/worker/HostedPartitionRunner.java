@@ -233,6 +233,23 @@ final class HostedPartitionRunner implements PartitionRunner {
         }
     }
 
+    static void publishTiming(Path output, PartitionTiming timing) {
+        // The result is published before this optional write. A stalled mount must not hold the worker slot.
+        Thread writer = Thread.ofVirtual().start(() -> {
+            try {
+                Files.writeString(output.resolve("timing.json"), DistributionJson.toJson(timing),
+                        java.nio.file.StandardOpenOption.CREATE_NEW);
+            } catch (IOException | RuntimeException ignored) {
+                // A missing timing report is supported by the supervisor.
+            }
+        });
+        try {
+            writer.join(java.time.Duration.ofMillis(100));
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
     // Older workload images omit this optional file. A damaged timing report must not discard test results.
     static PartitionTiming readTiming(Path output) {
         try {
@@ -312,8 +329,9 @@ final class HostedPartitionRunner implements PartitionRunner {
                     throw new java.io.UncheckedIOException(e);
                 }
             }, timing);
-            Files.writeString(output.resolve("timing.json"), DistributionJson.toJson(timing.snapshot()));
             Files.writeString(output.resolve("result.json"), DistributionJson.toJson(result));
+            events.flush();
+            publishTiming(output, timing.snapshot());
         }
     }
 }

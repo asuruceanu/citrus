@@ -76,6 +76,10 @@ class JdbcDistributionStoreTest {
             try (var conn = store.connection()) {
                 JdbcAccountStore.update(conn, "INSERT INTO dist_sessions(session_id,status) VALUES ('legacy','PASSED')");
                 JdbcAccountStore.update(conn, """
+                        INSERT INTO dist_work_submissions(session_id, submission_id, response_json, recorded_at, request_json)
+                        VALUES ('legacy','first','{}',1,'{"systemProperties":{"skipITs":"true","private.setting":"secret"}}')
+                        """);
+                JdbcAccountStore.update(conn, """
                         INSERT INTO dist_partitions(partition_id, session_id, attempt, state, started_at, finished_at)
                         VALUES ('old-attempt', 'legacy', 1, 'COMPLETED', 100, 140)
                         """);
@@ -88,6 +92,10 @@ class JdbcDistributionStoreTest {
                         """);
             }
             store.initialize();
+            assertThat(store.findMavenSubmission("legacy")).hasValueSatisfying(snapshot -> {
+                assertThat(snapshot.workSubmissionId()).isEqualTo("first");
+                assertThat(snapshot.properties()).containsEntry("skipITs", "true").containsEntry("private.setting", "[hidden]");
+            });
             assertThat(store.listPartitions("legacy")).singleElement().satisfies(attempt -> {
                 assertThat(attempt.finishedAt() - attempt.startedAt()).isEqualTo(40);
                 assertThat(attempt.timing()).isNull();

@@ -64,6 +64,13 @@ class HostedPartitionRunnerTest {
     }
 
     @Test
+    void optionalTimingPublicationToleratesAnOccupiedDestination() throws IOException {
+        Files.createDirectory(work.resolve("timing.json"));
+        HostedPartitionRunner.publishTiming(work, new WorkerAttemptTiming().snapshot());
+        assertThat(work.resolve("timing.json")).isDirectory();
+    }
+
+    @Test
     void missingOrUnreadableTimingLeavesTheResultUsable() throws IOException {
         assertThat(HostedPartitionRunner.readTiming(work)).isNull();
         Files.writeString(work.resolve("timing.json"), "{");
