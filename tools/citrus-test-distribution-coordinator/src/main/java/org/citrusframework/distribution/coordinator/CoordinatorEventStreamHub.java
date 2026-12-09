@@ -137,7 +137,7 @@ public final class CoordinatorEventStreamHub {
                 : store.appendEvent(stored, deliveryId, result, partitions, output);
         CoordinatorEvent event = new CoordinatorEvent(sequence, type, sessionId, partitionId, workerId, timestamp, eventData);
 
-        broadcastEvent(event);
+        if (sequence > 0) broadcastEvent(event);
         return event;
     }
 
@@ -187,7 +187,21 @@ public final class CoordinatorEventStreamHub {
         long sequence = store.finishSession(event, status, summary, reason, endedPartitions);
         if (sequence > 0) {
             broadcastEvent(new CoordinatorEvent(sequence, type, sessionId, null, null, finishedAt, data));
+        } else {
+            closeSessionSubscribers(sessionId);
         }
+    }
+
+    synchronized void reconcileFinishedSession(String sessionId) {
+        store.reconcileFinishedSession(sessionId);
+        closeSessionSubscribers(sessionId);
+    }
+
+    // A previous terminal commit may never have been broadcast here. Reconnect from the last delivered
+    // cursor to recover the original event, including any earlier events that the client has yet to see.
+    private void closeSessionSubscribers(String sessionId) {
+        var subscribers = sessionSubscribers.remove(sessionId);
+        if (subscribers != null) subscribers.forEach(SseSubscriber::close);
     }
 
     // Runs under the hub lock, so subscribers see events in commit order, which is sequence order. The event is

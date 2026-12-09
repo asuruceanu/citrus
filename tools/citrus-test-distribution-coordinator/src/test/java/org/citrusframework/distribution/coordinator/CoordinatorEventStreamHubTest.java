@@ -33,6 +33,9 @@ import io.vertx.core.Promise;
 import io.vertx.core.http.HttpServerResponse;
 import org.citrusframework.testsupport.PostgresTestDatabase;
 import org.citrusframework.distribution.model.CoordinatorEvent;
+import org.citrusframework.distribution.model.BuildSessionRecord;
+import org.citrusframework.distribution.model.SessionStatus;
+import org.citrusframework.distribution.model.SessionSummary;
 import org.citrusframework.distribution.model.SubmitWorkResponse;
 import org.citrusframework.distribution.store.DistributionStore;
 import org.citrusframework.distribution.store.JdbcDistributionStore;
@@ -61,6 +64,31 @@ class CoordinatorEventStreamHubTest {
     @AfterEach
     void tearDown() {
         store.close();
+    }
+
+    @Test
+    void reconnectsOnlyTheAffectedSubscribersAfterAMissedTerminalBroadcast() {
+        var hub = new CoordinatorEventStreamHub(store);
+        var running = new BuildSessionRecord(SESSION, "test", "main", "abc",
+                SessionStatus.RUNNING, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        store.saveSession(running);
+        var subscribed = new RecordingResponse();
+        var other = new RecordingResponse();
+        long cursor = hub.publish("test.progress", SESSION, null, null, Map.of()).sequence();
+        hub.subscribeSession(SESSION, cursor, subscribed.mock);
+        hub.subscribeSession("other", cursor, other.mock);
+        var summary = new SessionSummary(0, 0, 0, 0, 0, 0, 0, 1);
+        long original = store.finishSession(new CoordinatorEvent(0, "session.aborted", SESSION, null, null, 10, Map.of()),
+                SessionStatus.ABORTED, summary, "original");
+        hub.finishSession("session.completed", SESSION, 20, SessionStatus.PASSED,
+                summary, null, Map.of(), List.of());
+
+        assertThat(subscribed.ended()).isTrue();
+        assertThat(other.ended()).isFalse();
+        var reconnected = new RecordingResponse();
+        hub.subscribeSession(SESSION, cursor, reconnected.mock);
+        assertThat(reconnected.sequences()).containsExactly(original);
+        assertThat(reconnected.ended()).isTrue();
     }
 
     @Test

@@ -577,32 +577,49 @@ public class JdbcDistributionStore implements DistributionStore {
     @Override
     public long finishSession(CoordinatorEvent event, SessionStatus status, SessionSummary summary,
                               String failureReason, List<PartitionRecord> endedPartitions) {
-        try (Connection conn = connection()) {
-            conn.setAutoCommit(false);
+        return transact("finish session " + event.sessionId(), conn -> {
             if (!updateSessionStatus(conn, event.sessionId(), status, event.timestamp(), summary, failureReason, true)) {
-                // A retry after an uncertain commit must keep the first terminal status and event.
-                conn.rollback();
-                return 0;
+                reconcileFinishedSession(conn, event.sessionId());
+                return 0L;
             }
-            holdBorrowedCancellations(conn, event.sessionId(), null);
-            for (PartitionRecord partition : endedPartitions) {
-                savePartition(conn, partition);
-            }
-            // An accepted POST can outlive the launcher that sent it. Fence every unfinished attempt
-            // with the session's terminal commit, even when its receipt never reached a client.
-            String partitionReason = failureReason == null ? "Session finished before partition completion" : failureReason;
-            JdbcAccountStore.update(conn, """
-                    UPDATE dist_partitions SET state='LOST',finished_at=?,error_message=?,
-                        started_at=CASE WHEN state='PENDING' THEN 0 WHEN started_at>0 THEN started_at ELSE ? END
-                    WHERE session_id=? AND state IN ('PENDING','ASSIGNED','RUNNING')
-                    """, event.timestamp(), truncate(partitionReason, 4096), event.timestamp(), event.sessionId());
+            retireOutstandingPartitions(conn, event.sessionId(), event.timestamp(), failureReason, endedPartitions);
             JdbcAccountStore.update(conn, "UPDATE dist_session_placement SET admission_closed=TRUE WHERE session_id=?", event.sessionId());
-            long sequence = insertEvent(conn, event, null);
-            conn.commit();
-            return sequence;
-        } catch (SQLException e) {
-            throw new IllegalStateException("Failed to finish session " + event.sessionId(), e);
+            return insertEvent(conn, event, null);
+        });
+    }
+
+    @Override
+    public void reconcileFinishedSession(String sessionId) {
+        transact("reconcile finished session " + sessionId, conn -> {
+            reconcileFinishedSession(conn, sessionId);
+            return null;
+        });
+    }
+
+    private void reconcileFinishedSession(Connection conn, String sessionId) throws SQLException {
+        try (var query = conn.prepareStatement(
+                "SELECT finished_at, failure_reason FROM dist_sessions WHERE session_id=? AND status<>'RUNNING' FOR UPDATE")) {
+            query.setString(1, sessionId);
+            try (var rows = query.executeQuery()) {
+                if (rows.next()) {
+                    retireOutstandingPartitions(conn, sessionId, rows.getLong(1), rows.getString(2), List.of());
+                }
+            }
         }
+    }
+
+    private void retireOutstandingPartitions(Connection conn, String sessionId, long finishedAt, String reason,
+                                                    List<PartitionRecord> endedPartitions) throws SQLException {
+        holdBorrowedCancellations(conn, sessionId, null);
+        for (PartitionRecord partition : endedPartitions) {
+            savePartition(conn, partition);
+        }
+        String partitionReason = reason == null ? "Session finished before partition completion" : reason;
+        JdbcAccountStore.update(conn, """
+                UPDATE dist_partitions SET state='LOST',finished_at=?,error_message=?,
+                    started_at=CASE WHEN state='PENDING' THEN 0 WHEN started_at>0 THEN started_at ELSE ? END
+                WHERE session_id=? AND state IN ('PENDING','ASSIGNED','RUNNING')
+                """, finishedAt, truncate(partitionReason, 4096), finishedAt, sessionId);
     }
 
     /** Keep the execution hold and terminal partition transition in the same transaction. */
@@ -613,6 +630,9 @@ public class JdbcDistributionStore implements DistributionStore {
                 FROM dist_partitions p JOIN dist_worker_reservations r ON r.reservation_id=p.borrowed_reservation_id
                 WHERE p.session_id=? AND p.state IN ('ASSIGNED','RUNNING') AND r.terminated_at IS NULL
                     AND p.borrowed_overflow_slot IS NOT NULL
+                    AND NOT EXISTS (SELECT 1 FROM dist_borrowed_cancellations c WHERE c.reservation_id=p.borrowed_reservation_id
+                        AND c.overflow_slot=p.borrowed_overflow_slot AND c.partition_id=p.partition_id
+                        AND c.session_id=p.session_id AND c.attempt=p.attempt)
                 """;
         if (partitionId == null) {
             JdbcAccountStore.update(conn, sql, sessionId);
@@ -1572,13 +1592,8 @@ public class JdbcDistributionStore implements DistributionStore {
         String sql = "INSERT INTO dist_work_submissions (session_id, submission_id, response_json, recorded_at, "
                 + "request_json, max_retries) VALUES (?, ?, ?, ?, ?, ?)";
         return workerReservations.withStartupEvents("persist assignment instructions for " + work.sessionId(), (conn, events) -> {
-            try (var session = conn.prepareStatement("SELECT status FROM dist_sessions WHERE session_id=? FOR UPDATE")) {
-                session.setString(1, work.sessionId());
-                try (var rows = session.executeQuery()) {
-                    if (!rows.next() || !"RUNNING".equals(rows.getString(1))) {
-                        throw new JdbcAccountStore.Conflict("Run is closed");
-                    }
-                }
+            if (!lockRunningSession(conn, work.sessionId())) {
+                throw new JdbcAccountStore.Conflict("Run is closed");
             }
             if (work.request().systemProperties() != null && !work.request().systemProperties().isEmpty()) {
                 var snapshot = new MavenSubmission(work.request().systemProperties(), null, false, false,
@@ -1727,6 +1742,16 @@ public class JdbcDistributionStore implements DistributionStore {
         }
     }
 
+    /** Serializes admission and attempt state changes with session completion. */
+    private static boolean lockRunningSession(Connection conn, String sessionId) throws SQLException {
+        try (var query = conn.prepareStatement("SELECT status FROM dist_sessions WHERE session_id=? FOR UPDATE")) {
+            query.setString(1, sessionId);
+            try (var rows = query.executeQuery()) {
+                return rows.next() && "RUNNING".equals(rows.getString(1));
+            }
+        }
+    }
+
     @Override
     public long appendEvent(CoordinatorEvent event, String deliveryId, TestExecutionRecord result,
                             List<PartitionRecord> partitions) {
@@ -1738,6 +1763,10 @@ public class JdbcDistributionStore implements DistributionStore {
                             List<PartitionRecord> partitions, FailureOutput output) {
         try (Connection conn = connection()) {
             conn.setAutoCommit(false);
+            if (!partitions.isEmpty() && !lockRunningSession(conn, event.sessionId())) {
+                conn.rollback();
+                return 0;
+            }
             if (result != null) {
                 saveTestExecution(conn, result);
                 if (output != null) {

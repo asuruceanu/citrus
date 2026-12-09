@@ -115,6 +115,9 @@ public interface DistributionStore extends AutoCloseable {
     long finishSession(CoordinatorEvent event, SessionStatus status, SessionSummary summary, String failureReason,
                        List<PartitionRecord> endedPartitions);
 
+    /** Retires any outstanding attempts using the immutable finish time and reason of the terminal session. */
+    void reconcileFinishedSession(String sessionId);
+
     /**
      * Updates the running summary only while the session is RUNNING. Returns whether a row changed.
      * This default is not atomic (it reads the status, then updates), so a session finishing in between can be
@@ -256,6 +259,7 @@ public interface DistributionStore extends AutoCloseable {
         return appendEvent(event, null, null, List.of());
     }
 
+    /** Returns zero if a partition state change lost the race with the terminal session commit. */
     long appendEvent(CoordinatorEvent event, String deliveryId, TestExecutionRecord result, List<PartitionRecord> partitions);
 
     /**

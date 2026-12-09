@@ -2209,6 +2209,63 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void staleCoordinatorCannotRequeueWorkAfterAnotherCoordinatorFinishedTheSession() {
+        String session = newSession(1);
+        var worker = register("conn", "ordinary", Map.of());
+        submit(session, "lost", List.of(), List.of(), false, unit("a.Active"));
+        var assignment = worker.lastAssignment();
+        store.finishSession(new CoordinatorEvent(0, "session.completed", session, null, null, fixtureClock.get(), Map.of()),
+                SessionStatus.FAILED, new SessionSummary(0, 0, 0, 0, 0, 0, 0, 1), "terminal");
+        coordinator.handleWorkerDisconnect("conn");
+        var replacement = register("new", "replacement", Map.of());
+        assertThat(replacement.assignments()).isEmpty();
+        assertThat(store.listPartitions(session)).singleElement().satisfies(p -> {
+            assertThat(p.partitionId()).isEqualTo(assignment.partitionId());
+            assertThat(p.state()).isEqualTo(PartitionState.LOST);
+            assertThat(p.errorMessage()).isEqualTo("terminal");
+        });
+    }
+
+    @Test
+    void recordsJournaledCompletionAsStaleWhenAnotherCoordinatorFinishedTheSession() {
+        String session = newSession(1);
+        var worker = register("conn", "ordinary", Map.of());
+        submit(session, "submitted", List.of(), List.of(), false, unit("a.Active"));
+        var assignment = worker.lastAssignment();
+        store.finishSession(new CoordinatorEvent(0, "session.completed", session, null, null, fixtureClock.get(), Map.of()),
+                SessionStatus.FAILED, new SessionSummary(0, 0, 0, 0, 0, 0, 0, 1), "terminal");
+        String deliveryId = "0000000000000000001-00000000-0000-4000-8000-000000000001";
+        worker.send(WorkerWsMessage.PARTITION_COMPLETED, Map.of("partitionId", assignment.partitionId(),
+                "sessionId", session, "attempt", 1, "success", true, WorkerWsMessage.DELIVERY_ID, deliveryId));
+
+        assertThat(store.hasDelivery(deliveryId)).isTrue();
+        assertThat(partition(session).state()).isEqualTo(PartitionState.LOST);
+        List<CoordinatorEvent> events = new ArrayList<>();
+        store.replayPartitionEvents(session, assignment.partitionId(), events::add);
+        assertThat(events).extracting(CoordinatorEvent::type).contains("partition.stale-completion")
+                .doesNotContain("partition.completed");
+    }
+
+    @Test
+    void repeatsCleanupForStrandedAttemptsWithoutChangingTheDurableTerminalEvent() {
+        String session = newSession(1);
+        var first = coordinator.completeSession(session, new CompleteSessionRequest(0, 0, 0, 0, true, "original reason"));
+        store.savePartition(new PartitionRecord("stranded", session, null, PartitionState.PENDING,
+                2, 30, 0, 0, Map.of(), List.of(unit("a.Old"))));
+        coordinator.abortSession(session, "retry with a different intent");
+        var retry = store.findSession(session).orElseThrow();
+        assertThat(retry.status()).isEqualTo(first.status());
+        assertThat(retry.failureReason()).isEqualTo(first.failureReason());
+        assertThat(partition(session).state()).isEqualTo(PartitionState.LOST);
+        assertThat(partition(session).finishedAt()).isEqualTo(first.finishedAt());
+        assertThat(partition(session).errorMessage()).isEqualTo(first.failureReason());
+        List<CoordinatorEvent> events = new ArrayList<>();
+        store.replayEvents(session, 0, 0, events::add);
+        assertThat(events).filteredOn(e -> e.type().startsWith("session.") && !e.type().equals("session.created"))
+                .extracting(CoordinatorEvent::type).containsExactly("session.completed");
+    }
+
+    @Test
     void completionRetryReconcilesLiveWorkerWhenTheTerminalCommitAlreadySucceeded() {
         String session = newSession(1);
         Worker worker = register("conn", "ordinary", Map.of());
