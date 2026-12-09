@@ -286,48 +286,91 @@ public class TestDistributionLifecycleParticipant extends AbstractMavenLifecycle
 
     @Override
     public void afterSessionEnd(MavenSession session) {
+        String sessionId = this.activeSessionId;
+        CoordinatorHttpClient client = this.activeCoordinatorClient;
+        if (sessionId == null || client == null) return;
+
+        boolean interruptedBuild = isInterruptedBuild(session) || Thread.currentThread().isInterrupted();
+        boolean buildFailed = session.getResult() != null && session.getResult().hasExceptions();
+        String failureReason = buildFailed ? describeBuildFailure(session.getResult().getExceptions()) : null;
+        Exception uploadFailure = null;
+        if (!interruptedBuild) {
+            // Keep the lease and shutdown hook active throughout the final upload.
+            try {
+                LocalResultDelivery.flushSession(client, sessionId);
+            } catch (Exception e) {
+                uploadFailure = e;
+                buildFailed = true;
+                if (failureReason == null || failureReason.isBlank()) {
+                    failureReason = "Final local test result upload failed: " + describeBuildFailure(List.of(e));
+                }
+                if (session.getResult() != null) session.getResult().addException(e);
+                LOG.warn("Final local test result upload failed for session {}; unacknowledged results remain on disk", sessionId, e);
+            }
+        }
+        if (!claimSessionEnd(sessionId)) return; // JVM shutdown already owns cleanup.
+        boolean interrupted = Thread.interrupted();
+        try {
+            if (interruptedBuild || interrupted) {
+                client.abortSession(sessionId, "Maven build interrupted");
+                LOG.info("Aborted Citrus Test Distribution reactor session {}", sessionId);
+            } else {
+                try {
+                    client.completeSession(sessionId, new CompleteSessionRequest(0, 0, 0, 0L, buildFailed, failureReason));
+                    LOG.info("Completed Citrus Test Distribution reactor session {}", sessionId);
+                } catch (Exception completionFailure) {
+                    try {
+                        client.abortSession(sessionId, failureReason == null ? "Maven could not confirm session completion" : failureReason);
+                    } catch (Exception abortFailure) {
+                        if (abortFailure instanceof InterruptedException) interrupted = true;
+                        completionFailure.addSuppressed(abortFailure);
+                    }
+                    throw completionFailure;
+                }
+            }
+        } catch (Exception e) {
+            if (e instanceof InterruptedException) interrupted = true;
+            if (uploadFailure != null) uploadFailure.addSuppressed(e);
+            LOG.warn("Failed to finish Citrus Test Distribution session {}", sessionId, e);
+        } finally {
+            releaseSessionResources();
+            if (interrupted) Thread.currentThread().interrupt();
+        }
+    }
+
+    /** Exactly one of the Maven lifecycle and the shutdown hook sends terminal requests. */
+    private synchronized boolean claimSessionEnd(String sessionId) {
+        if (!sessionId.equals(activeSessionId)) return false;
+        activeSessionId = null;
+        activeCoordinatorClient = null;
+        if (leaseRenewer != null) {
+            leaseRenewer.shutdownNow();
+            leaseRenewer = null;
+        }
+        return true;
+    }
+
+    private void releaseSessionResources() {
         unregisterAbortShutdownHook();
-        if (leaseRenewer != null) leaseRenewer.shutdownNow();
         if (ownerFile != null) {
             try {
                 java.nio.file.Files.deleteIfExists(ownerFile);
             } catch (java.io.IOException e) {
                 LOG.warn("Could not remove local CTD session credential file");
             }
-        }
-        String sessionId = this.activeSessionId;
-        CoordinatorHttpClient client = this.activeCoordinatorClient;
-        this.activeSessionId = null;
-        this.activeCoordinatorClient = null;
-        if (sessionId == null || client == null) {
-            return;
-        }
-        try {
-            if (isInterruptedBuild(session)) {
-                client.abortSession(sessionId, "Maven build interrupted");
-                LOG.info("Aborted Citrus Test Distribution reactor session {}", sessionId);
-                return;
-            }
-            LocalResultDelivery.flushSession(client, sessionId);
-            boolean buildFailed = session.getResult() != null && session.getResult().hasExceptions();
-            String failureReason = buildFailed ? describeBuildFailure(session.getResult().getExceptions()) : null;
-            client.completeSession(sessionId, new CompleteSessionRequest(0, 0, 0, 0L, buildFailed, failureReason));
-            LOG.info("Completed Citrus Test Distribution reactor session {}", sessionId);
-        } catch (Exception e) {
-            LOG.warn("Failed to complete Citrus Test Distribution session {}: {}", sessionId, e.getMessage());
+            ownerFile = null;
         }
     }
 
     private void registerAbortShutdownHook(String sessionId, CoordinatorHttpClient client) {
         Thread hook = new Thread(() -> {
-            if (sessionId.equals(this.activeSessionId)) {
-                this.activeSessionId = null;
-                this.activeCoordinatorClient = null;
-                try {
-                    client.abortSession(sessionId, "Maven build process terminated");
-                } catch (Exception ignored) {
-                    // Best-effort abort during JVM shutdown
-                }
+            if (!claimSessionEnd(sessionId)) return;
+            try {
+                client.abortSession(sessionId, "Maven build process terminated");
+            } catch (Exception e) {
+                LOG.warn("Failed to abort Citrus Test Distribution session {} during JVM shutdown", sessionId, e);
+            } finally {
+                releaseSessionResources();
             }
         }, "citrus-dist-abort-hook");
         this.shutdownHook = hook;

@@ -18,15 +18,24 @@ package org.citrusframework.mvn.distribution;
 
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import com.sun.net.httpserver.HttpServer;
 
 import org.citrusframework.testsupport.PostgresTestDatabase;
+import org.apache.maven.execution.DefaultMavenExecutionResult;
 import org.apache.maven.execution.MavenExecutionResult;
 import org.apache.maven.execution.MavenSession;
 import org.apache.maven.model.Build;
@@ -39,6 +48,10 @@ import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.model.BuildSessionRecord;
 import org.citrusframework.distribution.model.MavenSubmission;
 import org.citrusframework.distribution.model.CreateSessionRequest;
+import org.citrusframework.distribution.model.CompleteSessionRequest;
+import org.citrusframework.distribution.model.ResultJournal;
+import org.citrusframework.distribution.model.WorkerWsMessage;
+import org.citrusframework.distribution.junit.CoordinatorHttpClient;
 import org.citrusframework.distribution.model.SessionStatus;
 import org.codehaus.plexus.util.xml.Xpp3Dom;
 import org.junit.jupiter.api.Test;
@@ -311,6 +324,145 @@ class TestDistributionMavenExtensionTest {
             assertThat(coordinator.store().listSessions(10)).filteredOn(s -> "six-shard-run".equals(s.runGroup()))
                     .extracting(BuildSessionRecord::sessionId).containsExactly(sid4);
             assertThat(r4.status()).isEqualTo(SessionStatus.ABORTED);
+        }
+    }
+
+    private enum FinalUploadScenario { COMPLETED, COMPLETION_REJECTED, SHUTDOWN_DURING_UPLOAD }
+
+    @Test
+    @ResourceLock(Resources.SYSTEM_PROPERTIES)
+    void finalUploadFailureStillCompletesTheFailedBuildAndRetainsTheJournal() throws Exception {
+        verifyFinalUploadFailure(FinalUploadScenario.COMPLETED);
+    }
+
+    @Test
+    @ResourceLock(Resources.SYSTEM_PROPERTIES)
+    void finalUploadAndCompletionFailuresFallBackToAuthenticatedAbort() throws Exception {
+        verifyFinalUploadFailure(FinalUploadScenario.COMPLETION_REJECTED);
+    }
+
+    @Test
+    @ResourceLock(Resources.SYSTEM_PROPERTIES)
+    void shutdownDuringFinalUploadAbortsOnce() throws Exception {
+        verifyFinalUploadFailure(FinalUploadScenario.SHUTDOWN_DURING_UPLOAD);
+    }
+
+    private void verifyFinalUploadFailure(FinalUploadScenario scenario) throws Exception {
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        String url = "http://127.0.0.1:" + server.getAddress().getPort();
+        String sessionId = "failed-final-upload";
+        String receipt = """
+                {"sessionId":"failed-final-upload","sessionLeaseMs":150,"placement":{"poolId":"pool","configurationRevision":1,
+                "ownershipGeneration":3,"startupState":"NOT_STARTED"}}
+                """;
+        var owner = new AtomicReference<String>();
+        var terminalOwner = new AtomicReference<String>();
+        var generation = new AtomicReference<String>();
+        var completed = new AtomicReference<CompleteSessionRequest>();
+        var credential = new AtomicReference<Path>();
+        var credentialAtCompletion = new AtomicReference<Boolean>();
+        var hook = new AtomicReference<Thread>();
+        var aborts = new AtomicInteger();
+        var uploading = new AtomicBoolean();
+        var renewedDuringUpload = new CountDownLatch(1);
+        var requests = Executors.newVirtualThreadPerTaskExecutor();
+        server.setExecutor(requests);
+        server.createContext("/api/v1/sessions", exchange -> {
+            try (exchange) {
+                String path = exchange.getRequestURI().getPath();
+                if (path.endsWith("/lease") && uploading.get()) renewedDuringUpload.countDown();
+                if (path.endsWith("/local-tests")) {
+                    uploading.set(true);
+                    try {
+                        renewedDuringUpload.await(2, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    if (scenario == FinalUploadScenario.SHUTDOWN_DURING_UPLOAD) hook.get().run();
+                    exchange.sendResponseHeaders(503, -1);
+                    return;
+                }
+                if (path.endsWith("/complete") || path.endsWith("/abort")) {
+                    terminalOwner.set(exchange.getRequestHeaders().getFirst("X-CTD-Owner"));
+                    generation.set(exchange.getRequestHeaders().getFirst("X-CTD-Owner-Generation"));
+                    credentialAtCompletion.set(Files.exists(credential.get()));
+                    if (path.endsWith("/abort")) {
+                        aborts.incrementAndGet();
+                    } else {
+                        var body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                        completed.set(DistributionJson.fromJson(body, CompleteSessionRequest.class));
+                        if (scenario == FinalUploadScenario.COMPLETION_REJECTED) {
+                            exchange.sendResponseHeaders(502, -1);
+                            return;
+                        }
+                    }
+                } else if (path.equals("/api/v1/sessions")) {
+                    owner.set(exchange.getRequestHeaders().getFirst("X-CTD-Owner"));
+                }
+                byte[] body = receipt.getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                exchange.getResponseBody().write(body);
+            }
+        });
+        server.start();
+        String previousHome = System.getProperty("user.home");
+        try {
+            System.setProperty("user.home", tempDir.toString());
+            var project = createSampleProject("module", tempDir);
+            var props = new Properties();
+            props.setProperty(DistributionSettings.ENABLED_PROPERTY, "true");
+            props.setProperty(DistributionSettings.COORDINATOR_URL_PROPERTY, url);
+            props.setProperty(DistributionSettings.POOL_ID_PROPERTY, "pool");
+            var original = new IllegalStateException("Surefire fork failed");
+            var session = mockSession(List.of(project), props);
+            var mavenResult = new DefaultMavenExecutionResult();
+            if (scenario != FinalUploadScenario.COMPLETION_REJECTED) mavenResult.addException(original);
+            when(session.getResult()).thenReturn(mavenResult);
+            var participant = new TestDistributionLifecycleParticipant();
+            participant.afterProjectsRead(session);
+            var settings = ((Xpp3Dom) project.getBuild().getPlugins().getFirst().getConfiguration()).getChild("systemPropertyVariables");
+            credential.set(Path.of(value(settings, CoordinatorHttpClient.OWNER_FILE_PROPERTY)));
+            hook.set(participant.getShutdownHook());
+            var key = UUID.nameUUIDFromBytes((url + "\n" + sessionId).getBytes(StandardCharsets.UTF_8));
+            var journal = new ResultJournal(tempDir.resolve(".citrus/distribution-local-results").resolve(key.toString()).resolve("fork"));
+            var pending = journal.persist(WorkerWsMessage.TEST_EVENT, Map.of("partitionId", "local", "sessionId", sessionId,
+                    "localWorkerId", "mac", "testName", "test", "status", "PASSED"));
+            try {
+                participant.afterSessionEnd(session);
+            } finally {
+                if (participant.getShutdownHook() != null) participant.getShutdownHook().run();
+            }
+            if (scenario == FinalUploadScenario.SHUTDOWN_DURING_UPLOAD) {
+                assertThat(completed.get()).isNull();
+            } else {
+                assertThat(completed.get().buildFailed()).isTrue();
+                assertThat(completed.get().failureReason()).contains(scenario == FinalUploadScenario.COMPLETED
+                        ? original.getMessage() : "Final local test result upload failed");
+            }
+            assertThat(aborts.get()).isEqualTo(scenario == FinalUploadScenario.COMPLETED ? 0 : 1);
+            assertThat(renewedDuringUpload.getCount()).as("managed lease renewed during the blocked upload").isZero();
+            assertThat(terminalOwner.get()).isNotBlank().isEqualTo(owner.get());
+            assertThat(generation.get()).isEqualTo("3");
+            assertThat(credentialAtCompletion.get()).isTrue();
+            assertThat(credential.get()).doesNotExist();
+            List<WorkerWsMessage> unsent = new ArrayList<>();
+            journal.replay(unsent::add);
+            assertThat(unsent).containsExactly(pending);
+            var uploadFailure = mavenResult.getExceptions().getLast();
+            assertThat(uploadFailure).hasMessageContaining("503");
+            if (scenario == FinalUploadScenario.COMPLETION_REJECTED) {
+                assertThat(mavenResult.getExceptions()).containsExactly(uploadFailure);
+                assertThat(uploadFailure.getSuppressed()).singleElement()
+                        .satisfies(failure -> assertThat(failure).hasMessageContaining("502"));
+            } else {
+                assertThat(mavenResult.getExceptions()).containsExactly(original, uploadFailure);
+            }
+            assertThat(participant.getActiveSessionId()).isNull();
+            assertThat(participant.getShutdownHook()).isNull();
+        } finally {
+            restoreProperty("user.home", previousHome);
+            server.stop(0);
+            requests.close();
         }
     }
 
