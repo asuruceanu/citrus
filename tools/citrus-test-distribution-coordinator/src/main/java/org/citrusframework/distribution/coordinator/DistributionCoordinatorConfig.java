@@ -61,6 +61,23 @@ public final class DistributionCoordinatorConfig {
     private final PoolUsePolicy poolUsePolicy;
     private final long sessionLeaseMs;
     private final long sessionAbandonmentGraceMs;
+    private final int maxConcurrentTokenExchanges = readMaxConcurrentTokenExchanges();
+
+    private static int readMaxConcurrentTokenExchanges() {
+        String env = "CITRUS_DIST_MAX_CONCURRENT_TOKEN_EXCHANGES";
+        String value = DistributionSettings.getString("citrus.test.distribution.coordinator.maxConcurrentTokenExchanges", env, "4");
+        try {
+            int limit = Integer.parseInt(value);
+            if (limit > 0) return limit;
+        } catch (NumberFormatException ignored) {
+            // Report the setting name for malformed and out-of-range values.
+        }
+        throw new IllegalArgumentException(env + " must be a positive integer, got '" + value + "'");
+    }
+
+    int maxConcurrentTokenExchanges() {
+        return maxConcurrentTokenExchanges;
+    }
 
     private DistributionCoordinatorConfig(Builder builder) {
         if ((builder.tlsCertificate == null) != (builder.tlsPrivateKey == null)) {
