@@ -355,6 +355,8 @@ public class TestDistributionLifecycleParticipant extends AbstractMavenLifecycle
     }
 
     private static final int MAX_FAILURE_REASON_LENGTH = 4000;
+    private static final String DISTRIBUTED_FORK_FAILURE =
+            "java.lang.IllegalStateException: Distributed test execution failed for session ";
 
     /** Terminal control sequences: CSI (colors, cursor; including private {@code ESC[?...}) and OSC (titles, links). */
     private static final java.util.regex.Pattern ANSI_ESCAPE = java.util.regex.Pattern.compile(
@@ -372,6 +374,7 @@ public class TestDistributionLifecycleParticipant extends AbstractMavenLifecycle
         if (exceptions == null || exceptions.isEmpty()) {
             return null;
         }
+        java.util.LinkedHashSet<String> forkFailures = new java.util.LinkedHashSet<>();
         java.util.LinkedHashSet<String> lines = new java.util.LinkedHashSet<>();
         for (Throwable t : exceptions) {
             String message = firstMessage(t);
@@ -380,16 +383,20 @@ public class TestDistributionLifecycleParticipant extends AbstractMavenLifecycle
             }
             for (String line : ANSI_ESCAPE.matcher(message).replaceAll("").split("\\R")) {
                 String trimmed = line.strip();
-                if (!trimmed.isEmpty() && !STACK_FRAME.matcher(trimmed).matches()
+                // Surefire embeds the launcher's cause below its generic report instructions.
+                if (trimmed.startsWith(DISTRIBUTED_FORK_FAILURE)) {
+                    forkFailures.add(trimmed.substring("java.lang.IllegalStateException: ".length()));
+                } else if (!trimmed.isEmpty() && !STACK_FRAME.matcher(trimmed).matches()
                         && !trimmed.matches("\\.\\.\\. \\d+ more")) {
                     lines.add(trimmed);
                 }
             }
         }
-        if (lines.isEmpty()) {
+        forkFailures.addAll(lines);
+        if (forkFailures.isEmpty()) {
             return null;
         }
-        String reason = String.join("\n", lines);
+        String reason = String.join("\n", forkFailures);
         if (reason.length() <= MAX_FAILURE_REASON_LENGTH) {
             return reason;
         }

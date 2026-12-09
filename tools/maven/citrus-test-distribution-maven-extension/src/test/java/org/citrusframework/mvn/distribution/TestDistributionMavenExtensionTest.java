@@ -337,6 +337,19 @@ class TestDistributionMavenExtensionTest {
     }
 
     @Test
+    void shouldShowDistributedFailureBeforeSurefireReportInstructions() {
+        String detail = "Distributed test execution failed for session sess-fixture: "
+                + "Coordinator HTTP 400 during submitWork: UNSATISFIABLE_POOL_CAPABILITIES";
+        String failure = "Failed to execute goal on project citrus-quarkus-it\n"
+                + "See " + "long-report-path/".repeat(300) + " for the individual test results.\n"
+                + "There was an error in the forked process\njava.lang.IllegalStateException: " + detail;
+
+        String reason = TestDistributionLifecycleParticipant.describeBuildFailure(List.of(new RuntimeException(failure)));
+
+        assertThat(reason).startsWith(detail + "\nFailed to execute goal on project citrus-quarkus-it").hasSize(4000);
+    }
+
+    @Test
     void shouldStopOnCyclicCausesWithoutMessages() {
         RuntimeException first = new RuntimeException((String) null);
         RuntimeException second = new RuntimeException((String) null);
