@@ -31,10 +31,13 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -301,9 +304,11 @@ public class DistributedLauncher implements Launcher {
                 notifyTestPlanExecutionStarted(allListeners, testPlan);
                 Throwable executionFailure = null;
                 try {
+                    // Exactly one side can claim this permit: the worker POST or cancellation after local failure.
+                    AtomicBoolean maySubmit = new AtomicBoolean(true);
                     Callable<SubmitWorkResponse> remoteSubmission = () -> prepareAndSubmit(
                             client, activeSessionId, submission, moduleName, managed, workspace, testJvmOptions,
-                            launchClasspath, jvmLayout, mavenOutputs, properties, extracted.remoteUnits());
+                            launchClasspath, jvmLayout, mavenOutputs, properties, extracted.remoteUnits(), maySubmit);
                     SubmitWorkResponse submitted;
                     if (extracted.localUnits().isEmpty()) {
                         submitted = remoteSubmission.call();
@@ -318,23 +323,24 @@ public class DistributedLauncher implements Launcher {
                                 if (retainedLogs != null) localStats.executions().forEach(reportWriter::record);
                                 replayer.localUnitsDone(keysOf(extracted.localUnits()));
                                 localDelivery.flush();
-                                submitted = awaitSubmission(submissionTask);
-                            } finally {
-                                submissionTask.cancel(true);
+                            } catch (RuntimeException | Error localFailure) {
+                                // The coordinator may already have committed this request, even before its HTTP
+                                // response arrives. Keep ownership of the submission through its terminal events.
+                                if (maySubmit.compareAndSet(true, false)) {
+                                    submissionTask.cancel(true);
+                                } else {
+                                    drainAfterLocalFailure(client, sessionId, selectedPool, submission, submissionTask, localFailure);
+                                }
+                                throw localFailure;
                             }
+                            submitted = awaitSubmission(submissionTask);
                         }
                     }
                     Set<String> submittedPartitions = Set.copyOf(submitted.partitionIds());
                     Set<String> pendingPartitions = new HashSet<>(submitted.partitionIds());
-                    if (!pendingPartitions.isEmpty()) {
-                        String streamSessionId = sessionId;
-                        client.streamSubmissionEvents(
-                                sessionId, submitted,
-                                managed ? client.awaitWorkerStartup(sessionId, selectedPool, java.util.Objects.requireNonNull(submitted.acceptedAt()),
-                                        DistributionSettings.getSessionTimeoutMs()) : DistributionSettings.getSessionTimeoutMs(),
-                                event -> handleCoordinatorEvent(event, replayer, reportWriter, submittedPartitions,
-                                        pendingPartitions, lostUnits, unitsByKey, outcomes, client, streamSessionId, retainedLogs));
-                    }
+                    streamPartitions(client, activeSessionId, selectedPool, submitted,
+                            event -> handleCoordinatorEvent(event, replayer, reportWriter, submittedPartitions,
+                                    pendingPartitions, lostUnits, unitsByKey, outcomes, client, activeSessionId, retainedLogs));
                     if (!lostUnits.isEmpty()) {
                         if (!fallbackLocal || extracted.hasRemoteOnlyUnits()) {
                             throw new IllegalStateException("Remote partitions were lost: " + lostUnits.size());
@@ -464,7 +470,7 @@ public class DistributedLauncher implements Launcher {
             CoordinatorHttpClient client, String sessionId, String submission, String moduleName, boolean managed,
             WorkspaceSettings workspace, List<String> testJvmOptions, TestJvmClasspath launchClasspath,
             ForkedJvmOptions.Layout jvmLayout, Map<Path, String> mavenOutputs, Map<String, String> properties,
-            List<WorkUnitSpec> selectedUnits) throws IOException, InterruptedException {
+            List<WorkUnitSpec> selectedUnits, AtomicBoolean maySubmit) throws IOException, InterruptedException {
         PackagedClasspath packaged = packageCurrentClasspath(launchClasspath.artifacts(), mavenOutputs);
         TestJvmClasspath.JavaRelease javaRelease = launchClasspath.javaRelease(testJvmOptions.contains("--enable-preview"));
         Map<String, ClasspathPackager.PackagedArtifact> uploadable = new LinkedHashMap<>(packaged.byDigest());
@@ -499,6 +505,7 @@ public class DistributedLauncher implements Launcher {
 
             int uploadedCount = missingSet.size();
             int cachedCount = Math.max(0, allDigests.size() - uploadedCount);
+            if (!maySubmit.compareAndSet(true, false)) throw new CancellationException("Local launcher failed before worker submission");
             return client.submitWork(sessionId, new SubmitWorkRequest(
                     submission,
                     moduleName,
@@ -512,6 +519,36 @@ public class DistributedLauncher implements Launcher {
                     workspace.forkWorkspace() || requireFork,
                     workspace.partitionPolicy(),
                     workspace.workingDirectory(), notice == null ? null : notice.submission));
+        }
+    }
+
+    private static void streamPartitions(CoordinatorHttpClient client, String sessionId, String pool,
+                                         SubmitWorkResponse submitted, Predicate<CoordinatorEvent> completed)
+            throws IOException, InterruptedException {
+        if (submitted.partitionIds().isEmpty()) return;
+        long timeoutMs = DistributionSettings.getSessionTimeoutMs();
+        if (pool != null && !pool.isBlank()) {
+            timeoutMs = client.awaitWorkerStartup(sessionId, pool, java.util.Objects.requireNonNull(submitted.acceptedAt()), timeoutMs);
+        }
+        client.streamSubmissionEvents(sessionId, submitted, timeoutMs, completed);
+    }
+
+    private static void drainAfterLocalFailure(CoordinatorHttpClient client, String sessionId, String pool, String submissionId,
+                                               Future<SubmitWorkResponse> submission, Throwable localFailure) {
+        try {
+            SubmitWorkResponse receipt = awaitSubmission(submission);
+            Set<String> pending = new HashSet<>(receipt.partitionIds());
+            streamPartitions(client, sessionId, pool, receipt, event -> {
+                if ("session.aborted".equals(event.type())) return true;
+                if ("partition.completed".equals(event.type()) || "partition.lost".equals(event.type())) {
+                    pending.remove(event.partitionId());
+                }
+                return pending.isEmpty();
+            });
+        } catch (Exception | Error cleanupFailure) {
+            if (cleanupFailure instanceof InterruptedException) Thread.currentThread().interrupt();
+            localFailure.addSuppressed(new IllegalStateException(
+                    "Could not drain worker submission " + submissionId + " in session " + sessionId, cleanupFailure));
         }
     }
 

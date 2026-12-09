@@ -854,6 +854,83 @@ class DistributedLauncherTest {
         }
     }
 
+    @Test
+    void drainsOnlyItsAcceptedWorkWhenLocalLauncherThrowsBeforeReceivingReceipt() throws Exception {
+        try (LogStubCoordinator coordinator = LogStubCoordinator.start(true, null)) {
+            coordinator.configure(tempDir);
+            var accepted = new CountDownLatch(1);
+            var localFailed = new CountDownLatch(1);
+            var siblingFinished = new CountDownLatch(1);
+            var finishOwnPartition = new CountDownLatch(1);
+            var submissionIds = new CopyOnWriteArrayList<String>();
+            coordinator.onSubmission = () -> {
+                submissionIds.add(coordinator.submission.get().submissionId());
+                accepted.countDown();
+                await(localFailed);
+            };
+            coordinator.loseFirstReceipt.set(true);
+            coordinator.beforeOwnEvents = () -> {
+                siblingFinished.countDown();
+                await(finishOwnPartition);
+            };
+            var failure = new IllegalStateException("local engine failed");
+            var result = failDuringLocalExecution(() -> {
+                await(accepted);
+                localFailed.countDown();
+            }, failure);
+            try {
+                assertThat(siblingFinished.await(10, TimeUnit.SECONDS)).isTrue();
+                assertThatThrownBy(() -> result.get(250, TimeUnit.MILLISECONDS))
+                        .as("the sibling completed while this fork still owns its unfinished partition")
+                        .isInstanceOf(java.util.concurrent.TimeoutException.class);
+            } finally {
+                finishOwnPartition.countDown();
+            }
+            assertThat(result.get(10, TimeUnit.SECONDS)).isSameAs(failure);
+            assertThat(submissionIds).hasSize(2).containsOnly(submissionIds.getFirst());
+            assertThat(coordinator.eventQuery).contains("submissionId=" + submissionIds.getFirst());
+            assertThat(coordinator.requests).noneMatch(path -> path.endsWith("/abort") || path.endsWith("/complete"));
+        }
+    }
+
+    @Test
+    void cancelsPreparationWhenLocalLauncherThrowsBeforeWorkIsPosted() throws Exception {
+        try (LogStubCoordinator coordinator = LogStubCoordinator.start(true, null)) {
+            coordinator.configure(tempDir);
+            var preparing = new CountDownLatch(1);
+            var releaseCache = new CountDownLatch(1);
+            coordinator.beforeCacheResponse = () -> {
+                preparing.countDown();
+                await(releaseCache);
+            };
+            var failure = new IllegalStateException("local engine failed during preparation");
+            try {
+                var result = failDuringLocalExecution(() -> await(preparing), failure);
+                await(preparing);
+                assertThat(result.get(5, TimeUnit.SECONDS)).isSameAs(failure);
+            } finally {
+                releaseCache.countDown();
+            }
+            assertThat(coordinator.submission.get()).isNull();
+        }
+    }
+
+    private static FutureTask<Throwable> failDuringLocalExecution(Runnable beforeFailure, RuntimeException failure) {
+        Launcher delegate = org.mockito.Mockito.mock(Launcher.class,
+                org.mockito.AdditionalAnswers.delegatesTo(LauncherFactory.create()));
+        org.mockito.Mockito.doAnswer(call -> {
+            beforeFailure.run();
+            throw failure;
+        }).when(delegate).execute(org.mockito.ArgumentMatchers.any(LauncherDiscoveryRequest.class),
+                org.mockito.ArgumentMatchers.any(TestExecutionListener[].class));
+        var result = new FutureTask<>(() -> org.assertj.core.api.Assertions.catchThrowable(() ->
+                new DistributedLauncher(delegate).execute(LauncherDiscoveryRequestBuilder.request().selectors(
+                        DiscoverySelectors.selectClass(LocalPinnedFixture.class),
+                        DiscoverySelectors.selectClass(RemoteSampleFixture.class)).build())));
+        Thread.startVirtualThread(result);
+        return result;
+    }
+
     private static void await(CountDownLatch latch) {
         try {
             assertThat(latch.await(10, TimeUnit.SECONDS)).isTrue();
@@ -980,6 +1057,9 @@ class DistributedLauncherTest {
         volatile Map<String, Long> history = Map.of();
         volatile Runnable beforeCacheResponse = () -> {};
         volatile Runnable onSubmission = () -> {};
+        final AtomicBoolean loseFirstReceipt = new AtomicBoolean();
+        volatile Runnable beforeOwnEvents;
+        volatile String eventQuery;
         volatile String submissionError;
         private final HttpServer server;
 
@@ -1015,10 +1095,15 @@ class DistributedLauncherTest {
                                 new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8),
                                 SubmitWorkRequest.class));
                         stub.onSubmission.run();
-                        if (stub.submissionError != null) {
+                        if (stub.loseFirstReceipt.compareAndSet(true, false)) {
+                            // The coordinator accepted this ID but the response was lost in transit.
+                            return;
+                        } else if (stub.submissionError != null) {
                             respond(exchange, 400, DistributionJson.toJson(Map.of("error", stub.submissionError)));
                         } else {
-                            respond(exchange, 200, createPartition ? "{\"partitionIds\":[\"p1\"]}" : "{\"partitionIds\":[]}");
+                            respond(exchange, 200, DistributionJson.toJson(new SubmitWorkResponse(
+                                    stub.submission.get().submissionId(), createPartition ? 1 : 0,
+                                    createPartition ? List.of("p1") : List.of(), 0, 0)));
                         }
                     } else if (path.endsWith("/local-tests")) {
                         exchange.sendResponseHeaders(204, -1);
@@ -1027,6 +1112,14 @@ class DistributedLauncherTest {
                         exchange.sendResponseHeaders(200, 0);
                         StringBuilder sse = new StringBuilder();
                         long seq = 1;
+                        if (stub.beforeOwnEvents != null) {
+                            stub.eventQuery = exchange.getRequestURI().getQuery();
+                            var sibling = new org.citrusframework.distribution.model.CoordinatorEvent(seq++,
+                                    "partition.completed", SESSION_ID, "sibling", "w2", 0, Map.of());
+                            exchange.getResponseBody().write(sseFrame(sibling).getBytes(StandardCharsets.UTF_8));
+                            exchange.getResponseBody().flush();
+                            stub.beforeOwnEvents.run();
+                        }
                         for (TestOutcomeStatus status : List.of(TestOutcomeStatus.STARTED, TestOutcomeStatus.PASSED)) {
                             WorkerTestEventPayload payload = new WorkerTestEventPayload("p1", SESSION_ID, 1,
                                     RemoteSampleFixture.class.getName(), RemoteSampleFixture.class.getName(),

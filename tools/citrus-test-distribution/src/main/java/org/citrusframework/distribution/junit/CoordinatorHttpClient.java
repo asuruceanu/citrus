@@ -402,11 +402,12 @@ public class CoordinatorHttpClient {
         HttpResponse<String> resp;
         try {
             resp = sendJsonPostWithDeadline(path, request);
-            if (ownerGeneration > 0 && request.submissionId() != null && resp.statusCode() >= 500) {
+            if (request.submissionId() != null && resp.statusCode() >= 500) {
                 throw new IOException("Uncertain submission response");
             }
         } catch (IOException lostReply) {
-            if (ownerGeneration == 0 || request.submissionId() == null || lostReply instanceof CredentialRejected) throw lostReply;
+            if (request.submissionId() == null || lostReply instanceof CredentialRejected) throw lostReply;
+            // Both shared and managed sessions persist the receipt under this ID before dispatch.
             resp = sendJsonPostWithDeadline(path, request);
         }
         ensureSuccess(resp, "submitWork");
