@@ -503,6 +503,10 @@ The same options apply to a multi-module reactor. Each module places its own dis
 An incompatible requirement fails before work is accepted. An all-local build requests no workers by default.
 Add `-Dcitrus.test.distribution.prewarm=true` to request one worker in advance, while the reactor starts, so it is ready by the first submission.
 
+In a module with both local and remote tests, the Maven test process starts the local tests while the launcher
+prepares and submits remote partitions. Worker execution can continue alongside the local tests once a worker
+accepts a partition.
+
 The first accepted remote submission starts the pool's registration clock (ten minutes by default).
 A worker ready before submission can start work immediately. A worker admitted just before the deadline still receives the full execution allowance for that submission.
 If registration expires, Maven reports an infrastructure failure and preserves results already produced locally.

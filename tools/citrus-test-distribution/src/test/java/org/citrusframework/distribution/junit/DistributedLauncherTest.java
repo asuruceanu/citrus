@@ -630,14 +630,22 @@ class DistributedLauncherTest {
                                 DiscoverySelectors.selectClass(LocalPinnedFixture.class))
                         .build();
 
-                distributed.execute(request, new TestExecutionListener() {
-                    @Override
-                    public void executionFinished(TestIdentifier id, TestExecutionResult result) {
-                        if (id.isTest() && result.getStatus() == TestExecutionResult.Status.SUCCESSFUL) {
-                            passedCount.incrementAndGet();
+                LocalPinnedFixture.workerFinished = () -> coordinator.store().listSessions(1).stream()
+                        .flatMap(session -> coordinator.store().listTestExecutions(session.sessionId()).stream())
+                        .anyMatch(event -> event.className().equals(RemoteSampleFixture.class.getName())
+                                && event.status() == TestOutcomeStatus.PASSED);
+                try {
+                    distributed.execute(request, new TestExecutionListener() {
+                        @Override
+                        public void executionFinished(TestIdentifier id, TestExecutionResult result) {
+                            if (id.isTest() && result.getStatus() == TestExecutionResult.Status.SUCCESSFUL) {
+                                passedCount.incrementAndGet();
+                            }
                         }
-                    }
-                });
+                    });
+                } finally {
+                    LocalPinnedFixture.workerFinished = null;
+                }
 
                 assertThat(passedCount.get()).isEqualTo(2);
                 assertThat(LocalPinnedFixture.EXECUTED_ON_LAUNCHER_HOST.get()).isTrue();
@@ -827,6 +835,47 @@ class DistributedLauncherTest {
     }
 
     @Test
+    void startsShortLocalClassWhilePreparingWorkerSubmission() throws Exception {
+        try (LogStubCoordinator coordinator = LogStubCoordinator.start(true, null)) {
+            coordinator.configure(tempDir);
+            System.setProperty(DistributionSettings.MIN_REMOTE_DURATION_MS_PROPERTY, "5000");
+            coordinator.history = Map.of(OverlappingLocalFixture.class.getName(), 4999L,
+                    RemoteSampleFixture.class.getName(), 5000L);
+            coordinator.beforeCacheResponse = () -> {
+                OverlappingLocalFixture.CACHE_REQUESTED.countDown();
+                await(OverlappingLocalFixture.LOCAL_STARTED);
+            };
+            coordinator.onSubmission = OverlappingLocalFixture.SUBMITTED::countDown;
+
+            assertThat(run(OverlappingLocalFixture.class, RemoteSampleFixture.class)).isEqualTo(new Outcome(2, 0));
+            assertThat(coordinator.submission.get().workUnits()).extracting(WorkUnitSpec::key)
+                    .containsExactly(RemoteSampleFixture.class.getName());
+        }
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            assertThat(latch.await(10, TimeUnit.SECONDS)).isTrue();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
+    }
+
+    public static class OverlappingLocalFixture {
+        static final CountDownLatch CACHE_REQUESTED = new CountDownLatch(1);
+        static final CountDownLatch LOCAL_STARTED = new CountDownLatch(1);
+        static final CountDownLatch SUBMITTED = new CountDownLatch(1);
+
+        @Test
+        void runsDuringRemotePreparationAndSubmission() {
+            await(CACHE_REQUESTED);
+            LOCAL_STARTED.countDown();
+            await(SUBMITTED);
+        }
+    }
+
+    @Test
     void submitsOutputCaptureModeToWorkers() throws Exception {
         try (LogStubCoordinator coordinator = LogStubCoordinator.start(false, null)) {
             coordinator.configure(tempDir);
@@ -912,6 +961,9 @@ class DistributedLauncherTest {
 
         final AtomicReference<SubmitWorkRequest> submission = new AtomicReference<>();
         final List<String> requests = new CopyOnWriteArrayList<>();
+        volatile Map<String, Long> history = Map.of();
+        volatile Runnable beforeCacheResponse = () -> {};
+        volatile Runnable onSubmission = () -> {};
         private final HttpServer server;
 
         private LogStubCoordinator(HttpServer server) {
@@ -923,11 +975,16 @@ class DistributedLauncherTest {
             LogStubCoordinator stub = new LogStubCoordinator(server);
             server.createContext("/api/v1/history/durations", exchange -> {
                 try (exchange) {
-                    exchange.sendResponseHeaders(404, -1);
+                    if (stub.history.isEmpty()) {
+                        exchange.sendResponseHeaders(404, -1);
+                    } else {
+                        respond(exchange, 200, DistributionJson.toJson(Map.of("durationsMs", stub.history)));
+                    }
                 }
             });
             server.createContext("/api/v1/sessions/" + SESSION_ID + "/cache/missing", exchange -> {
                 try (exchange) {
+                    stub.beforeCacheResponse.run();
                     respond(exchange, 200, "{\"missing\":[]}");
                 }
             });
@@ -940,7 +997,10 @@ class DistributedLauncherTest {
                         stub.submission.set(DistributionJson.fromJson(
                                 new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8),
                                 SubmitWorkRequest.class));
+                        stub.onSubmission.run();
                         respond(exchange, 200, createPartition ? "{\"partitionIds\":[\"p1\"]}" : "{\"partitionIds\":[]}");
+                    } else if (path.endsWith("/local-tests")) {
+                        exchange.sendResponseHeaders(204, -1);
                     } else if (path.endsWith("/events")) {
                         exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
                         exchange.sendResponseHeaders(200, 0);
@@ -1796,8 +1856,17 @@ class DistributedLauncherTest {
     public static class LocalPinnedFixture {
         static final AtomicBoolean EXECUTED_ON_LAUNCHER_HOST = new AtomicBoolean(false);
 
+        static java.util.function.BooleanSupplier workerFinished;
+
         @Test
-        void shouldStayOnLauncherHost() {
+        void shouldStayOnLauncherHost() throws InterruptedException {
+            if (workerFinished != null) {
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+                while (!workerFinished.getAsBoolean() && System.nanoTime() < deadline) {
+                    Thread.sleep(50);
+                }
+                assertThat(workerFinished.getAsBoolean()).as("worker finished while the local test was running").isTrue();
+            }
             if (!DistributionSettings.isWorkerRole()) {
                 EXECUTED_ON_LAUNCHER_HOST.set(true);
             }
