@@ -62,6 +62,7 @@ import org.citrusframework.distribution.model.CreateSessionRequest;
 import org.citrusframework.distribution.model.ReportLocalTestsRequest;
 import org.citrusframework.distribution.model.PartitionPolicy;
 import org.citrusframework.distribution.model.SubmitWorkRequest;
+import org.citrusframework.distribution.model.SubmitWorkResponse;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
 import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.model.WorkerCacheStats;
@@ -1143,6 +1144,38 @@ class DistributedLauncherTest {
             assertThat(sessionPosts.get()).isOne();
         } finally {
             server.close().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void recoversCommittedResultBeforeTheReplayResponseEnds() throws Exception {
+        var vertx = io.vertx.core.Vertx.vertx();
+        try {
+            var server = vertx.createHttpServer().requestHandler(req -> {
+                req.response().setChunked(true);
+                String after = req.getParam("afterSeq");
+                if (!req.getHeader("Last-Event-ID").equals(after) || !"module one".equals(req.getParam("submissionId"))) {
+                    req.response().setStatusCode(400).end();
+                } else if ("true".equals(req.getParam("replayOnly")) && "41".equals(after)) {
+                    req.response().end("data: {\"sequence\":42,\"type\":\"test.event\",\"data\":{}}\n\n");
+                } else if ("true".equals(req.getParam("replayOnly")) && "42".equals(after)) {
+                    // A proxy or a busy coordinator may leave the response open after these events arrive.
+                    req.response().write("data: {\"sequence\":43,\"type\":\"partition.completed\",\"data\":{}}\n\n");
+                } else {
+                    req.response().write(": connected\n\n");
+                }
+            }).listen(0, "127.0.0.1").toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            var client = new CoordinatorHttpClient("http://127.0.0.1:" + server.actualPort(), null, null, 500, true);
+            client.owner("owner", 1);
+            var receipt = new SubmitWorkResponse("module one", 1, List.of("partition"), 0, 0, 41L);
+            List<String> received = new ArrayList<>();
+            assertThat(client.streamSubmissionEvents("session", receipt, 250, event -> {
+                received.add(event.type());
+                return event.type().equals("partition.completed");
+            })).isEqualTo(43);
+            assertThat(received).containsExactly("test.event", "partition.completed");
+        } finally {
+            vertx.close().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
         }
     }
 

@@ -32,6 +32,8 @@ import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.http.HttpServerResponse;
 import org.citrusframework.testsupport.PostgresTestDatabase;
+import org.citrusframework.distribution.model.CoordinatorEvent;
+import org.citrusframework.distribution.model.SubmitWorkResponse;
 import org.citrusframework.distribution.store.DistributionStore;
 import org.citrusframework.distribution.store.JdbcDistributionStore;
 import org.junit.jupiter.api.AfterEach;
@@ -59,6 +61,40 @@ class CoordinatorEventStreamHubTest {
     @AfterEach
     void tearDown() {
         store.close();
+    }
+
+    @Test
+    void replaysAndFollowsOnlyAcceptedPartitionsInTheirOriginalOrder() {
+        var hub = new CoordinatorEventStreamHub(store);
+        long accepted = hub.publish("work.submitted", SESSION, null, null, Map.of()).sequence();
+        store.saveWorkSubmission(SESSION, new SubmitWorkResponse(
+                "module-1", 2, List.of("p1", "p2"), 0, 0, accepted));
+        // These events share the reactor and were committed after this module submitted.
+        var localHistory = new ArrayList<DistributionStore.TestEventWrite>();
+        for (int i = 0; i < 1_333; i++) {
+            localHistory.add(new DistributionStore.TestEventWrite(
+                    new CoordinatorEvent(0, "test.event", SESSION, "local", "local-host", i, Map.of("test", i)), null));
+        }
+        store.appendTestEvents(null, localHistory);
+        hub.publish("partition.completed", SESSION, "sibling", "worker", Map.of());
+        long first = hub.publish("test.event", SESSION, "p2", "worker", Map.of("attempt", 1)).sequence();
+        long retry = hub.publish("partition.requeued", SESSION, "p2", "worker", Map.of("attempt", 1)).sequence();
+        var response = new RecordingResponse();
+        hub.subscribeSession(SESSION, accepted, response.mock, false, "module-1");
+        assertThat(response.sequences()).containsExactly(first, retry);
+        hub.publish("test.event", SESSION, "local", "local-host", Map.of());
+        hub.publish("work.submitted", SESSION, null, null, Map.of());
+        long second = hub.publish("test.event", SESSION, "p2", "worker", Map.of("attempt", 2)).sequence();
+        long done = hub.publish("partition.completed", SESSION, "p2", "worker", Map.of("attempt", 2)).sequence();
+        long lost = hub.publish("partition.lost", SESSION, "p1", "worker", Map.of()).sequence();
+        long aborted = hub.publish("session.aborted", SESSION, null, null, Map.of()).sequence();
+        assertThat(response.sequences()).containsExactly(first, retry, second, done, lost, aborted);
+        assertThat(response.ended()).isTrue();
+
+        var resumed = new RecordingResponse();
+        hub.subscribeSession(SESSION, retry, resumed.mock, true, "module-1");
+        assertThat(resumed.sequences()).containsExactly(second, done, lost, aborted);
+        assertThat(resumed.ended()).isTrue();
     }
 
     @Test

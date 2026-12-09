@@ -1209,6 +1209,7 @@ own sessions get `403`.
 |`/api/v1/sessions/:sessionId/events`
 |`GET` (SSE)
 |Streams real-time session events (`session.created`, `work.submitted`, `partition.assigned`, `test.event`, `partition.requeued`, `partition.lost`, `partition.completed`, `session.completed`, `session.aborted`) with replay from sequence `0`.
+Use `afterSeq` or `Last-Event-ID` to resume. A launcher supplies the accepted `submissionId` and starts at the receipt's `afterSequence` to receive its own partitions and the session's terminal event. With `replayOnly=true` the stream ends after the committed events.
 
 |`/api/v1/sessions/:sessionId/test-logs`
 |`GET`

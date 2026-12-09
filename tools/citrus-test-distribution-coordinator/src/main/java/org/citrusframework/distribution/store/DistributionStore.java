@@ -24,6 +24,7 @@ import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.model.AgentPoolRecord;
@@ -308,6 +309,10 @@ public interface DistributionStore extends AutoCloseable {
     boolean hasDelivery(String deliveryId);
 
     void replayEvents(String sessionId, long afterSequence, int globalLimit, Consumer<CoordinatorEvent> consumer);
+
+    /** Streams candidate rows in sequence order, including session and legacy unindexed events.
+     * A false callback result releases the cursor as soon as a subscriber disconnects. */
+    void replaySubmissionEvents(String sessionId, long afterSequence, Set<String> partitions, Predicate<CoordinatorEvent> consume);
 
     boolean hasAssignment(String sessionId, String partitionId, int attempt, String workerId, String poolId, String keyId,
                           String reservationId, boolean overflowSlot);

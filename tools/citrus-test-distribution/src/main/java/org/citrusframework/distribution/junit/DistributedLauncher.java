@@ -328,9 +328,8 @@ public class DistributedLauncher implements Launcher {
                     Set<String> pendingPartitions = new HashSet<>(submitted.partitionIds());
                     if (!pendingPartitions.isEmpty()) {
                         String streamSessionId = sessionId;
-                        client.streamSessionEvents(
-                                sessionId,
-                                managed ? 0L : submitted.afterSequence(),
+                        client.streamSubmissionEvents(
+                                sessionId, submitted,
                                 managed ? client.awaitWorkerStartup(sessionId, selectedPool, java.util.Objects.requireNonNull(submitted.acceptedAt()),
                                         DistributionSettings.getSessionTimeoutMs()) : DistributionSettings.getSessionTimeoutMs(),
                                 event -> handleCoordinatorEvent(event, replayer, reportWriter, submittedPartitions,

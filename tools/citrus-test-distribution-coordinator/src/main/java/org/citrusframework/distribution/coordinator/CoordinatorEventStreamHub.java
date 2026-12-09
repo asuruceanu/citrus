@@ -229,13 +229,23 @@ public final class CoordinatorEventStreamHub {
      * Blocks while replaying from the store, so call it off the event loop. Publishers are not held up meanwhile.
      */
     public void subscribeSession(String sessionId, long afterSequence, HttpServerResponse response) {
-        subscribeSession(sessionId, afterSequence, response, false);
+        subscribeSession(sessionId, afterSequence, response, false, null);
     }
 
-    void subscribeSession(String sessionId, long afterSequence, HttpServerResponse response, boolean replayOnly) {
+    void subscribeSession(String sessionId, long afterSequence, HttpServerResponse response, boolean replayOnly,
+                          String submissionId) {
+        Set<String> partitions = null;
+        if (submissionId != null) {
+            var receipt = store.findWorkSubmission(sessionId, submissionId);
+            if (receipt.isEmpty()) {
+                response.setStatusCode(404).end();
+                return;
+            }
+            partitions = Set.copyOf(receipt.get().partitionIds());
+        }
         prepareSseHeaders(response);
         var subscriber = new SseSubscriber(response, afterSequence, true, "session", slowClientDisconnects::increment,
-                replayWait);
+                replayWait, partitions);
         subscriber.guard(guards.getOrDefault(response, () -> true));
         response.closeHandler(v -> removeSessionSubscriber(sessionId, subscriber));
         response.exceptionHandler(err -> removeSessionSubscriber(sessionId, subscriber));
@@ -247,7 +257,14 @@ public final class CoordinatorEventStreamHub {
             });
         }
         try {
-            store.replayEvents(sessionId, afterSequence, 0, subscriber::replayed);
+            if (partitions == null) {
+                store.replayEvents(sessionId, afterSequence, 0, subscriber::replayed);
+            } else {
+                store.replaySubmissionEvents(sessionId, afterSequence, partitions, event -> {
+                    subscriber.replayed(event);
+                    return !subscriber.closed();
+                });
+            }
             subscriber.goLive();
             if (!subscriber.closed()
                     && (replayOnly || store.findSession(sessionId).map(record -> record.status() != SessionStatus.RUNNING).orElse(false))) {
@@ -274,7 +291,7 @@ public final class CoordinatorEventStreamHub {
     public void subscribeGlobal(long afterSequence, HttpServerResponse response) {
         prepareSseHeaders(response);
         var subscriber = new SseSubscriber(response, afterSequence, false, "global", slowClientDisconnects::increment,
-                replayWait);
+                replayWait, null);
         subscriber.guard(guards.getOrDefault(response, () -> true));
         response.closeHandler(v -> globalSubscribers.remove(subscriber));
         response.exceptionHandler(err -> globalSubscribers.remove(subscriber));

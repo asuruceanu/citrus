@@ -48,6 +48,7 @@ import java.util.OptionalLong;
 import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.zip.Deflater;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
@@ -1796,7 +1797,10 @@ public class JdbcDistributionStore implements DistributionStore {
 
     @Override
     public void replayEvents(String sessionId, long afterSequence, int globalLimit, Consumer<CoordinatorEvent> consumer) {
-        replayEvents(sessionId, afterSequence, globalLimit, null, consumer);
+        replayEvents(sessionId, afterSequence, globalLimit, null, null, event -> {
+            consumer.accept(event);
+            return true;
+        });
     }
 
     @Override
@@ -1831,17 +1835,34 @@ public class JdbcDistributionStore implements DistributionStore {
 
     @Override
     public void replayPartitionEvents(String sessionId, String partitionId, Consumer<CoordinatorEvent> consumer) {
-        replayEvents(sessionId, 0, 0, partitionId, consumer);
+        replayEvents(sessionId, 0, 0, partitionId, null, event -> {
+            consumer.accept(event);
+            return true;
+        });
     }
 
-    private void replayEvents(String sessionId, long afterSequence, int globalLimit, String partitionId,
-                              Consumer<CoordinatorEvent> consumer) {
+    @Override
+    public void replaySubmissionEvents(String sessionId, long afterSequence, Set<String> partitions, Predicate<CoordinatorEvent> consume) {
+        replayEvents(sessionId, afterSequence, 0, null, List.copyOf(partitions), consume);
+    }
+
+    private void replayEvents(String sessionId, long afterSequence, int globalLimit, String partitionId, List<String> partitions,
+                              Predicate<CoordinatorEvent> consume) {
+        String selector = "";
+        if (partitionId != null) {
+            selector = " AND (partition_id = ? OR (partition_id IS NULL AND event_json LIKE ?))";
+        } else if (partitions != null) {
+            // Null rows carry session events and, in older databases, worker events indexed only in the JSON.
+            selector = partitions.isEmpty() ? " AND partition_id IS NULL"
+                    : " AND (partition_id IS NULL OR partition_id IN ("
+                    + String.join(",", java.util.Collections.nCopies(partitions.size(), "?")) + "))";
+        }
         String sql = sessionId == null
                 ? "SELECT sequence_id, event_json FROM (SELECT sequence_id, event_json FROM dist_events "
                     + "WHERE sequence_id > ? ORDER BY sequence_id DESC FETCH FIRST " + globalLimit + " ROWS ONLY) recent "
                     + "ORDER BY sequence_id"
                 : "SELECT sequence_id, event_json FROM dist_events WHERE sequence_id > ? AND session_id = ?"
-                    + (partitionId == null ? "" : " AND (partition_id = ? OR (partition_id IS NULL AND event_json LIKE ?))") + " ORDER BY sequence_id";
+                    + selector + " ORDER BY sequence_id";
         try (Connection conn = connection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             // PostgreSQL only uses a cursor with autocommit disabled.
@@ -1855,12 +1876,15 @@ public class JdbcDistributionStore implements DistributionStore {
                 ps.setString(3, partitionId);
                 // Events written before the partition_id column existed carry the id only inside their JSON.
                 ps.setString(4, "%" + partitionId + "%");
+            } else if (partitions != null) {
+                for (int i = 0; i < partitions.size(); i++) ps.setString(3 + i, partitions.get(i));
             }
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
                     CoordinatorEvent data = DistributionJson.fromJson(rs.getString(2), CoordinatorEvent.class);
-                    consumer.accept(new CoordinatorEvent(rs.getLong(1), data.type(), data.sessionId(), data.partitionId(),
-                            data.workerId(), data.timestamp(), data.data()));
+                    var event = new CoordinatorEvent(rs.getLong(1), data.type(), data.sessionId(), data.partitionId(),
+                            data.workerId(), data.timestamp(), data.data());
+                    if (!consume.test(event)) break;
                 }
             }
             conn.commit();
