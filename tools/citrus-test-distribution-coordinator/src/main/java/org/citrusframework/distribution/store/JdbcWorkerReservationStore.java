@@ -20,11 +20,13 @@ import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.TreeSet;
 import java.util.UUID;
 
 import org.citrusframework.distribution.config.DistributionJson;
@@ -54,6 +56,25 @@ public final class JdbcWorkerReservationStore {
             }
             capabilities = Map.copyOf(capabilities);
             settings = Map.copyOf(settings);
+        }
+
+        public void requireCapabilities(Collection<Map<String, String>> groups) {
+            var unmet = new TreeSet<String>();
+            for (var group : groups) {
+                if (group == null) {
+                    continue;
+                }
+                group.forEach((key, required) -> {
+                    String actual = capabilities.get(key);
+                    if (!CapabilityMatcher.matchesRequirement(key, required, actual)) {
+                        unmet.add(key + "=" + required + (actual == null ? " (missing)" : " (advertises " + actual + ")"));
+                    }
+                });
+            }
+            if (!unmet.isEmpty()) {
+                throw new IllegalArgumentException("UNSATISFIABLE_POOL_CAPABILITIES: runner profile " + runnerProfile
+                        + " (revision " + profileVersion + ") cannot satisfy " + String.join(", ", unmet));
+            }
         }
 
         public int maxSlotsPerWorker() {
@@ -343,11 +364,7 @@ public final class JdbcWorkerReservationStore {
         for (var partition : partitions) {
             groups.merge(partition.requiredCapabilities(), 1, Integer::sum);
         }
-        var unmatched = groups.keySet().stream().filter(requirements ->
-                !CapabilityMatcher.matches(requirements, p.config().capabilities())).toList();
-        if (!unmatched.isEmpty()) {
-            throw new IllegalArgumentException("UNSATISFIABLE_POOL_CAPABILITIES: " + unmatched);
-        }
+        p.config().requireCapabilities(groups.keySet());
         var demand = new WorkerDemandRequest(groups.entrySet().stream()
                 .map(e -> new WorkerDemandRequest.Group(e.getKey(), e.getValue())).toList());
         if (demandState(conn, session, submission) == null) {

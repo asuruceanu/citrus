@@ -489,11 +489,7 @@ public final class SessionCoordinator {
         if (selectedPool != null) {
             var placement = store.workerReservations().placement(sessionId);
             config.poolUsePolicy().require(placement.receipt().poolId(), placement.launcherId());
-            var missing = units.stream().map(WorkUnitSpec::requiredCapabilities).distinct()
-                    .filter(caps -> !CapabilityMatcher.matches(caps, placement.config().capabilities())).toList();
-            if (!missing.isEmpty()) {
-                throw new IllegalArgumentException("UNSATISFIABLE_POOL_CAPABILITIES: " + missing);
-            }
+            placement.config().requireCapabilities(units.stream().map(WorkUnitSpec::requiredCapabilities).distinct().toList());
             int runnerLimit = selectedPool.maxConcurrentWorkers();
             long slotLimit = (long) runnerLimit * placement.config().maxSlotsPerWorker();
             Set<Map<String, String>> isolatedGroups = new HashSet<>();
