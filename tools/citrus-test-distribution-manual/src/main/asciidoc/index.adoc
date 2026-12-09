@@ -2158,6 +2158,8 @@ worker workspace. Quarkus versions with JSON model support can use either JSON o
 GitHub Actions runner profile `linux-jdk21` revision 2 advertises this capability. To update an existing managed
 pool, deploy the updated coordinator, pin the updated worker image in the trusted workflow, then save the
 pool's provisioning settings with `linux-jdk21` selected. New sessions use the saved capability profile.
+For rollback, let sessions using revision 2 finish and restore a compatible saved pool profile before
+reverting the workflow to a worker image that lacks Quarkus support.
 Custom Quarkus class output directories still need to be supported by the Quarkus test launcher, including
 `TEST_TO_MAIN_MAPPINGS` where applicable.
 
