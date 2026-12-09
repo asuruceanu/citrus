@@ -17,7 +17,7 @@
 set -eu
 
 usage() {
-    printf 'Usage: %s (-all | -module <artifactId-or-module-path>) [-name <session-display-name>] [-- <Maven options>...]\n' "${0##*/}"
+    printf 'Usage: %s (-all | -module <artifactId-or-module-path> | -shards <pool-id>) [-name <session-display-name>] [-- <Maven options>...]\n' "${0##*/}"
 }
 
 usage_error() {
@@ -27,6 +27,7 @@ usage_error() {
 
 mode=
 selector=
+shard_pool=
 session_name=
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -34,6 +35,13 @@ while [ "$#" -gt 0 ]; do
         -h|--help)
             usage
             exit 0
+            ;;
+        -shards)
+            [ -z "$mode" ] || usage_error
+            mode=$1
+            shift
+            case "${1:-}" in ''|-*) usage_error ;; esac
+            shard_pool=$1
             ;;
         -all|-module)
             [ -z "$mode" ] || usage_error
@@ -61,6 +69,7 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 [ -n "$mode" ] || usage_error
+[ -z "$shard_pool" ] || [ -z "$session_name" ] || usage_error
 
 script_dir=$(CDPATH= cd "$(dirname "$0")" && pwd -P)
 cd "$script_dir"
@@ -95,7 +104,12 @@ case "$version" in
 esac
 
 extension_id=citrus-test-distribution-maven-extension
-"$script_dir/bootstrap-maven-extension.sh" "$local_repo" "$selector"
+if [ -n "$shard_pool" ]; then
+    # Each independent -pl reactor needs all of its upstream artifacts installed.
+    "$script_dir/bootstrap-maven-extension.sh" "$local_repo" --all
+else
+    "$script_dir/bootstrap-maven-extension.sh" "$local_repo" "$selector"
+fi
 
 # Use an invocation-specific descriptor so the checkout's Maven config stays untouched.
 settings_dir=$(mktemp -d "${TMPDIR:-/tmp}/citrus-dist-maven.XXXXXX")
@@ -114,6 +128,14 @@ awk -v version="$version" -v artifact="$extension_id" '
     }
     { print }
 ' .mvn/extensions.xml > "$settings_dir/.mvn/extensions.xml"
+
+if [ -n "$shard_pool" ]; then
+    MAVEN_BASEDIR="$settings_dir" python3 .github/scripts/test-shards.py --launch-managed "$shard_pool" \
+        -B -ntp --fail-at-end verify "-Dmaven.repo.local=$local_repo" "-Dmaven.repo.local.tail=$HOME/.m2/repository" \
+        "-Dcitrus.test.distribution.coordinatorUrl=$coordinator_url" -Dcitrus.test.distribution.fallbackLocal=false \
+        -Dcitrus.test.distribution.minRemoteDurationMs=0 -Dcitrus.test.distribution.minRemoteColdUnits=0 "$@"
+    exit $?
+fi
 
 if [ -n "$selector" ]; then
     set -- -pl "$selector" "$@"

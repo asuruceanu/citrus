@@ -458,6 +458,10 @@ public class JdbcDistributionStore implements DistributionStore {
             JdbcAccountStore.update(conn, "INSERT INTO dist_run_owners (session_id,client_id) VALUES (?,?)", session.sessionId(), owner);
             JdbcWorkerReservationStore.bindSession(conn, session.sessionId(), binding.poolId(), binding.revision(), owner,
                     binding.ownershipVerifier(), binding.leaseUntil(), session.startedAt());
+            if (binding.buildVerifier() != null) {
+                JdbcAccountStore.update(conn, "UPDATE dist_session_placement SET build_verifier=? WHERE session_id=?",
+                        binding.buildVerifier(), session.sessionId());
+            }
             if (binding.prewarm()) {
                 JdbcWorkerReservationStore.prewarm(conn, session.sessionId(), session.startedAt());
             }
@@ -571,16 +575,40 @@ public class JdbcDistributionStore implements DistributionStore {
 
     @Override
     public long finishSession(CoordinatorEvent event, SessionStatus status, SessionSummary summary,
-                              String failureReason) {
+                              String failureReason, List<PartitionRecord> endedPartitions) {
         try (Connection conn = connection()) {
             conn.setAutoCommit(false);
             updateSessionStatus(conn, event.sessionId(), status, event.timestamp(), summary, failureReason);
+            holdBorrowedCancellations(conn, event.sessionId(), null);
+            for (PartitionRecord partition : endedPartitions) {
+                savePartition(conn, partition);
+            }
+            JdbcAccountStore.update(conn, """
+                    UPDATE dist_partitions SET state='LOST',finished_at=?,error_message='Borrowing session finished'
+                    WHERE session_id=? AND borrowed_reservation_id IS NOT NULL AND state IN ('ASSIGNED','RUNNING')
+                    """, event.timestamp(), event.sessionId());
             JdbcAccountStore.update(conn, "UPDATE dist_session_placement SET admission_closed=TRUE WHERE session_id=?", event.sessionId());
             long sequence = insertEvent(conn, event, null);
             conn.commit();
             return sequence;
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to finish session " + event.sessionId(), e);
+        }
+    }
+
+    /** Keep the execution hold and terminal partition transition in the same transaction. */
+    private static void holdBorrowedCancellations(Connection conn, String sessionId, String partitionId) throws SQLException {
+        String sql = """
+                INSERT INTO dist_borrowed_cancellations (reservation_id, overflow_slot, partition_id, session_id, attempt)
+                SELECT p.borrowed_reservation_id, p.borrowed_overflow_slot, p.partition_id, p.session_id, p.attempt
+                FROM dist_partitions p JOIN dist_worker_reservations r ON r.reservation_id=p.borrowed_reservation_id
+                WHERE p.session_id=? AND p.state IN ('ASSIGNED','RUNNING') AND r.terminated_at IS NULL
+                    AND p.borrowed_overflow_slot IS NOT NULL
+                """;
+        if (partitionId == null) {
+            JdbcAccountStore.update(conn, sql, sessionId);
+        } else {
+            JdbcAccountStore.update(conn, sql + " AND p.partition_id=?", sessionId, partitionId);
         }
     }
 
@@ -1142,8 +1170,15 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     @Override
-    public void deleteFinishedSessions(List<String> sessionIds) {
+    public void deleteFinishedSessions(List<String> sessionIds, long now) {
         inTransaction("delete finished sessions", conn -> {
+            // Lock the same session rows used to admit borrowed assignments, before any cascading deletion.
+            for (String id : sessionIds.stream().sorted().toList()) {
+                JdbcBrowserSessionStore.value(conn, "SELECT session_id FROM dist_sessions WHERE session_id=? FOR UPDATE", id);
+                if (JdbcWorkerReservationStore.protectsSession(conn, id, now)) {
+                    throw new JdbcAccountStore.Conflict("A borrowed worker still needs this session for execution, recovery or cancellation");
+                }
+            }
             try (PreparedStatement ps = conn.prepareStatement(
                     "DELETE FROM dist_sessions WHERE session_id=? AND status IN ('PASSED','FAILED','ABORTED')")) {
                 for (String id : sessionIds) {
@@ -1302,7 +1337,7 @@ public class JdbcDistributionStore implements DistributionStore {
         }
     }
 
-    private void savePartition(Connection conn, PartitionRecord p) throws SQLException {
+    void savePartition(Connection conn, PartitionRecord p) throws SQLException {
         String capsJson = truncate(DistributionJson.toJson(p.requiredCapabilities() != null ? p.requiredCapabilities() : Map.of()), 4096);
         String unitsJson = DistributionJson.toJson(p.workUnits() != null ? p.workUnits() : List.of());
         String inputsJson = DistributionJson.toJson(p.inputPaths() != null ? p.inputPaths() : List.of());
@@ -1703,8 +1738,21 @@ public class JdbcDistributionStore implements DistributionStore {
                     }
                 }
             }
+            if (("partition.requeued".equals(event.type()) || "partition.lost".equals(event.type()))
+                    && Boolean.TRUE.equals(event.data().get("cancelBorrowedAttempt"))) {
+                holdBorrowedCancellations(conn, event.sessionId(), event.partitionId());
+            }
             for (PartitionRecord partition : partitions) {
                 savePartition(conn, partition);
+                if (partition.state() == PartitionState.COMPLETED || partition.state() == PartitionState.FAILED
+                        || (partition.state() == PartitionState.LOST && !Boolean.TRUE.equals(event.data().get("cancelBorrowedAttempt")))) {
+                    // Completion may precede the last journal delivery, and the lender may close on either side of it.
+                    JdbcAccountStore.update(conn, """
+                            UPDATE dist_partitions SET borrowed_recovery_until=?
+                            WHERE partition_id=? AND attempt=? AND borrowed_recovery_until IS NULL AND borrowed_reservation_id IS NOT NULL
+                            """, partition.finishedAt() + java.util.concurrent.TimeUnit.MINUTES.toMillis(1),
+                            partition.partitionId(), partition.attempt());
+                }
             }
             long sequence = insertEvent(conn, event, deliveryId);
             JdbcProvisioningAuditStore.partitionTransition(conn, event, sequence);
@@ -1755,16 +1803,20 @@ public class JdbcDistributionStore implements DistributionStore {
     public boolean hasAssignment(String sessionId, String partitionId, int attempt, String workerId, String poolId, String keyId,
                           String reservationId, boolean overflowSlot) {
         try (var conn = connection(); var query = conn.prepareStatement(
-                "SELECT event_json FROM dist_events WHERE session_id=? AND partition_id=? AND is_assignment=TRUE")) {
-            query.setString(1, sessionId);
-            query.setString(2, partitionId);
+                """
+                SELECT event_json, (SELECT session_id FROM dist_worker_reservations WHERE reservation_id=?) AS reservation_session
+                FROM dist_events WHERE session_id=? AND partition_id=? AND is_assignment=TRUE
+                """)) {
+            query.setString(1, reservationId);
+            query.setString(2, sessionId);
+            query.setString(3, partitionId);
             try (var rows = query.executeQuery()) {
                 while (rows.next()) {
                     var event = DistributionJson.fromJson(rows.getString(1), CoordinatorEvent.class);
                     // Old managed assignments were primary-only. Unmanaged journals retain their worker-level scope.
                     Object assignedReservation = event.data().get("reservationId");
                     boolean sameSlot = assignedReservation == null
-                            ? reservationId == null || !overflowSlot
+                            ? reservationId == null || (!overflowSlot && sessionId.equals(rows.getString("reservation_session")))
                             : assignedReservation.equals(reservationId) && Boolean.valueOf(overflowSlot).equals(event.data().get("overflowSlot"));
                     if (sameSlot && "partition.assigned".equals(event.type()) && workerId.equals(event.workerId())
                             && event.data().get("attempt") instanceof Number number && number.intValue() == attempt

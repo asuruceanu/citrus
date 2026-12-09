@@ -74,7 +74,8 @@ public interface DistributionStore extends AutoCloseable {
     }
 
 
-    record SessionBinding(String poolId, long revision, String ownershipVerifier, long leaseUntil, boolean prewarm) {
+    record SessionBinding(String poolId, long revision, String ownershipVerifier, long leaseUntil, boolean prewarm,
+                          String buildVerifier) {
         @Override
         public String toString() {
             return "SessionBinding[poolId=" + poolId + ", revision=" + revision + "]";
@@ -104,7 +105,12 @@ public interface DistributionStore extends AutoCloseable {
     void updateSessionStatus(String sessionId, SessionStatus status, long finishedAt, SessionSummary summary,
                              String failureReason);
 
-    long finishSession(CoordinatorEvent event, SessionStatus status, SessionSummary summary, String failureReason);
+    default long finishSession(CoordinatorEvent event, SessionStatus status, SessionSummary summary, String failureReason) {
+        return finishSession(event, status, summary, failureReason, List.of());
+    }
+
+    long finishSession(CoordinatorEvent event, SessionStatus status, SessionSummary summary, String failureReason,
+                       List<PartitionRecord> endedPartitions);
 
     /**
      * Updates the running summary only while the session is RUNNING. Returns whether a row changed.
@@ -181,7 +187,11 @@ public interface DistributionStore extends AutoCloseable {
 
     Map<String, RunGroupMember> findRunGroupMembers(String runGroup);
 
-    void deleteFinishedSessions(List<String> sessionIds);
+    default void deleteFinishedSessions(List<String> sessionIds) {
+        deleteFinishedSessions(sessionIds, System.currentTimeMillis());
+    }
+
+    void deleteFinishedSessions(List<String> sessionIds, long now);
 
     boolean deleteOfflineWorker(String workerId);
 

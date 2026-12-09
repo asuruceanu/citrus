@@ -150,8 +150,13 @@ class DistributedLauncherHostedIT {
             System.setProperty(DistributionSettings.MIN_REMOTE_DURATION_MS_PROPERTY, "5000");
             var owner = java.util.UUID.randomUUID().toString() + java.util.UUID.randomUUID();
             client.owner(owner, 0);
-            var session = client.createSession(new CreateSessionRequest(
-                    "managed-fixture", "main", "abc", List.of(), 1, 1, List.of(), "managed-fixture", null, pool, true, origin));
+            boolean borrow = "github-actions".equals(origin);
+            String secret = java.util.UUID.randomUUID().toString() + java.util.UUID.randomUUID();
+            var reservationOwner = client.createSession(new CreateSessionRequest(
+                    "managed-fixture", "main", "abc", List.of(), 1, 1, List.of(), "managed-fixture", "group", pool, true, origin), secret);
+            var session = borrow ? client.createSession(new CreateSessionRequest(
+                    "camel", "main", "abc", List.of(), 1, 1, List.of(), "managed-fixture", "group", pool, false, origin),
+                    secret) : reservationOwner;
             var ownerFile = Files.writeString(tempDir.resolve("owner"), owner);
             System.setProperty(CoordinatorHttpClient.OWNER_FILE_PROPERTY, ownerFile.toString());
             System.setProperty(CoordinatorHttpClient.OWNER_GENERATION_PROPERTY, Long.toString(session.placement().ownershipGeneration()));
@@ -177,7 +182,7 @@ class DistributedLauncherHostedIT {
                     .isEqualTo(Integer.toString(slotCount));
             var bootstrap = tempDir.resolve("bootstrap.json");
             var exchange = Files.createDirectory(tempDir.resolve("exchange"));
-            Files.writeString(bootstrap, DistributionJson.toJson(Map.of("reservationId", id, "sessionId", session.sessionId(), "poolId", pool,
+            Files.writeString(bootstrap, DistributionJson.toJson(Map.of("reservationId", id, "sessionId", reservationOwner.sessionId(), "poolId", pool,
                     "keyId", key.metadata().keyId(), "poolSecret", key.secretKey(), "reconnectSecret", owner + "-worker",
                     "registrationCredential", DistributionJson.mapper().readTree(response.body()).path("registrationCredential").asString(),
                     "image", image, "exchange", exchange.toString())));
@@ -253,6 +258,11 @@ class DistributedLauncherHostedIT {
                 assertThat(server.store().listPartitions(session.sessionId())).allMatch(p -> ("worker-" + id).equals(p.workerId()));
                 assertThat(server.store().provisioningAudit().events(slot.operationId(), 0, 100))
                         .filteredOn(e -> e.step().name().equals("FIRST_ASSIGNMENT")).hasSize(1);
+                if (borrow) {
+                    assertThat(ledger.outstanding()).singleElement().satisfies(worker ->
+                            assertThat(worker.reservation().sessionId()).isEqualTo(reservationOwner.sessionId()));
+                    assertThat(server.store().listPartitions(reservationOwner.sessionId())).isEmpty();
+                }
                 assertThat(tempDir.resolve("reports")).isDirectory();
             } finally {
                 workers.forEach(Process::destroy);

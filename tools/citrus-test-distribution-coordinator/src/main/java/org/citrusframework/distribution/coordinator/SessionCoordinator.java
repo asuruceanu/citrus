@@ -100,8 +100,6 @@ public final class SessionCoordinator {
     private static final Logger LOG = LoggerFactory.getLogger(SessionCoordinator.class);
     /** How long finishing a session waits for test result batches that are being written. */
     private static final long PENDING_RESULTS_WAIT_MS = 30_000L;
-    /** Sessions deleted per database transaction when a shard group is removed. */
-    private static final int DELETE_CHUNK_SESSIONS = 8;
 
     private final DistributionCoordinatorConfig config;
     private final DistributionStore store;
@@ -324,6 +322,10 @@ public final class SessionCoordinator {
     }
 
     synchronized BuildSessionResponse createSession(CreateSessionRequest request, String owner, String ownershipToken) {
+        return createSession(request, owner, ownershipToken, null);
+    }
+
+    synchronized BuildSessionResponse createSession(CreateSessionRequest request, String owner, String ownershipToken, String buildToken) {
         String sessionId = "sess-" + UUID.randomUUID().toString().substring(0, 12);
         long now = now();
         int maxPartSize = request.maxPartitionSize() > 0 ? request.maxPartitionSize() : config.defaultMaxPartitionSize();
@@ -351,7 +353,8 @@ public final class SessionCoordinator {
             providers.require(binding.providerId());
             store.createManagedSession(record, request.maxPartitionSize(), historyScope, maxRetries, owner,
                     new DistributionStore.SessionBinding(selected.poolId(), selected.provisioningRevision(),
-                            ownerVerifier(ownershipToken), now + config.sessionLeaseMs(), Boolean.TRUE.equals(request.prewarm())));
+                            ownerVerifier(ownershipToken), now + config.sessionLeaseMs(), Boolean.TRUE.equals(request.prewarm()),
+                            buildToken == null ? null : ownerVerifier(buildToken)));
         } else if (Boolean.TRUE.equals(request.prewarm())) {
             throw new IllegalArgumentException("Worker prewarm requires a selected pool");
         } else if (owner == null) {
@@ -675,10 +678,8 @@ public final class SessionCoordinator {
     }
 
     /**
-     * Aborts a running session: its unfinished partitions end as lost and the session as aborted. Every row is written
-     * before any in-memory state changes and before workers are told to cancel; the session's status is written last.
-     * The writes are idempotent, so when one fails nothing in memory has changed, the session is still running, and
-     * retrying the abort completes it.
+     * Marks a running session aborted and its unfinished partitions lost in one transaction, including the
+     * cancellation holds for borrowed slots. Workers receive cancellation only after the transaction commits.
      */
     public BuildSessionRecord abortSession(String sessionId, String reason) {
         return abortSession(sessionId, reason, () -> {});
@@ -767,10 +768,6 @@ public final class SessionCoordinator {
             }
         }
 
-        for (PartitionRecord ended : lost.values()) {
-            store.savePartition(ended);
-        }
-
         SessionSummary summary = computeSessionSummary(session, null, now);
         eventHub.finishSession("session.aborted", sessionId, now, SessionStatus.ABORTED, summary, abortReason, Map.of(
                 "status", SessionStatus.ABORTED.name(),
@@ -780,7 +777,7 @@ public final class SessionCoordinator {
                 "failedTests", summary.failedTests(),
                 "skippedTests", summary.skippedTests(),
                 "wallDurationMs", summary.wallDurationMs()
-        ));
+        ), List.copyOf(lost.values()));
 
         // Committed: now release the workers and drop the session's in-memory state.
         for (Cancellation cancellation : cancellations) {
@@ -852,7 +849,15 @@ public final class SessionCoordinator {
                 "skippedTests", summary.skippedTests(),
                 "serialDurationMs", summary.serialDurationMs(),
                 "wallDurationMs", summary.wallDurationMs()
-        ));
+        ), List.of());
+        for (var partitionId : session.partitionIds) {
+            var partition = partitions.get(partitionId);
+            if (partition == null || partition.activeConnectionId == null) continue;
+            var worker = workers.get(partition.activeConnectionId);
+            if (worker != null && worker.boundSession != null && !sessionId.equals(worker.boundSession)) {
+                releaseStalledWorker(partition, worker, partition.record.attempt());
+            }
+        }
         BuildSessionRecord updated = store.findSession(sessionId).orElse(session.record);
         discardSessionRuntime(sessionId);
         notifySessionFinished(sessionId);
@@ -976,8 +981,8 @@ public final class SessionCoordinator {
     }
 
     /**
-     * Deletes a finished shard group. Only the membership checks and in-memory removal run under the coordinator lock.
-     * The cascading database delete runs afterwards in chunks, so other builds keep running while it proceeds.
+     * Deletes a finished shard group in one transaction outside the coordinator lock.
+     * A conflict preserves the entire group.
      */
     Deletion deleteRunGroup(String runGroup, String expectedCounts) {
         var members = runGroupMembers(runGroup);
@@ -1008,13 +1013,13 @@ public final class SessionCoordinator {
             }
             // Requests for these sessions now see them as unknown and cannot rehydrate them from the store.
             deletingSessions.addAll(sessionIds);
-            sessionIds.forEach(sessions::remove);
-            Set<String> ids = Set.copyOf(sessionIds);
-            partitions.values().removeIf(p -> ids.contains(p.record.sessionId()));
         }
         try {
-            for (int from = 0; from < sessionIds.size(); from += DELETE_CHUNK_SESSIONS) {
-                store.deleteFinishedSessions(sessionIds.subList(from, Math.min(sessionIds.size(), from + DELETE_CHUNK_SESSIONS)));
+            store.deleteFinishedSessions(sessionIds, now());
+            synchronized (this) {
+                sessionIds.forEach(sessions::remove);
+                Set<String> ids = Set.copyOf(sessionIds);
+                partitions.values().removeIf(p -> ids.contains(p.record.sessionId()));
             }
         } finally {
             synchronized (this) {
@@ -1544,6 +1549,7 @@ public final class SessionCoordinator {
             conn.reservationId = payload.reservationId();
             conn.origin = admission.providerId();
             conn.generation = admission.generation();
+            conn.recoveryOnly = admission.recoveryOnly();
             if (admission.draining()) {
                 conn.state = WorkerState.DRAINING;
             }
@@ -1592,6 +1598,17 @@ public final class SessionCoordinator {
             acknowledgement.put("connectionCredential", "ctdw_" + connectionId + "." + secret.secretKey());
         }
         sender.accept(new WorkerWsMessage(WorkerWsMessage.WORKER_REGISTERED, acknowledgement));
+        if (managed && reconnect) {
+            var cancelled = store.workerReservations().borrowedCancellation(conn.reservationId, conn.overflowSlot);
+            if (cancelled != null) {
+                conn.cancelledSessionId = cancelled.sessionId();
+                conn.cancelledPartitionId = cancelled.partitionId();
+                conn.cancelledAttempt = cancelled.attempt();
+                if (conn.state == WorkerState.IDLE) conn.state = WorkerState.BUSY;
+                persistWorker(conn);
+                sendPartitionCancel(conn);
+            }
+        }
         if (conn.state == WorkerState.DRAINING) {
             conn.drainDeliveryPending = true;
             sendDrain(List.of(conn));
@@ -1809,9 +1826,12 @@ public final class SessionCoordinator {
                 if (hb != null && hb.cacheStats() != null) {
                     conn.cacheStats = hb.cacheStats();
                 }
-                if (hb != null && conn.cancelledPartitionId != null
-                        && !conn.cancelledPartitionId.equals(hb.activePartitionId())) {
-                    confirmCancellation(conn);
+                if (hb != null && conn.cancelledPartitionId != null) {
+                    if (!conn.cancelledPartitionId.equals(hb.activePartitionId())) {
+                        confirmCancellation(conn);
+                    } else if (conn.reservationId != null && !conn.boundSession.equals(conn.cancelledSessionId)) {
+                        sendPartitionCancel(conn);
+                    }
                 }
                 if (hb != null && hb.activePartitionId() != null) {
                     PartitionRuntime pr = partitions.get(hb.activePartitionId());
@@ -2161,6 +2181,7 @@ public final class SessionCoordinator {
         }
         boolean accepted = acceptsAttempt(partitions.get(done.partitionId()), conn, done.attempt());
         if (done.partitionId() != null && done.partitionId().equals(conn.cancelledPartitionId)
+                && (conn.reservationId == null || Objects.equals(done.sessionId(), conn.cancelledSessionId))
                 && (done.attempt() == conn.cancelledAttempt || (done.attempt() == 0 && conn.allowLegacyCancelAck))) {
             confirmCancellation(conn);
         }
@@ -2183,8 +2204,11 @@ public final class SessionCoordinator {
     /** A restarted worker may flush its result journal for attempts originally assigned through its pool key. */
     private boolean mayReplay(WorkerConnection conn, PartitionRecord partition, int attempt) {
         if (!conn.workerId.equals(partition.workerId())) return false;
-        if (conn.boundSession != null && (!conn.boundSession.equals(partition.sessionId())
-                || !store.workerReservations().mayReport(conn.reservationId, conn.boundSession, conn.workerId, conn.generation, conn.overflowSlot))) return false;
+        if (conn.boundSession != null && !conn.boundSession.equals(partition.sessionId())
+                && !store.workerReservations().mayReplayBorrowedAttempt(conn.reservationId, conn.overflowSlot,
+                        partition.partitionId(), attempt, now())) return false;
+        if (conn.boundSession != null && !store.workerReservations().mayReport(conn.reservationId, conn.boundSession,
+                conn.workerId, conn.generation, conn.overflowSlot, partition.sessionId())) return false;
         if (conn.transferHash == null) return true;
         if (!conn.warnings.isEmpty()) return false;
         return store.hasAssignment(partition.sessionId(), partition.partitionId(), attempt, conn.workerId,
@@ -2241,7 +2265,8 @@ public final class SessionCoordinator {
                 WorkerConnection stalled = pr.activeConnectionId != null ? workers.get(pr.activeConnectionId) : null;
                 int stalledAttempt = pr.record.attempt();
                 // Cancel only once the requeue committed. If it fails, nothing changed and the next sweep retries.
-                requeueOrLosePartition(pr, stalledWorkerId, "Worker heartbeat lease expired");
+                boolean cancelBorrowed = stalled != null && stalled.boundSession != null && !stalled.boundSession.equals(pr.record.sessionId());
+                requeueOrLosePartition(pr, stalledWorkerId, "Worker heartbeat lease expired", cancelBorrowed);
                 releaseStalledWorker(pr, stalled, stalledAttempt);
             }
         }
@@ -2315,6 +2340,10 @@ public final class SessionCoordinator {
      * committed before any in-memory state changes, so a failed commit leaves the attempt exactly as stored.
      */
     private void requeueOrLosePartition(PartitionRuntime pr, String previousWorkerId, String reason) {
+        requeueOrLosePartition(pr, previousWorkerId, reason, false);
+    }
+
+    private void requeueOrLosePartition(PartitionRuntime pr, String previousWorkerId, String reason, boolean cancelBorrowed) {
         SessionRuntime session = getOrRehydrateSession(pr.record.sessionId());
         List<String> interrupted = List.copyOf(pr.inFlightTestKeys);
         long now = now();
@@ -2342,6 +2371,7 @@ public final class SessionCoordinator {
                         "maxRetries", pr.maxRetries,
                         "nextAttempt", nextAttempt,
                         "attempt", ended.attempt(),
+                        "cancelBorrowedAttempt", cancelBorrowed,
                         "interruptedTestKeys", interrupted
                 ), null, null, List.of(ended, next));
             } else {
@@ -2349,6 +2379,7 @@ public final class SessionCoordinator {
                         "reason", reason,
                         "attempt", ended.attempt(),
                         "workUnits", ended.workUnits().stream().map(WorkUnitSpec::key).toList(),
+                        "cancelBorrowedAttempt", cancelBorrowed,
                         "interruptedTestKeys", interrupted
                 ), null, null, List.of(ended));
             }
@@ -2383,12 +2414,12 @@ public final class SessionCoordinator {
             if (matchingWorker == null) {
                 continue;
             }
-            pr.lastAssignedWorkerId = matchingWorker.workerId;
+            boolean borrowed = matchingWorker.boundSession != null && !matchingWorker.boundSession.equals(pr.record.sessionId());
             int nextAttempt = pr.retriesUsed + 1;
             long now = now();
             pr.lastProgressAt = now;
             pr.assignmentOrigin = matchingWorker.origin;
-            pr.record = pr.buildRecord(
+            var assignment = pr.buildRecord(
                     matchingWorker.workerId,
                     PartitionState.ASSIGNED,
                     nextAttempt,
@@ -2408,8 +2439,15 @@ public final class SessionCoordinator {
                     assigned.put("overflowSlot", matchingWorker.overflowSlot);
                 }
             }
-            eventHub.publish("partition.assigned", pr.record.sessionId(), pr.record.partitionId(), matchingWorker.workerId,
-                    assigned, null, null, List.of(pr.record));
+            if (borrowed) {
+                if (!store.workerReservations().assignBorrowed(matchingWorker.boundSession, matchingWorker.reservationId,
+                        matchingWorker.generation, matchingWorker.overflowSlot, assignment, assigned, now)) continue;
+            } else {
+                eventHub.publish("partition.assigned", assignment.sessionId(), assignment.partitionId(), matchingWorker.workerId,
+                        assigned, null, null, List.of(assignment));
+            }
+            pr.record = assignment;
+            pr.lastAssignedWorkerId = matchingWorker.workerId;
 
             matchingWorker.state = WorkerState.BUSY;
             matchingWorker.lastAssignedAt = ++assignmentSequence;
@@ -2476,21 +2514,26 @@ public final class SessionCoordinator {
         if (stalled == null || workers.get(stalled.connectionId) != stalled) {
             return;
         }
-        try {
-            stalled.sender.accept(new WorkerWsMessage(WorkerWsMessage.PARTITION_CANCEL, Map.of(
-                    "partitionId", pr.record.partitionId(),
-                    "sessionId", pr.record.sessionId(),
-                    "attempt", attempt)));
-        } catch (RuntimeException e) {
-            LOG.debug("Failed to send {} to worker {}", WorkerWsMessage.PARTITION_CANCEL, stalled.workerId, e);
-        }
         if (pr.record.partitionId().equals(stalled.activePartitionId)) {
             stalled.activePartitionId = null;
         }
+        stalled.cancelledSessionId = pr.record.sessionId();
         stalled.cancelledPartitionId = pr.record.partitionId();
         stalled.cancelledAttempt = attempt;
-        stalled.allowLegacyCancelAck = !pr.earlierAttemptWorkerIds.contains(stalled.workerId);
+        stalled.allowLegacyCancelAck = (stalled.boundSession == null || stalled.boundSession.equals(stalled.cancelledSessionId))
+                && !pr.earlierAttemptWorkerIds.contains(stalled.workerId);
+        sendPartitionCancel(stalled);
         persistWorker(stalled);
+    }
+
+    private void sendPartitionCancel(WorkerConnection worker) {
+        try {
+            worker.sender.accept(new WorkerWsMessage(WorkerWsMessage.PARTITION_CANCEL, Map.of(
+                    "partitionId", worker.cancelledPartitionId, "sessionId", worker.cancelledSessionId,
+                    "attempt", worker.cancelledAttempt)));
+        } catch (RuntimeException e) {
+            LOG.debug("Failed to send {} to worker {}", WorkerWsMessage.PARTITION_CANCEL, worker.workerId, e);
+        }
     }
 
     /**
@@ -2498,7 +2541,19 @@ public final class SessionCoordinator {
      * once the confirming message has been handled (see {@link #handleWorkerMessage(String, WorkerWsMessage)}).
      */
     private void confirmCancellation(WorkerConnection conn) {
+        String partition = conn.cancelledPartitionId;
         conn.cancelledPartitionId = null;
+        if (conn.reservationId != null) {
+            try {
+                long now = now();
+                store.workerReservations().confirmCancellation(conn.reservationId, conn.boundSession, conn.overflowSlot,
+                        conn.generation, partition, conn.cancelledAttempt, eligible(conn, Map.of(), now), now);
+            } catch (RuntimeException e) {
+                conn.cancelledPartitionId = partition;
+                throw e;
+            }
+        }
+        conn.cancelledSessionId = null;
         if (conn.state == WorkerState.BUSY && conn.activePartitionId == null) {
             conn.state = WorkerState.IDLE;
         }
@@ -2517,7 +2572,7 @@ public final class SessionCoordinator {
 
     private boolean eligible(WorkerConnection conn, Map<String, String> requirements, long now) {
         AgentPoolRecord current = conn.pool == null ? null : pools.get(conn.poolId());
-        return (conn.state == WorkerState.IDLE || conn.state == WorkerState.BUSY)
+        return !conn.recoveryOnly && (conn.state == WorkerState.IDLE || conn.state == WorkerState.BUSY)
                 && !(conn.overflowSlot && current != null && Integer.valueOf(1).equals(current.maxSlotsPerWorker()))
                 && conn.cancelledPartitionId == null
                 && !conn.warnings.containsKey(WorkerWarningCode.POOL_DELETED)
@@ -2674,13 +2729,17 @@ public final class SessionCoordinator {
 
     private boolean canPlace(PartitionRuntime partition, WorkerConnection candidate) {
         var session = sessions.get(partition.record.sessionId());
-        if (session == null || (session.selectedPoolId == null ? candidate.boundSession != null :
-                !session.selectedPoolId.equals(candidate.poolId()) || !session.record.sessionId().equals(candidate.boundSession))) {
-            return false;
-        }
-        if (candidate.boundSession != null && !store.workerReservations().assignable(candidate.reservationId, candidate.boundSession,
-                candidate.workerId, candidate.generation, candidate.overflowSlot)) {
-            return false;
+        if (session == null || (session.selectedPoolId == null) != (candidate.boundSession == null)) return false;
+        if (candidate.boundSession != null) {
+            if (!session.selectedPoolId.equals(candidate.poolId())) return false;
+            var ledger = store.workerReservations();
+            if (!session.record.sessionId().equals(candidate.boundSession)) {
+                if (session.record.runGroup() == null) return false;
+                String principal = ledger.siblingLauncher(session.record.sessionId(), candidate.boundSession, now());
+                if (!config.poolUsePolicy().allows(session.selectedPoolId, principal)) return false;
+            }
+            if (!ledger.assignable(candidate.reservationId, candidate.boundSession, candidate.workerId,
+                    candidate.generation, candidate.overflowSlot)) return false;
         }
         var siblings = connectionsByWorker.get(candidate.workerId);
         if (partition.isolated && !allowsIsolatedWork(siblings)) {
@@ -2874,12 +2933,12 @@ public final class SessionCoordinator {
     }
 
     private SessionRuntime getOrRehydrateSession(String sessionId) {
+        if (deletingSessions.contains(sessionId)) {
+            return null;
+        }
         SessionRuntime existing = sessions.get(sessionId);
         if (existing != null) {
             return existing;
-        }
-        if (deletingSessions.contains(sessionId)) {
-            return null;
         }
         Optional<BuildSessionRecord> stored = store.findSession(sessionId);
         if (stored.isEmpty()) {
@@ -3114,6 +3173,7 @@ public final class SessionCoordinator {
         private long transferExpiry;
         private String boundSession;
         private String reservationId;
+        private boolean recoveryOnly;
         private long generation;
         private String origin;
         private final boolean overflowSlot;
@@ -3141,6 +3201,7 @@ public final class SessionCoordinator {
         private WorkerCacheStats cacheStats;
         /** Partition whose expired attempt this worker was told to cancel and has not yet confirmed ending. */
         private String cancelledPartitionId;
+        private String cancelledSessionId;
         private int cancelledAttempt;
         private boolean allowLegacyCancelAck;
 

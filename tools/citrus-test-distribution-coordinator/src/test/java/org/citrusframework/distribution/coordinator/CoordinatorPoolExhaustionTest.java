@@ -325,13 +325,16 @@ class CoordinatorPoolExhaustionTest {
                 server.coordinator().flushWritesForTest();
 
                 String abortUrl = server.baseUrl() + "/api/v1/sessions/" + session.sessionId() + "/abort";
-                gate.exhaustOn("savePartition");
+                // The abort writes the ended attempts and terminal session status in one transaction.
+                gate.exhaustOn("finishSession");
                 HttpResponse<String> failed = postJson(abortUrl, Map.of("reason", "stop"));
+                assertThat(gate.awaitFailure("finishSession")).as("abort commit failed on the exhausted pool").isTrue();
                 PartitionRecord inMemory = server.coordinator().partitionRecord(assign.partitionId());
                 gate.release();
 
                 assertThat(failed.statusCode()).isEqualTo(503);
                 assertThat(inMemory.state()).as("in-memory state matches the store").isEqualTo(PartitionState.RUNNING);
+                assertThat(storedAttempt(server, session, assign).state()).isEqualTo(PartitionState.RUNNING);
                 assertThat(server.store().findSession(session.sessionId()).orElseThrow().status())
                         .isEqualTo(SessionStatus.RUNNING);
                 // Messages to one worker arrive in order: a cancel sent by the failed abort would precede this ack.

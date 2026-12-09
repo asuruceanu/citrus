@@ -33,6 +33,7 @@ import org.citrusframework.distribution.model.WorkerDemandRequest;
 import org.citrusframework.distribution.provisioning.WorkerProvisioner;
 import org.citrusframework.distribution.provisioning.WorkerReservation;
 import org.citrusframework.distribution.store.JdbcWorkerReservationStore;
+import org.citrusframework.distribution.store.JdbcWorkerReservationStore.BorrowedSlots;
 import org.citrusframework.distribution.store.JdbcWorkerReservationStore.Demand;
 import org.citrusframework.distribution.store.JdbcWorkerReservationStore.Placement;
 import org.citrusframework.distribution.store.JdbcWorkerReservationStore.Slot;
@@ -96,6 +97,7 @@ final class WorkerProvisioningService {
         // Provider calls can block. Observe them before reading demand and outside the drain/admission lock.
         ledger.outstanding().stream().filter(Slot::dispatchClaimed).filter(slot -> now >= slot.nextRetryAt())
                 .forEach(slot -> observe(slot, now));
+        // A sibling claim would change both demand and occupied slots. Hold its monitor through admission.
         synchronized (ledger) {
             planCapacity(live, now);
         }
@@ -124,16 +126,27 @@ final class WorkerProvisioningService {
             desired.merge(d.session(), d.count(), Math::addExact);
             isolated.merge(d.session(), d.isolatedCount(), Math::addExact);
         }
-        desired.replaceAll((session, count) -> runnersNeeded(count, isolated.get(session), live.get(session)));
+        var borrowed = ledger.borrowedSlots();
+        var outstanding = ledger.outstanding();
+        var desiredIsolated = new HashMap<>(isolated);
+        for (Slot slot : outstanding) {
+            String session = slot.reservation().sessionId();
+            var occupied = borrowed.get(slot.reservation().reservationId());
+            if (occupied != null && slot.offersCapacity() && live.containsKey(session)) {
+                desired.merge(session, occupied.count(), Math::addExact);
+                if (occupied.isolated()) desiredIsolated.merge(session, 1, Math::addExact);
+            }
+        }
+        desired.replaceAll((session, count) -> runnersNeeded(count, desiredIsolated.getOrDefault(session, 0), live.get(session)));
         var held = new HashMap<String, Integer>();
-        for (Slot slot : ledger.outstanding()) {
+        for (Slot slot : outstanding) {
             String session = slot.reservation().sessionId();
             int position = slot.offersCapacity() ? held.merge(session, 1, Integer::sum) : 0;
             if ("ESTIMATED".equals(slot.tier()) && position > desired.getOrDefault(session, 0)) {
                 ledger.reclaimSpeculative(slot.reservation().reservationId(), now);
             }
         }
-        allocate(demands, live, isolated, now);
+        allocate(demands, live, isolated, borrowed, now);
     }
 
     synchronized void reconcileReservation(String id, String actor) {
@@ -183,13 +196,15 @@ final class WorkerProvisioningService {
         }
     }
 
-    private void allocate(List<Demand> demands, Map<String, Placement> sessions, Map<String, Integer> isolated, long now) {
+    private void allocate(List<Demand> demands, Map<String, Placement> sessions, Map<String, Integer> isolated,
+                          Map<String, BorrowedSlots> borrowed, long now) {
         Map<String, List<RunnerCapacity>> reusable = new HashMap<>();
         for (Slot slot : ledger.outstanding()) {
             if (slot.offersCapacity()) {
                 var reservation = slot.reservation();
                 addRunner(reusable, isolated, reservation.sessionId(), reservation.reservationId(), slot.operationId(),
-                        WorkerReservation.maxSlotsPerWorker(reservation.settings()));
+                        WorkerReservation.maxSlotsPerWorker(reservation.settings()),
+                        borrowed.getOrDefault(reservation.reservationId(), BorrowedSlots.NONE));
             }
         }
         for (String tier : List.of("ACCEPTED", "ESTIMATED", "PREWARM")) {
@@ -226,7 +241,8 @@ final class WorkerProvisioningService {
                     if (remaining == 0) continue;
                     String id = UUID.randomUUID().toString();
                     if (ledger.reserve(id, d.session(), d.operation(), tier, d.requirements(), now)) {
-                        var runner = addRunner(reusable, isolated, d.session(), id, d.operation(), session.config().maxSlotsPerWorker());
+                        var runner = addRunner(reusable, isolated, d.session(), id, d.operation(),
+                                session.config().maxSlotsPerWorker(), BorrowedSlots.NONE);
                         int isolatedTaken = runner.takeIsolated(remainingIsolated);
                         remaining -= isolatedTaken + runner.takeOrdinary(remaining - remainingIsolated);
                         if (remaining > 0) {
@@ -254,12 +270,16 @@ final class WorkerProvisioningService {
     }
 
     private static RunnerCapacity addRunner(Map<String, List<RunnerCapacity>> bySession, Map<String, Integer> isolated,
-                                            String session, String id, String operation, int slots) {
+                                            String session, String id, String operation, int slots, BorrowedSlots borrowed) {
         var runners = bySession.computeIfAbsent(session, key -> new ArrayList<>());
-        // Leave room for one isolated batch on each of the first N runners. Otherwise an
-        // ordinary module visited first could fill both slots and inflate the runner count.
-        int isolatedSlots = runners.size() < isolated.getOrDefault(session, 0) ? 1 : 0;
-        var runner = new RunnerCapacity(id, operation, isolatedSlots, slots - isolatedSlots);
+        // An isolated sibling batch already occupies this runner's only isolation slot.
+        int available = Math.max(0, slots - borrowed.count());
+        int isolatedSlots = 0;
+        if (available > 0 && !borrowed.isolated() && isolated.getOrDefault(session, 0) > 0) {
+            isolatedSlots = 1;
+            isolated.put(session, isolated.get(session) - 1);
+        }
+        var runner = new RunnerCapacity(id, operation, isolatedSlots, available - isolatedSlots);
         runners.add(runner);
         return runner;
     }

@@ -40,9 +40,13 @@ selected; an empty file means nothing needs testing.
 Prints a GitHub Actions matrix as JSON: {"include": [{"shard", "modules"}]}.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import secrets
+import subprocess
 import sys
+import uuid
 import xml.etree.ElementTree as ET
 
 POM_NS = {"m": "http://maven.apache.org/POM/4.0.0"}
@@ -106,16 +110,42 @@ def selected_modules(impacted_file):
     return [module for module in testable if module in impacted]
 
 
-def main():
-    impacted_file = sys.argv[1] if len(sys.argv) > 1 else None
+def shard_matrix(impacted_file):
     shards = {}
     for module in selected_modules(impacted_file):
         shards.setdefault(shard_of(module), []).append(module)
 
-    include = [
+    return [
         {"shard": shard, "modules": ",".join(sorted(shards[shard]))}
         for shard in sorted(shards, key=layer_rank)
     ]
+
+
+def launch_managed(pool, maven_args):
+    shards = shard_matrix(None)
+    group = f"citrus-shards-{uuid.uuid4()}"
+    env = dict(os.environ, CTD_SHARD_BUILD_SECRET=secrets.token_urlsafe(32))
+
+    def run_shard(entry):
+        args = ["./mvnw", *maven_args, "-pl", entry["modules"],
+                "-Dcitrus.test.distribution.enabled=true",
+                f"-Dcitrus.test.distribution.poolId={pool}",
+                f"-Dcitrus.test.distribution.runGroup={group}",
+                f"-Dcitrus.test.distribution.projectName={entry['shard']}"]
+        return subprocess.run(args, env=env, check=False).returncode
+
+    with ThreadPoolExecutor(max_workers=max(1, len(shards))) as workers:
+        statuses = list(workers.map(run_shard, shards))
+    return int(any(statuses))
+
+
+def main():
+    if sys.argv[1:2] == ["--launch-managed"]:
+        if len(sys.argv) < 3:
+            sys.exit("Usage: test-shards.py --launch-managed POOL [MAVEN_ARGS...]")
+        sys.exit(launch_managed(sys.argv[2], sys.argv[3:] or ["verify"]))
+
+    include = shard_matrix(sys.argv[1] if len(sys.argv) > 1 else None)
     for entry in include:
         print(f"{entry['shard']}: {entry['modules']}", file=sys.stderr)
     print(json.dumps({"include": include}))

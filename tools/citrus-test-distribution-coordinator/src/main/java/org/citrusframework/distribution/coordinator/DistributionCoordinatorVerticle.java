@@ -553,7 +553,8 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         unordered(() -> {
             CreateSessionRequest req = DistributionJson.fromJson(ctx.body().asString(), CreateSessionRequest.class);
             if (req.poolId() != null && !identity(ctx).machine()) throw new JdbcBrowserSessionStore.Forbidden();
-            return coordinator.createSession(req, identity(ctx).owner(), ctx.request().getHeader("X-CTD-Owner"));
+            return coordinator.createSession(req, identity(ctx).owner(), ctx.request().getHeader("X-CTD-Owner"),
+                    ctx.request().getHeader("X-CTD-Build"));
         }).onSuccess((BuildSessionResponse res) -> writeJson(ctx, 201, res))
           .onFailure(err -> writeError(ctx, err));
     }

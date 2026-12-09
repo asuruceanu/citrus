@@ -438,6 +438,27 @@ jobs:
 Store the client ID and secret of the build's API credential as CI secrets. Each shard needs the artifacts of the
 modules it depends on, for example from an earlier job that runs `install` and shares the local repository.
 
+For a managed pool, run the Citrus shard launcher from the repository root. It installs the reactor dependencies, loads the Maven extension and starts one Maven process per shard. All processes inherit a fresh 256-bit build secret and use the same run group.
+For example, to test the full matrix with the configured CI credentials:
+
+[source,shell]
+----
+tools/citrus-test-distribution/docker/run-tests.sh -shards "$POOL_ID"
+----
+
+Custom launchers can generate the secret once with Python's `secrets.token_urlsafe(32)` and pass it through the
+`CTD_SHARD_BUILD_SECRET` environment variable to each sibling Maven process. Keep it out of Maven arguments, matrix
+outputs and logs. Sessions can share managed workers only with the same secret, authenticated launcher principal,
+run group and pool. Without the secret, each session uses its own reservations. A borrowed partition's inputs,
+reports and retry budget belong to the submitting session. When a reservation owner finishes, an active borrowed
+attempt can finish before the coordinator releases the worker. After the owner finishes, the original slot can
+reconnect and report journaled results while the submitting session is open, for up to one minute after the
+attempt completes, fails or loses its connection. While both sessions are open, the usual journal replay applies.
+If the submitting session finishes first, the slot remains occupied until the worker confirms cancellation or the
+provider reports that the worker has terminated. Deleting a finished session returns HTTP 409 while it is
+needed for a borrowed attempt, journal recovery or cancellation acknowledgement. A group deletion that
+encounters this conflict keeps every session in the group.
+
 The slowest shard sets the wall time of the whole run. The coordinator can only schedule what Maven has already
 submitted, so near the end a single shard often runs alone while other workers sit idle. Balance the shards by the
 measured wall time of their modules, not by the number of modules. In one six-shard Citrus build, moving modules
