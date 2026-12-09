@@ -33,6 +33,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -1068,6 +1069,56 @@ class DistributionCoordinatorServerTest {
                         "PUT", HttpRequest.BodyPublishers.ofByteArray(log)).statusCode())
                         .as("no logs are stored for a finished session").isIn(403,404);
                 assertThat(sessionDir).doesNotExist();
+            }
+        }
+    }
+
+    @Test
+    void terminalSessionsOnlyAcknowledgePreviouslyCommittedLocalReceiptsOverHttp() throws Exception {
+        try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(
+                blobConfig(tempDir.resolve("terminal-local-receipts"), "terminal_local_receipts"))) {
+            AuthenticatedTestCluster.start(server);
+            for (boolean aborted : List.of(false, true)) {
+                String sessionId = createSession(server);
+                String sessionUrl = server.baseUrl() + "/api/v1/sessions/" + sessionId;
+                String localUrl = sessionUrl + "/local-tests";
+                String existingId = "0000000000000000001-" + UUID.randomUUID();
+                String lateId = "0000000000000000002-" + UUID.randomUUID();
+                var original = new WorkerTestEventPayload("local", sessionId, 1, "unit", "Test", "original",
+                        TestOutcomeStatus.PASSED, 2L, null, null, List.of());
+                var late = new WorkerTestEventPayload("local", sessionId, 1, "unit", "Test", "late",
+                        TestOutcomeStatus.FAILED, 2L, "late failure", null, List.of());
+                var single = new ReportLocalTestsRequest("local-host", List.of(original), existingId);
+                assertThat(postJson(localUrl, single).statusCode()).isEqualTo(200);
+
+                var finalResponse = aborted
+                        ? postJson(sessionUrl + "/abort", Map.of("reason", "stop"))
+                        : postJson(sessionUrl + "/complete", new CompleteSessionRequest(0, 0, 0, 0L));
+                assertThat(finalResponse.statusCode()).as(finalResponse.body()).isEqualTo(200);
+                var frozen = server.store().findSession(sessionId).orElseThrow();
+
+                var duplicateSingle = postJson(localUrl, single);
+                assertThat(duplicateSingle.statusCode()).isEqualTo(200);
+                assertThat(duplicateSingle.body()).contains("\"recorded\":0");
+                var existing = new ReportLocalTestsRequest.Delivery(existingId, original);
+                var unrecorded = new ReportLocalTestsRequest.Delivery(lateId, late);
+                var duplicateBatch = postJson(localUrl, ReportLocalTestsRequest.batch("local-host", List.of(existing)));
+                assertThat(duplicateBatch.statusCode()).isEqualTo(200);
+                assertThat(duplicateBatch.body()).contains("\"recorded\":0", "\"batchAccepted\":true");
+
+                for (var request : List.of(new ReportLocalTestsRequest("local-host", List.of(late)),
+                        new ReportLocalTestsRequest("local-host", List.of(late), lateId),
+                        ReportLocalTestsRequest.batch("local-host", List.of(existing, unrecorded)))) {
+                    var rejected = postJson(localUrl, request);
+                    assertThat(rejected.statusCode()).as(rejected.body()).isEqualTo(409);
+                    assertThat(rejected.body()).contains("Run is closed");
+                }
+                assertThat(server.store().listTestExecutions(sessionId))
+                        .extracting(TestExecutionRecord::id).containsExactly(existingId);
+                var history = new ArrayList<CoordinatorEvent>();
+                server.store().replayEvents(sessionId, 0, 0, history::add);
+                assertThat(history).filteredOn(event -> event.type().equals("test.event")).hasSize(1);
+                assertThat(server.store().findSession(sessionId)).contains(frozen);
             }
         }
     }

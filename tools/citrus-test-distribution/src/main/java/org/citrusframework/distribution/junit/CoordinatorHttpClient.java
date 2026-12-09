@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -70,6 +71,7 @@ public class CoordinatorHttpClient {
     static final long MAX_TEST_LOG_BYTES = 64L * 1024L * 1024L;
 
     private static final int MAX_TOKEN_EXCHANGE_ATTEMPTS = 4;
+    private static final Duration COMMITTED_RESULT_REPLAY_TIMEOUT = Duration.ofSeconds(30);
 
     private final String baseUrl;
     private final String clientId;
@@ -400,11 +402,12 @@ public class CoordinatorHttpClient {
         HttpResponse<String> resp;
         try {
             resp = sendJsonPostWithDeadline(path, request);
-            if (ownerGeneration > 0 && request.submissionId() != null && resp.statusCode() >= 500) {
+            if (request.submissionId() != null && resp.statusCode() >= 500) {
                 throw new IOException("Uncertain submission response");
             }
         } catch (IOException lostReply) {
-            if (ownerGeneration == 0 || request.submissionId() == null || lostReply instanceof CredentialRejected) throw lostReply;
+            if (request.submissionId() == null || lostReply instanceof CredentialRejected) throw lostReply;
+            // Both shared and managed sessions persist the receipt under this ID before dispatch.
             resp = sendJsonPostWithDeadline(path, request);
         }
         ensureSuccess(resp, "submitWork");
@@ -427,6 +430,25 @@ public class CoordinatorHttpClient {
     void reportLocalTestsWithDeadline(String sessionId, ReportLocalTestsRequest request)
             throws IOException, InterruptedException {
         reportLocalTests(sessionId, request, true);
+    }
+
+    boolean tryReportLocalTestBatch(String sessionId, ReportLocalTestsRequest request)
+            throws IOException, InterruptedException {
+        String path = "/api/v1/sessions/" + sessionId + "/local-tests";
+        HttpResponse<String> response = sendJsonPostWithDeadline(path, request);
+        ensureSuccess(response, "reportLocalTests");
+        try {
+            var receipt = DistributionJson.mapper().readTree(response.body());
+            if (receipt.path(ReportLocalTestsRequest.BATCH_ACCEPTED).asBoolean(false)) {
+                return true;
+            }
+            if (!receipt.has(ReportLocalTestsRequest.BATCH_ACCEPTED) && receipt.path("recorded").asInt(-1) == 0) {
+                return false;
+            }
+        } catch (JacksonException e) {
+            throw new IOException("Invalid local result batch acknowledgement", e);
+        }
+        throw new IOException("Coordinator did not acknowledge the local result batch");
     }
 
     private void reportLocalTests(String sessionId, ReportLocalTestsRequest request, boolean useDeadline)
@@ -455,20 +477,39 @@ public class CoordinatorHttpClient {
                                     long initialAfterSeq,
                                     long timeoutMs,
                                     Predicate<CoordinatorEvent> shouldStop) throws IOException, InterruptedException {
-        long lastSeq = initialAfterSeq;
-        long deadline = System.currentTimeMillis() + Math.max(1L, timeoutMs);
+        return streamEvents(sessionId, initialAfterSeq, null, timeoutMs, shouldStop);
+    }
 
-        while (System.currentTimeMillis() < deadline) {
-            long remainingMs = deadline - System.currentTimeMillis();
-            if (remainingMs <= 0) {
-                break;
+    long streamSubmissionEvents(String sessionId, SubmitWorkResponse submission, long timeoutMs,
+                                Predicate<CoordinatorEvent> shouldStop) throws IOException, InterruptedException {
+        return streamEvents(sessionId, submission.afterSequence(), submission.submissionId(), timeoutMs, shouldStop);
+    }
+
+    private long streamEvents(String sessionId, long initialAfterSeq, String submissionId, long timeoutMs,
+                              Predicate<CoordinatorEvent> shouldStop) throws IOException, InterruptedException {
+        String scope = submissionId == null ? "" : "&submissionId=" + URLEncoder.encode(submissionId, StandardCharsets.UTF_8);
+        String path = "/api/v1/sessions/" + sessionId + "/events?afterSeq=";
+        long lastSeq = initialAfterSeq;
+        long deadline = deadlineAfter(Math.max(1, timeoutMs));
+        boolean replayOnly = false;
+        IOException lastFailure = null;
+        while (true) {
+            if (deadline <= System.nanoTime()) {
+                if (ownerGeneration == 0 || replayOnly) break;
+                // A late fork may have spent its execution budget running local tests. Drain committed results
+                // with a separate bounded budget. Its recorded work can be complete before it even subscribes.
+                replayOnly = true;
+                deadline = deadlineAfter(submissionId == null ? optionalRequestTimeout.toMillis()
+                        : COMMITTED_RESULT_REPLAY_TIMEOUT.toMillis());
             }
+            long previousSeq = lastSeq;
+            long remainingMs = Math.max(1, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
             try {
                 long exchangeDeadline = deadlineAfter(Math.min(remainingMs, optionalRequestTimeout.toMillis()));
-                HttpRequest.Builder req = requestBuilder("/api/v1/sessions/" + sessionId + "/events?afterSeq=" + lastSeq, exchangeDeadline)
+                HttpRequest.Builder req = requestBuilder(path + lastSeq + scope + (replayOnly ? "&replayOnly=true" : ""), exchangeDeadline)
                         .header("Accept", "text/event-stream")
                         .header("Last-Event-ID", Long.toString(lastSeq))
-                        .timeout(Duration.ofMillis(Math.max(1, deadline - System.currentTimeMillis())))
+                        .timeout(Duration.ofNanos(Math.max(1, deadline - System.nanoTime())))
                         .GET();
                 HttpResponse<InputStream> resp = httpClient.send(
                         req.build(), HttpResponse.BodyHandlers.ofInputStream());
@@ -479,9 +520,10 @@ public class CoordinatorHttpClient {
                     }
                 }
                 ensureSuccess(resp, "streamSessionEvents");
+                long bodyDeadline = deadline;
                 Thread timeout = Thread.startVirtualThread(() -> {
                     try {
-                        Thread.sleep(Math.max(1L, deadline - System.currentTimeMillis()));
+                        TimeUnit.NANOSECONDS.sleep(bodyDeadline - System.nanoTime());
                         resp.body().close();
                     } catch (InterruptedException done) {
                         Thread.currentThread().interrupt();
@@ -512,29 +554,23 @@ public class CoordinatorHttpClient {
                             }
                         }
                     }
+                    if (!dataLines.isEmpty()) throw new IOException("Coordinator disconnected during an event frame");
                 } finally {
                     timeout.interrupt();
                 }
+                // A finite committed replay with no further events cannot satisfy the request. If it made
+                // progress, resume after the last event in case backpressure closed the response early.
+                if (replayOnly && previousSeq == lastSeq) break;
             } catch (CredentialRejected e) {
                 throw e;
             } catch (IOException e) {
-                if (System.currentTimeMillis() >= deadline) break;
-                Thread.sleep(200L);
+                lastFailure = e;
             }
+            long backoff = Math.min(TimeUnit.MILLISECONDS.toNanos(200), deadline - System.nanoTime());
+            TimeUnit.NANOSECONDS.sleep(backoff);
         }
-        if (ownerGeneration > 0) {
-            // A disconnect or slow local test can cross the deadline after results already committed.
-            long readDeadline = deadlineAfter(optionalRequestTimeout.toMillis());
-            var replay = sendBefore(requestBuilder("/api/v1/sessions/" + sessionId
-                    + "/events?replayOnly=true&afterSeq=" + lastSeq, readDeadline).GET().build(), readDeadline);
-            ensureSuccess(replay, "replay committed session results");
-            for (String line : replay.body().lines().filter(value -> value.startsWith("data:")).toList()) {
-                var event = DistributionJson.fromJson(line.substring(5).trim(), CoordinatorEvent.class);
-                if (event.sequence() > lastSeq && shouldStop.test(event)) return event.sequence();
-                lastSeq = Math.max(lastSeq, event.sequence());
-            }
-        }
-        throw new IOException("Timed out waiting for distributed partitions in session " + sessionId);
+        throw new IOException("Timed out waiting for distributed partitions in session " + sessionId
+                + " after event sequence " + lastSeq, lastFailure);
     }
 
     private HttpResponse<String> sendJsonPostWithDeadline(String path, Object body)

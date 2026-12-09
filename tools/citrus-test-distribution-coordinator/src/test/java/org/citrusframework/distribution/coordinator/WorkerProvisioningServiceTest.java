@@ -95,7 +95,13 @@ class WorkerProvisioningServiceTest {
             var service = service(database);
             var incompatible = new WorkerDemandRequest(List.of(new WorkerDemandRequest.Group(Map.of("os", "windows"), 1)));
             assertThatThrownBy(() -> submit(database, "a", "invalid", incompatible))
-                    .hasMessageContaining("UNSATISFIABLE_POOL_CAPABILITIES").hasMessageContaining("windows");
+                    .hasMessage("UNSATISFIABLE_POOL_CAPABILITIES: runner profile small (revision 1) cannot satisfy "
+                            + "os=windows (advertises linux)");
+            var quarkus = new WorkerDemandRequest(List.of(new WorkerDemandRequest.Group(
+                    Map.of("os", "linux", "citrus.workspace.quarkus.v1", "true"), 1)));
+            assertThatThrownBy(() -> submit(database, "a", "quarkus", quarkus))
+                    .hasMessage("UNSATISFIABLE_POOL_CAPABILITIES: runner profile small (revision 1) cannot satisfy "
+                            + "citrus.workspace.quarkus.v1=true (missing)");
             assertThat(service.receipt("a").startupState()).isEqualTo(WorkerStartupState.NOT_STARTED);
             provider.now = 100;
             submit(database, "a", "first", demand());

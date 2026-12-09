@@ -105,7 +105,8 @@ public final class DistributionWorkerConfig {
         caps.putIfAbsent(ForkedJvmOptions.LAYOUT_CAPABILITY, "true");
         this.capabilities = hosted == null ? Collections.unmodifiableMap(caps) : Map.of("os", "linux", "jdk",
                 Integer.toString(Runtime.version().feature()), DistributionSettings.WORKSPACE_CAPABILITY_KEY, "true",
-                ForkedJvmOptions.CAPABILITY, "true", ForkedJvmOptions.LAYOUT_CAPABILITY, "true");
+                QuarkusWorkspace.CAPABILITY, "true", ForkedJvmOptions.CAPABILITY, "true",
+                ForkedJvmOptions.LAYOUT_CAPABILITY, "true");
         this.heartbeatIntervalMs = builder.heartbeatIntervalMs;
         this.reconnectDelayMs = builder.reconnectDelayMs;
         this.blobReadIdleTimeout = builder.blobReadIdleTimeout;

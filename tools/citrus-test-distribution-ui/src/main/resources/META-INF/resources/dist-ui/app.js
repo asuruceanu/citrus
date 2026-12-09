@@ -484,12 +484,15 @@ async function loadSessionDetail(sessionId, switchView = true) {
   }
   const selectionAtStart = state.selectedSessionId;
   const hashAtStart = location.hash;
-  if (detailRequestInFlight?.sessionId === sessionId && detailRequestInFlight.isCurrent()) return;
+  if (detailRequestInFlight?.sessionId === sessionId && detailRequestInFlight.isCurrent()) {
+    if (!switchView) detailRequestInFlight.refreshPending = true;
+    return;
+  }
   const requestSeq = ++detailRequestSeq;
   // Opening or closing a test window changes only the end of the hash and keeps the response current.
   const isCurrent = () => requestSeq === detailRequestSeq && detailRouteOf(location.hash) === detailRouteOf(hashAtStart)
     && state.view === 'session-detail' && state.selectedSessionId === selectionAtStart;
-  detailRequestInFlight = { sessionId, isCurrent };
+  detailRequestInFlight = { sessionId, isCurrent, refreshPending: false };
   try {
     const detail = await apiGet(`/api/v1/sessions/${encodeURIComponent(sessionId)}`);
     if (!isCurrent()) return;
@@ -525,7 +528,11 @@ async function loadSessionDetail(sessionId, switchView = true) {
     }
     console.warn('Failed to load session detail:', err.message);
   } finally {
-    if (requestSeq === detailRequestSeq) detailRequestInFlight = null;
+    if (requestSeq === detailRequestSeq) {
+      const refreshPending = detailRequestInFlight.refreshPending;
+      detailRequestInFlight = null;
+      if (refreshPending && isCurrent() && !state.authError) await loadSessionDetail(sessionId, false);
+    }
   }
 }
 
@@ -4253,6 +4260,10 @@ function startDashboard() {
   state.mobileMenuOpen = false;
   state.authError = '';
   applyHashFromLocation();
+  if (state.view === 'session-detail' && state.selectedSessionId) {
+    // A linked session can render before the dashboard's session and worker lists arrive.
+    loadSessionDetail(state.selectedSessionId, false);
+  }
   refreshCurrentView();
   renderApp();
   ensurePollingLoop();

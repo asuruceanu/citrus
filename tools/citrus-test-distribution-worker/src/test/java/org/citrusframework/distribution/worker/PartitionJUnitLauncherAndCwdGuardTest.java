@@ -84,6 +84,18 @@ class PartitionJUnitLauncherAndCwdGuardTest {
         }
     }
 
+    public static class AbortedSetupFixture {
+        @org.junit.jupiter.api.BeforeAll
+        static void setUp() {
+            org.junit.jupiter.api.Assumptions.assumeTrue(false, "network unavailable");
+        }
+
+        @Test
+        void neverRuns() {
+            throw new AssertionError("setup aborted");
+        }
+    }
+
     /** Declares the no-argument overload; the subclass adds another. */
     public static class InheritedBaseFixture {
         @Test
@@ -224,6 +236,21 @@ class PartitionJUnitLauncherAndCwdGuardTest {
             assertThat(e.stackTrace()).contains("IllegalStateException");
             assertThat(e.failureKind()).isEqualTo(TestFailureKind.ERROR);
         });
+    }
+
+    @Test
+    void shouldReportAbortedClassSetupAsSkipped() {
+        List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
+        var summary = PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1,
+                List.of(unit(AbortedSetupFixture.class, null), unit(OverloadedFixture.class, "named()")),
+                getClass().getClassLoader(), CancellationToken.create(), events::add);
+
+        assertThat(summary.success()).as(summary.errorMessage()).isTrue();
+        assertThat(finished(events)).filteredOn(e -> e.className().equals(AbortedSetupFixture.class.getName()))
+                .singleElement().satisfies(e -> {
+                    assertThat(e.status()).isEqualTo(TestOutcomeStatus.SKIPPED);
+                    assertThat(e.errorMessage()).contains("network unavailable");
+                });
     }
 
     @Test

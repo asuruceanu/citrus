@@ -32,6 +32,7 @@ public final class AuthenticatedTestCluster {
     private static final Path certificate;
     private static final Path key;
     public static final SSLContext tls;
+    public static final SSLContext serverTlsContext;
     public static final HttpClient http;
     static {
         try {
@@ -47,6 +48,10 @@ public final class AuthenticatedTestCluster {
             Files.delete(p12);
             certificate = pem(dir, "CERTIFICATE", store.getCertificate("server").getEncoded());
             key = pem(dir, "PRIVATE KEY", store.getKey("server",pass.toCharArray()).getEncoded());
+            var km = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+            km.init(store, pass.toCharArray());
+            serverTlsContext = SSLContext.getInstance("TLS");
+            serverTlsContext.init(km.getKeyManagers(), null, null);
             var tm = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
             tm.init(store);
             tls = SSLContext.getInstance("TLS");

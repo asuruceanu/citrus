@@ -16,16 +16,20 @@
 
 package org.citrusframework.distribution.worker;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Properties;
 
+import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
+import org.citrusframework.distribution.config.QuarkusWorkspace;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -105,6 +109,18 @@ class DistributionWorkerConfigTest {
         var config = DistributionWorkerConfig.builder().coordinatorUrl("http://localhost:8765")
                 .drainTimeout(Duration.ofSeconds(20)).build();
         assertThat(config.effectiveDrainWait()).isEqualTo(Duration.ofSeconds(15));
+    }
+
+    @Test
+    void hostedWorkerAdvertisesQuarkusWithoutSupervisorCapabilities(@TempDir Path directory) throws Exception {
+        var hosted = new DistributionWorkerConfig.Hosted("reservation", "session", "registration", "reconnect",
+                "pool", "key", "secret", "image", directory);
+        var bootstrap = Files.writeString(directory.resolve("bootstrap.json"), DistributionJson.toJson(hosted));
+        var config = new DistributionWorkerConfig.Builder(new Properties(), Map.of(
+                "CITRUS_DIST_HOSTED_BOOTSTRAP", bootstrap.toString(),
+                "TEST_DISTRIBUTION_AGENT_CAPABILITIES", "docker")).build();
+        assertThat(config.capabilities()).containsEntry(QuarkusWorkspace.CAPABILITY, "true")
+                .doesNotContainKey("docker");
     }
 
     @Test

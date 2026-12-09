@@ -141,6 +141,14 @@ class GitHubActionsProvisionerTest {
     }
 
     @Test
+    void linuxJdk21ProfileSupportsTransferredQuarkusBootstraps() {
+        var provider = ServiceLoader.load(WorkerProvisioner.class).findFirst().orElseThrow();
+        var profile = provider.descriptor().profiles().get("linux-jdk21");
+        assertThat(profile.version()).isEqualTo(2);
+        assertThat(profile.capabilities()).containsEntry("citrus.workspace.quarkus.v1", "true");
+    }
+
+    @Test
     void discoversWithoutCredentialsAndRejectsUntrustedPathsBeforeNetworkAccess() {
         var provider = ServiceLoader.load(WorkerProvisioner.class).findFirst().orElseThrow();
         assertThat(provider.descriptor().id()).isEqualTo("github-actions");

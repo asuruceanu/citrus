@@ -133,17 +133,19 @@ public final class CapabilityMatcher {
             String key = entry.getKey();
             String required = entry.getValue();
             String actual = workerCapabilities.get(key);
-            if (actual == null || required == null) {
-                return false;
-            }
-            if (!matchesValue(key, required.trim(), actual.trim())) {
+            if (!matchesRequirement(key, required, actual)) {
                 return false;
             }
         }
         return true;
     }
 
-    private static boolean matchesValue(String key, String required, String actual) {
+    public static boolean matchesRequirement(String key, String required, String actual) {
+        if (required == null || actual == null) {
+            return false;
+        }
+        required = required.trim();
+        actual = actual.trim();
         if (required.startsWith(">=")) {
             return compareNumericAtLeast(required.substring(2).trim(), actual);
         }

@@ -27,6 +27,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import org.citrusframework.testsupport.PostgresTestDatabase;
 import org.citrusframework.distribution.model.BuildSessionRecord;
@@ -75,6 +79,38 @@ class JdbcDistributionStorePostgresIT {
         var store = new JdbcDistributionStore(url, PostgresTestDatabase.username(), PostgresTestDatabase.password());
         store.initialize();
         return store;
+    }
+
+    @Test
+    void requeueWaitsForConcurrentFinishAndCannotWriteAfterItCommits() throws Exception {
+        String url = PostgresTestDatabase.newDatabaseUrl();
+        try (var store = open(url);
+             var finishing = DriverManager.getConnection(url, PostgresTestDatabase.username(), PostgresTestDatabase.password())) {
+            store.saveSession(new BuildSessionRecord("finishing", "shared", "main", "abc", SessionStatus.RUNNING,
+                    1, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+            var next = new PartitionRecord("p", "finishing", null, PartitionState.PENDING, 2, 0, 0, 0, Map.of(), List.of());
+            finishing.setAutoCommit(false);
+            try (var update = finishing.createStatement()) {
+                update.executeUpdate("UPDATE dist_sessions SET status='FAILED' WHERE session_id='finishing'");
+            }
+            var starting = new CountDownLatch(1);
+            var requeue = CompletableFuture.supplyAsync(() -> {
+                starting.countDown();
+                return store.appendEvent(new CoordinatorEvent(0, "partition.requeued", "finishing", "p", "worker", 2, Map.of()),
+                        null, null, List.of(next));
+            });
+            assertThat(starting.await(5, TimeUnit.SECONDS)).isTrue();
+            try {
+                assertThatThrownBy(() -> requeue.get(250, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+            } finally {
+                finishing.commit();
+            }
+            assertThat(requeue.get(5, TimeUnit.SECONDS)).isZero();
+            assertThat(store.listPartitions("finishing")).isEmpty();
+            List<CoordinatorEvent> events = new ArrayList<>();
+            store.replayEvents("finishing", 0, 0, events::add);
+            assertThat(events).isEmpty();
+        }
     }
 
     @Test

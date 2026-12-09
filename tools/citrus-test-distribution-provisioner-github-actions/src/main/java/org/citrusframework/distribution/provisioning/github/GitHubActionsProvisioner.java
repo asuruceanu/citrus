@@ -59,8 +59,9 @@ public final class GitHubActionsProvisioner implements WorkerProvisioner {
                     field("ref", "Allowed ref", "[A-Za-z0-9_-][A-Za-z0-9_./-]*", "main", "Protected branch containing the reviewed workflow."),
                     field("credentialRef", "Credential reference", "[A-Za-z0-9_-]{1,80}", null, "Alias in the coordinator credential catalogue."),
                     field("registrationKeyId", "Registration key ID", "[A-Za-z0-9_-]+", null, "Configure after issuing the pool key.")),
-            Map.of("linux-jdk21", new ProviderDescriptor.RunnerProfile(1, Map.of("os", "linux", "jdk", "21",
-                    "citrus.workspace.v1", "true", "citrus.workspace.jvm-layout.v1", "true", "citrus.workspace.jvm-options.v1", "true"))));
+            Map.of("linux-jdk21", new ProviderDescriptor.RunnerProfile(2, Map.of("os", "linux", "jdk", "21",
+                    "citrus.workspace.v1", "true", "citrus.workspace.quarkus.v1", "true",
+                    "citrus.workspace.jvm-layout.v1", "true", "citrus.workspace.jvm-options.v1", "true"))));
 
     @Override public ProviderDescriptor descriptor() { return DESCRIPTOR; }
 

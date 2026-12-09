@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
+import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.model.AgentPoolRecord;
 import org.citrusframework.distribution.model.BuildSessionRecord;
 import org.citrusframework.distribution.model.CoordinatorEvent;
@@ -59,6 +60,107 @@ import static org.assertj.core.api.Assertions.tuple;
 
 class JdbcDistributionStoreTest {
 
+
+    @Test
+    void storesWholeEndpointNamesAtTheColumnBoundaryForIndividualAndBatchWrites() {
+        try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
+            store.initialize();
+            String first = "jms:\"queue\"\\path/🚀";
+            String second = "a".repeat(4096 - DistributionJson.toJson(List.of(first, "")).length());
+            var exact = List.of(first, second);
+            assertThat(DistributionJson.toJson(exact)).hasSize(4096);
+
+            store.saveTestExecution(localResult("individual", exact));
+            var overflowing = List.of(first, second, "discarded from bounded projection");
+            var event = new CoordinatorEvent(0, "test.event", "s", "local", "mac", 2, Map.of("endpoints", overflowing));
+            store.appendLocalTestEvents(List.of(new DistributionStore.TestEventWrite(event, localResult("batch", overflowing))));
+            store.saveTestExecution(localResult("oversized", List.of("z".repeat(4096))));
+
+            assertThat(store.findLocalDeliveries("s", "mac", List.of("individual", "batch")))
+                    .hasSize(2).allSatisfy(result -> assertThat(result.endpoints()).isEqualTo(exact));
+            assertThat(store.findLocalDeliveries("s", "mac", List.of("oversized"))).singleElement()
+                    .satisfies(result -> assertThat(result.endpoints()).isEmpty());
+            List<CoordinatorEvent> journal = new ArrayList<>();
+            store.replayEvents("s", 0, 0, journal::add);
+            assertThat(journal).singleElement().satisfies(saved -> assertThat(saved.data().get("endpoints")).isEqualTo(overflowing));
+        }
+    }
+
+    @Test
+    void readsLegacyTruncatedEndpointArraysForSessionDetailAndLocalReceipts() throws Exception {
+        try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
+            store.initialize();
+            store.saveTestExecution(localResult("prefix", List.of()));
+            store.saveTestExecution(localResult("invalid", List.of()));
+            String complete = "prefix with \"quotes\" and \\ and , and ]";
+            String legacy = DistributionJson.toJson(List.of(complete, "z".repeat(4096))).substring(0, 4096);
+            try (var conn = store.connection()) {
+                JdbcAccountStore.update(conn, "UPDATE dist_test_executions SET endpoints_json=? WHERE id='prefix'", legacy);
+                JdbcAccountStore.update(conn, "UPDATE dist_test_executions SET endpoints_json='broken' WHERE id='invalid'");
+            }
+
+            var receipts = store.findLocalDeliveries("s", "mac", List.of("prefix", "invalid"));
+            assertThat(receipts).extracting(TestExecutionRecord::id, TestExecutionRecord::endpoints)
+                    .containsExactlyInAnyOrder(tuple("prefix", List.of(complete)), tuple("invalid", List.of()));
+            assertThat(store.listTestExecutions("s")).containsExactlyInAnyOrderElementsOf(receipts);
+        }
+    }
+
+    private static TestExecutionRecord localResult(String id, List<String> endpoints) {
+        return new TestExecutionRecord(id, "s", "local", "mac", id, "Test", "method", TestOutcomeStatus.PASSED,
+                1, 1, false, null, null, endpoints, 2, id);
+    }
+
+    @Test
+    void migratesOriginalResultIdentityOnPostgresAndHsqlWithoutGuessingUnlinkedRows() throws Exception {
+        verifyResultIdentityUpgrade(newDatabaseUrl(), username(), password());
+        verifyResultIdentityUpgrade("jdbc:hsqldb:mem:identity_" + UUID.randomUUID(), "SA", "");
+    }
+
+    private static void verifyResultIdentityUpgrade(String url, String username, String password) throws Exception {
+        try (var store = new JdbcDistributionStore(url, username, password)) {
+            boolean postgres = url.startsWith("jdbc:postgresql:");
+            org.flywaydb.core.Flyway.configure().dataSource(store.dataSource()).target("17")
+                    .table("dist_schema_history").locations("classpath:org/citrusframework/distribution/migration")
+                    .placeholders(Map.of("longTextType", JdbcDistributionStore.resolveLongTextType(url),
+                            "failureOutputType", JdbcDistributionStore.resolveBinaryType(url), "postgresOnly", postgres ? "" : "-- "))
+                    .load().migrate();
+            String prefix = "legacy name ".repeat(60);
+            String standalone = prefix + "standalone";
+            String first = prefix + "first";
+            String later = prefix + "later";
+            try (var conn = store.connection()) {
+                insertLegacyRemoteTest(conn, "single", "single", standalone);
+                insertLegacyRemoteTest(conn, "batch-0", "batch", first);
+                insertLegacyRemoteTest(conn, "batch-1", null, later);
+            }
+            store.initialize();
+            store.initialize(); // An already upgraded store can open again without changing rows.
+
+            var persisted = new TestExecutionRecord("new", "s", "p", "worker", "unit", "Test",
+                    prefix + "new", TestOutcomeStatus.PASSED, 1L, 1, false, null, null, List.of(), 3L, null);
+            store.saveTestExecution(persisted);
+            assertThat(store.listTestExecutions("s")).hasSize(4)
+                    .allSatisfy(result -> assertThat(result.testName()).isEqualTo(prefix.substring(0, 512)));
+            assertThat(store.listTestExecutionsForRecovery("s")).extracting(TestExecutionRecord::id, TestExecutionRecord::testName)
+                    .containsExactlyInAnyOrder(tuple("single", standalone), tuple("batch-0", first),
+                            tuple("batch-1", prefix.substring(0, 512)), tuple("new", persisted.testName()));
+        }
+    }
+
+    private static void insertLegacyRemoteTest(Connection conn, String id, String receipt, String name) throws Exception {
+        JdbcAccountStore.update(conn, """
+                INSERT INTO dist_test_executions (id, session_id, partition_id, worker_id, work_unit_key, class_name,
+                    test_name, status, recorded_at)
+                VALUES (?, 's', 'p', 'worker', 'unit', 'Test', ?, 'FAILED', 2)
+                """, id, name.substring(0, 512));
+        var event = new CoordinatorEvent(0, "test.event", "s", "p", "worker", 2L,
+                Map.of("workUnitKey", "unit", "className", "Test", "testName", name));
+        JdbcAccountStore.update(conn, """
+                INSERT INTO dist_events (session_id, partition_id, delivery_id, event_json)
+                VALUES ('s', 'p', ?, ?)
+                """, receipt, DistributionJson.toJson(event));
+    }
 
     @Test
     void upgradesVersionSevenRecordsOnHsql() throws Exception {

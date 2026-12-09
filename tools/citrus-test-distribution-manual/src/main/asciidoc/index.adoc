@@ -287,6 +287,12 @@ quickstart. Use the Citrus version of the coordinator and the workers.
 
 Normal Maven builds without `-Dcitrus.test.distribution.enabled=true` execute locally with zero coordinator traffic. In multi-module Maven reactors, the extension automatically shares one coordinator `sessionId` across all modules, reports both remote partitions and `@LocalOnly` module executions into that session, and aborts the session on the coordinator if the Maven build is interrupted (`Ctrl+C`).
 
+If the local launcher fails during a mixed submission, it stops worker preparation when the request has not yet been sent.
+For a request already in flight, the launcher retries an uncertain response using the same submission ID.
+With a receipt, it waits for that submission's partitions to finish or be reported lost. If receipt recovery or the wait fails,
+the launcher reports the local exception with the cleanup error attached. Workers can still be running at this point.
+Other modules can continue using the shared session. When the session owner finishes the build, the coordinator marks queued and unfinished attempts lost in the same transaction as the terminal status. It sends cancellation to connected workers and holds their slots until each worker stops its old attempt.
+
 The extension adds what the tests need to run distributed to the Surefire and Failsafe test classpath: the CTD
 runtime, Jackson and the SLF4J API. They come after the module's own dependencies, so a module that already has the
 SLF4J API, for example with Logback, keeps its own version and logging setup. Without one, the tests get SLF4J
@@ -503,10 +509,17 @@ The same options apply to a multi-module reactor. Each module places its own dis
 An incompatible requirement fails before work is accepted. An all-local build requests no workers by default.
 Add `-Dcitrus.test.distribution.prewarm=true` to request one worker in advance, while the reactor starts, so it is ready by the first submission.
 
+In a module with both local and remote tests, the Maven test process starts the local tests while the launcher
+prepares and submits remote partitions. Worker execution can continue alongside the local tests once a worker
+accepts a partition.
+
 The first accepted remote submission starts the pool's registration clock (ten minutes by default).
 A worker ready before submission can start work immediately. A worker admitted just before the deadline still receives the full execution allowance for that submission.
 If registration expires, Maven reports an infrastructure failure and preserves results already produced locally.
 The Maven extension renews the session lease during the build. The coordinator defaults to a 90-second lease and a five-minute abandonment grace period, configurable with `CITRUS_DIST_SESSION_LEASE_MS` and `CITRUS_DIST_SESSION_ABANDONMENT_GRACE_MS`.
+
+When a completed session has recorded partition and session end times, its waterfall labels the interval after the
+last partition as *Last partition end to session end*. The interval can include local tests or other Maven work.
 
 [[tools-test-distribution-docker-images]]
 == Docker Images for Production Deployments
@@ -640,7 +653,14 @@ running session ID from the log or dashboard:
 Keep the same coordinator URL and local user account. Maven reuses the existing remote submissions for each test plugin
 execution and reads their stored events to recreate test reports. The launcher saves the placement decision alongside
 the local result journal before dispatch, so new timing history cannot move a previously submitted class onto the host on resume. Results of tests that ran locally are journaled under
-`${user.home}/.citrus/distribution-local-results` until accepted. A deliberate session abort remains terminal.
+`${user.home}/.citrus/distribution-local-results` until accepted. The launcher sends small batches to current
+coordinators and retries each result using its original receipt ID. Older coordinators receive individual
+results.
+
+At reactor shutdown, Maven attempts each fork's journal even if another fork's upload fails, unless the build is
+interrupted. An upload failure leaves unacknowledged entries on disk for diagnosis and marks the build failed.
+Maven requests session cleanup so outstanding worker attempts can stop. The terminal summary reflects the results
+recorded by the coordinator at completion. Only a running session can be resumed.
 
 Event replay is available for events written after the upgrade. Existing session, partition, and test result records stay
 available in the dashboard. Saved dispatch instructions include the system properties forwarded to the test JVM.
@@ -1200,6 +1220,7 @@ own sessions get `403`.
 |`/api/v1/sessions/:sessionId/events`
 |`GET` (SSE)
 |Streams real-time session events (`session.created`, `work.submitted`, `partition.assigned`, `test.event`, `partition.requeued`, `partition.lost`, `partition.completed`, `session.completed`, `session.aborted`) with replay from sequence `0`.
+Use `afterSeq` or `Last-Event-ID` to resume. A launcher supplies the accepted `submissionId` and starts at the receipt's `afterSequence` to receive its own partitions and the session's terminal event. With `replayOnly=true` the stream ends after the committed events.
 
 |`/api/v1/sessions/:sessionId/test-logs`
 |`GET`
@@ -2129,19 +2150,31 @@ Profiling slows the run, so keep it out of wall-time measurements.
 
 === Citrus suites that require workers
 
-With distribution enabled, the Citrus JBang CLI `RunTest`, the four external-process methods in
-`JBangTestEngineTest`, and the Quarkus `DemoApplicationTest` require workers through `@RemoteOnly`.
+With distribution enabled, the Citrus JBang CLI `RunTest`, the five external-process methods in
+`JBangTestEngineProcessTest`, and the Quarkus `DemoApplicationTest` require workers through `@RemoteOnly`.
 Normal Maven builds with distribution disabled can run these tests locally.
 
 The JBang CLI test classpath includes its Groovy and Cucumber modules. Reactor builds require workers that preserve
-module names in classpath directory entries. The connector workers need Java and JBang.
-Set `CITRUS_JBANG_EXECUTABLE` on a worker to select a provisioned executable. Workers need access to the JBang app
-catalog and its dependencies or an already populated cache. Distribution serializes partitions containing Jupiter
-`@Isolated` classes or their nested tests that share the same JVM user home, including local distribution fallback.
+module names in classpath directory entries. The process tests in `tools/jbang` start the real Citrus CLI through an
+offline JBang script using the supplied test classpath. Workers need Java and JBang. Set `CITRUS_JBANG_EXECUTABLE` on
+a worker to select a provisioned executable. Distribution serializes partitions containing Jupiter `@Isolated`
+classes or their nested tests that share the same JVM user home, including local distribution fallback.
 
 Quarkus tests require workers advertising `citrus.workspace.quarkus.v1=true`. The build host reads the model path
 supplied by Quarkus, transfers the generated model and its dependencies, and remaps their paths in the forked
 worker workspace. Quarkus versions with JSON model support can use either JSON or Java serialization on the build host.
+GitHub Actions runner profile `linux-jdk21` revision 2 advertises this capability. To update an existing managed
+pool, deploy the updated coordinator, pin the updated worker image in the trusted workflow, then save the
+pool's provisioning settings with `linux-jdk21` selected. New sessions use the saved capability profile.
+To roll back to a worker image without Quarkus support:
+
+. Pause builds that target this pool and let its active sessions finish.
+. Keep the revision 2 worker image pinned while restoring a coordinator release that provides revision 1 of `linux-jdk21`.
+. On that coordinator, open the pool's provisioning settings, select `linux-jdk21`, and save. Verify the saved
+  capabilities omit `citrus.workspace.quarkus.v1`. Saving the profile on the revision 2 coordinator would retain that capability.
+. Restore the earlier worker image digest in the trusted workflow, then resume builds.
+
+
 Custom Quarkus class output directories still need to be supported by the Quarkus test launcher, including
 `TEST_TO_MAIN_MAPPINGS` where applicable.
 

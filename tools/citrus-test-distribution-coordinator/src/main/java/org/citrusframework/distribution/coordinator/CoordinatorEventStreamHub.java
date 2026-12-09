@@ -137,7 +137,7 @@ public final class CoordinatorEventStreamHub {
                 : store.appendEvent(stored, deliveryId, result, partitions, output);
         CoordinatorEvent event = new CoordinatorEvent(sequence, type, sessionId, partitionId, workerId, timestamp, eventData);
 
-        broadcastEvent(event);
+        if (sequence > 0) broadcastEvent(event);
         return event;
     }
 
@@ -149,11 +149,17 @@ public final class CoordinatorEventStreamHub {
      */
     void publishTestEvents(String deliveryId, List<DistributionStore.TestEventWrite> writes) {
         var encoded = writes.stream().map(DistributionStore.TestEventWrite::encodeEvent).toList();
-        commitAndBroadcastTestEvents(deliveryId, encoded);
+        commitAndBroadcastTestEvents(deliveryId, encoded, false);
     }
 
-    private synchronized void commitAndBroadcastTestEvents(String deliveryId, List<DistributionStore.TestEventWrite> writes) {
-        List<Long> sequences = store.appendTestEvents(deliveryId, writes);
+    void publishLocalTestEvents(List<DistributionStore.TestEventWrite> writes) {
+        var encoded = writes.stream().map(DistributionStore.TestEventWrite::encodeEvent).toList();
+        commitAndBroadcastTestEvents(null, encoded, true);
+    }
+
+    private synchronized void commitAndBroadcastTestEvents(
+            String deliveryId, List<DistributionStore.TestEventWrite> writes, boolean local) {
+        List<Long> sequences = local ? store.appendLocalTestEvents(writes) : store.appendTestEvents(deliveryId, writes);
         for (int i = 0; i < writes.size(); i++) {
             var event = writes.get(i).event();
             broadcastEvent(new CoordinatorEvent(sequences.get(i), event.type(), event.sessionId(), event.partitionId(),
@@ -179,7 +185,23 @@ public final class CoordinatorEventStreamHub {
                                     SessionSummary summary, String reason, Map<String, Object> data, List<PartitionRecord> endedPartitions) {
         var event = new CoordinatorEvent(0, type, sessionId, null, null, finishedAt, data);
         long sequence = store.finishSession(event, status, summary, reason, endedPartitions);
-        broadcastEvent(new CoordinatorEvent(sequence, type, sessionId, null, null, finishedAt, data));
+        if (sequence > 0) {
+            broadcastEvent(new CoordinatorEvent(sequence, type, sessionId, null, null, finishedAt, data));
+        } else {
+            closeSessionSubscribers(sessionId);
+        }
+    }
+
+    synchronized void reconcileFinishedSession(String sessionId) {
+        store.reconcileFinishedSession(sessionId);
+        closeSessionSubscribers(sessionId);
+    }
+
+    // A previous terminal commit may never have been broadcast here. Reconnect from the last delivered
+    // cursor to recover the original event, including any earlier events that the client has yet to see.
+    private void closeSessionSubscribers(String sessionId) {
+        var subscribers = sessionSubscribers.remove(sessionId);
+        if (subscribers != null) subscribers.forEach(SseSubscriber::close);
     }
 
     // Runs under the hub lock, so subscribers see events in commit order, which is sequence order. The event is
@@ -223,13 +245,23 @@ public final class CoordinatorEventStreamHub {
      * Blocks while replaying from the store, so call it off the event loop. Publishers are not held up meanwhile.
      */
     public void subscribeSession(String sessionId, long afterSequence, HttpServerResponse response) {
-        subscribeSession(sessionId, afterSequence, response, false);
+        subscribeSession(sessionId, afterSequence, response, false, null);
     }
 
-    void subscribeSession(String sessionId, long afterSequence, HttpServerResponse response, boolean replayOnly) {
+    void subscribeSession(String sessionId, long afterSequence, HttpServerResponse response, boolean replayOnly,
+                          String submissionId) {
+        Set<String> partitions = null;
+        if (submissionId != null) {
+            var receipt = store.findWorkSubmission(sessionId, submissionId);
+            if (receipt.isEmpty()) {
+                response.setStatusCode(404).end();
+                return;
+            }
+            partitions = Set.copyOf(receipt.get().partitionIds());
+        }
         prepareSseHeaders(response);
         var subscriber = new SseSubscriber(response, afterSequence, true, "session", slowClientDisconnects::increment,
-                replayWait);
+                replayWait, partitions);
         subscriber.guard(guards.getOrDefault(response, () -> true));
         response.closeHandler(v -> removeSessionSubscriber(sessionId, subscriber));
         response.exceptionHandler(err -> removeSessionSubscriber(sessionId, subscriber));
@@ -241,7 +273,14 @@ public final class CoordinatorEventStreamHub {
             });
         }
         try {
-            store.replayEvents(sessionId, afterSequence, 0, subscriber::replayed);
+            if (partitions == null) {
+                store.replayEvents(sessionId, afterSequence, 0, subscriber::replayed);
+            } else {
+                store.replaySubmissionEvents(sessionId, afterSequence, partitions, event -> {
+                    subscriber.replayed(event);
+                    return !subscriber.closed();
+                });
+            }
             subscriber.goLive();
             if (!subscriber.closed()
                     && (replayOnly || store.findSession(sessionId).map(record -> record.status() != SessionStatus.RUNNING).orElse(false))) {
@@ -268,7 +307,7 @@ public final class CoordinatorEventStreamHub {
     public void subscribeGlobal(long afterSequence, HttpServerResponse response) {
         prepareSseHeaders(response);
         var subscriber = new SseSubscriber(response, afterSequence, false, "global", slowClientDisconnects::increment,
-                replayWait);
+                replayWait, null);
         subscriber.guard(guards.getOrDefault(response, () -> true));
         response.closeHandler(v -> globalSubscribers.remove(subscriber));
         response.exceptionHandler(err -> globalSubscribers.remove(subscriber));

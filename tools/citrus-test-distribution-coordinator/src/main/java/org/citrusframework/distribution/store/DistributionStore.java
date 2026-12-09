@@ -22,7 +22,9 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.model.AgentPoolRecord;
@@ -109,8 +111,12 @@ public interface DistributionStore extends AutoCloseable {
         return finishSession(event, status, summary, failureReason, List.of());
     }
 
+    /** Returns the new terminal event sequence, or zero if the session was already terminal. */
     long finishSession(CoordinatorEvent event, SessionStatus status, SessionSummary summary, String failureReason,
                        List<PartitionRecord> endedPartitions);
+
+    /** Retires any outstanding attempts using the immutable finish time and reason of the terminal session. */
+    void reconcileFinishedSession(String sessionId);
 
     /**
      * Updates the running summary only while the session is RUNNING. Returns whether a row changed.
@@ -127,6 +133,8 @@ public interface DistributionStore extends AutoCloseable {
     }
 
     Optional<BuildSessionRecord> findSession(String sessionId);
+
+    boolean isSessionRunning(String sessionId);
 
     Optional<MavenSubmission> findMavenSubmission(String sessionId);
 
@@ -182,6 +190,9 @@ public interface DistributionStore extends AutoCloseable {
     List<UsageSampleRecord> listUsageSamples(long fromTimestamp, long toTimestamp);
 
     void upsertWorker(WorkerRecord worker);
+
+    /** Clears only the BUSY assignment and registration observed during orphan cleanup. */
+    boolean resetOrphanedWorker(WorkerRecord observed, long resetAt);
 
     record RunGroupMember(SessionStatus status, long results) {}
 
@@ -253,6 +264,7 @@ public interface DistributionStore extends AutoCloseable {
         return appendEvent(event, null, null, List.of());
     }
 
+    /** Returns zero if a partition state change lost the race with the terminal session commit. */
     long appendEvent(CoordinatorEvent event, String deliveryId, TestExecutionRecord result, List<PartitionRecord> partitions);
 
     /**
@@ -289,6 +301,12 @@ public interface DistributionStore extends AutoCloseable {
 
     List<Long> appendTestEvents(String deliveryId, List<TestEventWrite> events);
 
+    /** Commits a local batch with each execution ID also serving as its delivery receipt. */
+    List<Long> appendLocalTestEvents(List<TestEventWrite> events);
+
+    /** Previously committed local deliveries for this source and session, in their original commit order. */
+    List<TestExecutionRecord> findLocalDeliveries(String sessionId, String workerId, List<String> ids);
+
     /** Summaries (no chunks, no report file) of the failed tests' output saved for the session. */
     default List<TestLogRecord> listTestLogs(String sessionId) {
         return List.of();
@@ -302,6 +320,10 @@ public interface DistributionStore extends AutoCloseable {
     boolean hasDelivery(String deliveryId);
 
     void replayEvents(String sessionId, long afterSequence, int globalLimit, Consumer<CoordinatorEvent> consumer);
+
+    /** Streams candidate rows in sequence order, including session and legacy unindexed events.
+     * A false callback result releases the cursor as soon as a subscriber disconnects. */
+    void replaySubmissionEvents(String sessionId, long afterSequence, Set<String> partitions, Predicate<CoordinatorEvent> consume);
 
     boolean hasAssignment(String sessionId, String partitionId, int attempt, String workerId, String poolId, String keyId,
                           String reservationId, boolean overflowSlot);
@@ -317,6 +339,9 @@ public interface DistributionStore extends AutoCloseable {
     void saveTestExecution(TestExecutionRecord execution);
 
     List<TestExecutionRecord> listTestExecutions(String sessionId);
+
+    /** Restores the original identity from durable local result events where display fields were clipped. */
+    List<TestExecutionRecord> listTestExecutionsForRecovery(String sessionId);
 
     default Map<String, Long> findHistoricalDurationsMs(Collection<String> workUnitKeys, int recentLimit) {
         return findHistoricalDurationsMs(workUnitKeys, recentLimit, null);

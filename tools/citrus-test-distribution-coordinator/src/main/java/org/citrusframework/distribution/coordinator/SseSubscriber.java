@@ -20,6 +20,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -54,6 +55,7 @@ final class SseSubscriber {
 
     private final HttpServerResponse response;
     private final boolean endsWithSession;
+    private final Set<String> partitions;
     private final String kind;
     private final Runnable onSlowDisconnect;
     private final long replayWaitNanos;
@@ -82,7 +84,7 @@ final class SseSubscriber {
      */
     SseSubscriber(HttpServerResponse response, long afterSequence, boolean endsWithSession) {
         this(response, afterSequence, endsWithSession, endsWithSession ? "session" : "global", () -> { },
-                DEFAULT_REPLAY_WAIT);
+                DEFAULT_REPLAY_WAIT, null);
     }
 
     /**
@@ -92,13 +94,19 @@ final class SseSubscriber {
      *                         ends
      */
     SseSubscriber(HttpServerResponse response, long afterSequence, boolean endsWithSession, String kind,
-                  Runnable onSlowDisconnect, Duration replayWait) {
+                  Runnable onSlowDisconnect, Duration replayWait, Set<String> partitions) {
         this.response = response;
+        this.partitions = partitions;
         this.lastSent = afterSequence;
         this.endsWithSession = endsWithSession;
         this.kind = kind;
         this.onSlowDisconnect = onSlowDisconnect;
         this.replayWaitNanos = replayWait.toNanos();
+    }
+
+    private boolean accepts(CoordinatorEvent event) {
+        return partitions == null || (event.partitionId() != null && partitions.contains(event.partitionId()))
+                || "session.completed".equals(event.type()) || "session.aborted".equals(event.type());
     }
 
     void offer(CoordinatorEvent event) {
@@ -114,7 +122,7 @@ final class SseSubscriber {
      * client too far behind is disconnected instead.
      */
     synchronized void offer(CoordinatorEvent event, String frame, long bytes) {
-        if (closed() || event.sequence() <= lastSent) {
+        if (closed() || event.sequence() <= lastSent || !accepts(event)) {
             return;
         }
         if (live) {
@@ -140,7 +148,7 @@ final class SseSubscriber {
     void replayed(CoordinatorEvent event) {
         startReplay();
         synchronized (this) {
-            if (closed() || event.sequence() <= lastSent || coveredByBuffer(event.sequence())) {
+            if (closed() || event.sequence() <= lastSent || !accepts(event) || coveredByBuffer(event.sequence())) {
                 return;
             }
         }

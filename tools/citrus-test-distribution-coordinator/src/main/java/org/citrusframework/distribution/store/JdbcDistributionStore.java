@@ -48,6 +48,7 @@ import java.util.OptionalLong;
 import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.zip.Deflater;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
@@ -87,6 +88,7 @@ import org.flywaydb.core.Flyway;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import tools.jackson.core.JacksonException;
+import tools.jackson.core.JsonToken;
 import tools.jackson.core.type.TypeReference;
 
 /**
@@ -120,6 +122,8 @@ public class JdbcDistributionStore implements DistributionStore {
 
     private static final String REGISTRATION_KEY_COLUMNS = "key_id, pool_id, key_prefix, description, created_at, "
             + "last_used_at, last_used_by, revoked_at, key_hash";
+
+    private static final int ENDPOINTS_JSON_LIMIT = 4096;
 
     private static final int HISTORY_PAGE_SIZE = 32;
     /** Distinct work unit keys whose first history page PostgreSQL reads in one query. */
@@ -231,7 +235,7 @@ public class JdbcDistributionStore implements DistributionStore {
                         col("status", "VARCHAR(32)"), col("duration_ms", "BIGINT"), col("attempt", "INT"),
                         col("flaky", "BOOLEAN"), col("error_message", "VARCHAR(4096)"), col("stack_trace", longText),
                         col("endpoints_json", "VARCHAR(4096)"), col("recorded_at", "BIGINT"),
-                        col("unique_id", "VARCHAR(1024)")));
+                        col("unique_id", "VARCHAR(1024)"), col("identity_json", longText)));
         // A failed test's output is saved once; the upsert only keeps a repeated write from failing its batch.
         this.upsertFailureOutputSql = UpsertStatement.sql(dialect, "dist_test_failure_output",
                 List.of(col("execution_id", "VARCHAR(64)")),
@@ -544,7 +548,7 @@ public class JdbcDistributionStore implements DistributionStore {
     public void updateSessionStatus(String sessionId, SessionStatus status, long finishedAt,
                                     SessionSummary summary, String failureReason) {
         try (Connection conn = connection()) {
-            updateSessionStatus(conn, sessionId, status, finishedAt, summary, failureReason);
+            updateSessionStatus(conn, sessionId, status, finishedAt, summary, failureReason, false);
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to update session status for " + sessionId, e);
         }
@@ -576,24 +580,49 @@ public class JdbcDistributionStore implements DistributionStore {
     @Override
     public long finishSession(CoordinatorEvent event, SessionStatus status, SessionSummary summary,
                               String failureReason, List<PartitionRecord> endedPartitions) {
-        try (Connection conn = connection()) {
-            conn.setAutoCommit(false);
-            updateSessionStatus(conn, event.sessionId(), status, event.timestamp(), summary, failureReason);
-            holdBorrowedCancellations(conn, event.sessionId(), null);
-            for (PartitionRecord partition : endedPartitions) {
-                savePartition(conn, partition);
+        return transact("finish session " + event.sessionId(), conn -> {
+            if (!updateSessionStatus(conn, event.sessionId(), status, event.timestamp(), summary, failureReason, true)) {
+                reconcileFinishedSession(conn, event.sessionId());
+                return 0L;
             }
-            JdbcAccountStore.update(conn, """
-                    UPDATE dist_partitions SET state='LOST',finished_at=?,error_message='Borrowing session finished'
-                    WHERE session_id=? AND borrowed_reservation_id IS NOT NULL AND state IN ('ASSIGNED','RUNNING')
-                    """, event.timestamp(), event.sessionId());
+            retireOutstandingPartitions(conn, event.sessionId(), event.timestamp(), failureReason, endedPartitions);
             JdbcAccountStore.update(conn, "UPDATE dist_session_placement SET admission_closed=TRUE WHERE session_id=?", event.sessionId());
-            long sequence = insertEvent(conn, event, null);
-            conn.commit();
-            return sequence;
-        } catch (SQLException e) {
-            throw new IllegalStateException("Failed to finish session " + event.sessionId(), e);
+            return insertEvent(conn, event, null);
+        });
+    }
+
+    @Override
+    public void reconcileFinishedSession(String sessionId) {
+        transact("reconcile finished session " + sessionId, conn -> {
+            reconcileFinishedSession(conn, sessionId);
+            return null;
+        });
+    }
+
+    private void reconcileFinishedSession(Connection conn, String sessionId) throws SQLException {
+        try (var query = conn.prepareStatement(
+                "SELECT finished_at, failure_reason FROM dist_sessions WHERE session_id=? AND status<>'RUNNING' FOR UPDATE")) {
+            query.setString(1, sessionId);
+            try (var rows = query.executeQuery()) {
+                if (rows.next()) {
+                    retireOutstandingPartitions(conn, sessionId, rows.getLong(1), rows.getString(2), List.of());
+                }
+            }
         }
+    }
+
+    private void retireOutstandingPartitions(Connection conn, String sessionId, long finishedAt, String reason,
+                                                    List<PartitionRecord> endedPartitions) throws SQLException {
+        holdBorrowedCancellations(conn, sessionId, null);
+        for (PartitionRecord partition : endedPartitions) {
+            savePartition(conn, partition);
+        }
+        String partitionReason = reason == null ? "Session finished before partition completion" : reason;
+        JdbcAccountStore.update(conn, """
+                UPDATE dist_partitions SET state='LOST',finished_at=?,error_message=?,
+                    started_at=CASE WHEN state='PENDING' THEN 0 WHEN started_at>0 THEN started_at ELSE ? END
+                WHERE session_id=? AND state IN ('PENDING','ASSIGNED','RUNNING')
+                """, finishedAt, truncate(partitionReason, 4096), finishedAt, sessionId);
     }
 
     /** Keep the execution hold and terminal partition transition in the same transaction. */
@@ -604,6 +633,9 @@ public class JdbcDistributionStore implements DistributionStore {
                 FROM dist_partitions p JOIN dist_worker_reservations r ON r.reservation_id=p.borrowed_reservation_id
                 WHERE p.session_id=? AND p.state IN ('ASSIGNED','RUNNING') AND r.terminated_at IS NULL
                     AND p.borrowed_overflow_slot IS NOT NULL
+                    AND NOT EXISTS (SELECT 1 FROM dist_borrowed_cancellations c WHERE c.reservation_id=p.borrowed_reservation_id
+                        AND c.overflow_slot=p.borrowed_overflow_slot AND c.partition_id=p.partition_id
+                        AND c.session_id=p.session_id AND c.attempt=p.attempt)
                 """;
         if (partitionId == null) {
             JdbcAccountStore.update(conn, sql, sessionId);
@@ -612,11 +644,11 @@ public class JdbcDistributionStore implements DistributionStore {
         }
     }
 
-    private static void updateSessionStatus(Connection conn, String sessionId, SessionStatus status, long finishedAt,
-                                            SessionSummary summary, String failureReason) throws SQLException {
+    private static boolean updateSessionStatus(Connection conn, String sessionId, SessionStatus status, long finishedAt,
+                                               SessionSummary summary, String failureReason, boolean onlyRunning) throws SQLException {
         String sql = "UPDATE dist_sessions SET status=?, finished_at=?, total_tests=?, passed_tests=?, " +
                 "failed_tests=?, skipped_tests=?, total_blobs=?, cached_blobs=?, serial_duration_ms=?, wall_duration_ms=?, " +
-                "failure_reason=? WHERE session_id=?";
+                "failure_reason=? WHERE session_id=?" + (onlyRunning ? " AND status='RUNNING'" : "");
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, status.name());
             ps.setLong(2, finishedAt);
@@ -630,7 +662,7 @@ public class JdbcDistributionStore implements DistributionStore {
             ps.setLong(10, summary.wallDurationMs());
             ps.setString(11, truncate(failureReason, 4096));
             ps.setString(12, sessionId);
-            ps.executeUpdate();
+            return ps.executeUpdate() == 1;
         }
     }
 
@@ -668,6 +700,15 @@ public class JdbcDistributionStore implements DistributionStore {
             }
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to find session " + sessionId, e);
+        }
+    }
+
+    @Override
+    public boolean isSessionRunning(String sessionId) {
+        try (Connection conn = connection()) {
+            return readRunningSession(conn, sessionId, false);
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to read status of session " + sessionId, e);
         }
     }
 
@@ -1140,6 +1181,22 @@ public class JdbcDistributionStore implements DistributionStore {
         }
     }
 
+    @Override
+    public boolean resetOrphanedWorker(WorkerRecord observed, long resetAt) {
+        try (Connection conn = connection()) {
+            return JdbcAccountStore.update(conn, """
+                    UPDATE dist_workers SET state='IDLE', active_partition_id=NULL, active_test_display=NULL,
+                        state_updated_at=?, warnings_json='[]'
+                    WHERE worker_id=? AND state='BUSY' AND active_partition_id=?
+                        AND COALESCE(registered_at, 0)=? AND COALESCE(state_updated_at, 0)=?
+                        AND COALESCE(last_heartbeat_at, 0)=?
+                    """, resetAt, observed.workerId(), observed.activePartitionId(), observed.registeredAt(),
+                    observed.stateUpdatedAt(), observed.lastHeartbeatAt()) == 1;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to reset orphaned worker " + observed.workerId(), e);
+        }
+    }
+
     private static String truncateWorkerText(String text, int limit) {
         if (text != null && text.length() > limit
                 && Character.isSurrogatePair(text.charAt(limit - 1), text.charAt(limit))) {
@@ -1563,13 +1620,8 @@ public class JdbcDistributionStore implements DistributionStore {
         String sql = "INSERT INTO dist_work_submissions (session_id, submission_id, response_json, recorded_at, "
                 + "request_json, max_retries) VALUES (?, ?, ?, ?, ?, ?)";
         return workerReservations.withStartupEvents("persist assignment instructions for " + work.sessionId(), (conn, events) -> {
-            try (var session = conn.prepareStatement("SELECT status FROM dist_sessions WHERE session_id=? FOR UPDATE")) {
-                session.setString(1, work.sessionId());
-                try (var rows = session.executeQuery()) {
-                    if (!rows.next() || !"RUNNING".equals(rows.getString(1))) {
-                        throw new JdbcAccountStore.Conflict("Run is closed");
-                    }
-                }
+            if (!lockRunningSession(conn, work.sessionId())) {
+                throw new JdbcAccountStore.Conflict("Run is closed");
             }
             if (work.request().systemProperties() != null && !work.request().systemProperties().isEmpty()) {
                 var snapshot = new MavenSubmission(work.request().systemProperties(), null, false, false,
@@ -1718,6 +1770,21 @@ public class JdbcDistributionStore implements DistributionStore {
         }
     }
 
+    /** Serializes admission and attempt state changes with session completion. */
+    private static boolean lockRunningSession(Connection conn, String sessionId) throws SQLException {
+        return readRunningSession(conn, sessionId, true);
+    }
+
+    private static boolean readRunningSession(Connection conn, String sessionId, boolean lock) throws SQLException {
+        String querySql = "SELECT status FROM dist_sessions WHERE session_id=?" + (lock ? " FOR UPDATE" : "");
+        try (var query = conn.prepareStatement(querySql)) {
+            query.setString(1, sessionId);
+            try (var rows = query.executeQuery()) {
+                return rows.next() && "RUNNING".equals(rows.getString(1));
+            }
+        }
+    }
+
     @Override
     public long appendEvent(CoordinatorEvent event, String deliveryId, TestExecutionRecord result,
                             List<PartitionRecord> partitions) {
@@ -1729,6 +1796,10 @@ public class JdbcDistributionStore implements DistributionStore {
                             List<PartitionRecord> partitions, FailureOutput output) {
         try (Connection conn = connection()) {
             conn.setAutoCommit(false);
+            if (!partitions.isEmpty() && !lockRunningSession(conn, event.sessionId())) {
+                conn.rollback();
+                return 0;
+            }
             if (result != null) {
                 saveTestExecution(conn, result);
                 if (output != null) {
@@ -1796,7 +1867,10 @@ public class JdbcDistributionStore implements DistributionStore {
 
     @Override
     public void replayEvents(String sessionId, long afterSequence, int globalLimit, Consumer<CoordinatorEvent> consumer) {
-        replayEvents(sessionId, afterSequence, globalLimit, null, consumer);
+        replayEvents(sessionId, afterSequence, globalLimit, null, null, event -> {
+            consumer.accept(event);
+            return true;
+        });
     }
 
     @Override
@@ -1831,17 +1905,34 @@ public class JdbcDistributionStore implements DistributionStore {
 
     @Override
     public void replayPartitionEvents(String sessionId, String partitionId, Consumer<CoordinatorEvent> consumer) {
-        replayEvents(sessionId, 0, 0, partitionId, consumer);
+        replayEvents(sessionId, 0, 0, partitionId, null, event -> {
+            consumer.accept(event);
+            return true;
+        });
     }
 
-    private void replayEvents(String sessionId, long afterSequence, int globalLimit, String partitionId,
-                              Consumer<CoordinatorEvent> consumer) {
+    @Override
+    public void replaySubmissionEvents(String sessionId, long afterSequence, Set<String> partitions, Predicate<CoordinatorEvent> consume) {
+        replayEvents(sessionId, afterSequence, 0, null, List.copyOf(partitions), consume);
+    }
+
+    private void replayEvents(String sessionId, long afterSequence, int globalLimit, String partitionId, List<String> partitions,
+                              Predicate<CoordinatorEvent> consume) {
+        String selector = "";
+        if (partitionId != null) {
+            selector = " AND (partition_id = ? OR (partition_id IS NULL AND event_json LIKE ?))";
+        } else if (partitions != null) {
+            // Null rows carry session events and, in older databases, worker events indexed only in the JSON.
+            selector = partitions.isEmpty() ? " AND partition_id IS NULL"
+                    : " AND (partition_id IS NULL OR partition_id IN ("
+                    + String.join(",", java.util.Collections.nCopies(partitions.size(), "?")) + "))";
+        }
         String sql = sessionId == null
                 ? "SELECT sequence_id, event_json FROM (SELECT sequence_id, event_json FROM dist_events "
                     + "WHERE sequence_id > ? ORDER BY sequence_id DESC FETCH FIRST " + globalLimit + " ROWS ONLY) recent "
                     + "ORDER BY sequence_id"
                 : "SELECT sequence_id, event_json FROM dist_events WHERE sequence_id > ? AND session_id = ?"
-                    + (partitionId == null ? "" : " AND (partition_id = ? OR (partition_id IS NULL AND event_json LIKE ?))") + " ORDER BY sequence_id";
+                    + selector + " ORDER BY sequence_id";
         try (Connection conn = connection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             // PostgreSQL only uses a cursor with autocommit disabled.
@@ -1855,12 +1946,15 @@ public class JdbcDistributionStore implements DistributionStore {
                 ps.setString(3, partitionId);
                 // Events written before the partition_id column existed carry the id only inside their JSON.
                 ps.setString(4, "%" + partitionId + "%");
+            } else if (partitions != null) {
+                for (int i = 0; i < partitions.size(); i++) ps.setString(3 + i, partitions.get(i));
             }
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
                     CoordinatorEvent data = DistributionJson.fromJson(rs.getString(2), CoordinatorEvent.class);
-                    consumer.accept(new CoordinatorEvent(rs.getLong(1), data.type(), data.sessionId(), data.partitionId(),
-                            data.workerId(), data.timestamp(), data.data()));
+                    var event = new CoordinatorEvent(rs.getLong(1), data.type(), data.sessionId(), data.partitionId(),
+                            data.workerId(), data.timestamp(), data.data());
+                    if (!consume.test(event)) break;
                 }
             }
             conn.commit();
@@ -1879,50 +1973,70 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     private void saveTestExecution(Connection conn, TestExecutionRecord t) throws SQLException {
-        String endpointsJson = t.endpoints() == null || t.endpoints().isEmpty() ? "[]" : truncate(DistributionJson.toJson(t.endpoints()), 4096);
         try (PreparedStatement ps = conn.prepareStatement(upsertTestExecutionSql)) {
-            ps.setString(1, t.id());
-            ps.setString(2, t.sessionId());
-            ps.setString(3, t.partitionId());
-            ps.setString(4, t.workerId());
-            ps.setString(5, truncate(t.workUnitKey(), 512));
-            ps.setString(6, truncate(t.className(), 512));
-            ps.setString(7, truncate(t.testName(), 512));
-            ps.setString(8, t.status().name());
-            ps.setLong(9, t.durationMs());
-            ps.setInt(10, t.attempt());
-            ps.setBoolean(11, t.flaky());
-            ps.setString(12, truncate(t.errorMessage(), 4096));
-            ps.setString(13, t.stackTrace());
-            ps.setString(14, endpointsJson);
-            ps.setLong(15, t.recordedAt());
-            ps.setString(16, truncate(t.uniqueId(), 1024));
+            bindTestExecution(ps, t);
             ps.executeUpdate();
         }
     }
 
     private static final String INSERT_TEST = "INSERT INTO dist_test_executions (id, session_id, partition_id, worker_id, " +
                 "work_unit_key, class_name, test_name, status, duration_ms, attempt, flaky, error_message, " +
-                "stack_trace, endpoints_json, recorded_at, unique_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                "stack_trace, endpoints_json, recorded_at, unique_id, identity_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
-    private static void bindTestInsert(PreparedStatement ps, TestExecutionRecord t) throws SQLException {
-        String endpointsJson = t.endpoints() == null || t.endpoints().isEmpty() ? "[]" : truncate(DistributionJson.toJson(t.endpoints()), 4096);
+    private static void bindTestExecution(PreparedStatement ps, TestExecutionRecord t) throws SQLException {
         ps.setString(1, t.id());
         ps.setString(2, t.sessionId());
         ps.setString(3, t.partitionId());
         ps.setString(4, t.workerId());
-        ps.setString(5, truncate(t.workUnitKey(), 512));
-        ps.setString(6, truncate(t.className(), 512));
-        ps.setString(7, truncate(t.testName(), 512));
+        ps.setString(5, truncate(t.workUnitKey(), TEST_DISPLAY_FIELD_LIMIT));
+        ps.setString(6, truncate(t.className(), TEST_DISPLAY_FIELD_LIMIT));
+        ps.setString(7, truncate(t.testName(), TEST_DISPLAY_FIELD_LIMIT));
         ps.setString(8, t.status().name());
         ps.setLong(9, t.durationMs());
         ps.setInt(10, t.attempt());
         ps.setBoolean(11, t.flaky());
         ps.setString(12, truncate(t.errorMessage(), 4096));
         ps.setString(13, t.stackTrace());
-        ps.setString(14, endpointsJson);
+        ps.setString(14, encodeEndpoints(t));
         ps.setLong(15, t.recordedAt());
         ps.setString(16, truncate(t.uniqueId(), 1024));
+        ps.setString(17, encodeTestIdentity(t));
+    }
+
+    private static final int TEST_DISPLAY_FIELD_LIMIT = 512;
+
+    private record TestIdentityFields(String workUnitKey, String className, String testName) {
+    }
+
+    private static String encodeTestIdentity(TestExecutionRecord result) {
+        if (!clipsTestIdentity(result.workUnitKey()) && !clipsTestIdentity(result.className())
+                && !clipsTestIdentity(result.testName())) {
+            return null;
+        }
+        // Keep indexed/display fields bounded without shortening the identity used for recovery.
+        return DistributionJson.toJson(new TestIdentityFields(result.workUnitKey(), result.className(), result.testName()));
+    }
+
+    private static boolean clipsTestIdentity(String value) {
+        return value != null && value.length() > TEST_DISPLAY_FIELD_LIMIT;
+    }
+
+    private static String encodeEndpoints(TestExecutionRecord result) {
+        List<String> endpoints = result.endpoints();
+        if (endpoints == null || endpoints.isEmpty()) return "[]";
+        StringBuilder json = new StringBuilder("[");
+        for (int i = 0; i < endpoints.size(); i++) {
+            String entry = DistributionJson.toJson(endpoints.get(i));
+            int separator = i == 0 ? 0 : 1;
+            if (entry.length() > ENDPOINTS_JSON_LIMIT - json.length() - separator - 1) {
+                LOG.debug("Stored {} of {} endpoints for test execution {} within the {}-character limit",
+                        i, endpoints.size(), result.id(), ENDPOINTS_JSON_LIMIT);
+                break;
+            }
+            if (i > 0) json.append(',');
+            json.append(entry);
+        }
+        return json.append(']').toString();
     }
 
     /** Text kept from the start and from the end of a failed test's output, whatever the client sent. */
@@ -2161,6 +2275,54 @@ public class JdbcDistributionStore implements DistributionStore {
 
     @Override
     public List<Long> appendTestEvents(String deliveryId, List<TestEventWrite> events) {
+        return appendTestEvents(deliveryId, events, false);
+    }
+
+    @Override
+    public List<Long> appendLocalTestEvents(List<TestEventWrite> events) {
+        return appendTestEvents(null, events, true);
+    }
+
+    private static final String LOCAL_RESULT_RECEIPT = " LEFT JOIN dist_events receipt "
+            + "ON receipt.delivery_id=e.id AND receipt.session_id=e.session_id";
+    // A batch's delivery ID belongs to its first event. Only its first result has a reliably linked receipt.
+    private static final String LEGACY_RESULT_RECEIPT = " LEFT JOIN dist_events receipt ON receipt.delivery_id="
+            + "CASE WHEN e.partition_id<>'local' AND e.id LIKE '%-0' "
+            + "THEN SUBSTRING(e.id FROM 1 FOR CHAR_LENGTH(e.id)-2) ELSE e.id END"
+            + " AND receipt.session_id=e.session_id AND receipt.partition_id=e.partition_id";
+    // A display column clipped to 512 UTF-16 units can occupy as few as 256 SQL characters.
+    private static final String POSSIBLY_CLIPPED_TEST_IDENTITY = "e.identity_json IS NULL AND (CHAR_LENGTH(e.work_unit_key)>=256 "
+            + "OR CHAR_LENGTH(e.class_name)>=256 OR CHAR_LENGTH(e.test_name)>=256)";
+
+    @Override
+    public List<TestExecutionRecord> findLocalDeliveries(String sessionId, String workerId, List<String> ids) {
+        if (ids.isEmpty()) {
+            return List.of();
+        }
+        String parameters = String.join(",", java.util.Collections.nCopies(ids.size(), "?"));
+        String sql = "SELECT e.*, CASE WHEN " + POSSIBLY_CLIPPED_TEST_IDENTITY
+                + " THEN receipt.event_json END AS identity_event FROM dist_test_executions e" + LOCAL_RESULT_RECEIPT
+                + " WHERE e.session_id=? AND e.worker_id=? AND e.partition_id='local' AND e.id IN (" + parameters + ") "
+                + "ORDER BY receipt.sequence_id NULLS LAST, e.recorded_at, e.id";
+        try (Connection conn = connection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, sessionId);
+            ps.setString(2, workerId);
+            for (int i = 0; i < ids.size(); i++) {
+                ps.setString(i + 3, ids.get(i));
+            }
+            List<TestExecutionRecord> delivered = new ArrayList<>();
+            try (ResultSet rows = ps.executeQuery()) {
+                while (rows.next()) {
+                    delivered.add(mapRecoveredTestExecution(rows));
+                }
+            }
+            return delivered;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to read local delivery receipts", e);
+        }
+    }
+
+    private List<Long> appendTestEvents(String deliveryId, List<TestEventWrite> events, boolean local) {
         boolean insertingEvents = false;
         try (Connection conn = connection()) {
             conn.setAutoCommit(false);
@@ -2174,11 +2336,12 @@ public class JdbcDistributionStore implements DistributionStore {
                     history.setString(1, write.event().sessionId());
                     history.setString(2, write.eventJson());
                     // This receipt and every row in the envelope commit atomically.
-                    history.setString(3, i == 0 ? deliveryId : null);
+                    String receipt = local ? write.result().id() : (i == 0 ? deliveryId : null);
+                    history.setString(3, receipt);
                     history.setString(4, write.event().partitionId());
                     history.addBatch();
                     if (write.result() != null) {
-                        bindTestInsert(results, write.result());
+                        bindTestExecution(results, write.result());
                         results.addBatch();
                         if (write.output() != null) {
                             bindFailureOutput(outputs, write.result(), write.output());
@@ -2253,40 +2416,103 @@ public class JdbcDistributionStore implements DistributionStore {
 
     @Override
     public List<TestExecutionRecord> listTestExecutions(String sessionId) {
-        String sql = "SELECT id, session_id, partition_id, worker_id, work_unit_key, class_name, test_name, " +
-                "status, duration_ms, attempt, flaky, error_message, stack_trace, endpoints_json, recorded_at, unique_id " +
-                "FROM dist_test_executions WHERE session_id=? ORDER BY recorded_at ASC";
+        return readTestExecutions(sessionId, false);
+    }
+
+    @Override
+    public List<TestExecutionRecord> listTestExecutionsForRecovery(String sessionId) {
+        return readTestExecutions(sessionId, true);
+    }
+
+    private List<TestExecutionRecord> readTestExecutions(String sessionId, boolean recovering) {
+        String projection = recovering
+                ? "SELECT e.*, receipt.event_json AS identity_event FROM dist_test_executions e" + LEGACY_RESULT_RECEIPT
+                    + " AND " + POSSIBLY_CLIPPED_TEST_IDENTITY
+                : "SELECT e.* FROM dist_test_executions e";
+        String sql = projection + " WHERE e.session_id=? ORDER BY e.recorded_at ASC";
         List<TestExecutionRecord> records = new ArrayList<>();
         try (Connection conn = connection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, sessionId);
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    String endpointsRaw = rs.getString("endpoints_json");
-                    records.add(new TestExecutionRecord(
-                            rs.getString("id"),
-                            rs.getString("session_id"),
-                            rs.getString("partition_id"),
-                            rs.getString("worker_id"),
-                            rs.getString("work_unit_key"),
-                            rs.getString("class_name"),
-                            rs.getString("test_name"),
-                            TestOutcomeStatus.valueOf(rs.getString("status")),
-                            rs.getLong("duration_ms"),
-                            rs.getInt("attempt"),
-                            rs.getBoolean("flaky"),
-                            rs.getString("error_message"),
-                            rs.getString("stack_trace"),
-                            endpointsRaw == null || endpointsRaw.isBlank() ? List.of() : DistributionJson.fromJson(endpointsRaw, STRING_LIST_TYPE),
-                            rs.getLong("recorded_at"),
-                            rs.getString("unique_id")
-                    ));
+                    records.add(recovering ? mapRecoveredTestExecution(rs) : mapTestExecution(rs));
                 }
             }
             return records;
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to list test executions for " + sessionId, e);
         }
+    }
+
+    private static TestExecutionRecord mapRecoveredTestExecution(ResultSet rs) throws SQLException {
+        TestExecutionRecord stored = mapTestExecution(rs);
+        String identity = rs.getString("identity_json");
+        if (identity != null) {
+            return withTestIdentity(stored, DistributionJson.fromJson(identity, TestIdentityFields.class));
+        }
+        String receipt = rs.getString("identity_event");
+        if (receipt == null) {
+            return stored;
+        }
+        Map<String, Object> original = DistributionJson.fromJson(receipt, CoordinatorEvent.class).data();
+        return withTestIdentity(stored, new TestIdentityFields(
+                receiptText(original, "workUnitKey", stored.workUnitKey()),
+                receiptText(original, "className", stored.className()),
+                receiptText(original, "testName", stored.testName())));
+    }
+
+    private static TestExecutionRecord withTestIdentity(TestExecutionRecord stored, TestIdentityFields identity) {
+        return new TestExecutionRecord(stored.id(), stored.sessionId(), stored.partitionId(), stored.workerId(),
+                identity.workUnitKey(), identity.className(), identity.testName(),
+                stored.status(), stored.durationMs(), stored.attempt(), stored.flaky(), stored.errorMessage(),
+                stored.stackTrace(), stored.endpoints(), stored.recordedAt(), stored.uniqueId());
+    }
+
+    private static String receiptText(Map<String, Object> original, String field, String stored) {
+        return original != null && original.get(field) instanceof String value ? value : stored;
+    }
+
+    private static TestExecutionRecord mapTestExecution(ResultSet rs) throws SQLException {
+        String id = rs.getString("id");
+        return new TestExecutionRecord(
+                id,
+                rs.getString("session_id"),
+                rs.getString("partition_id"),
+                rs.getString("worker_id"),
+                rs.getString("work_unit_key"),
+                rs.getString("class_name"),
+                rs.getString("test_name"),
+                TestOutcomeStatus.valueOf(rs.getString("status")),
+                rs.getLong("duration_ms"),
+                rs.getInt("attempt"),
+                rs.getBoolean("flaky"),
+                rs.getString("error_message"),
+                rs.getString("stack_trace"),
+                decodeEndpoints(id, rs.getString("endpoints_json")),
+                rs.getLong("recorded_at"),
+                rs.getString("unique_id")
+        );
+    }
+
+    /** Older writers cut JSON at the column boundary, sometimes in the middle of an escaped endpoint name. */
+    private static List<String> decodeEndpoints(String id, String json) {
+        if (json == null || json.isBlank() || json.equals("[]")) return List.of();
+        List<String> endpoints = new ArrayList<>();
+        try (var parser = DistributionJson.mapper().createParser(json)) {
+            if (parser.nextToken() == JsonToken.START_ARRAY) {
+                var token = parser.nextToken();
+                while (token == JsonToken.VALUE_STRING || token == JsonToken.VALUE_NULL) {
+                    endpoints.add(token == JsonToken.VALUE_NULL ? null : parser.getString());
+                    token = parser.nextToken();
+                }
+                if (token == JsonToken.END_ARRAY) return endpoints;
+            }
+        } catch (JacksonException e) {
+            // Keep names already read, even when the next string or the closing bracket is incomplete.
+        }
+        LOG.warn("Recovered {} complete endpoints from malformed endpoint data for test execution {}", endpoints.size(), id);
+        return endpoints;
     }
 
     @Override

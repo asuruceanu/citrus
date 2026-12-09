@@ -30,7 +30,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -251,8 +258,6 @@ public class DistributedLauncher implements Launcher {
         List<TestExecutionListener> allListeners = combineListeners(callListeners);
         SurefireReportWriter reportWriter = new SurefireReportWriter();
 
-        // Pinned units run below, once the remote partitions are submitted: they execute while the workers do, and
-        // their events reach the listeners live through the replayer, sharing class test sets with remote results.
         LocalFallbackExecutor.LocalExecutionStats localStats = new LocalFallbackExecutor.LocalExecutionStats(0, 0, 0, 0L);
 
         boolean sessionCompleted = false;
@@ -262,12 +267,6 @@ public class DistributedLauncher implements Launcher {
         try {
             Map<Path, String> mavenOutputs = mavenOutputDirectories();
             TestJvmClasspath launchClasspath = TestJvmClasspath.capture(workspace.additionalClasspath());
-            PackagedClasspath packaged = packageCurrentClasspath(launchClasspath.artifacts(), mavenOutputs);
-            TestJvmClasspath.JavaRelease javaRelease = launchClasspath.javaRelease(testJvmOptions.contains("--enable-preview"));
-            ForkedJvmOptions.Layout jvmLayout = workspace.jvmLayout(launchClasspath);
-            Map<String, ClasspathPackager.PackagedArtifact> uploadable = new LinkedHashMap<>(packaged.byDigest());
-            List<WorkspaceFileSet> inputs = new ArrayList<>(workspace.inputArtifacts());
-            List<WorkUnitSpec> remoteUnits = extracted.remoteUnits();
             Map<String, String> properties = PathRewriter.rewriteHostProperties(
                     collectPropagatedProperties(), workspace.hostBaseDir(), workspace.hostBuildDir(),
                     workspace.externalBuildDirectory());
@@ -276,6 +275,7 @@ public class DistributedLauncher implements Launcher {
             if (!testJvmOptions.isEmpty()) {
                 properties.put(ForkedJvmOptions.PROPERTY, DistributionJson.toJson(testJvmOptions));
             }
+            ForkedJvmOptions.Layout jvmLayout = workspace.jvmLayout(launchClasspath);
             if (jvmLayout != null) {
                 properties.put(ForkedJvmOptions.LAYOUT_PROPERTY, DistributionJson.toJson(jvmLayout));
             }
@@ -286,62 +286,8 @@ public class DistributedLauncher implements Launcher {
             if (defaultAssertions != null) {
                 properties.put(ForkedJvmOptions.ASSERTIONS_PROPERTY, defaultAssertions);
             }
-            boolean requireFork = jvmLayout != null || !testJvmOptions.isEmpty();
-            boolean requireJvmLayout = requireFork || defaultAssertions != null;
-            remoteUnits = remoteUnits.stream().map(unit -> requireJava(unit, javaRelease, requireJvmLayout)).toList();
-            if (workspace.quarkusModel() != null) {
-                QuarkusBootstrapInputs quarkus = QuarkusBootstrapInputs.prepare(workspace.quarkusModel(),
-                        workspace.hostBaseDir(), workspace.hostBuildDir(), packaged.paths(), mavenOutputs.keySet(),
-                        workspace::launcherCache, inputs);
-                inputs.addAll(quarkus.inputs());
-                properties.put(QuarkusWorkspace.PROPERTY, DistributionJson.toJson(quarkus.layout()));
-                remoteUnits = remoteUnits.stream().map(unit -> requireCapability(unit, QuarkusWorkspace.CAPABILITY)).toList();
-            }
-            for (WorkspaceFileSet input : inputs) {
-                uploadable.putIfAbsent(input.artifact().sha256(), new ClasspathPackager.PackagedArtifact(
-                        input.artifact(), workspace.cache().resolveBlobPath(input.artifact().sha256()), null));
-            }
-            SubmitWorkResponse submitted;
-            try (var notice = managed ? new DiscoveryNotice(client, sessionId, java.util.UUID.randomUUID().toString()) : null) {
-                if (notice != null) notice.start(remoteUnits, workspace.outputPaths().isEmpty());
-                List<String> allDigests = List.copyOf(uploadable.keySet());
-                List<String> missing = client.findMissingDigests(sessionId, allDigests);
-                Set<String> missingSet = new HashSet<>(missing);
+            String activeSessionId = sessionId;
 
-                for (String sha : missing) {
-                    ClasspathPackager.PackagedArtifact artifact = uploadable.get(sha);
-                    if (artifact != null) {
-                        client.uploadArtifact(sessionId, artifact);
-                    }
-                }
-
-                int uploadedCount = missingSet.size();
-                int cachedCount = Math.max(0, allDigests.size() - uploadedCount);
-                submitted = client.submitWork(sessionId, new SubmitWorkRequest(
-                        submission,
-                        moduleName,
-                        packaged.artifacts(),
-                        properties,
-                        remoteUnits,
-                        cachedCount,
-                        uploadedCount,
-                        inputs,
-                        workspace.outputPaths(),
-                        workspace.forkWorkspace() || requireFork,
-                        workspace.partitionPolicy(),
-                        workspace.workingDirectory(), notice == null ? null : notice.submission));
-            } catch (IOException | RuntimeException rejection) {
-                if (managed && !discovered.localUnits().isEmpty()) {
-                    var delivery = new LocalResultDelivery(client, sessionId, "local-host");
-                    LocalFallbackExecutor.executeLocally(delegate, discovered.localUnits(),
-                            allListeners.toArray(TestExecutionListener[]::new), delivery);
-                    delivery.flush();
-                }
-                throw rejection;
-            }
-
-            Set<String> submittedPartitions = Set.copyOf(submitted.partitionIds());
-            Set<String> pendingPartitions = new HashSet<>(submitted.partitionIds());
             List<WorkUnitSpec> lostUnits = new ArrayList<>();
             PartitionOutcomes outcomes = new PartitionOutcomes(new HostOutputCommitter(workspace.hostBaseDir(), workspace.hostBuildDir(),
                     workspace.outputPaths(), workspace.cacheExclusion()), workspace.cache());
@@ -358,23 +304,43 @@ public class DistributedLauncher implements Launcher {
                 notifyTestPlanExecutionStarted(allListeners, testPlan);
                 Throwable executionFailure = null;
                 try {
-                    var localDelivery = new LocalResultDelivery(client, sessionId, "local-host");
-                    localDelivery.flush();
-                    localStats = LocalFallbackExecutor.executeLocally(delegate, extracted.localUnits(),
-                            new TestExecutionListener[] {replayer.liveListener()}, localDelivery);
-                    if (retainedLogs != null) localStats.executions().forEach(reportWriter::record);
-                    replayer.localUnitsDone(keysOf(extracted.localUnits()));
-                    localDelivery.flush();
-                    if (!pendingPartitions.isEmpty()) {
-                        String streamSessionId = sessionId;
-                        client.streamSessionEvents(
-                                sessionId,
-                                managed ? 0L : submitted.afterSequence(),
-                                managed ? client.awaitWorkerStartup(sessionId, selectedPool, java.util.Objects.requireNonNull(submitted.acceptedAt()),
-                                        DistributionSettings.getSessionTimeoutMs()) : DistributionSettings.getSessionTimeoutMs(),
-                                event -> handleCoordinatorEvent(event, replayer, reportWriter, submittedPartitions,
-                                        pendingPartitions, lostUnits, unitsByKey, outcomes, client, streamSessionId, retainedLogs));
+                    // Exactly one side can claim this permit: the worker POST or cancellation after local failure.
+                    AtomicBoolean maySubmit = new AtomicBoolean(true);
+                    Callable<SubmitWorkResponse> remoteSubmission = () -> prepareAndSubmit(
+                            client, activeSessionId, submission, moduleName, managed, workspace, testJvmOptions,
+                            launchClasspath, jvmLayout, mavenOutputs, properties, extracted.remoteUnits(), maySubmit);
+                    SubmitWorkResponse submitted;
+                    if (extracted.localUnits().isEmpty()) {
+                        submitted = remoteSubmission.call();
+                    } else {
+                        // Keep JUnit and its listeners on the caller thread while the worker request is prepared.
+                        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+                            Future<SubmitWorkResponse> submissionTask = executor.submit(remoteSubmission);
+                            try {
+                                var localDelivery = new LocalResultDelivery(client, sessionId, "local-host");
+                                localStats = LocalFallbackExecutor.executeLocally(delegate, extracted.localUnits(),
+                                        new TestExecutionListener[] {replayer.liveListener()}, localDelivery);
+                                if (retainedLogs != null) localStats.executions().forEach(reportWriter::record);
+                                replayer.localUnitsDone(keysOf(extracted.localUnits()));
+                                localDelivery.flush();
+                            } catch (RuntimeException | Error localFailure) {
+                                // The coordinator may already have committed this request, even before its HTTP
+                                // response arrives. Keep ownership of the submission through its terminal events.
+                                if (maySubmit.compareAndSet(true, false)) {
+                                    submissionTask.cancel(true);
+                                } else {
+                                    drainAfterLocalFailure(client, sessionId, selectedPool, submission, submissionTask, localFailure);
+                                }
+                                throw localFailure;
+                            }
+                            submitted = awaitSubmission(submissionTask);
+                        }
                     }
+                    Set<String> submittedPartitions = Set.copyOf(submitted.partitionIds());
+                    Set<String> pendingPartitions = new HashSet<>(submitted.partitionIds());
+                    streamPartitions(client, activeSessionId, selectedPool, submitted,
+                            event -> handleCoordinatorEvent(event, replayer, reportWriter, submittedPartitions,
+                                    pendingPartitions, lostUnits, unitsByKey, outcomes, client, activeSessionId, retainedLogs));
                     if (!lostUnits.isEmpty()) {
                         if (!fallbackLocal || extracted.hasRemoteOnlyUnits()) {
                             throw new IllegalStateException("Remote partitions were lost: " + lostUnits.size());
@@ -436,7 +402,9 @@ public class DistributedLauncher implements Launcher {
             if (ownsSession && !sessionCompleted) {
                 completeOwnedSessionOnFailure(client, sessionId, localStats, lostStats, e);
             }
-            throw new IllegalStateException("Distributed test execution failed for session " + sessionId, e);
+            // Surefire sends the top-level message to Maven and keeps the cause chain in its fork dump.
+            throw new IllegalStateException(
+                    "Distributed test execution failed for session " + sessionId + ": " + describe(e), e);
         }
     }
 
@@ -495,6 +463,106 @@ public class DistributedLauncher implements Launcher {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
+        }
+    }
+
+    private static SubmitWorkResponse prepareAndSubmit(
+            CoordinatorHttpClient client, String sessionId, String submission, String moduleName, boolean managed,
+            WorkspaceSettings workspace, List<String> testJvmOptions, TestJvmClasspath launchClasspath,
+            ForkedJvmOptions.Layout jvmLayout, Map<Path, String> mavenOutputs, Map<String, String> properties,
+            List<WorkUnitSpec> selectedUnits, AtomicBoolean maySubmit) throws IOException, InterruptedException {
+        PackagedClasspath packaged = packageCurrentClasspath(launchClasspath.artifacts(), mavenOutputs);
+        TestJvmClasspath.JavaRelease javaRelease = launchClasspath.javaRelease(testJvmOptions.contains("--enable-preview"));
+        Map<String, ClasspathPackager.PackagedArtifact> uploadable = new LinkedHashMap<>(packaged.byDigest());
+        List<WorkspaceFileSet> inputs = new ArrayList<>(workspace.inputArtifacts());
+        boolean requireFork = jvmLayout != null || !testJvmOptions.isEmpty();
+        boolean requireJvmLayout = requireFork || properties.containsKey(ForkedJvmOptions.ASSERTIONS_PROPERTY);
+        List<WorkUnitSpec> remoteUnits = selectedUnits.stream().map(unit -> requireJava(unit, javaRelease, requireJvmLayout)).toList();
+        if (workspace.quarkusModel() != null) {
+            QuarkusBootstrapInputs quarkus = QuarkusBootstrapInputs.prepare(workspace.quarkusModel(),
+                    workspace.hostBaseDir(), workspace.hostBuildDir(), packaged.paths(), mavenOutputs.keySet(),
+                    workspace::launcherCache, inputs);
+            inputs.addAll(quarkus.inputs());
+            properties.put(QuarkusWorkspace.PROPERTY, DistributionJson.toJson(quarkus.layout()));
+            remoteUnits = remoteUnits.stream().map(unit -> requireCapability(unit, QuarkusWorkspace.CAPABILITY)).toList();
+        }
+        for (WorkspaceFileSet input : inputs) {
+            uploadable.putIfAbsent(input.artifact().sha256(), new ClasspathPackager.PackagedArtifact(
+                    input.artifact(), workspace.cache().resolveBlobPath(input.artifact().sha256()), null));
+        }
+        try (var notice = managed ? new DiscoveryNotice(client, sessionId, java.util.UUID.randomUUID().toString()) : null) {
+            if (notice != null) notice.start(remoteUnits, workspace.outputPaths().isEmpty());
+            List<String> allDigests = List.copyOf(uploadable.keySet());
+            List<String> missing = client.findMissingDigests(sessionId, allDigests);
+            Set<String> missingSet = new HashSet<>(missing);
+
+            for (String sha : missing) {
+                ClasspathPackager.PackagedArtifact artifact = uploadable.get(sha);
+                if (artifact != null) {
+                    client.uploadArtifact(sessionId, artifact);
+                }
+            }
+
+            int uploadedCount = missingSet.size();
+            int cachedCount = Math.max(0, allDigests.size() - uploadedCount);
+            if (!maySubmit.compareAndSet(true, false)) throw new CancellationException("Local launcher failed before worker submission");
+            return client.submitWork(sessionId, new SubmitWorkRequest(
+                    submission,
+                    moduleName,
+                    packaged.artifacts(),
+                    properties,
+                    remoteUnits,
+                    cachedCount,
+                    uploadedCount,
+                    inputs,
+                    workspace.outputPaths(),
+                    workspace.forkWorkspace() || requireFork,
+                    workspace.partitionPolicy(),
+                    workspace.workingDirectory(), notice == null ? null : notice.submission));
+        }
+    }
+
+    private static void streamPartitions(CoordinatorHttpClient client, String sessionId, String pool,
+                                         SubmitWorkResponse submitted, Predicate<CoordinatorEvent> completed)
+            throws IOException, InterruptedException {
+        if (submitted.partitionIds().isEmpty()) return;
+        long timeoutMs = DistributionSettings.getSessionTimeoutMs();
+        if (pool != null && !pool.isBlank()) {
+            timeoutMs = client.awaitWorkerStartup(sessionId, pool, java.util.Objects.requireNonNull(submitted.acceptedAt()), timeoutMs);
+        }
+        client.streamSubmissionEvents(sessionId, submitted, timeoutMs, completed);
+    }
+
+    private static void drainAfterLocalFailure(CoordinatorHttpClient client, String sessionId, String pool, String submissionId,
+                                               Future<SubmitWorkResponse> submission, Throwable localFailure) {
+        try {
+            SubmitWorkResponse receipt = awaitSubmission(submission);
+            Set<String> pending = new HashSet<>(receipt.partitionIds());
+            streamPartitions(client, sessionId, pool, receipt, event -> {
+                if ("session.aborted".equals(event.type()) || "session.completed".equals(event.type())) return true;
+                if ("partition.completed".equals(event.type()) || "partition.lost".equals(event.type())) {
+                    pending.remove(event.partitionId());
+                }
+                return pending.isEmpty();
+            });
+        } catch (Exception | Error cleanupFailure) {
+            if (cleanupFailure instanceof InterruptedException) Thread.currentThread().interrupt();
+            localFailure.addSuppressed(new IllegalStateException(
+                    "Could not drain worker submission " + submissionId + " in session " + sessionId, cleanupFailure));
+        }
+    }
+
+    private static SubmitWorkResponse awaitSubmission(Future<SubmitWorkResponse> submission) throws Exception {
+        try {
+            return submission.get();
+        } catch (ExecutionException failure) {
+            if (failure.getCause() instanceof Exception cause) {
+                throw cause;
+            }
+            throw (Error) failure.getCause();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw interrupted;
         }
     }
 

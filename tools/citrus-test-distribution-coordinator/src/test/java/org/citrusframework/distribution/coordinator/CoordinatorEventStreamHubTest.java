@@ -32,6 +32,11 @@ import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.http.HttpServerResponse;
 import org.citrusframework.testsupport.PostgresTestDatabase;
+import org.citrusframework.distribution.model.CoordinatorEvent;
+import org.citrusframework.distribution.model.BuildSessionRecord;
+import org.citrusframework.distribution.model.SessionStatus;
+import org.citrusframework.distribution.model.SessionSummary;
+import org.citrusframework.distribution.model.SubmitWorkResponse;
 import org.citrusframework.distribution.store.DistributionStore;
 import org.citrusframework.distribution.store.JdbcDistributionStore;
 import org.junit.jupiter.api.AfterEach;
@@ -59,6 +64,65 @@ class CoordinatorEventStreamHubTest {
     @AfterEach
     void tearDown() {
         store.close();
+    }
+
+    @Test
+    void reconnectsOnlyTheAffectedSubscribersAfterAMissedTerminalBroadcast() {
+        var hub = new CoordinatorEventStreamHub(store);
+        var running = new BuildSessionRecord(SESSION, "test", "main", "abc",
+                SessionStatus.RUNNING, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        store.saveSession(running);
+        var subscribed = new RecordingResponse();
+        var other = new RecordingResponse();
+        long cursor = hub.publish("test.progress", SESSION, null, null, Map.of()).sequence();
+        hub.subscribeSession(SESSION, cursor, subscribed.mock);
+        hub.subscribeSession("other", cursor, other.mock);
+        var summary = new SessionSummary(0, 0, 0, 0, 0, 0, 0, 1);
+        long original = store.finishSession(new CoordinatorEvent(0, "session.aborted", SESSION, null, null, 10, Map.of()),
+                SessionStatus.ABORTED, summary, "original");
+        hub.finishSession("session.completed", SESSION, 20, SessionStatus.PASSED,
+                summary, null, Map.of(), List.of());
+
+        assertThat(subscribed.ended()).isTrue();
+        assertThat(other.ended()).isFalse();
+        var reconnected = new RecordingResponse();
+        hub.subscribeSession(SESSION, cursor, reconnected.mock);
+        assertThat(reconnected.sequences()).containsExactly(original);
+        assertThat(reconnected.ended()).isTrue();
+    }
+
+    @Test
+    void replaysAndFollowsOnlyAcceptedPartitionsInTheirOriginalOrder() {
+        var hub = new CoordinatorEventStreamHub(store);
+        long accepted = hub.publish("work.submitted", SESSION, null, null, Map.of()).sequence();
+        store.saveWorkSubmission(SESSION, new SubmitWorkResponse(
+                "module-1", 2, List.of("p1", "p2"), 0, 0, accepted));
+        // These events share the reactor and were committed after this module submitted.
+        var localHistory = new ArrayList<DistributionStore.TestEventWrite>();
+        for (int i = 0; i < 1_333; i++) {
+            localHistory.add(new DistributionStore.TestEventWrite(
+                    new CoordinatorEvent(0, "test.event", SESSION, "local", "local-host", i, Map.of("test", i)), null));
+        }
+        store.appendTestEvents(null, localHistory);
+        hub.publish("partition.completed", SESSION, "sibling", "worker", Map.of());
+        long first = hub.publish("test.event", SESSION, "p2", "worker", Map.of("attempt", 1)).sequence();
+        long retry = hub.publish("partition.requeued", SESSION, "p2", "worker", Map.of("attempt", 1)).sequence();
+        var response = new RecordingResponse();
+        hub.subscribeSession(SESSION, accepted, response.mock, false, "module-1");
+        assertThat(response.sequences()).containsExactly(first, retry);
+        hub.publish("test.event", SESSION, "local", "local-host", Map.of());
+        hub.publish("work.submitted", SESSION, null, null, Map.of());
+        long second = hub.publish("test.event", SESSION, "p2", "worker", Map.of("attempt", 2)).sequence();
+        long done = hub.publish("partition.completed", SESSION, "p2", "worker", Map.of("attempt", 2)).sequence();
+        long lost = hub.publish("partition.lost", SESSION, "p1", "worker", Map.of()).sequence();
+        long aborted = hub.publish("session.aborted", SESSION, null, null, Map.of()).sequence();
+        assertThat(response.sequences()).containsExactly(first, retry, second, done, lost, aborted);
+        assertThat(response.ended()).isTrue();
+
+        var resumed = new RecordingResponse();
+        hub.subscribeSession(SESSION, retry, resumed.mock, true, "module-1");
+        assertThat(resumed.sequences()).containsExactly(second, done, lost, aborted);
+        assertThat(resumed.ended()).isTrue();
     }
 
     @Test

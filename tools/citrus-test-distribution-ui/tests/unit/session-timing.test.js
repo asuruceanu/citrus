@@ -10,6 +10,9 @@ test('uses the full session axis and the elapsed span across workers', () => {
   const timing = sessionTiming(closed, [second, completed], submitted);
   expect(timing).toMatchObject({ total: 84898, wait: 40896, execution: 39787 });
   expect(timing.phases.map(p => p.finish - p.start)).toEqual([3076, 40896, 39787, 1139]);
+  expect(timing.phases.at(-1)).toMatchObject({
+    label: 'Last partition end to session end', start: second.finishedAt, finish: closed.finishedAt,
+  });
 });
 
 test('aborting queued work preserves the intervals measured on workers', () => {

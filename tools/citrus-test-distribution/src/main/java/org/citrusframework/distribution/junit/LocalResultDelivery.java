@@ -23,7 +23,9 @@ import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -121,19 +123,96 @@ public final class LocalResultDelivery implements Consumer<WorkerTestEventPayloa
             return;
         }
         try (var children = Files.list(parent)) {
+            RuntimeException failure = null;
             for (Path path : children.filter(Files::isDirectory).toList()) {
-                deliver(client, sessionId, new ResultJournal(path));
+                try {
+                    deliver(client, sessionId, new ResultJournal(path));
+                } catch (RuntimeException e) {
+                    // Fork journals have independent delivery IDs. A failed fork keeps its pending entries on disk.
+                    if (failure == null) failure = e;
+                    else failure.addSuppressed(e);
+                    if (Thread.currentThread().isInterrupted()) break;
+                }
             }
+            if (failure != null) throw failure;
         }
     }
 
     private static void deliver(CoordinatorHttpClient client, String sessionId, ResultJournal journal) {
-        journal.replay(message -> {
+        var batch = new LocalResultBatch(client, sessionId, journal);
+        journal.replay(batch::add);
+        batch.send();
+    }
+
+    /** Groups existing journal entries in order, without changing their identities or on-disk format. */
+    private static final class LocalResultBatch {
+        private final CoordinatorHttpClient client;
+        private final String sessionId;
+        private final ResultJournal journal;
+        private final List<ReportLocalTestsRequest.Delivery> entries = new ArrayList<>();
+        private String worker;
+        private int bytes;
+        private boolean supported = true;
+
+        LocalResultBatch(CoordinatorHttpClient client, String sessionId, ResultJournal journal) {
+            this.client = client;
+            this.sessionId = sessionId;
+            this.journal = journal;
+        }
+
+        void add(WorkerWsMessage message) {
             String id = (String) message.payload().get(WorkerWsMessage.DELIVERY_ID);
-            String worker = (String) message.payload().get(LOCAL_WORKER_ID);
-            var result = DistributionJson.convert(message.payload(), WorkerTestEventPayload.class);
+            String source = (String) message.payload().get(LOCAL_WORKER_ID);
+            var event = DistributionJson.convert(message.payload(), WorkerTestEventPayload.class);
+            if (!supported) {
+                sendSingle(source, id, event);
+                return;
+            }
+            var entry = new ReportLocalTestsRequest.Delivery(id, event);
+            // Reserve an additional byte for the separator in the JSON array.
+            int size = DistributionJson.mapper().writeValueAsBytes(entry).length + 1;
+            if (!Objects.equals(worker, source) || entries.size() == ReportLocalTestsRequest.MAX_BATCH_EVENTS
+                    || size > ReportLocalTestsRequest.MAX_BATCH_BYTES - bytes) {
+                send();
+            }
+            if (entries.isEmpty()) {
+                worker = source;
+                bytes = DistributionJson.mapper().writeValueAsBytes(ReportLocalTestsRequest.batch(source, List.of())).length;
+            }
+            if (!supported || size > ReportLocalTestsRequest.MAX_BATCH_BYTES - bytes) {
+                sendSingle(source, id, event);
+                return;
+            }
+            entries.add(entry);
+            bytes += size;
+        }
+
+        void send() {
+            if (entries.isEmpty()) return;
             try {
-                client.reportLocalTestsWithDeadline(sessionId, new ReportLocalTestsRequest(worker, List.of(result), id));
+                // A singleton uses the original wire format and can be delivered by any coordinator version.
+                if (entries.size() > 1 && supported) {
+                    supported = client.tryReportLocalTestBatch(sessionId, ReportLocalTestsRequest.batch(worker, entries));
+                    if (supported) {
+                        entries.forEach(entry -> journal.acknowledge(entry.id()));
+                        return;
+                    }
+                }
+                entries.forEach(entry -> sendSingle(worker, entry.id(), entry.execution()));
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Interrupted while sending recorded local results", e);
+            } finally {
+                entries.clear();
+                bytes = 0;
+            }
+        }
+
+        private void sendSingle(String source, String id, WorkerTestEventPayload event) {
+            try {
+                client.reportLocalTestsWithDeadline(sessionId, new ReportLocalTestsRequest(source, List.of(event), id));
                 journal.acknowledge(id);
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
@@ -141,7 +220,7 @@ public final class LocalResultDelivery implements Consumer<WorkerTestEventPayloa
                 Thread.currentThread().interrupt();
                 throw new IllegalStateException("Interrupted while sending recorded local results", e);
             }
-        });
+        }
     }
 
     /** Publish the first placement before executing or submitting work. Concurrent forks read the same decision. */

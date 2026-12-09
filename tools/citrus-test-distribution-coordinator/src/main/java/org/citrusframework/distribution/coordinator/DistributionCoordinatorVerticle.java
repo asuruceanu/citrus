@@ -621,11 +621,16 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
             ReportLocalTestsRequest req = (raw != null && !raw.isBlank())
                     ? DistributionJson.fromJson(raw, ReportLocalTestsRequest.class)
                     : new ReportLocalTestsRequest(null, List.of());
+            if (req.batch() && ctx.body().length() > ReportLocalTestsRequest.MAX_BATCH_BYTES) {
+                throw new IllegalArgumentException("Local result batch exceeds the request size limit");
+            }
             synchronized (coordinator) {
                 verifyOwner(ctx);
-                return coordinator.reportLocalTests(sessionId, req);
+                int recorded = coordinator.reportLocalTests(sessionId, req);
+                return req.batch() ? Map.of("recorded", recorded, ReportLocalTestsRequest.BATCH_ACCEPTED, true)
+                        : Map.of("recorded", recorded);
             }
-        }).onSuccess((Integer count) -> writeJson(ctx, 200, Map.of("recorded", count)))
+        }).onSuccess(receipt -> writeJson(ctx, 200, receipt))
           .onFailure(err -> writeError(ctx, err));
     }
 
@@ -701,7 +706,8 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         String sessionId = ctx.pathParam("sessionId");
         long afterSeq = resolveAfterSequence(ctx);
         boolean replayOnly = "true".equals(ctx.request().getParam("replayOnly"));
-        subscribeOffEventLoop(ctx, () -> eventHub.subscribeSession(sessionId, afterSeq, ctx.response(), replayOnly));
+        String submissionId = ctx.request().getParam("submissionId");
+        subscribeOffEventLoop(ctx, () -> eventHub.subscribeSession(sessionId, afterSeq, ctx.response(), replayOnly, submissionId));
     }
 
     private void handleGlobalEvents(RoutingContext ctx) {

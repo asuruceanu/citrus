@@ -690,6 +690,8 @@ public final class PartitionJUnitLauncher {
                             throwable != null ? throwable.getMessage() : "Container failed",
                             throwable != null ? formatStackTrace(throwable) : null,
                             endpointCollector.drainEndpoints(), TestFailureKind.of(throwable), output));
+                } else if (result.getStatus() == TestExecutionResult.Status.ABORTED && testIdentifier.getSource().isPresent()) {
+                    executionSkipped(testIdentifier, throwable != null ? throwable.getMessage() : "Container aborted");
                 }
                 return;
             }

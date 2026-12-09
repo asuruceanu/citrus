@@ -62,6 +62,7 @@ import org.citrusframework.distribution.model.CreateSessionRequest;
 import org.citrusframework.distribution.model.ReportLocalTestsRequest;
 import org.citrusframework.distribution.model.PartitionPolicy;
 import org.citrusframework.distribution.model.SubmitWorkRequest;
+import org.citrusframework.distribution.model.SubmitWorkResponse;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
 import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.model.WorkerCacheStats;
@@ -125,6 +126,7 @@ class DistributedLauncherTest {
         System.clearProperty(DistributionSettings.FALLBACK_LOCAL_PROPERTY);
         System.clearProperty(DistributionSettings.REPORT_DIR_PROPERTY);
         System.clearProperty(DistributionSettings.CONNECT_TIMEOUT_MS_PROPERTY);
+        System.clearProperty(DistributionSettings.SESSION_TIMEOUT_MS_PROPERTY);
         System.clearProperty(DistributionSettings.SESSION_ID_PROPERTY);
         System.clearProperty(DistributionSettings.BASEDIR_PROPERTY);
         System.clearProperty(DistributionSettings.INPUTS_PROPERTY);
@@ -630,14 +632,22 @@ class DistributedLauncherTest {
                                 DiscoverySelectors.selectClass(LocalPinnedFixture.class))
                         .build();
 
-                distributed.execute(request, new TestExecutionListener() {
-                    @Override
-                    public void executionFinished(TestIdentifier id, TestExecutionResult result) {
-                        if (id.isTest() && result.getStatus() == TestExecutionResult.Status.SUCCESSFUL) {
-                            passedCount.incrementAndGet();
+                LocalPinnedFixture.workerFinished = () -> coordinator.store().listSessions(1).stream()
+                        .flatMap(session -> coordinator.store().listTestExecutions(session.sessionId()).stream())
+                        .anyMatch(event -> event.className().equals(RemoteSampleFixture.class.getName())
+                                && event.status() == TestOutcomeStatus.PASSED);
+                try {
+                    distributed.execute(request, new TestExecutionListener() {
+                        @Override
+                        public void executionFinished(TestIdentifier id, TestExecutionResult result) {
+                            if (id.isTest() && result.getStatus() == TestExecutionResult.Status.SUCCESSFUL) {
+                                passedCount.incrementAndGet();
+                            }
                         }
-                    }
-                });
+                    });
+                } finally {
+                    LocalPinnedFixture.workerFinished = null;
+                }
 
                 assertThat(passedCount.get()).isEqualTo(2);
                 assertThat(LocalPinnedFixture.EXECUTED_ON_LAUNCHER_HOST.get()).isTrue();
@@ -827,6 +837,151 @@ class DistributedLauncherTest {
     }
 
     @Test
+    void startsShortLocalClassWhilePreparingWorkerSubmission() throws Exception {
+        try (LogStubCoordinator coordinator = LogStubCoordinator.start(true, null)) {
+            coordinator.configure(tempDir);
+            System.setProperty(DistributionSettings.MIN_REMOTE_DURATION_MS_PROPERTY, "5000");
+            coordinator.history = Map.of(OverlappingLocalFixture.class.getName(), 4999L,
+                    RemoteSampleFixture.class.getName(), 5000L);
+            coordinator.beforeCacheResponse = () -> {
+                OverlappingLocalFixture.CACHE_REQUESTED.countDown();
+                await(OverlappingLocalFixture.LOCAL_STARTED);
+            };
+            coordinator.onSubmission = OverlappingLocalFixture.SUBMITTED::countDown;
+
+            assertThat(run(OverlappingLocalFixture.class, RemoteSampleFixture.class)).isEqualTo(new Outcome(2, 0));
+            assertThat(coordinator.submission.get().workUnits()).extracting(WorkUnitSpec::key)
+                    .containsExactly(RemoteSampleFixture.class.getName());
+        }
+    }
+
+    @Test
+    void drainsOnlyItsAcceptedWorkWhenLocalLauncherThrowsBeforeReceivingReceipt() throws Exception {
+        verifyDrainAfterLocalFailure(false);
+    }
+
+    @Test
+    void finishesDrainingWhenSessionOwnerClosesTheAcceptedAttempt() throws Exception {
+        verifyDrainAfterLocalFailure(true);
+    }
+
+    private void verifyDrainAfterLocalFailure(boolean sessionFinished) throws Exception {
+        try (LogStubCoordinator coordinator = LogStubCoordinator.start(true, null)) {
+            coordinator.configure(tempDir);
+            var accepted = new CountDownLatch(1);
+            var localFailed = new CountDownLatch(1);
+            var siblingFinished = new CountDownLatch(1);
+            var finishOwnPartition = new CountDownLatch(1);
+            var submissionIds = new CopyOnWriteArrayList<String>();
+            coordinator.onSubmission = () -> {
+                submissionIds.add(coordinator.submission.get().submissionId());
+                accepted.countDown();
+                await(localFailed);
+            };
+            coordinator.endSessionBeforePartition = sessionFinished;
+            System.setProperty(DistributionSettings.SESSION_TIMEOUT_MS_PROPERTY, "2000");
+            coordinator.loseFirstReceipt.set(true);
+            coordinator.beforeOwnEvents = () -> {
+                siblingFinished.countDown();
+                await(finishOwnPartition);
+            };
+            var failure = new IllegalStateException("local engine failed");
+            var result = failDuringLocalExecution(() -> {
+                await(accepted);
+                localFailed.countDown();
+            }, failure);
+            try {
+                assertThat(siblingFinished.await(10, TimeUnit.SECONDS)).isTrue();
+                assertThatThrownBy(() -> result.get(250, TimeUnit.MILLISECONDS))
+                        .as("the sibling completed while this fork still owns its unfinished partition")
+                        .isInstanceOf(java.util.concurrent.TimeoutException.class);
+            } finally {
+                finishOwnPartition.countDown();
+            }
+            assertThat(result.get(10, TimeUnit.SECONDS)).isSameAs(failure);
+            assertThat(failure.getSuppressed()).isEmpty();
+            assertThat(submissionIds).hasSize(2).containsOnly(submissionIds.getFirst());
+            assertThat(coordinator.eventQuery).contains("submissionId=" + submissionIds.getFirst());
+            assertThat(coordinator.requests).noneMatch(path -> path.endsWith("/abort") || path.endsWith("/complete"));
+        }
+    }
+
+    @Test
+    void cancelsPreparationWhenLocalLauncherThrowsBeforeWorkIsPosted() throws Exception {
+        try (LogStubCoordinator coordinator = LogStubCoordinator.start(true, null)) {
+            coordinator.configure(tempDir);
+            var preparing = new CountDownLatch(1);
+            var releaseCache = new CountDownLatch(1);
+            coordinator.beforeCacheResponse = () -> {
+                preparing.countDown();
+                await(releaseCache);
+            };
+            var failure = new IllegalStateException("local engine failed during preparation");
+            try {
+                var result = failDuringLocalExecution(() -> await(preparing), failure);
+                await(preparing);
+                assertThat(result.get(5, TimeUnit.SECONDS)).isSameAs(failure);
+            } finally {
+                releaseCache.countDown();
+            }
+            assertThat(coordinator.submission.get()).isNull();
+        }
+    }
+
+    private static FutureTask<Throwable> failDuringLocalExecution(Runnable beforeFailure, RuntimeException failure) {
+        Launcher delegate = org.mockito.Mockito.mock(Launcher.class,
+                org.mockito.AdditionalAnswers.delegatesTo(LauncherFactory.create()));
+        org.mockito.Mockito.doAnswer(call -> {
+            beforeFailure.run();
+            throw failure;
+        }).when(delegate).execute(org.mockito.ArgumentMatchers.any(LauncherDiscoveryRequest.class),
+                org.mockito.ArgumentMatchers.any(TestExecutionListener[].class));
+        var result = new FutureTask<>(() -> org.assertj.core.api.Assertions.catchThrowable(() ->
+                new DistributedLauncher(delegate).execute(LauncherDiscoveryRequestBuilder.request().selectors(
+                        DiscoverySelectors.selectClass(LocalPinnedFixture.class),
+                        DiscoverySelectors.selectClass(RemoteSampleFixture.class)).build())));
+        Thread.startVirtualThread(result);
+        return result;
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            assertThat(latch.await(10, TimeUnit.SECONDS)).isTrue();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
+    }
+
+    public static class OverlappingLocalFixture {
+        static final CountDownLatch CACHE_REQUESTED = new CountDownLatch(1);
+        static final CountDownLatch LOCAL_STARTED = new CountDownLatch(1);
+        static final CountDownLatch SUBMITTED = new CountDownLatch(1);
+
+        @Test
+        void runsDuringRemotePreparationAndSubmission() {
+            await(CACHE_REQUESTED);
+            LOCAL_STARTED.countDown();
+            await(SUBMITTED);
+        }
+    }
+
+    @Test
+    void reportsCoordinatorRejectionInForkFailureMessage() throws Exception {
+        try (LogStubCoordinator coordinator = LogStubCoordinator.start(false, null)) {
+            coordinator.configure(tempDir);
+            coordinator.submissionError = "UNSATISFIABLE_POOL_CAPABILITIES: citrus.workspace.quarkus.v1";
+
+            assertThatThrownBy(() -> run(RemoteSampleFixture.class))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("Distributed test execution failed for session " + LogStubCoordinator.SESSION_ID)
+                    .hasMessageContaining("Coordinator HTTP 400 during submitWork")
+                    .hasMessageContaining(coordinator.submissionError)
+                    .hasCauseInstanceOf(IOException.class);
+        }
+    }
+
+    @Test
     void submitsOutputCaptureModeToWorkers() throws Exception {
         try (LogStubCoordinator coordinator = LogStubCoordinator.start(false, null)) {
             coordinator.configure(tempDir);
@@ -912,6 +1067,14 @@ class DistributedLauncherTest {
 
         final AtomicReference<SubmitWorkRequest> submission = new AtomicReference<>();
         final List<String> requests = new CopyOnWriteArrayList<>();
+        volatile Map<String, Long> history = Map.of();
+        volatile Runnable beforeCacheResponse = () -> {};
+        volatile Runnable onSubmission = () -> {};
+        final AtomicBoolean loseFirstReceipt = new AtomicBoolean();
+        volatile Runnable beforeOwnEvents;
+        volatile boolean endSessionBeforePartition;
+        volatile String eventQuery;
+        volatile String submissionError;
         private final HttpServer server;
 
         private LogStubCoordinator(HttpServer server) {
@@ -923,11 +1086,16 @@ class DistributedLauncherTest {
             LogStubCoordinator stub = new LogStubCoordinator(server);
             server.createContext("/api/v1/history/durations", exchange -> {
                 try (exchange) {
-                    exchange.sendResponseHeaders(404, -1);
+                    if (stub.history.isEmpty()) {
+                        exchange.sendResponseHeaders(404, -1);
+                    } else {
+                        respond(exchange, 200, DistributionJson.toJson(Map.of("durationsMs", stub.history)));
+                    }
                 }
             });
             server.createContext("/api/v1/sessions/" + SESSION_ID + "/cache/missing", exchange -> {
                 try (exchange) {
+                    stub.beforeCacheResponse.run();
                     respond(exchange, 200, "{\"missing\":[]}");
                 }
             });
@@ -940,12 +1108,38 @@ class DistributedLauncherTest {
                         stub.submission.set(DistributionJson.fromJson(
                                 new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8),
                                 SubmitWorkRequest.class));
-                        respond(exchange, 200, createPartition ? "{\"partitionIds\":[\"p1\"]}" : "{\"partitionIds\":[]}");
+                        stub.onSubmission.run();
+                        if (stub.loseFirstReceipt.compareAndSet(true, false)) {
+                            // The coordinator accepted this ID but the response was lost in transit.
+                            return;
+                        } else if (stub.submissionError != null) {
+                            respond(exchange, 400, DistributionJson.toJson(Map.of("error", stub.submissionError)));
+                        } else {
+                            respond(exchange, 200, DistributionJson.toJson(new SubmitWorkResponse(
+                                    stub.submission.get().submissionId(), createPartition ? 1 : 0,
+                                    createPartition ? List.of("p1") : List.of(), 0, 0)));
+                        }
+                    } else if (path.endsWith("/local-tests")) {
+                        exchange.sendResponseHeaders(204, -1);
                     } else if (path.endsWith("/events")) {
                         exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
                         exchange.sendResponseHeaders(200, 0);
                         StringBuilder sse = new StringBuilder();
                         long seq = 1;
+                        if (stub.beforeOwnEvents != null) {
+                            stub.eventQuery = exchange.getRequestURI().getQuery();
+                            var sibling = new org.citrusframework.distribution.model.CoordinatorEvent(seq++,
+                                    "partition.completed", SESSION_ID, "sibling", "w2", 0, Map.of());
+                            exchange.getResponseBody().write(sseFrame(sibling).getBytes(StandardCharsets.UTF_8));
+                            exchange.getResponseBody().flush();
+                            stub.beforeOwnEvents.run();
+                            if (stub.endSessionBeforePartition) {
+                                var terminal = new org.citrusframework.distribution.model.CoordinatorEvent(seq,
+                                        "session.completed", SESSION_ID, null, null, 0, Map.of("status", "FAILED"));
+                                exchange.getResponseBody().write(sseFrame(terminal).getBytes(StandardCharsets.UTF_8));
+                                return;
+                            }
+                        }
                         for (TestOutcomeStatus status : List.of(TestOutcomeStatus.STARTED, TestOutcomeStatus.PASSED)) {
                             WorkerTestEventPayload payload = new WorkerTestEventPayload("p1", SESSION_ID, 1,
                                     RemoteSampleFixture.class.getName(), RemoteSampleFixture.class.getName(),
@@ -1063,6 +1257,38 @@ class DistributedLauncherTest {
             assertThat(sessionPosts.get()).isOne();
         } finally {
             server.close().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void recoversCommittedResultBeforeTheReplayResponseEnds() throws Exception {
+        var vertx = io.vertx.core.Vertx.vertx();
+        try {
+            var server = vertx.createHttpServer().requestHandler(req -> {
+                req.response().setChunked(true);
+                String after = req.getParam("afterSeq");
+                if (!req.getHeader("Last-Event-ID").equals(after) || !"module one".equals(req.getParam("submissionId"))) {
+                    req.response().setStatusCode(400).end();
+                } else if ("true".equals(req.getParam("replayOnly")) && "41".equals(after)) {
+                    req.response().end("data: {\"sequence\":42,\"type\":\"test.event\",\"data\":{}}\n\n");
+                } else if ("true".equals(req.getParam("replayOnly")) && "42".equals(after)) {
+                    // A proxy or a busy coordinator may leave the response open after these events arrive.
+                    req.response().write("data: {\"sequence\":43,\"type\":\"partition.completed\",\"data\":{}}\n\n");
+                } else {
+                    req.response().write(": connected\n\n");
+                }
+            }).listen(0, "127.0.0.1").toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            var client = new CoordinatorHttpClient("http://127.0.0.1:" + server.actualPort(), null, null, 500, true);
+            client.owner("owner", 1);
+            var receipt = new SubmitWorkResponse("module one", 1, List.of("partition"), 0, 0, 41L);
+            List<String> received = new ArrayList<>();
+            assertThat(client.streamSubmissionEvents("session", receipt, 250, event -> {
+                received.add(event.type());
+                return event.type().equals("partition.completed");
+            })).isEqualTo(43);
+            assertThat(received).containsExactly("test.event", "partition.completed");
+        } finally {
+            vertx.close().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
         }
     }
 
@@ -1796,8 +2022,17 @@ class DistributedLauncherTest {
     public static class LocalPinnedFixture {
         static final AtomicBoolean EXECUTED_ON_LAUNCHER_HOST = new AtomicBoolean(false);
 
+        static java.util.function.BooleanSupplier workerFinished;
+
         @Test
-        void shouldStayOnLauncherHost() {
+        void shouldStayOnLauncherHost() throws InterruptedException {
+            if (workerFinished != null) {
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+                while (!workerFinished.getAsBoolean() && System.nanoTime() < deadline) {
+                    Thread.sleep(50);
+                }
+                assertThat(workerFinished.getAsBoolean()).as("worker finished while the local test was running").isTrue();
+            }
             if (!DistributionSettings.isWorkerRole()) {
                 EXECUTED_ON_LAUNCHER_HOST.set(true);
             }

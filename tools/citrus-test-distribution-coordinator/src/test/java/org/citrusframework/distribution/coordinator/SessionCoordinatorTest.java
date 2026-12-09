@@ -25,6 +25,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -904,6 +905,282 @@ class SessionCoordinatorTest {
         assertThat(store.listTestExecutions(sessionId)).hasSize(1);
         assertThat(coordinator.completeSession(sessionId, new CompleteSessionRequest(0, 0, 0, 0L)).passedTests())
                 .isEqualTo(1);
+    }
+
+    @Test
+    void acknowledgesSingleAndBatchedLocalRetriesWithAnOversizedEndpointList() {
+        String session = newSession(1);
+        String deliveryId = "0000000000000000001-00000000-0000-0000-0000-000000000001";
+        var endpoints = List.of("jms:input", "long-endpoint-" + "x".repeat(4096));
+        var result = new WorkerTestEventPayload("local", session, 1, "unit", "Test", "example",
+                TestOutcomeStatus.PASSED, 2, null, null, endpoints);
+        var single = new ReportLocalTestsRequest("mac", List.of(result), deliveryId);
+        var batch = ReportLocalTestsRequest.batch("mac", List.of(new ReportLocalTestsRequest.Delivery(deliveryId, result)));
+
+        assertThat(coordinator.reportLocalTests(session, single)).isOne();
+        assertThat(coordinator.reportLocalTests(session, single)).isZero();
+        assertThat(coordinator.reportLocalTests(session, batch)).isZero();
+        assertThat(coordinator.getSessionDetail(session).orElseThrow().session().passedTests()).isOne();
+        assertThat(store.listTestExecutions(session)).singleElement()
+                .satisfies(record -> assertThat(record.endpoints()).containsExactly("jms:input"));
+        List<CoordinatorEvent> events = new ArrayList<>();
+        store.replayEvents(session, 0, 0, events::add);
+        assertThat(events).filteredOn(event -> "test.event".equals(event.type())).singleElement()
+                .satisfies(event -> assertThat(event.data().get("endpoints")).isEqualTo(endpoints));
+    }
+
+    @Test
+    void deduplicatesLocalBatchesByIndividualIdWhenRetriedOrRegrouped() {
+        String sessionId = newSession(1);
+        String firstId = "0000000000000000001-00000000-0000-0000-0000-000000000001";
+        String secondId = "0000000000000000002-00000000-0000-0000-0000-000000000002";
+        String thirdId = "0000000000000000003-00000000-0000-0000-0000-000000000003";
+        var output = new FailureOutput(TestOutputState.CAPTURED, List.of(OutputChunk.out("local failure output")),
+                20, 20, false);
+        var failed = new WorkerTestEventPayload("local", sessionId, 1, "unit", "pkg.Tests", "retries",
+                TestOutcomeStatus.FAILED, 10L, "boom", null, List.of(), "retry", null, output);
+        var passed = new WorkerTestEventPayload("local", sessionId, 1, "unit", "pkg.Tests", "retries",
+                TestOutcomeStatus.PASSED, 5L, null, null, List.of(), "retry");
+        var other = new WorkerTestEventPayload("local", sessionId, 1, "unit", "pkg.Tests", "other",
+                TestOutcomeStatus.PASSED, 5L, null, null, List.of(), "other");
+
+        var batch = ReportLocalTestsRequest.batch("local-host", List.of(
+                new ReportLocalTestsRequest.Delivery(firstId, failed), new ReportLocalTestsRequest.Delivery(secondId, passed)));
+        assertThat(coordinator.reportLocalTests(sessionId, batch)).isEqualTo(2);
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder().build(), store, new CoordinatorEventStreamHub(store));
+        assertThat(coordinator.reportLocalTests(sessionId, batch)).isZero();
+        assertThat(coordinator.reportLocalTests(sessionId, new ReportLocalTestsRequest("local-host", List.of(passed), secondId)))
+                .isZero();
+        var regrouped = ReportLocalTestsRequest.batch("local-host", List.of(
+                new ReportLocalTestsRequest.Delivery(secondId, passed), new ReportLocalTestsRequest.Delivery(thirdId, other)));
+        assertThat(coordinator.reportLocalTests(sessionId, regrouped)).isOne();
+
+        assertThat(store.listTestExecutions(sessionId)).extracting(TestExecutionRecord::id)
+                .containsExactlyInAnyOrder(firstId, secondId, thirdId);
+        assertThat(store.listTestExecutions(sessionId)).filteredOn(r -> r.id().equals(secondId)).singleElement()
+                .satisfies(result -> {
+                    assertThat(result.attempt()).isEqualTo(2);
+                    assertThat(result.flaky()).isTrue();
+                });
+        assertThat(coordinator.findTestLog(sessionId, firstId)).hasValueSatisfying(log ->
+                assertThat(log.chunks()).containsExactlyElementsOf(output.chunks()));
+        List<CoordinatorEvent> history = new ArrayList<>();
+        store.replayEvents(sessionId, 0, 0, history::add);
+        assertThat(history).filteredOn(event -> event.type().equals("test.event"))
+                .extracting(event -> event.data().get("testName")).containsExactly("retries", "retries", "other");
+        assertThat(history).allSatisfy(event ->
+                assertThat(DistributionJson.toJson(event)).doesNotContain("local failure output"));
+
+        var otherSession = newSession(1);
+        assertThatThrownBy(() -> coordinator.reportLocalTests(otherSession, batch))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(store.listTestExecutions(otherSession)).isEmpty();
+        var otherSource = ReportLocalTestsRequest.batch("local-fallback", batch.deliveries());
+        assertThatThrownBy(() -> coordinator.reportLocalTests(sessionId, otherSource))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(store.listTestExecutions(sessionId)).hasSize(3);
+    }
+
+    @Test
+    void reconcilesSingleLocalResultAfterCommitThrows() {
+        var fault = useCommittedLocalResultFailureStore();
+        String session = newSession(1);
+        var request = new ReportLocalTestsRequest("local-host", List.of(localResultFixture(session)),
+                "0000000000000000001-00000000-0000-0000-0000-000000000001");
+        fault.failSingle = true;
+
+        assertThatThrownBy(() -> coordinator.reportLocalTests(session, request)).hasMessage("Simulated lost commit response");
+        assertThat(store.listTestExecutions(session)).hasSize(1);
+        assertThat(coordinator.getSessionDetail(session).orElseThrow().session().passedTests()).isZero();
+
+        assertThat(coordinator.reportLocalTests(session, request)).isZero();
+        assertThat(coordinator.getSessionDetail(session).orElseThrow().session().passedTests()).isEqualTo(1);
+        assertThat(coordinator.reportLocalTests(session, request)).isZero();
+        assertThat(coordinator.completeSession(session, new CompleteSessionRequest(0, 0, 0, 0L)).passedTests())
+                .isEqualTo(1);
+        assertThat(store.listTestExecutions(session)).hasSize(1);
+    }
+
+    @Test
+    void restoresRunningSummaryWhenRetryFollowsACoordinatorRestart() {
+        var fault = useCommittedLocalResultFailureStore();
+        String session = newSession(1);
+        var request = new ReportLocalTestsRequest("local-host", List.of(localResultFixture(session)),
+                "0000000000000000001-00000000-0000-0000-0000-000000000001");
+        fault.failSingle = true;
+        assertThatThrownBy(() -> coordinator.reportLocalTests(session, request)).hasMessage("Simulated lost commit response");
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder().build(), store, new CoordinatorEventStreamHub(store));
+
+        assertThat(coordinator.reportLocalTests(session, request)).isZero();
+        assertThat(coordinator.getSessionDetail(session).orElseThrow().session().passedTests()).isEqualTo(1);
+        assertThat(store.listTestExecutions(session)).hasSize(1);
+    }
+
+    @Test
+    void reconcilesCommittedLocalBatchBeforeComputingAttemptsForNewResults() {
+        var fault = useCommittedLocalResultFailureStore();
+        String session = newSession(1);
+        String passId = "0000000000000000001-00000000-0000-0000-0000-000000000001";
+        String failureId = "0000000000000000002-00000000-0000-0000-0000-000000000002";
+        String recoveryId = "0000000000000000003-00000000-0000-0000-0000-000000000003";
+        var passed = localResultFixture(session);
+        var failed = new WorkerTestEventPayload("local", session, 1, "retry", "pkg.Tests", "retry",
+                TestOutcomeStatus.FAILED, 4L, "boom", null, List.of());
+        var recovered = new WorkerTestEventPayload("local", session, 1, "retry", "pkg.Tests", "retry",
+                TestOutcomeStatus.PASSED, 3L, null, null, List.of());
+        var original = ReportLocalTestsRequest.batch("local-host", List.of(
+                new ReportLocalTestsRequest.Delivery(passId, passed), new ReportLocalTestsRequest.Delivery(failureId, failed)));
+        fault.failBatch = true;
+
+        assertThatThrownBy(() -> coordinator.reportLocalTests(session, original)).hasMessage("Simulated lost commit response");
+        assertThat(store.listTestExecutions(session)).hasSize(2);
+        assertThat(coordinator.getSessionDetail(session).orElseThrow().session().totalTests()).isZero();
+
+        var retry = ReportLocalTestsRequest.batch("local-host", List.of(
+                new ReportLocalTestsRequest.Delivery(recoveryId, recovered),
+                new ReportLocalTestsRequest.Delivery(failureId, failed), new ReportLocalTestsRequest.Delivery(passId, passed)));
+        assertThat(coordinator.reportLocalTests(session, retry)).isEqualTo(1);
+        assertThat(coordinator.reportLocalTests(session, retry)).isZero();
+        assertThat(coordinator.getSessionDetail(session).orElseThrow().session().passedTests()).isEqualTo(2);
+        var finished = coordinator.completeSession(session, new CompleteSessionRequest(0, 0, 0, 0L));
+        assertThat(finished.passedTests()).isEqualTo(2);
+        assertThat(finished.failedTests()).isZero();
+        assertThat(store.listTestExecutions(session)).hasSize(3)
+                .filteredOn(result -> recoveryId.equals(result.id())).singleElement().satisfies(result -> {
+                    assertThat(result.attempt()).isEqualTo(2);
+                    assertThat(result.flaky()).isTrue();
+                });
+    }
+
+    @Test
+    void recoversFullLegacyTestNamesInCommittedLocalBatch() {
+        var fault = useCommittedLocalResultFailureStore();
+        String session = newSession(1);
+        String prefix = "shared display name ".repeat(30);
+        String first = prefix + "first";
+        String second = prefix + "second";
+        var batch = ReportLocalTestsRequest.batch("local-host", List.of(
+                new ReportLocalTestsRequest.Delivery("0000000000000000001-00000000-0000-0000-0000-000000000001",
+                        namedLocalResult(session, first, TestOutcomeStatus.FAILED)),
+                new ReportLocalTestsRequest.Delivery("0000000000000000002-00000000-0000-0000-0000-000000000002",
+                        namedLocalResult(session, second, TestOutcomeStatus.FAILED))));
+        fault.failBatch = true;
+        assertThatThrownBy(() -> coordinator.reportLocalTests(session, batch)).hasMessage("Simulated lost commit response");
+        assertThat(coordinator.reportLocalTests(session, batch)).isZero();
+        assertThat(coordinator.getSessionDetail(session).orElseThrow().session().failedTests()).isEqualTo(2);
+
+        assertThat(coordinator.reportLocalTests(session, new ReportLocalTestsRequest("local-host",
+                List.of(namedLocalResult(session, first, TestOutcomeStatus.PASSED))))).isEqualTo(1);
+        var attempts = store.listTestExecutions(session);
+        assertThat(attempts).hasSize(3).filteredOn(result -> result.status() == TestOutcomeStatus.PASSED)
+                .singleElement().satisfies(result -> {
+                    assertThat(result.attempt()).isEqualTo(2);
+                    assertThat(result.flaky()).isTrue();
+                });
+        var finished = coordinator.completeSession(session, new CompleteSessionRequest(0, 0, 0, 0L));
+        assertThat(finished.totalTests()).isEqualTo(2);
+        assertThat(finished.passedTests()).isEqualTo(1);
+        assertThat(finished.failedTests()).isEqualTo(1);
+    }
+
+    @Test
+    void recoversFullLegacyTestNameFromAcknowledgedResultAfterRestart() {
+        String session = newSession(1);
+        String name = "long display name ".repeat(35);
+        assertThat(coordinator.reportLocalTests(session, new ReportLocalTestsRequest("local-host",
+                List.of(namedLocalResult(session, name, TestOutcomeStatus.FAILED))))).isEqualTo(1);
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder().build(), store, new CoordinatorEventStreamHub(store));
+
+        assertThat(coordinator.reportLocalTests(session, new ReportLocalTestsRequest("local-host",
+                List.of(namedLocalResult(session, name, TestOutcomeStatus.PASSED))))).isEqualTo(1);
+        assertThat(store.listTestExecutions(session)).filteredOn(result -> result.status() == TestOutcomeStatus.PASSED)
+                .singleElement().satisfies(result -> {
+                    assertThat(result.attempt()).isEqualTo(2);
+                    assertThat(result.flaky()).isTrue();
+                });
+        var finished = coordinator.completeSession(session, new CompleteSessionRequest(0, 0, 0, 0L));
+        assertThat(finished.totalTests()).isEqualTo(1);
+        assertThat(finished.passedTests()).isEqualTo(1);
+        assertThat(finished.failedTests()).isZero();
+    }
+
+    @Test
+    void countsRemoteFailureAndLocalRetryWithLongLegacyNameAsOneTestAfterRestart() {
+        String sessionId = newSession(1);
+        String name = "legacy remotely executed display name ".repeat(20).substring(0, 600);
+        submit(sessionId, "work", List.of(), List.of(), false, unit("pkg.Test"));
+        Worker worker = register("connection", "worker-a", Map.of());
+        var assignment = worker.lastAssignment();
+        var failed = new WorkerTestEventPayload(assignment.partitionId(), sessionId, assignment.attempt(),
+                "pkg.Test", "pkg.Test", name, TestOutcomeStatus.FAILED, 4L, "boom", null, List.of());
+        worker.send(WorkerWsMessage.TEST_EVENT, DistributionJson.convert(failed, Map.class));
+        worker.complete(assignment, assignment.attempt(), List.of());
+
+        var passed = new WorkerTestEventPayload("local", sessionId, 1, "pkg.Test", "pkg.Test", name,
+                TestOutcomeStatus.PASSED, 2L, null, null, List.of());
+        assertThat(coordinator.reportLocalTests(sessionId, new ReportLocalTestsRequest("local-host", List.of(passed))))
+                .isEqualTo(1);
+        assertThat(coordinator.getSessionDetail(sessionId).orElseThrow().session().failedTests()).isZero();
+        assertThat(store.listTestExecutions(sessionId)).filteredOn(row -> "local".equals(row.partitionId()))
+                .singleElement().satisfies(row -> {
+                    assertThat(row.attempt()).isEqualTo(2);
+                    assertThat(row.flaky()).isTrue();
+                });
+
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder().build(), store, new CoordinatorEventStreamHub(store));
+        var finished = coordinator.completeSession(sessionId, new CompleteSessionRequest(0, 0, 0, 0L));
+        assertThat(finished.totalTests()).isEqualTo(1);
+        assertThat(finished.passedTests()).isEqualTo(1);
+        assertThat(finished.failedTests()).isZero();
+        assertThat(finished.status()).isEqualTo(SessionStatus.PASSED);
+    }
+
+    private static WorkerTestEventPayload namedLocalResult(String session, String name, TestOutcomeStatus status) {
+        return new WorkerTestEventPayload("local", session, 1, "test", "pkg.Tests", name, status, 5L, null, null, List.of());
+    }
+
+    private static WorkerTestEventPayload localResultFixture(String session) {
+        return new WorkerTestEventPayload("local", session, 1, "test", "pkg.Tests", "test",
+                TestOutcomeStatus.PASSED, 5L, null, null, List.of());
+    }
+
+    private CommittedLocalResultFailureStore useCommittedLocalResultFailureStore() {
+        var fault = new CommittedLocalResultFailureStore();
+        fault.initialize();
+        store = fault;
+        hub = new CoordinatorEventStreamHub(store);
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder().build(), store, hub);
+        return fault;
+    }
+
+    private static final class CommittedLocalResultFailureStore extends JdbcDistributionStore {
+        private boolean failSingle;
+        private boolean failBatch;
+
+        CommittedLocalResultFailureStore() {
+            super(newDatabaseUrl(), username(), password());
+        }
+
+        @Override
+        public long appendEvent(CoordinatorEvent event, String deliveryId, TestExecutionRecord result,
+                                List<PartitionRecord> partitions, FailureOutput output) {
+            long sequence = super.appendEvent(event, deliveryId, result, partitions, output);
+            if (deliveryId != null && "local".equals(event.partitionId()) && failSingle) {
+                failSingle = false;
+                throw new IllegalStateException("Simulated lost commit response");
+            }
+            return sequence;
+        }
+
+        @Override
+        public List<Long> appendLocalTestEvents(List<TestEventWrite> events) {
+            List<Long> sequences = super.appendLocalTestEvents(events);
+            if (failBatch) {
+                failBatch = false;
+                throw new IllegalStateException("Simulated lost commit response");
+            }
+            return sequences;
+        }
     }
 
     @Test
@@ -2042,6 +2319,139 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void staleCoordinatorCannotRequeueWorkAfterAnotherCoordinatorFinishedTheSession() {
+        String session = newSession(1);
+        var worker = register("conn", "ordinary", Map.of());
+        submit(session, "lost", List.of(), List.of(), false, unit("a.Active"));
+        var assignment = worker.lastAssignment();
+        store.finishSession(new CoordinatorEvent(0, "session.completed", session, null, null, fixtureClock.get(), Map.of()),
+                SessionStatus.FAILED, new SessionSummary(0, 0, 0, 0, 0, 0, 0, 1), "terminal");
+        coordinator.handleWorkerDisconnect("conn");
+        var replacement = register("new", "replacement", Map.of());
+        assertThat(replacement.assignments()).isEmpty();
+        assertThat(store.listPartitions(session)).singleElement().satisfies(p -> {
+            assertThat(p.partitionId()).isEqualTo(assignment.partitionId());
+            assertThat(p.state()).isEqualTo(PartitionState.LOST);
+            assertThat(p.errorMessage()).isEqualTo("terminal");
+        });
+    }
+
+    @Test
+    void recordsJournaledCompletionAsStaleWhenAnotherCoordinatorFinishedTheSession() {
+        String session = newSession(1);
+        var worker = register("conn", "ordinary", Map.of());
+        submit(session, "submitted", List.of(), List.of(), false, unit("a.Active"));
+        var assignment = worker.lastAssignment();
+        store.finishSession(new CoordinatorEvent(0, "session.completed", session, null, null, fixtureClock.get(), Map.of()),
+                SessionStatus.FAILED, new SessionSummary(0, 0, 0, 0, 0, 0, 0, 1), "terminal");
+        String deliveryId = "0000000000000000001-00000000-0000-4000-8000-000000000001";
+        worker.send(WorkerWsMessage.PARTITION_COMPLETED, Map.of("partitionId", assignment.partitionId(),
+                "sessionId", session, "attempt", 1, "success", true, WorkerWsMessage.DELIVERY_ID, deliveryId));
+
+        assertThat(store.hasDelivery(deliveryId)).isTrue();
+        assertThat(partition(session).state()).isEqualTo(PartitionState.LOST);
+        List<CoordinatorEvent> events = new ArrayList<>();
+        store.replayPartitionEvents(session, assignment.partitionId(), events::add);
+        assertThat(events).extracting(CoordinatorEvent::type).contains("partition.stale-completion")
+                .doesNotContain("partition.completed");
+    }
+
+    @Test
+    void repeatsCleanupForStrandedAttemptsWithoutChangingTheDurableTerminalEvent() {
+        String session = newSession(1);
+        var first = coordinator.completeSession(session, new CompleteSessionRequest(0, 0, 0, 0, true, "original reason"));
+        store.savePartition(new PartitionRecord("stranded", session, null, PartitionState.PENDING,
+                2, 30, 0, 0, Map.of(), List.of(unit("a.Old"))));
+        coordinator.abortSession(session, "retry with a different intent");
+        var retry = store.findSession(session).orElseThrow();
+        assertThat(retry.status()).isEqualTo(first.status());
+        assertThat(retry.failureReason()).isEqualTo(first.failureReason());
+        assertThat(partition(session).state()).isEqualTo(PartitionState.LOST);
+        assertThat(partition(session).finishedAt()).isEqualTo(first.finishedAt());
+        assertThat(partition(session).errorMessage()).isEqualTo(first.failureReason());
+        List<CoordinatorEvent> events = new ArrayList<>();
+        store.replayEvents(session, 0, 0, events::add);
+        assertThat(events).filteredOn(e -> e.type().startsWith("session.") && !e.type().equals("session.created"))
+                .extracting(CoordinatorEvent::type).containsExactly("session.completed");
+    }
+
+    @Test
+    void completionRetryReconcilesLiveWorkerWhenTheTerminalCommitAlreadySucceeded() {
+        String session = newSession(1);
+        Worker worker = register("conn", "ordinary", Map.of());
+        submit(session, "unseen", List.of(), List.of(), false, unit("a.Active"));
+        var active = worker.lastAssignment();
+        // Simulate loss of the commit acknowledgement before the coordinator could send the cancellation.
+        var terminal = new CoordinatorEvent(0, "session.completed", session, null, null, fixtureClock.get(), Map.of());
+        store.finishSession(terminal, SessionStatus.FAILED, new SessionSummary(0, 0, 0, 0, 0, 0, 0, 1), "original failure");
+
+        var retry = coordinator.completeSession(session, new CompleteSessionRequest(0, 0, 0, 0, true, "retry"));
+        assertThat(retry.failureReason()).isEqualTo("original failure");
+        assertThat(worker.messagesOfType(WorkerWsMessage.PARTITION_CANCEL)).singleElement().satisfies(cancel ->
+                assertThat(cancel.payload()).containsEntry("partitionId", active.partitionId()));
+        List<CoordinatorEvent> events = new ArrayList<>();
+        store.replayEvents(session, 0, 0, events::add);
+        assertThat(events).filteredOn(e -> e.type().equals("session.completed")).hasSize(1);
+        assertThat(store.listRecoverableWork()).isEmpty();
+    }
+
+    @Test
+    void localReceiptRetryAfterUncertainTerminalCommitDoesNotAcceptNewResults() {
+        String session = newSession(1);
+        String firstId = "0000000000000000001-" + UUID.randomUUID();
+        String lateId = "0000000000000000002-" + UUID.randomUUID();
+        var result = namedLocalResult(session, "finished", TestOutcomeStatus.PASSED);
+        var first = new ReportLocalTestsRequest("local-host", List.of(result), firstId);
+        assertThat(coordinator.reportLocalTests(session, first)).isEqualTo(1);
+
+        // The database committed completion while the coordinator still holds the old running runtime.
+        var terminal = new CoordinatorEvent(0, "session.completed", session, null, null, fixtureClock.get(), Map.of());
+        store.finishSession(terminal, SessionStatus.PASSED, new SessionSummary(1, 1, 0, 0, 0, 0, 5, 1), null);
+
+        var late = new ReportLocalTestsRequest.Delivery(lateId, namedLocalResult(session, "late", TestOutcomeStatus.FAILED));
+        var batch = ReportLocalTestsRequest.batch("local-host", List.of(new ReportLocalTestsRequest.Delivery(firstId, result), late));
+        assertThatThrownBy(() -> coordinator.reportLocalTests(session, batch)).hasMessage("Run is closed");
+        assertThat(coordinator.reportLocalTests(session, first)).isZero();
+        assertThat(store.listTestExecutions(session)).extracting(TestExecutionRecord::id).containsExactly(firstId);
+        assertThat(coordinator.getSessionDetail(session).orElseThrow().session().totalTests()).isEqualTo(1);
+    }
+
+    @Test
+    void terminalCompletionFencesOutstandingSharedWorkerAndQueuedAttempts() {
+        String session = newSession(1);
+        String sibling = newSession(1);
+        Worker worker = register("ordinary", "ordinary", Map.of());
+        submit(session, "lost-receipt", List.of(), List.of(), false, unit("a.Active"));
+        var active = worker.lastAssignment();
+        worker.send(WorkerWsMessage.PARTITION_STARTED,
+                Map.of("partitionId", active.partitionId(), "sessionId", session, "attempt", active.attempt()));
+        submit(session, "queued", List.of(), List.of(), false, unit("a.Queued"));
+        submit(sibling, "sibling", List.of(), List.of(), false, unit("a.Other"));
+        var failed = new CompleteSessionRequest(0, 0, 0, 0, true, "Local launcher failed");
+
+        assertThat(coordinator.completeSession(session, failed).status()).isEqualTo(SessionStatus.FAILED);
+        assertThat(store.listPartitions(session)).hasSize(2).allSatisfy(attempt -> {
+            assertThat(attempt.state()).isEqualTo(PartitionState.LOST);
+            assertThat(attempt.finishedAt()).isPositive();
+        });
+        assertThat(worker.messagesOfType(WorkerWsMessage.PARTITION_CANCEL)).singleElement()
+                .satisfies(cancel -> assertThat(cancel.payload()).containsEntry("partitionId", active.partitionId())
+                        .containsEntry("attempt", active.attempt()));
+        assertThat(coordinator.completeSession(session, failed).status()).isEqualTo(SessionStatus.FAILED);
+        // If the cancel frame was lost, a heartbeat naming the old attempt must trigger another.
+        worker.heartbeat(active.partitionId());
+        assertThat(worker.messagesOfType(WorkerWsMessage.PARTITION_CANCEL)).hasSize(2);
+        assertThat(worker.assignments()).hasSize(1);
+        assertThat(partition(sibling).state()).isEqualTo(PartitionState.PENDING);
+        worker.testEvent(active, active.attempt(), "late");
+        worker.complete(active, active.attempt(), List.of());
+        assertThat(store.listTestExecutions(session)).isEmpty();
+        assertThat(worker.lastAssignment().sessionId()).isEqualTo(sibling);
+        assertThat(store.listPartitions(session)).extracting(PartitionRecord::state).containsOnly(PartitionState.LOST);
+        assertThat(store.listRecoverableWork()).extracting(DistributionStore.RecoverableWork::sessionId).containsOnly(sibling);
+    }
+
+    @Test
     void shouldMarkSessionFailedOnBuildExceptionWithoutInflatingFailedTestCount() {
         String sessionWithFailedTest = newSession(0);
         Worker worker = register("conn-bf", "worker-bf", Map.of());
@@ -2101,6 +2511,49 @@ class SessionCoordinatorTest {
 
         register("conn-legacy", "w-legacy", Map.of());
         assertThat(storedStats("w-legacy")).isNull();
+    }
+
+    @Test
+    void finishingAnOrphanedSessionPreservesAReplacementWorkerAssignment() {
+        try (var gated = useGatedStore()) {
+            String session = newSession(1);
+            long now = fixtureClock.get();
+            var old = new WorkerRecord("shared", "old", Map.of(), WorkerState.BUSY, "old-part", now, now);
+            gated.upsertWorker(old);
+            gated.savePartition(new PartitionRecord("old-part", session, old.workerId(), PartitionState.RUNNING,
+                    1, 200, now, 0, Map.of(), List.of(unit("Test"))));
+            var successor = new WorkerRecord("shared", "new", Map.of(), WorkerState.BUSY, "next-part", now + 1, now + 1);
+            WorkerRecord visibleBeforeFlush;
+            gated.block();
+            try {
+                // Occupy the writer with an unrelated worker so the orphan reset remains queued.
+                register("blocker", "blocker", Map.of());
+                coordinator.completeSession(session, null);
+                gated.upsertFromPeer(successor);
+                visibleBeforeFlush = coordinator.listWorkers().stream().filter(w -> w.workerId().equals("shared"))
+                        .findFirst().orElseThrow();
+            } finally {
+                gated.release();
+            }
+            coordinator.flushWritesForTest();
+            assertThat(gated.listWorkers()).filteredOn(w -> w.workerId().equals("shared")).containsExactly(successor);
+            assertThat(visibleBeforeFlush).isEqualTo(successor);
+            List<CoordinatorEvent> journal = new ArrayList<>();
+            gated.replayEvents(null, 0, 100, journal::add);
+            assertThat(journal).noneMatch(e -> "worker.updated".equals(e.type()) && old.workerId().equals(e.workerId()));
+        }
+    }
+
+    @Test
+    void samePartitionOnANewWorkerRegistrationDoesNotMatchAnOrphanReset() {
+        long now = fixtureClock.get();
+        var previous = new WorkerRecord("worker", "host", Map.of(), WorkerState.BUSY, "partition", now, now);
+        var reconnected = new WorkerRecord("worker", "host", Map.of(), WorkerState.BUSY, "partition", now, now + 1);
+        store.upsertWorker(previous);
+        store.upsertWorker(reconnected);
+
+        assertThat(store.resetOrphanedWorker(previous, now + 2)).isFalse();
+        assertThat(store.listWorkers()).containsExactly(reconnected);
     }
 
     @Test
@@ -3033,6 +3486,10 @@ class SessionCoordinatorTest {
             gate.countDown();
         }
 
+        void upsertFromPeer(WorkerRecord worker) {
+            super.upsertWorker(worker);
+        }
+
         @Override
         public void upsertWorker(WorkerRecord worker) {
             try {
@@ -3254,7 +3711,8 @@ class SessionCoordinatorTest {
         }
         assertThat(worker.assignments()).isEmpty();
         assertThatThrownBy(() -> demand(camel, "incompatible", Map.of("gpu", "required")))
-                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("UNSATISFIABLE_POOL_CAPABILITIES");
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("UNSATISFIABLE_POOL_CAPABILITIES: runner profile small (revision 1) cannot satisfy gpu=required (missing)");
         assertThat(worker.assignments()).isEmpty();
         for (String history : List.of(endpoints, camel)) {
             var legacy = new CoordinatorEvent(0, "partition.assigned", history, "legacy-" + history, "runner", now,

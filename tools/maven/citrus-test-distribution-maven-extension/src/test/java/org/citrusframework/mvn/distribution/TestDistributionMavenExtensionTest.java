@@ -18,15 +18,26 @@ package org.citrusframework.mvn.distribution;
 
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
-import com.sun.net.httpserver.HttpServer;
+import com.sun.net.httpserver.HttpsConfigurator;
+import com.sun.net.httpserver.HttpsServer;
 
 import org.citrusframework.testsupport.PostgresTestDatabase;
+import org.apache.maven.execution.DefaultMavenExecutionResult;
 import org.apache.maven.execution.MavenExecutionResult;
 import org.apache.maven.execution.MavenSession;
 import org.apache.maven.model.Build;
@@ -39,6 +50,10 @@ import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.model.BuildSessionRecord;
 import org.citrusframework.distribution.model.MavenSubmission;
 import org.citrusframework.distribution.model.CreateSessionRequest;
+import org.citrusframework.distribution.model.CompleteSessionRequest;
+import org.citrusframework.distribution.model.ResultJournal;
+import org.citrusframework.distribution.model.WorkerWsMessage;
+import org.citrusframework.distribution.junit.CoordinatorHttpClient;
 import org.citrusframework.distribution.model.SessionStatus;
 import org.codehaus.plexus.util.xml.Xpp3Dom;
 import org.junit.jupiter.api.Test;
@@ -172,7 +187,8 @@ class TestDistributionMavenExtensionTest {
     @ResourceLock(Resources.SYSTEM_PROPERTIES)
     void shouldOmitMaxPartitionSizeWhenUnsetAndPropagateMinRemoteThresholds() throws Exception {
         AtomicReference<CreateSessionRequest> created = new AtomicReference<>();
-        HttpServer coordinator = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        Properties userProps = new Properties();
+        var coordinator = coordinatorStub(userProps);
         coordinator.createContext("/api/v1/sessions", exchange -> {
             try (exchange) {
                 if (exchange.getRequestURI().getPath().equals("/api/v1/sessions")) {
@@ -193,9 +209,7 @@ class TestDistributionMavenExtensionTest {
         root.setFile(tempDir.resolve("pom.xml").toFile());
         root.getProperties().setProperty(DistributionSettings.MIN_REMOTE_DURATION_MS_PROPERTY, "3000");
         root.getProperties().setProperty(DistributionSettings.MIN_REMOTE_COLD_UNITS_PROPERTY, "2");
-        Properties userProps = new Properties();
         userProps.setProperty(DistributionSettings.ENABLED_PROPERTY, "true");
-        userProps.setProperty(DistributionSettings.COORDINATOR_URL_PROPERTY, "http://127.0.0.1:" + coordinator.getAddress().getPort());
         userProps.setProperty(DistributionSettings.MIN_REMOTE_DURATION_MS_PROPERTY, "2000");
         MavenSession session = mockSession(List.of(project), userProps);
         when(session.getAllProjects()).thenReturn(List.of(root, project));
@@ -314,6 +328,167 @@ class TestDistributionMavenExtensionTest {
         }
     }
 
+    private static HttpsServer coordinatorStub(Properties clientProperties) throws Exception {
+        var server = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setHttpsConfigurator(new HttpsConfigurator(AuthenticatedTestCluster.serverTlsContext));
+        String clientId = "test-launcher";
+        String secret = UUID.randomUUID().toString();
+        String basic = "Basic " + Base64.getEncoder().encodeToString((clientId + ":" + secret).getBytes(StandardCharsets.UTF_8));
+        clientProperties.setProperty(DistributionSettings.COORDINATOR_URL_PROPERTY, "https://127.0.0.1:" + server.getAddress().getPort());
+        clientProperties.setProperty(DistributionSettings.CI_CLIENT_ID_PROPERTY, clientId);
+        clientProperties.setProperty(DistributionSettings.CI_CLIENT_SECRET_PROPERTY, secret);
+        server.createContext("/token", exchange -> {
+            try (exchange) {
+                if (!basic.equals(exchange.getRequestHeaders().getFirst("Authorization"))) {
+                    exchange.sendResponseHeaders(401, -1);
+                    return;
+                }
+                byte[] body = DistributionJson.mapper().writeValueAsBytes(Map.of("access_token", "test-token", "expires_in", 3600));
+                exchange.sendResponseHeaders(200, body.length);
+                exchange.getResponseBody().write(body);
+            }
+        });
+        return server;
+    }
+
+    private enum FinalUploadScenario { COMPLETED, COMPLETION_REJECTED, SHUTDOWN_DURING_UPLOAD }
+
+    @Test
+    @ResourceLock(Resources.SYSTEM_PROPERTIES)
+    void finalUploadFailureStillCompletesTheFailedBuildAndRetainsTheJournal() throws Exception {
+        verifyFinalUploadFailure(FinalUploadScenario.COMPLETED);
+    }
+
+    @Test
+    @ResourceLock(Resources.SYSTEM_PROPERTIES)
+    void finalUploadAndCompletionFailuresFallBackToAuthenticatedAbort() throws Exception {
+        verifyFinalUploadFailure(FinalUploadScenario.COMPLETION_REJECTED);
+    }
+
+    @Test
+    @ResourceLock(Resources.SYSTEM_PROPERTIES)
+    void shutdownDuringFinalUploadAbortsOnce() throws Exception {
+        verifyFinalUploadFailure(FinalUploadScenario.SHUTDOWN_DURING_UPLOAD);
+    }
+
+    private void verifyFinalUploadFailure(FinalUploadScenario scenario) throws Exception {
+        var props = new Properties();
+        var server = coordinatorStub(props);
+        String url = props.getProperty(DistributionSettings.COORDINATOR_URL_PROPERTY);
+        String sessionId = "failed-final-upload";
+        String receipt = """
+                {"sessionId":"failed-final-upload","sessionLeaseMs":150,"placement":{"poolId":"pool","configurationRevision":1,
+                "ownershipGeneration":3,"startupState":"NOT_STARTED"}}
+                """;
+        var owner = new AtomicReference<String>();
+        var terminalOwner = new AtomicReference<String>();
+        var generation = new AtomicReference<String>();
+        var completed = new AtomicReference<CompleteSessionRequest>();
+        var credential = new AtomicReference<Path>();
+        var credentialAtCompletion = new AtomicReference<Boolean>();
+        var hook = new AtomicReference<Thread>();
+        var aborts = new AtomicInteger();
+        var uploading = new AtomicBoolean();
+        var renewedDuringUpload = new CountDownLatch(1);
+        var requests = Executors.newVirtualThreadPerTaskExecutor();
+        server.setExecutor(requests);
+        server.createContext("/api/v1/sessions", exchange -> {
+            try (exchange) {
+                String path = exchange.getRequestURI().getPath();
+                if (path.endsWith("/lease") && uploading.get()) renewedDuringUpload.countDown();
+                if (path.endsWith("/local-tests")) {
+                    uploading.set(true);
+                    try {
+                        renewedDuringUpload.await(2, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    if (scenario == FinalUploadScenario.SHUTDOWN_DURING_UPLOAD) hook.get().run();
+                    exchange.sendResponseHeaders(503, -1);
+                    return;
+                }
+                if (path.endsWith("/complete") || path.endsWith("/abort")) {
+                    terminalOwner.set(exchange.getRequestHeaders().getFirst("X-CTD-Owner"));
+                    generation.set(exchange.getRequestHeaders().getFirst("X-CTD-Owner-Generation"));
+                    credentialAtCompletion.set(Files.exists(credential.get()));
+                    if (path.endsWith("/abort")) {
+                        aborts.incrementAndGet();
+                    } else {
+                        var body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                        completed.set(DistributionJson.fromJson(body, CompleteSessionRequest.class));
+                        if (scenario == FinalUploadScenario.COMPLETION_REJECTED) {
+                            exchange.sendResponseHeaders(502, -1);
+                            return;
+                        }
+                    }
+                } else if (path.equals("/api/v1/sessions")) {
+                    owner.set(exchange.getRequestHeaders().getFirst("X-CTD-Owner"));
+                }
+                byte[] body = receipt.getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                exchange.getResponseBody().write(body);
+            }
+        });
+        server.start();
+        String previousHome = System.getProperty("user.home");
+        try {
+            System.setProperty("user.home", tempDir.toString());
+            var project = createSampleProject("module", tempDir);
+            props.setProperty(DistributionSettings.ENABLED_PROPERTY, "true");
+            props.setProperty(DistributionSettings.POOL_ID_PROPERTY, "pool");
+            var original = new IllegalStateException("Surefire fork failed");
+            var session = mockSession(List.of(project), props);
+            var mavenResult = new DefaultMavenExecutionResult();
+            if (scenario != FinalUploadScenario.COMPLETION_REJECTED) mavenResult.addException(original);
+            when(session.getResult()).thenReturn(mavenResult);
+            var participant = new TestDistributionLifecycleParticipant();
+            participant.afterProjectsRead(session);
+            var settings = ((Xpp3Dom) project.getBuild().getPlugins().getFirst().getConfiguration()).getChild("systemPropertyVariables");
+            credential.set(Path.of(value(settings, CoordinatorHttpClient.OWNER_FILE_PROPERTY)));
+            hook.set(participant.getShutdownHook());
+            var key = UUID.nameUUIDFromBytes((url + "\n" + sessionId).getBytes(StandardCharsets.UTF_8));
+            var journal = new ResultJournal(tempDir.resolve(".citrus/distribution-local-results").resolve(key.toString()).resolve("fork"));
+            var pending = journal.persist(WorkerWsMessage.TEST_EVENT, Map.of("partitionId", "local", "sessionId", sessionId,
+                    "localWorkerId", "mac", "testName", "test", "status", "PASSED"));
+            try {
+                participant.afterSessionEnd(session);
+            } finally {
+                if (participant.getShutdownHook() != null) participant.getShutdownHook().run();
+            }
+            if (scenario == FinalUploadScenario.SHUTDOWN_DURING_UPLOAD) {
+                assertThat(completed.get()).isNull();
+            } else {
+                assertThat(completed.get().buildFailed()).isTrue();
+                assertThat(completed.get().failureReason()).contains(scenario == FinalUploadScenario.COMPLETED
+                        ? original.getMessage() : "Final local test result upload failed");
+            }
+            assertThat(aborts.get()).isEqualTo(scenario == FinalUploadScenario.COMPLETED ? 0 : 1);
+            assertThat(renewedDuringUpload.getCount()).as("managed lease renewed during the blocked upload").isZero();
+            assertThat(terminalOwner.get()).isNotBlank().isEqualTo(owner.get());
+            assertThat(generation.get()).isEqualTo("3");
+            assertThat(credentialAtCompletion.get()).isTrue();
+            assertThat(credential.get()).doesNotExist();
+            List<WorkerWsMessage> unsent = new ArrayList<>();
+            journal.replay(unsent::add);
+            assertThat(unsent).containsExactly(pending);
+            var uploadFailure = mavenResult.getExceptions().getLast();
+            assertThat(uploadFailure).hasMessageContaining("503");
+            if (scenario == FinalUploadScenario.COMPLETION_REJECTED) {
+                assertThat(mavenResult.getExceptions()).containsExactly(uploadFailure);
+                assertThat(uploadFailure.getSuppressed()).singleElement()
+                        .satisfies(failure -> assertThat(failure).hasMessageContaining("502"));
+            } else {
+                assertThat(mavenResult.getExceptions()).containsExactly(original, uploadFailure);
+            }
+            assertThat(participant.getActiveSessionId()).isNull();
+            assertThat(participant.getShutdownHook()).isNull();
+        } finally {
+            restoreProperty("user.home", previousHome);
+            server.stop(0);
+            requests.close();
+        }
+    }
+
     @Test
     void shouldDescribeSurefireForkFailureWithoutStackFramesOrDuplicateLines() {
         String mojoMessage = "Failed to execute goal org.apache.maven.plugins:maven-surefire-plugin:3.5.6:test "
@@ -334,6 +509,19 @@ class TestDistributionMavenExtensionTest {
                         + "java.lang.NoClassDefFoundError: org/citrusframework/junit/jupiter/CitrusTestFactory\n"
                         + "org.apache.maven.surefire.booter.SurefireBooterForkException: There was an error in the forked process\n"
                         + "second");
+    }
+
+    @Test
+    void shouldShowDistributedFailureBeforeSurefireReportInstructions() {
+        String detail = "Distributed test execution failed for session sess-fixture: "
+                + "Coordinator HTTP 400 during submitWork: UNSATISFIABLE_POOL_CAPABILITIES";
+        String failure = "Failed to execute goal on project citrus-quarkus-it\n"
+                + "See " + "long-report-path/".repeat(300) + " for the individual test results.\n"
+                + "There was an error in the forked process\njava.lang.IllegalStateException: " + detail;
+
+        String reason = TestDistributionLifecycleParticipant.describeBuildFailure(List.of(new RuntimeException(failure)));
+
+        assertThat(reason).startsWith(detail + "\nFailed to execute goal on project citrus-quarkus-it").hasSize(4000);
     }
 
     @Test

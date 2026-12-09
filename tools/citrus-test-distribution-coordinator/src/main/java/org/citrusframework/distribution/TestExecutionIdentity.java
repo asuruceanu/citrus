@@ -28,6 +28,13 @@ public final class TestExecutionIdentity {
 
     private final Map<String, String> legacyKeyOwners = new HashMap<>();
 
+    /** A batch may resolve aliases tentatively before its writes commit. */
+    public TestExecutionIdentity copy() {
+        var copy = new TestExecutionIdentity();
+        copy.legacyKeyOwners.putAll(legacyKeyOwners);
+        return copy;
+    }
+
     /**
      * Identity of one test across attempts: work unit plus JUnit unique id when reported, otherwise work unit, class,
      * and display name. The unique id keeps parameterized and dynamic invocations with equal display names apart; the
