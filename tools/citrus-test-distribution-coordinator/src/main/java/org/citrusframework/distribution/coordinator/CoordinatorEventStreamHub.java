@@ -176,9 +176,9 @@ public final class CoordinatorEventStreamHub {
     }
 
     synchronized void finishSession(String type, String sessionId, long finishedAt, SessionStatus status,
-                                    SessionSummary summary, String reason, Map<String, Object> data) {
+                                    SessionSummary summary, String reason, Map<String, Object> data, List<PartitionRecord> endedPartitions) {
         var event = new CoordinatorEvent(0, type, sessionId, null, null, finishedAt, data);
-        long sequence = store.finishSession(event, status, summary, reason);
+        long sequence = store.finishSession(event, status, summary, reason, endedPartitions);
         broadcastEvent(new CoordinatorEvent(sequence, type, sessionId, null, null, finishedAt, data));
     }
 

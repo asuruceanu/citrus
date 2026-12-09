@@ -105,7 +105,12 @@ public interface DistributionStore extends AutoCloseable {
     void updateSessionStatus(String sessionId, SessionStatus status, long finishedAt, SessionSummary summary,
                              String failureReason);
 
-    long finishSession(CoordinatorEvent event, SessionStatus status, SessionSummary summary, String failureReason);
+    default long finishSession(CoordinatorEvent event, SessionStatus status, SessionSummary summary, String failureReason) {
+        return finishSession(event, status, summary, failureReason, List.of());
+    }
+
+    long finishSession(CoordinatorEvent event, SessionStatus status, SessionSummary summary, String failureReason,
+                       List<PartitionRecord> endedPartitions);
 
     /**
      * Updates the running summary only while the session is RUNNING. Returns whether a row changed.

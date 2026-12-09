@@ -3167,11 +3167,16 @@ class SessionCoordinatorTest {
         verifySiblingPlacement();
     }
 
-    private void verifySiblingPlacement() throws Exception {
+    private SessionCoordinator.WorkerBinding configureShardPools(int slots) throws Exception {
         var key = AgentPoolRegistry.issueKey("pool", "", 1);
-        var configuration = new JdbcWorkerReservationStore.Configuration("fake", "small", 1, Map.of(), Map.of(), 1, 600_000);
+        var configuration = new JdbcWorkerReservationStore.Configuration("fake", "small", 1, Map.of(), Map.of("maxSlotsPerWorker", Integer.toString(slots)), 1, 600_000);
         store.insertAgentPool(new AgentPoolRecord("pool", "Workers", Map.of(), 1, 1, 1), key.stored(), configuration);
         store.insertAgentPool(new AgentPoolRecord("second", "Other workers", Map.of(), 1, 1, 1), null, configuration);
+        startShardCoordinator();
+        return new SessionCoordinator.WorkerBinding("pool", key.stored().metadata().keyId());
+    }
+
+    private void startShardCoordinator() throws Exception {
         var services = java.nio.file.Files.createDirectories(tempDir.resolve("META-INF/services"));
         java.nio.file.Files.writeString(services.resolve("org.citrusframework.distribution.provisioning.WorkerProvisioner"),
                 FakeWorkerProvisioner.class.getName());
@@ -3181,6 +3186,10 @@ class SessionCoordinatorTest {
             coordinator = new SessionCoordinator(config, store, hub, WorkerProvisionerRegistry.load(loader));
             createdCoordinators.add(coordinator);
         }
+    }
+
+    private void verifySiblingPlacement() throws Exception {
+        var binding = configureShardPools(1);
         String secret = RegistrationKeyCrypto.generateSecret().secretKey();
         String endpoints = shard("endpoints", "group", "pool", "launcher", secret);
         String camel = shard("camel", "group", "pool", "launcher", secret);
@@ -3206,7 +3215,6 @@ class SessionCoordinatorTest {
         var continuity = RegistrationKeyCrypto.generateSecret();
         var registration = new WorkerRegisterPayload("runner", "host", "1", "pool", null, Map.of(), null,
                 false, null, "r", endpoints, "credential", continuity.sha256Hex());
-        var binding = new SessionCoordinator.WorkerBinding("pool", key.stored().metadata().keyId());
         var worker = new Worker("primary");
         coordinator.registerBoundWorker("primary", binding, registration, worker.received::add, () -> {});
         for (String unrelated : List.of(shard("another build", "group", "pool", "launcher", "A".repeat(43)),
@@ -3232,7 +3240,39 @@ class SessionCoordinatorTest {
         coordinator.completeSession(earlyFinish, null);
         assertThat(store.listPartitions(earlyFinish)).extracting(PartitionRecord::state).containsExactly(PartitionState.LOST);
         assertThat(worker.messagesOfType(WorkerWsMessage.PARTITION_CANCEL)).hasSize(1);
+        assertThat(ledger.requestRelease("r", now)).as("borrower completion preserves the execution hold").isFalse();
+        assertThat(ledger.borrowedSlots()).containsEntry("r", new JdbcWorkerReservationStore.BorrowedSlots(1, false));
+        submit(endpoints, "own-work", List.of(), List.of(), false, unit("endpoints"));
+        assertThat(ledger.placement(endpoints).receipt().startupState().name()).isEqualTo("WAITING");
+        worker.complete(interrupted, interrupted.attempt() + 1, List.of());
+        worker.heartbeat(interrupted.partitionId());
+        assertThat(worker.assignments()).hasSize(1);
+        assertThat(ledger.requestRelease("r", now)).isFalse();
         worker.complete(interrupted, interrupted.attempt(), List.of());
+        assertThat(ledger.placement(endpoints).receipt().startupState().name()).isEqualTo("READY");
+        var lenderWork = worker.lastAssignment();
+        assertThat(lenderWork.sessionId()).isEqualTo(endpoints);
+        worker.complete(lenderWork, lenderWork.attempt(), List.of());
+
+        String aborted = shard("abort", "group", "pool", "launcher", secret);
+        submit(aborted, "abort-work", List.of(), List.of(), false, unit("abort"));
+        var cancelled = worker.lastAssignment();
+        coordinator.abortSession(aborted, "launcher cancelled");
+        coordinator.handleWorkerDisconnect("primary");
+        assertThat(ledger.requestRelease("r", now)).as("disconnect is not a cancellation acknowledgement").isFalse();
+        coordinator.flushWritesForTest();
+        startShardCoordinator();
+        coordinator.restorePendingWork();
+        assertThat(ledger.requestRelease("r", now)).as("coordinator restart preserves the execution hold").isFalse();
+        worker = new Worker("restored");
+        coordinator.reconnectBoundWorker("restored", binding, registration,
+                new WorkerReconnectPayload("runner", endpoints, "r", continuity.secretKey()), worker.received::add, () -> {});
+        assertThat(worker.messagesOfType(WorkerWsMessage.PARTITION_CANCEL)).singleElement()
+                .satisfies(cancel -> assertThat(cancel.payload()).containsEntry("partitionId", cancelled.partitionId())
+                        .containsEntry("attempt", cancelled.attempt()));
+        assertThat(ledger.requestRelease("r", now)).isFalse();
+        worker.heartbeat(null);
+        assertThat(ledger.borrowedSlots()).doesNotContainKey("r");
         String late = "0000000000000000001-00000000-0000-0000-0000-000000000001";
         worker.send(WorkerWsMessage.TEST_EVENTS, passedBatch(interrupted, late, "closed"));
         assertThat(store.hasDelivery(late)).isFalse();
@@ -3261,7 +3301,7 @@ class SessionCoordinatorTest {
                 .isInstanceOf(org.citrusframework.distribution.store.JdbcBrowserSessionStore.Forbidden.class);
         replacement.complete(retry, retry.attempt(), List.of());
         assertThat(store.listPartitions(camel)).extracting(PartitionRecord::state).contains(PartitionState.COMPLETED);
-        assertThat(store.listPartitions(endpoints)).isEmpty();
+        assertThat(store.listPartitions(endpoints)).extracting(PartitionRecord::partitionId).containsExactly(lenderWork.partitionId());
         assertThat(ledger.requestRelease("r", now)).isTrue();
     }
 
@@ -3315,6 +3355,70 @@ class SessionCoordinatorTest {
         assertThat(overflow.assignments()).isEmpty();
         primary.complete(first, first.attempt(), List.of());
         assertThat(primary.lastAssignment().workUnits().getFirst().key()).isEqualTo("B");
+    }
+
+    @Test
+    void recoversBorrowedJournalOnItsOriginalSlotAfterLenderCloses() throws Exception {
+        var binding = configureShardPools(2);
+        String secret = RegistrationKeyCrypto.generateSecret().secretKey();
+        String lender = shard("endpoints", "group", "pool", "launcher", secret);
+        String borrower = shard("camel", "group", "pool", "launcher", secret);
+        long now = fixtureClock.get();
+        var ledger = store.workerReservations();
+        store.provisioningAudit().open("operation", "pool", lender, "launcher", "DEMAND", now);
+        assertThat(ledger.reserve("r", lender, "operation", "ACCEPTED", Map.of(), now)).isTrue();
+        assertThat(ledger.claimDispatch("r", now)).isTrue();
+        ledger.observe("r", "queued", new WorkerReservation.Result(WorkerReservation.State.QUEUED, "job", "",
+                Instant.ofEpochMilli(now)));
+        assertThat(ledger.authorizeRegistration("r", "pool", "job", "1", SessionService.digest("credential"),
+                now + 60_000, now)).isTrue();
+
+        var continuity = RegistrationKeyCrypto.generateSecret();
+        var primary = new WorkerRegisterPayload("runner", "host", "1", "pool", null, Map.of(), null, false,
+                null, "r", lender, "credential", continuity.sha256Hex());
+        var overflow = new WorkerRegisterPayload("runner", "host", "1", "pool", null, Map.of(), null, true,
+                null, "r", lender, "credential", continuity.sha256Hex());
+        var original = new Worker("primary");
+        coordinator.registerBoundWorker("primary", binding, primary, original.received::add, () -> {});
+        var otherSlot = new Worker("overflow");
+        coordinator.registerBoundWorker("overflow", binding, overflow, otherSlot.received::add, () -> {});
+        coordinator.handleWorkerDisconnect("overflow");
+        submit(borrower, "work", List.of(), List.of(), false, unit("camel"));
+        var interrupted = original.lastAssignment();
+        coordinator.completeSession(lender, null);
+        coordinator.handleWorkerDisconnect("primary");
+        assertThat(ledger.requestRelease("r", now)).isFalse();
+
+        var resume = new WorkerReconnectPayload("runner", lender, "r", continuity.secretKey());
+        var rejected = new Worker("rejected");
+        coordinator.registerBoundWorker("rejected", binding, primary, rejected.received::add, () -> rejected.closed = true);
+        assertRejected(rejected, "INVALID_REGISTRATION_KEY");
+        var parked = new Worker("parked");
+        coordinator.reconnectBoundWorker("parked", binding, overflow, resume, parked.received::add, () -> {});
+        assertThat(parked.received).extracting(WorkerWsMessage::type).containsExactly(WorkerWsMessage.WORKER_REGISTERED);
+        var resumed = new Worker("resumed");
+        coordinator.reconnectBoundWorker("resumed", binding, primary, resume, resumed.received::add, () -> {});
+        assertThat(resumed.received).extracting(WorkerWsMessage::type).containsExactly(WorkerWsMessage.WORKER_REGISTERED);
+        String delivery = "0000000000000000001-00000000-0000-0000-0000-000000000001";
+        parked.send(WorkerWsMessage.TEST_EVENTS, passedBatch(interrupted, delivery, "wrong slot"));
+        assertThat(store.hasDelivery(delivery)).isFalse();
+        assertThat(parked.messagesOfType(WorkerWsMessage.RESULT_ACK)).isEmpty();
+        assertThat(parked.assignments()).isEmpty();
+        resumed.send(WorkerWsMessage.TEST_EVENTS, passedBatch(interrupted, delivery, "journaled"));
+        assertThat(store.hasDelivery(delivery)).isTrue();
+        assertThat(store.listTestExecutions(borrower)).extracting(TestExecutionRecord::testName).containsExactly("journaled");
+        assertThat(store.listTestExecutions(lender)).isEmpty();
+        assertThat(resumed.messagesOfType(WorkerWsMessage.RESULT_ACK)).hasSize(1);
+        assertThat(resumed.assignments()).isEmpty();
+
+        fixtureClock.addAndGet(60_001);
+        String expired = "0000000000000000002-00000000-0000-0000-0000-000000000002";
+        resumed.send(WorkerWsMessage.TEST_EVENTS, passedBatch(interrupted, expired, "expired"));
+        assertThat(store.hasDelivery(expired)).isFalse();
+        coordinator.handleWorkerDisconnect("resumed");
+        coordinator.reconnectBoundWorker("rejected", binding, primary, resume, rejected.received::add, () -> {});
+        assertThat(rejected.messagesOfType(WorkerWsMessage.WORKER_REJECTED)).hasSize(2);
+        assertThat(ledger.requestRelease("r", fixtureClock.get())).isTrue();
     }
 
     @Test

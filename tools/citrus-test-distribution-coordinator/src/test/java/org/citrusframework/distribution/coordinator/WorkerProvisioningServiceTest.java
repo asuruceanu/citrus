@@ -218,6 +218,59 @@ class WorkerProvisioningServiceTest {
     }
 
     @Test
+    void provisionsForLenderDemandUsingOnlySlotsAvailableDuringSiblingAssignments() {
+        verifyBorrowedCapacity(1, List.of(false), false, 2);
+        verifyBorrowedCapacity(2, List.of(true), true, 2);
+        verifyBorrowedCapacity(2, List.of(false, false), false, 2);
+        verifyBorrowedCapacity(2, List.of(false), true, 1);
+        verifyBorrowedCapacity(2, List.of(true), false, 1);
+    }
+
+    private void verifyBorrowedCapacity(int slots, List<Boolean> borrowedIsolation, boolean localIsolated, int expectedRunners) {
+        try (var db = database("fake", Map.of("maxSlotsPerWorker", Integer.toString(slots)), 3)) {
+            for (String session : List.of("endpoints", "camel")) {
+                var record = new BuildSessionRecord(session, session, "main", "abc", SessionStatus.RUNNING,
+                        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, List.of(), "group");
+                db.createManagedSession(record, 1, "history", 0, "launcher",
+                        new DistributionStore.SessionBinding("pool", 1, "owner", 1_000_000, false, "build"));
+            }
+            var service = service(db);
+            service.prewarm("endpoints");
+            service.reconcile();
+            var ledger = db.workerReservations();
+            var slot = ledger.outstanding().getFirst();
+            String id = slot.reservation().reservationId();
+            assertThat(ledger.authorizeRegistration(id, "pool", slot.handle(), "1", SessionService.digest("secret"),
+                    provider.now + 1000, provider.now)).isTrue();
+            var caps = Map.of("os", "linux");
+            for (int index = 0; index < borrowedIsolation.size(); index++) {
+                boolean overflow = index > 0;
+                var worker = new WorkerRegisterPayload("runner", "host", "v", "pool", null, caps, null, overflow,
+                        null, id, "endpoints", "secret", "a".repeat(64));
+                assertThat(ledger.register("pool", worker, provider.now)).isNotNull();
+                String partition = "borrowed-" + index;
+                var unit = new WorkUnitSpec(partition, "Example", null, null, caps, 10, List.of(), borrowedIsolation.get(index));
+                saveSubmission(db, "camel", partition, List.of(new PartitionRecord(partition, "camel", null,
+                        PartitionState.PENDING, 0, 10, 0, 0, caps, List.of(unit))));
+                var assignment = new PartitionRecord(partition, "camel", "runner", PartitionState.ASSIGNED, 1,
+                        10, 0, 0, caps, List.of(unit));
+                assertThat(ledger.assignBorrowed("endpoints", id, 1, overflow, assignment, Map.of(), provider.now)).isTrue();
+                if (!overflow) {
+                    db.savePartition(new PartitionRecord(partition, "camel", "runner", PartitionState.RUNNING, 1,
+                            10, 1, 0, caps, List.of(unit)));
+                }
+            }
+
+            var local = new WorkUnitSpec("local", "Example", null, null, caps, 10, List.of(), localIsolated);
+            saveSubmission(db, "endpoints", "endpoint-work", List.of(new PartitionRecord("local", "endpoints", null,
+                    PartitionState.PENDING, 0, 10, 0, 0, caps, List.of(local))));
+            service.reconcile();
+            assertThat(ledger.outstanding()).hasSize(expectedRunners)
+                    .allMatch(r -> r.reservation().sessionId().equals("endpoints") && r.offersCapacity());
+        }
+    }
+
+    @Test
     void recordsBorrowedCapacityOnceAndAuditsOperatorReconciliation() {
         try (var db = database()) {
             var service = service(db);

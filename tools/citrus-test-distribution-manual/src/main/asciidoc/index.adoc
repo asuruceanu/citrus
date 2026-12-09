@@ -451,7 +451,10 @@ Custom launchers can generate the secret once with Python's `secrets.token_urlsa
 outputs and logs. Sessions can share managed workers only with the same secret, authenticated launcher principal,
 run group and pool. Without the secret, each session uses its own reservations. A borrowed partition's inputs,
 reports and retry budget belong to the submitting session. When a reservation owner finishes, an active borrowed
-attempt can finish before the coordinator releases the worker.
+attempt can finish before the coordinator releases the worker. If the worker disconnects during that attempt,
+its original slot has up to one minute to reconnect and report journaled results while the submitting session is open.
+If the submitting session finishes first, the slot remains occupied until the worker confirms cancellation or the
+provider reports that the worker has terminated.
 
 The slowest shard sets the wall time of the whole run. The coordinator can only schedule what Maven has already
 submitted, so near the end a single shard often runs alone while other workers sit idle. Balance the shards by the

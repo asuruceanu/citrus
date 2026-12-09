@@ -574,10 +574,14 @@ public class JdbcDistributionStore implements DistributionStore {
 
     @Override
     public long finishSession(CoordinatorEvent event, SessionStatus status, SessionSummary summary,
-                              String failureReason) {
+                              String failureReason, List<PartitionRecord> endedPartitions) {
         try (Connection conn = connection()) {
             conn.setAutoCommit(false);
             updateSessionStatus(conn, event.sessionId(), status, event.timestamp(), summary, failureReason);
+            holdBorrowedCancellations(conn, event.sessionId(), null);
+            for (PartitionRecord partition : endedPartitions) {
+                savePartition(conn, partition);
+            }
             JdbcAccountStore.update(conn, """
                     UPDATE dist_partitions SET state='LOST',finished_at=?,error_message='Borrowing session finished'
                     WHERE session_id=? AND borrowed_reservation_id IS NOT NULL AND state IN ('ASSIGNED','RUNNING')
@@ -588,6 +592,22 @@ public class JdbcDistributionStore implements DistributionStore {
             return sequence;
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to finish session " + event.sessionId(), e);
+        }
+    }
+
+    /** Keep the execution hold and terminal partition transition in the same transaction. */
+    private static void holdBorrowedCancellations(Connection conn, String sessionId, String partitionId) throws SQLException {
+        String sql = """
+                INSERT INTO dist_borrowed_cancellations (reservation_id, overflow_slot, partition_id, session_id, attempt)
+                SELECT p.borrowed_reservation_id, p.borrowed_overflow_slot, p.partition_id, p.session_id, p.attempt
+                FROM dist_partitions p JOIN dist_worker_reservations r ON r.reservation_id=p.borrowed_reservation_id
+                WHERE p.session_id=? AND p.state IN ('ASSIGNED','RUNNING') AND r.terminated_at IS NULL
+                    AND p.borrowed_overflow_slot IS NOT NULL
+                """;
+        if (partitionId == null) {
+            JdbcAccountStore.update(conn, sql, sessionId);
+        } else {
+            JdbcAccountStore.update(conn, sql + " AND p.partition_id=?", sessionId, partitionId);
         }
     }
 
@@ -1700,8 +1720,22 @@ public class JdbcDistributionStore implements DistributionStore {
                     }
                 }
             }
+            if (("partition.requeued".equals(event.type()) || "partition.lost".equals(event.type()))
+                    && Boolean.TRUE.equals(event.data().get("cancelBorrowedAttempt"))) {
+                holdBorrowedCancellations(conn, event.sessionId(), event.partitionId());
+            }
             for (PartitionRecord partition : partitions) {
                 savePartition(conn, partition);
+                if (partition.state() == PartitionState.LOST && !Boolean.TRUE.equals(event.data().get("cancelBorrowedAttempt"))) {
+                    // A closed lender cannot admit this slot again normally. Keep a fixed replay window for its journal.
+                    JdbcAccountStore.update(conn, """
+                            UPDATE dist_partitions SET borrowed_recovery_until=?
+                            WHERE partition_id=? AND attempt=? AND borrowed_recovery_until IS NULL AND borrowed_reservation_id IN (
+                                SELECT r.reservation_id FROM dist_worker_reservations r JOIN dist_session_placement l
+                                ON l.session_id=r.session_id WHERE l.admission_closed)
+                            """, partition.finishedAt() + java.util.concurrent.TimeUnit.MINUTES.toMillis(1),
+                            partition.partitionId(), partition.attempt());
+                }
             }
             long sequence = insertEvent(conn, event, deliveryId);
             JdbcProvisioningAuditStore.partitionTransition(conn, event, sequence);

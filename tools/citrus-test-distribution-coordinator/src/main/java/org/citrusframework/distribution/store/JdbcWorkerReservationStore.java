@@ -461,6 +461,35 @@ public final class JdbcWorkerReservationStore {
         });
     }
 
+    public record BorrowedSlots(int count, boolean isolated) {
+        public static final BorrowedSlots NONE = new BorrowedSlots(0, false);
+    }
+
+    public Map<String, BorrowedSlots> borrowedSlots() {
+        return store.transact("read borrowed worker slots", conn -> {
+            try (var stmt = conn.prepareStatement("""
+                    SELECT p.borrowed_reservation_id,p.work_units_json FROM dist_partitions p
+                    WHERE p.borrowed_reservation_id IS NOT NULL AND p.state IN ('ASSIGNED','RUNNING')
+                    UNION ALL
+                    SELECT c.reservation_id,p.work_units_json FROM dist_borrowed_cancellations c
+                    JOIN dist_partitions p ON p.partition_id=c.partition_id AND p.attempt=c.attempt
+                    """); var rows = stmt.executeQuery()) {
+                var slots = new java.util.HashMap<String, BorrowedSlots>();
+                while (rows.next()) {
+                    String reservation = rows.getString(1);
+                    var previous = slots.getOrDefault(reservation, BorrowedSlots.NONE);
+                    slots.put(reservation, new BorrowedSlots(previous.count() + 1,
+                            previous.isolated() || containsIsolatedWork(rows.getString(2))));
+                }
+                return slots;
+            }
+        });
+    }
+
+    private static boolean containsIsolatedWork(String units) {
+        return units != null && !units.isBlank() && DistributionJson.fromJson(units, WORK_UNITS).stream().anyMatch(WorkUnitSpec::isolated);
+    }
+
     public List<Demand> demand(Placement placement, long now) {
         return store.transact("read live worker demand", conn -> {
             String session = placement.sessionId();
@@ -482,12 +511,7 @@ public final class JdbcWorkerReservationStore {
                     while (rows.next()) {
                         String id = rows.getString(1);
                         runnable.put(id, DistributionJson.fromJson(rows.getString(2), REQUIREMENTS));
-                        if (sharing) {
-                            String units = rows.getString(3);
-                            if (units != null && !units.isBlank() && DistributionJson.fromJson(units, WORK_UNITS).stream().anyMatch(WorkUnitSpec::isolated)) {
-                                isolated.add(id);
-                            }
-                        }
+                        if (sharing && containsIsolatedWork(rows.getString(3))) isolated.add(id);
                     }
                 }
             }
@@ -597,7 +621,7 @@ public final class JdbcWorkerReservationStore {
         });
     }
 
-    public record Admission(String providerId, long generation, boolean draining) {
+    public record Admission(String providerId, long generation, boolean draining, boolean recoveryOnly) {
     }
 
     /** Attribute HTTP handshake evidence only after the pool key and reservation binding match. */
@@ -704,7 +728,7 @@ public final class JdbcWorkerReservationStore {
                 startupEvent(conn, events, worker.sessionId(), WorkerStartupState.READY, now);
             }
             evidenceOnce(conn, operation, worker.reservationId(), JdbcProvisioningAuditStore.Step.REGISTERED, false, now);
-            return admission(conn, p.config().providerId(), worker.reservationId(), generation);
+            return admission(conn, p.config().providerId(), worker.reservationId(), generation, false);
         });
     }
 
@@ -713,8 +737,11 @@ public final class JdbcWorkerReservationStore {
         return store.transact("resume authenticated worker", conn -> {
             lockSession(conn, worker.sessionId());
             Placement p = placement(conn, worker.sessionId());
-            if (p == null || p.closed() || waitingExpired(p, now) || !pool.equals(p.receipt().poolId())
+            if (p == null || !pool.equals(p.receipt().poolId())
                     || !CapabilityMatcher.matches(p.config().capabilities(), worker.capabilities())) return null;
+            if (p.closed() ? !hasRetainedReservation(conn, worker.reservationId(), now) : waitingExpired(p, now)) {
+                return null;
+            }
             String generation = generationColumn(worker.overflowSlot());
             int changed = update(conn, """
                     UPDATE dist_worker_reservations SET %s=%s+1
@@ -723,18 +750,39 @@ public final class JdbcWorkerReservationStore {
                     """.formatted(generation, generation, generation), worker.reservationId(), worker.sessionId(), pool,
                     worker.workerId(), verifier);
             if (changed == 0) return null;
-            return admission(conn, p.config().providerId(), worker.reservationId(), generation);
+            return admission(conn, p.config().providerId(), worker.reservationId(), generation, p.closed());
         });
     }
 
-    private static Admission admission(Connection conn, String providerId, String reservation, String generationColumn)
-            throws SQLException {
+    private static final String RECOVERABLE_BORROWS = """
+            SELECT p.partition_id FROM dist_partitions p
+            JOIN dist_session_placement b ON p.session_id=b.session_id AND NOT b.admission_closed
+            WHERE p.borrowed_reservation_id=?
+                AND (p.state IN ('ASSIGNED','RUNNING') OR p.borrowed_recovery_until>?)
+            """;
+
+    // The two slot processes share a lifetime. Either previously redeemed slot may reconnect while
+    // the reservation is retained, but only the slot that ran an attempt may deliver its results.
+    private static boolean hasRetainedReservation(Connection conn, String reservation, long now) throws SQLException {
+        return value(conn, RECOVERABLE_BORROWS, reservation, now) != null || value(conn, """
+                SELECT partition_id FROM dist_borrowed_cancellations WHERE reservation_id=?
+                """, reservation) != null;
+    }
+
+    public boolean mayRecoverAttempt(String reservation, boolean overflow, String partition, int attempt, long now) {
+        return store.transact("check borrowed journal recovery", conn -> value(conn, RECOVERABLE_BORROWS
+                + " AND p.borrowed_overflow_slot=? AND p.partition_id=? AND p.attempt=?",
+                reservation, now, overflow, partition, attempt) != null);
+    }
+
+    private static Admission admission(Connection conn, String providerId, String reservation, String generationColumn,
+                                       boolean recoveryOnly) throws SQLException {
         try (var query = conn.prepareStatement("SELECT " + generationColumn
                 + ", operator_draining FROM dist_worker_reservations WHERE reservation_id=?")) {
             query.setString(1, reservation);
             try (var row = query.executeQuery()) {
                 row.next();
-                return new Admission(providerId, row.getLong(1), row.getBoolean(2));
+                return new Admission(providerId, row.getLong(1), row.getBoolean(2), recoveryOnly);
             }
         }
     }
@@ -784,8 +832,10 @@ public final class JdbcWorkerReservationStore {
             if (siblingLauncher(conn, session, lender, now) == null || !currentBinding(conn, reservation, lender,
                     assignment.workerId(), generation, overflow, null)) return false;
             store.savePartition(conn, assignment);
-            update(conn, "UPDATE dist_partitions SET borrowed_reservation_id=? WHERE partition_id=? AND attempt=?",
-                    reservation, assignment.partitionId(), assignment.attempt());
+            update(conn, """
+                    UPDATE dist_partitions SET borrowed_reservation_id=?,borrowed_overflow_slot=?
+                    WHERE partition_id=? AND attempt=?
+                    """, reservation, overflow, assignment.partitionId(), assignment.attempt());
             if (update(conn, """
                     UPDATE dist_session_placement SET startup_state='READY',startup_changed_at=?
                     WHERE session_id=? AND startup_state='WAITING' AND NOT admission_closed
@@ -820,7 +870,7 @@ public final class JdbcWorkerReservationStore {
                 JOIN dist_session_placement target ON target.session_id=? AND NOT target.admission_closed
                 WHERE r.reservation_id=? AND r.session_id=? AND r.worker_id=? AND r.%s=?
                     AND r.registered_at IS NOT NULL AND r.terminated_at IS NULL AND r.cancel_requested_at IS NULL
-                    AND p.startup_state IN ('READY','NOT_STARTED')
+                    AND (p.startup_state IN ('READY','NOT_STARTED') OR (p.admission_closed AND p.session_id<>target.session_id))
                     AND (CAST(? AS BOOLEAN) OR NOT r.operator_draining)
                 """.formatted(generationColumn(overflowSlot)), resultSession == null ? session : resultSession,
                 reservation, session, worker, generation, resultSession != null) != null;
@@ -878,6 +928,8 @@ public final class JdbcWorkerReservationStore {
                     WHERE reservation_id=? AND demand_tier IN ('ESTIMATED','PREWARM') AND cancel_requested_at IS NULL
                         AND terminated_at IS NULL AND NOT EXISTS (
                             SELECT 1 FROM dist_partitions p WHERE p.session_id=? AND p.state IN ('PENDING','ASSIGNED','RUNNING'))
+                        AND NOT EXISTS (SELECT 1 FROM dist_borrowed_cancellations c
+                            WHERE c.reservation_id=dist_worker_reservations.reservation_id)
                         AND NOT EXISTS (SELECT 1 FROM dist_provisioning_events WHERE reservation_id=? AND step_code='FIRST_ASSIGNMENT')
                     """, now, now, reservationId, session, reservationId);
             if (changed == 1) {
@@ -885,6 +937,46 @@ public final class JdbcWorkerReservationStore {
                 event(conn, operation, reservationId, JdbcProvisioningAuditStore.Step.RELEASE_REQUESTED, now);
             }
             return changed == 1;
+        });
+    }
+
+    public record BorrowedCancellation(String sessionId, String partitionId, int attempt) {}
+
+    public BorrowedCancellation borrowedCancellation(String reservation, boolean overflow) {
+        return store.transact("read borrowed cancellation", conn -> {
+            try (var query = conn.prepareStatement("""
+                    SELECT session_id,partition_id,attempt FROM dist_borrowed_cancellations
+                    WHERE reservation_id=? AND overflow_slot=?
+                    """)) {
+                query.setString(1, reservation);
+                query.setBoolean(2, overflow);
+                try (var row = query.executeQuery()) {
+                    return row.next() ? new BorrowedCancellation(row.getString(1), row.getString(2), row.getInt(3)) : null;
+                }
+            }
+        });
+    }
+
+    public void confirmCancellation(String reservation, String lender, boolean overflow, long generation,
+                                    String partition, int attempt, boolean eligible, long now) {
+        withStartupEvents("acknowledge worker cancellation", (conn, events) -> {
+            // A finished session may already have been deleted while its reservation awaited this acknowledgement.
+            value(conn, "SELECT session_id FROM dist_sessions WHERE session_id=? FOR UPDATE", lender);
+            if (value(conn, "SELECT reservation_id FROM dist_worker_reservations WHERE reservation_id=? AND session_id=? AND "
+                    + generationColumn(overflow) + "=? FOR UPDATE", reservation, lender, generation) == null) return null;
+            update(conn, """
+                    DELETE FROM dist_borrowed_cancellations
+                    WHERE reservation_id=? AND overflow_slot=? AND partition_id=? AND attempt=?
+                    """, reservation, overflow, partition, attempt);
+            if (eligible && update(conn, """
+                    UPDATE dist_session_placement SET startup_state='READY',startup_changed_at=?
+                    WHERE session_id=? AND NOT admission_closed AND startup_state='WAITING' AND registration_deadline>?
+                    AND EXISTS (SELECT 1 FROM dist_worker_reservations r WHERE r.reservation_id=?
+                        AND r.terminated_at IS NULL AND r.cancel_requested_at IS NULL AND NOT r.operator_draining)
+                    """, now, lender, now, reservation) == 1) {
+                startupEvent(conn, events, lender, WorkerStartupState.READY, now);
+            }
+            return null;
         });
     }
 
@@ -896,9 +988,14 @@ public final class JdbcWorkerReservationStore {
                         terminated_at=CASE WHEN dispatch_claimed_at IS NULL THEN CAST(? AS BIGINT) ELSE terminated_at END,
                         provider_state=CASE WHEN dispatch_claimed_at IS NULL THEN 'ABSENT' ELSE provider_state END
                     WHERE reservation_id=? AND cancel_requested_at IS NULL AND terminated_at IS NULL
+                        AND NOT EXISTS (SELECT 1 FROM dist_borrowed_cancellations c
+                            WHERE c.reservation_id=dist_worker_reservations.reservation_id)
                         AND NOT EXISTS (SELECT 1 FROM dist_partitions p
                             WHERE p.borrowed_reservation_id=dist_worker_reservations.reservation_id AND p.state IN ('ASSIGNED','RUNNING'))
-                    """, now, now, reservationId);
+                        AND NOT EXISTS (SELECT 1 FROM dist_partitions p
+                            JOIN dist_session_placement b ON b.session_id=p.session_id AND NOT b.admission_closed
+                            WHERE p.borrowed_reservation_id=dist_worker_reservations.reservation_id AND p.borrowed_recovery_until>?)
+                    """, now, now, reservationId, now);
             if (changed == 1) {
                 event(conn, operation, reservationId, JdbcProvisioningAuditStore.Step.RELEASE_REQUESTED, now);
             }
@@ -927,6 +1024,9 @@ public final class JdbcWorkerReservationStore {
                     """, result.state().name(), result.handle(), observed, terminal ? observed : null, observed + retryDelay, result.state().name(),
                     observed, reservationId, observed);
             if (changed == 1) {
+                if (terminal) {
+                    update(conn, "DELETE FROM dist_borrowed_cancellations WHERE reservation_id=?", reservationId);
+                }
                 if (result.reason() == WorkerReservation.Diagnostic.RETRY_BEFORE_DISPATCH) {
                     update(conn, """
                             UPDATE dist_worker_reservations SET dispatch_claimed_at=NULL,
