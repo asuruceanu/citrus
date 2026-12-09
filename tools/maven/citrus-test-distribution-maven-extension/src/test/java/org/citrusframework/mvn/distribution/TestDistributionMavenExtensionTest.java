@@ -21,6 +21,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -32,7 +33,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
-import com.sun.net.httpserver.HttpServer;
+import com.sun.net.httpserver.HttpsConfigurator;
+import com.sun.net.httpserver.HttpsServer;
 
 import org.citrusframework.testsupport.PostgresTestDatabase;
 import org.apache.maven.execution.DefaultMavenExecutionResult;
@@ -185,7 +187,8 @@ class TestDistributionMavenExtensionTest {
     @ResourceLock(Resources.SYSTEM_PROPERTIES)
     void shouldOmitMaxPartitionSizeWhenUnsetAndPropagateMinRemoteThresholds() throws Exception {
         AtomicReference<CreateSessionRequest> created = new AtomicReference<>();
-        HttpServer coordinator = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        Properties userProps = new Properties();
+        var coordinator = coordinatorStub(userProps);
         coordinator.createContext("/api/v1/sessions", exchange -> {
             try (exchange) {
                 if (exchange.getRequestURI().getPath().equals("/api/v1/sessions")) {
@@ -206,9 +209,7 @@ class TestDistributionMavenExtensionTest {
         root.setFile(tempDir.resolve("pom.xml").toFile());
         root.getProperties().setProperty(DistributionSettings.MIN_REMOTE_DURATION_MS_PROPERTY, "3000");
         root.getProperties().setProperty(DistributionSettings.MIN_REMOTE_COLD_UNITS_PROPERTY, "2");
-        Properties userProps = new Properties();
         userProps.setProperty(DistributionSettings.ENABLED_PROPERTY, "true");
-        userProps.setProperty(DistributionSettings.COORDINATOR_URL_PROPERTY, "http://127.0.0.1:" + coordinator.getAddress().getPort());
         userProps.setProperty(DistributionSettings.MIN_REMOTE_DURATION_MS_PROPERTY, "2000");
         MavenSession session = mockSession(List.of(project), userProps);
         when(session.getAllProjects()).thenReturn(List.of(root, project));
@@ -327,6 +328,29 @@ class TestDistributionMavenExtensionTest {
         }
     }
 
+    private static HttpsServer coordinatorStub(Properties clientProperties) throws Exception {
+        var server = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setHttpsConfigurator(new HttpsConfigurator(AuthenticatedTestCluster.serverTlsContext));
+        String clientId = "test-launcher";
+        String secret = UUID.randomUUID().toString();
+        String basic = "Basic " + Base64.getEncoder().encodeToString((clientId + ":" + secret).getBytes(StandardCharsets.UTF_8));
+        clientProperties.setProperty(DistributionSettings.COORDINATOR_URL_PROPERTY, "https://127.0.0.1:" + server.getAddress().getPort());
+        clientProperties.setProperty(DistributionSettings.CI_CLIENT_ID_PROPERTY, clientId);
+        clientProperties.setProperty(DistributionSettings.CI_CLIENT_SECRET_PROPERTY, secret);
+        server.createContext("/token", exchange -> {
+            try (exchange) {
+                if (!basic.equals(exchange.getRequestHeaders().getFirst("Authorization"))) {
+                    exchange.sendResponseHeaders(401, -1);
+                    return;
+                }
+                byte[] body = DistributionJson.mapper().writeValueAsBytes(Map.of("access_token", "test-token", "expires_in", 3600));
+                exchange.sendResponseHeaders(200, body.length);
+                exchange.getResponseBody().write(body);
+            }
+        });
+        return server;
+    }
+
     private enum FinalUploadScenario { COMPLETED, COMPLETION_REJECTED, SHUTDOWN_DURING_UPLOAD }
 
     @Test
@@ -348,8 +372,9 @@ class TestDistributionMavenExtensionTest {
     }
 
     private void verifyFinalUploadFailure(FinalUploadScenario scenario) throws Exception {
-        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        String url = "http://127.0.0.1:" + server.getAddress().getPort();
+        var props = new Properties();
+        var server = coordinatorStub(props);
+        String url = props.getProperty(DistributionSettings.COORDINATOR_URL_PROPERTY);
         String sessionId = "failed-final-upload";
         String receipt = """
                 {"sessionId":"failed-final-upload","sessionLeaseMs":150,"placement":{"poolId":"pool","configurationRevision":1,
@@ -409,9 +434,7 @@ class TestDistributionMavenExtensionTest {
         try {
             System.setProperty("user.home", tempDir.toString());
             var project = createSampleProject("module", tempDir);
-            var props = new Properties();
             props.setProperty(DistributionSettings.ENABLED_PROPERTY, "true");
-            props.setProperty(DistributionSettings.COORDINATOR_URL_PROPERTY, url);
             props.setProperty(DistributionSettings.POOL_ID_PROPERTY, "pool");
             var original = new IllegalStateException("Surefire fork failed");
             var session = mockSession(List.of(project), props);
