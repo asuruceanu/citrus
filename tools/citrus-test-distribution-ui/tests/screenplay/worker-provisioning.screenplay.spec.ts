@@ -60,6 +60,10 @@ it('opens the submitted Maven settings for the chosen run without following the 
   await it.expect(dialog).toContainText('Value hidden');
   await dialog.getByLabel('Shard').selectOption({index:1});
   await it.expect(dialog).toContainText('shard-two');
+  await it.expect(dialog).toContainText('Test JVM properties');
+  await it.expect(dialog).toContainText('first-remote-work');
+  await it.expect(dialog).toContainText('-DskipITs');
+  await it.expect(dialog).toContainText('Value hidden');
   await it.expect(dialog).not.toContainText('LPT');
   await dialog.getByRole('button', {name:'Close'}).click();
   await it.expect(group).toBeFocused();

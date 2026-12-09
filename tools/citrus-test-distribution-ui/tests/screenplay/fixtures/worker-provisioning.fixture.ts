@@ -24,7 +24,8 @@ export async function serveRetryOrigins(page: Page, git: { gitBranch?: string, g
     {...session,sessionId:'shard-two',runGroup:'mixed-build'}]}));
   await page.route('**/api/v1/sessions/*/maven-submission', r => r.fulfill({json:
     r.request().url().includes('/shard-one/') ? {projects:'core/citrus-base',noTransferProgress:true,properties:{
-      'citrus.test.distribution.partitionPolicy':'LPT','custom.password':'[hidden]'}} : null}));
+      'citrus.test.distribution.partitionPolicy':'LPT','custom.password':'[hidden]'}} : r.request().url().includes('/shard-two/') ?
+      {workSubmissionId:'first-remote-work',properties:{skipITs:'true','private.setting':'[hidden]'}} : null}));
   await page.route('**/api/v1/workers', r => r.fulfill({json:workers}));
   await page.route('**/api/v1/sessions/sess-origin', r => r.fulfill({json:{session, partitions, tests:[], workspaceChanges:[]}}));
 }

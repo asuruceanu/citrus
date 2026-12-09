@@ -330,6 +330,23 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    void showsRecordedWorkPropertiesWhenTheMavenSnapshotIsMissing() {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:work_submission_properties", "SA", "")) {
+            store.initialize();
+            store.saveSession(new BuildSessionRecord("s", "core", "main", "abc", SessionStatus.RUNNING,
+                    1, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+            var request = new org.citrusframework.distribution.model.SubmitWorkRequest("sub", "module", List.of(),
+                    Map.of("skipITs", "true", "private.setting", "secret"), List.of(unit("A", 1L)), 0, 0);
+            var response = new org.citrusframework.distribution.model.SubmitWorkResponse("sub", 1, List.of("p"), 0, 0);
+            store.saveWorkSubmission(new DistributionStore.RecoverableWork("s", request, response, 1), List.of(),
+                    List.of(), new CoordinatorEvent(0, "work.submitted", "s", null, null, 1, Map.of()));
+            assertThat(store.findMavenSubmission("s")).hasValueSatisfying(snapshot ->
+                    assertThat(snapshot.properties()).containsEntry("skipITs", "true")
+                            .containsEntry("private.setting", "[hidden]"));
+        }
+    }
+
+    @Test
     void persistsLendingPreferencesWithTheSubmissionAndDeletesThemWithTheSession() {
         String url = newDatabaseUrl();
         var request = new org.citrusframework.distribution.model.SubmitWorkRequest("sub", "core", List.of(), Map.of(),

@@ -613,8 +613,23 @@ public class JdbcDistributionStore implements DistributionStore {
             query.setString(1, sessionId);
             try (ResultSet rows = query.executeQuery()) {
                 String json = rows.next() ? rows.getString(1) : null;
-                return json == null ? Optional.empty() : Optional.of(DistributionJson.fromJson(json, MavenSubmission.class));
+                if (json != null) return Optional.of(DistributionJson.fromJson(json, MavenSubmission.class));
             }
+            try (var submissions = conn.prepareStatement("""
+                    SELECT submission_id, request_json FROM dist_work_submissions
+                    WHERE session_id=? AND request_json IS NOT NULL ORDER BY recorded_at, submission_id
+                    """)) {
+                submissions.setString(1, sessionId);
+                try (var rows = submissions.executeQuery()) {
+                    while (rows.next()) {
+                        var work = DistributionJson.fromJson(rows.getString(2), SubmitWorkRequest.class);
+                        if (work.systemProperties() != null && !work.systemProperties().isEmpty()) {
+                            return Optional.of(new MavenSubmission(work.systemProperties(), null, false, false, rows.getString(1)));
+                        }
+                    }
+                }
+            }
+            return Optional.empty();
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to read Maven submission for " + sessionId, e);
         }
