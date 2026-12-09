@@ -4253,6 +4253,10 @@ function startDashboard() {
   state.mobileMenuOpen = false;
   state.authError = '';
   applyHashFromLocation();
+  if (state.view === 'session-detail' && state.selectedSessionId) {
+    // A linked session can render before the dashboard's session and worker lists arrive.
+    loadSessionDetail(state.selectedSessionId, false);
+  }
   refreshCurrentView();
   renderApp();
   ensurePollingLoop();
