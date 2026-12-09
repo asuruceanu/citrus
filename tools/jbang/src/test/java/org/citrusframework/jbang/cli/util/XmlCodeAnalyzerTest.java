@@ -25,13 +25,14 @@ import org.citrusframework.spi.Resources;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
-import static org.citrusframework.jbang.cli.CitrusJBangMain.Settings.CAMEL_VERSION_DEFAULT;
+import static org.citrusframework.jbang.cli.CitrusJBangMain.Settings.getCamelVersion;
 
 public class XmlCodeAnalyzerTest {
 
     @Test
     public void shouldAnalyzeCode() throws IOException {
         XmlCodeAnalyzer analyzer = new XmlCodeAnalyzer();
+        String camelVersion = getCamelVersion();
         CodeAnalyzer.ScanResult scanResult = analyzer.scan(Resources.create("sample.citrus.it.xml"));
 
         Assertions.assertEquals("sample.citrus.it.xml", scanResult.name());
@@ -49,9 +50,9 @@ public class XmlCodeAnalyzerTest {
         Assertions.assertEquals(4, scanResult.dependencies().length);
         String[] foundDeps = Arrays.stream(scanResult.dependencies()).sorted().toArray(String[]::new);
         Assertions.assertEquals("org.apache.camel:camel-aws2-s3:${camel.version}", foundDeps[0]);
-        Assertions.assertEquals("org.apache.camel:camel-paho-mqtt5:" + CAMEL_VERSION_DEFAULT, foundDeps[1]);
-        Assertions.assertEquals("org.apache.camel:camel-test-infra-aws-v2:" + CAMEL_VERSION_DEFAULT, foundDeps[2]);
-        Assertions.assertEquals("org.apache.camel:camel-test-infra-kafka:" + CAMEL_VERSION_DEFAULT, foundDeps[3]);
+        Assertions.assertEquals("org.apache.camel:camel-paho-mqtt5:" + camelVersion, foundDeps[1]);
+        Assertions.assertEquals("org.apache.camel:camel-test-infra-aws-v2:" + camelVersion, foundDeps[2]);
+        Assertions.assertEquals("org.apache.camel:camel-test-infra-kafka:" + camelVersion, foundDeps[3]);
 
         Assertions.assertEquals(5, scanResult.actions().length);
         String[] foundActions = Arrays.stream(scanResult.actions()).sorted().toArray(String[]::new);

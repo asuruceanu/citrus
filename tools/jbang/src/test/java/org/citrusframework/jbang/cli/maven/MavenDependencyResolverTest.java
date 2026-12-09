@@ -19,28 +19,36 @@ package org.citrusframework.jbang.cli.maven;
 import org.citrusframework.CitrusVersion;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Isolated;
 
-import static org.citrusframework.jbang.cli.CitrusJBangMain.Settings.CAMEL_VERSION_DEFAULT;
+import static org.citrusframework.jbang.cli.CitrusJBangMain.Settings.getCamelVersion;
 
+@Isolated("Temporarily overrides the Camel version used by other JBang tests")
 public class MavenDependencyResolverTest {
+
+    private static final String CAMEL_VERSION_PROPERTY = "citrus.camel.jbang.version";
 
     @Test
     public void shouldResolveCamelVersionPlaceholder() {
         String gav = "org.apache.camel:camel-aws2-s3:${camel.version}";
         String resolved = MavenDependencyResolver.resolveGavPlaceholders(gav);
-        Assertions.assertEquals("org.apache.camel:camel-aws2-s3:" + CAMEL_VERSION_DEFAULT, resolved);
+        Assertions.assertEquals("org.apache.camel:camel-aws2-s3:" + getCamelVersion(), resolved);
     }
 
     @Test
     public void shouldResolveCamelVersionPlaceholderWithCustomVersion() {
-        String customVersion = "4.25.0";
-        System.setProperty("citrus.camel.jbang.version", customVersion);
+        String customVersion = "999.0.0-test";
+        String previousVersion = System.setProperty(CAMEL_VERSION_PROPERTY, customVersion);
         try {
             String gav = "org.apache.camel:camel-kafka:${camel.version}";
             String resolved = MavenDependencyResolver.resolveGavPlaceholders(gav);
             Assertions.assertEquals("org.apache.camel:camel-kafka:" + customVersion, resolved);
         } finally {
-            System.clearProperty("citrus.camel.jbang.version");
+            if (previousVersion == null) {
+                System.clearProperty(CAMEL_VERSION_PROPERTY);
+            } else {
+                System.setProperty(CAMEL_VERSION_PROPERTY, previousVersion);
+            }
         }
     }
 
@@ -73,7 +81,7 @@ public class MavenDependencyResolverTest {
         String gav = "org.apache.camel:camel-kafka:${camel.version}";
         String gav2 = "org.citrusframework:citrus-http:${citrus.version}";
 
-        Assertions.assertEquals("org.apache.camel:camel-kafka:" + CAMEL_VERSION_DEFAULT, MavenDependencyResolver.resolveGavPlaceholders(gav));
+        Assertions.assertEquals("org.apache.camel:camel-kafka:" + getCamelVersion(), MavenDependencyResolver.resolveGavPlaceholders(gav));
         Assertions.assertEquals("org.citrusframework:citrus-http:" + CitrusVersion.version(), MavenDependencyResolver.resolveGavPlaceholders(gav2));
     }
 
