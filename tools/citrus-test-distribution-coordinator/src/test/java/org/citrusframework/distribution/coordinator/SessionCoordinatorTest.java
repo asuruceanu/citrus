@@ -907,6 +907,28 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void acknowledgesSingleAndBatchedLocalRetriesWithAnOversizedEndpointList() {
+        String session = newSession(1);
+        String deliveryId = "0000000000000000001-00000000-0000-0000-0000-000000000001";
+        var endpoints = List.of("jms:input", "long-endpoint-" + "x".repeat(4096));
+        var result = new WorkerTestEventPayload("local", session, 1, "unit", "Test", "example",
+                TestOutcomeStatus.PASSED, 2, null, null, endpoints);
+        var single = new ReportLocalTestsRequest("mac", List.of(result), deliveryId);
+        var batch = ReportLocalTestsRequest.batch("mac", List.of(new ReportLocalTestsRequest.Delivery(deliveryId, result)));
+
+        assertThat(coordinator.reportLocalTests(session, single)).isOne();
+        assertThat(coordinator.reportLocalTests(session, single)).isZero();
+        assertThat(coordinator.reportLocalTests(session, batch)).isZero();
+        assertThat(coordinator.getSessionDetail(session).orElseThrow().session().passedTests()).isOne();
+        assertThat(store.listTestExecutions(session)).singleElement()
+                .satisfies(record -> assertThat(record.endpoints()).containsExactly("jms:input"));
+        List<CoordinatorEvent> events = new ArrayList<>();
+        store.replayEvents(session, 0, 0, events::add);
+        assertThat(events).filteredOn(event -> "test.event".equals(event.type())).singleElement()
+                .satisfies(event -> assertThat(event.data().get("endpoints")).isEqualTo(endpoints));
+    }
+
+    @Test
     void deduplicatesLocalBatchesByIndividualIdWhenRetriedOrRegrouped() {
         String sessionId = newSession(1);
         String firstId = "0000000000000000001-00000000-0000-0000-0000-000000000001";

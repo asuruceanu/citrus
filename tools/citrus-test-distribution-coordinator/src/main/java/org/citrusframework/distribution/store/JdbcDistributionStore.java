@@ -88,6 +88,7 @@ import org.flywaydb.core.Flyway;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import tools.jackson.core.JacksonException;
+import tools.jackson.core.JsonToken;
 import tools.jackson.core.type.TypeReference;
 
 /**
@@ -121,6 +122,8 @@ public class JdbcDistributionStore implements DistributionStore {
 
     private static final String REGISTRATION_KEY_COLUMNS = "key_id, pool_id, key_prefix, description, created_at, "
             + "last_used_at, last_used_by, revoked_at, key_hash";
+
+    private static final int ENDPOINTS_JSON_LIMIT = 4096;
 
     private static final int HISTORY_PAGE_SIZE = 32;
     /** Distinct work unit keys whose first history page PostgreSQL reads in one query. */
@@ -1940,24 +1943,8 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     private void saveTestExecution(Connection conn, TestExecutionRecord t) throws SQLException {
-        String endpointsJson = t.endpoints() == null || t.endpoints().isEmpty() ? "[]" : truncate(DistributionJson.toJson(t.endpoints()), 4096);
         try (PreparedStatement ps = conn.prepareStatement(upsertTestExecutionSql)) {
-            ps.setString(1, t.id());
-            ps.setString(2, t.sessionId());
-            ps.setString(3, t.partitionId());
-            ps.setString(4, t.workerId());
-            ps.setString(5, truncate(t.workUnitKey(), 512));
-            ps.setString(6, truncate(t.className(), 512));
-            ps.setString(7, truncate(t.testName(), 512));
-            ps.setString(8, t.status().name());
-            ps.setLong(9, t.durationMs());
-            ps.setInt(10, t.attempt());
-            ps.setBoolean(11, t.flaky());
-            ps.setString(12, truncate(t.errorMessage(), 4096));
-            ps.setString(13, t.stackTrace());
-            ps.setString(14, endpointsJson);
-            ps.setLong(15, t.recordedAt());
-            ps.setString(16, truncate(t.uniqueId(), 1024));
+            bindTestExecution(ps, t);
             ps.executeUpdate();
         }
     }
@@ -1966,8 +1953,7 @@ public class JdbcDistributionStore implements DistributionStore {
                 "work_unit_key, class_name, test_name, status, duration_ms, attempt, flaky, error_message, " +
                 "stack_trace, endpoints_json, recorded_at, unique_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
-    private static void bindTestInsert(PreparedStatement ps, TestExecutionRecord t) throws SQLException {
-        String endpointsJson = t.endpoints() == null || t.endpoints().isEmpty() ? "[]" : truncate(DistributionJson.toJson(t.endpoints()), 4096);
+    private static void bindTestExecution(PreparedStatement ps, TestExecutionRecord t) throws SQLException {
         ps.setString(1, t.id());
         ps.setString(2, t.sessionId());
         ps.setString(3, t.partitionId());
@@ -1981,9 +1967,27 @@ public class JdbcDistributionStore implements DistributionStore {
         ps.setBoolean(11, t.flaky());
         ps.setString(12, truncate(t.errorMessage(), 4096));
         ps.setString(13, t.stackTrace());
-        ps.setString(14, endpointsJson);
+        ps.setString(14, encodeEndpoints(t));
         ps.setLong(15, t.recordedAt());
         ps.setString(16, truncate(t.uniqueId(), 1024));
+    }
+
+    private static String encodeEndpoints(TestExecutionRecord result) {
+        List<String> endpoints = result.endpoints();
+        if (endpoints == null || endpoints.isEmpty()) return "[]";
+        StringBuilder json = new StringBuilder("[");
+        for (int i = 0; i < endpoints.size(); i++) {
+            String entry = DistributionJson.toJson(endpoints.get(i));
+            int separator = i == 0 ? 0 : 1;
+            if (entry.length() > ENDPOINTS_JSON_LIMIT - json.length() - separator - 1) {
+                LOG.debug("Stored {} of {} endpoints for test execution {} within the {}-character limit",
+                        i, endpoints.size(), result.id(), ENDPOINTS_JSON_LIMIT);
+                break;
+            }
+            if (i > 0) json.append(',');
+            json.append(entry);
+        }
+        return json.append(']').toString();
     }
 
     /** Text kept from the start and from the end of a failed test's output, whatever the client sent. */
@@ -2283,7 +2287,7 @@ public class JdbcDistributionStore implements DistributionStore {
                     history.setString(4, write.event().partitionId());
                     history.addBatch();
                     if (write.result() != null) {
-                        bindTestInsert(results, write.result());
+                        bindTestExecution(results, write.result());
                         results.addBatch();
                         if (write.output() != null) {
                             bindFailureOutput(outputs, write.result(), write.output());
@@ -2407,9 +2411,9 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     private static TestExecutionRecord mapTestExecution(ResultSet rs) throws SQLException {
-        String endpointsRaw = rs.getString("endpoints_json");
+        String id = rs.getString("id");
         return new TestExecutionRecord(
-                rs.getString("id"),
+                id,
                 rs.getString("session_id"),
                 rs.getString("partition_id"),
                 rs.getString("worker_id"),
@@ -2422,10 +2426,30 @@ public class JdbcDistributionStore implements DistributionStore {
                 rs.getBoolean("flaky"),
                 rs.getString("error_message"),
                 rs.getString("stack_trace"),
-                endpointsRaw == null || endpointsRaw.isBlank() ? List.of() : DistributionJson.fromJson(endpointsRaw, STRING_LIST_TYPE),
+                decodeEndpoints(id, rs.getString("endpoints_json")),
                 rs.getLong("recorded_at"),
                 rs.getString("unique_id")
         );
+    }
+
+    /** Older writers cut JSON at the column boundary, sometimes in the middle of an escaped endpoint name. */
+    private static List<String> decodeEndpoints(String id, String json) {
+        if (json == null || json.isBlank() || json.equals("[]")) return List.of();
+        List<String> endpoints = new ArrayList<>();
+        try (var parser = DistributionJson.mapper().createParser(json)) {
+            if (parser.nextToken() == JsonToken.START_ARRAY) {
+                var token = parser.nextToken();
+                while (token == JsonToken.VALUE_STRING || token == JsonToken.VALUE_NULL) {
+                    endpoints.add(token == JsonToken.VALUE_NULL ? null : parser.getString());
+                    token = parser.nextToken();
+                }
+                if (token == JsonToken.END_ARRAY) return endpoints;
+            }
+        } catch (JacksonException e) {
+            // Keep names already read, even when the next string or the closing bracket is incomplete.
+        }
+        LOG.warn("Recovered {} complete endpoints from malformed endpoint data for test execution {}", endpoints.size(), id);
+        return endpoints;
     }
 
     @Override

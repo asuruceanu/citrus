@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
+import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.model.AgentPoolRecord;
 import org.citrusframework.distribution.model.BuildSessionRecord;
 import org.citrusframework.distribution.model.CoordinatorEvent;
@@ -59,6 +60,56 @@ import static org.assertj.core.api.Assertions.tuple;
 
 class JdbcDistributionStoreTest {
 
+
+    @Test
+    void storesWholeEndpointNamesAtTheColumnBoundaryForIndividualAndBatchWrites() {
+        try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
+            store.initialize();
+            String first = "jms:\"queue\"\\path/🚀";
+            String second = "a".repeat(4096 - DistributionJson.toJson(List.of(first, "")).length());
+            var exact = List.of(first, second);
+            assertThat(DistributionJson.toJson(exact)).hasSize(4096);
+
+            store.saveTestExecution(localResult("individual", exact));
+            var overflowing = List.of(first, second, "discarded from bounded projection");
+            var event = new CoordinatorEvent(0, "test.event", "s", "local", "mac", 2, Map.of("endpoints", overflowing));
+            store.appendLocalTestEvents(List.of(new DistributionStore.TestEventWrite(event, localResult("batch", overflowing))));
+            store.saveTestExecution(localResult("oversized", List.of("z".repeat(4096))));
+
+            assertThat(store.findLocalDeliveries("s", "mac", List.of("individual", "batch")))
+                    .hasSize(2).allSatisfy(result -> assertThat(result.endpoints()).isEqualTo(exact));
+            assertThat(store.findLocalDeliveries("s", "mac", List.of("oversized"))).singleElement()
+                    .satisfies(result -> assertThat(result.endpoints()).isEmpty());
+            List<CoordinatorEvent> journal = new ArrayList<>();
+            store.replayEvents("s", 0, 0, journal::add);
+            assertThat(journal).singleElement().satisfies(saved -> assertThat(saved.data().get("endpoints")).isEqualTo(overflowing));
+        }
+    }
+
+    @Test
+    void readsLegacyTruncatedEndpointArraysForSessionDetailAndLocalReceipts() throws Exception {
+        try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
+            store.initialize();
+            store.saveTestExecution(localResult("prefix", List.of()));
+            store.saveTestExecution(localResult("invalid", List.of()));
+            String complete = "prefix with \"quotes\" and \\ and , and ]";
+            String legacy = DistributionJson.toJson(List.of(complete, "z".repeat(4096))).substring(0, 4096);
+            try (var conn = store.connection()) {
+                JdbcAccountStore.update(conn, "UPDATE dist_test_executions SET endpoints_json=? WHERE id='prefix'", legacy);
+                JdbcAccountStore.update(conn, "UPDATE dist_test_executions SET endpoints_json='broken' WHERE id='invalid'");
+            }
+
+            var receipts = store.findLocalDeliveries("s", "mac", List.of("prefix", "invalid"));
+            assertThat(receipts).extracting(TestExecutionRecord::id, TestExecutionRecord::endpoints)
+                    .containsExactlyInAnyOrder(tuple("prefix", List.of(complete)), tuple("invalid", List.of()));
+            assertThat(store.listTestExecutions("s")).containsExactlyInAnyOrderElementsOf(receipts);
+        }
+    }
+
+    private static TestExecutionRecord localResult(String id, List<String> endpoints) {
+        return new TestExecutionRecord(id, "s", "local", "mac", id, "Test", "method", TestOutcomeStatus.PASSED,
+                1, 1, false, null, null, endpoints, 2, id);
+    }
 
     @Test
     void upgradesVersionSevenRecordsOnHsql() throws Exception {
