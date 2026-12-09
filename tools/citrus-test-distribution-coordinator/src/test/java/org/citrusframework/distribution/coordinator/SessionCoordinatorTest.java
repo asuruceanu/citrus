@@ -1103,6 +1103,37 @@ class SessionCoordinatorTest {
         assertThat(finished.failedTests()).isZero();
     }
 
+    @Test
+    void countsRemoteFailureAndLocalRetryWithLongLegacyNameAsOneTestAfterRestart() {
+        String sessionId = newSession(1);
+        String name = "legacy remotely executed display name ".repeat(20).substring(0, 600);
+        submit(sessionId, "work", List.of(), List.of(), false, unit("pkg.Test"));
+        Worker worker = register("connection", "worker-a", Map.of());
+        var assignment = worker.lastAssignment();
+        var failed = new WorkerTestEventPayload(assignment.partitionId(), sessionId, assignment.attempt(),
+                "pkg.Test", "pkg.Test", name, TestOutcomeStatus.FAILED, 4L, "boom", null, List.of());
+        worker.send(WorkerWsMessage.TEST_EVENT, DistributionJson.convert(failed, Map.class));
+        worker.complete(assignment, assignment.attempt(), List.of());
+
+        var passed = new WorkerTestEventPayload("local", sessionId, 1, "pkg.Test", "pkg.Test", name,
+                TestOutcomeStatus.PASSED, 2L, null, null, List.of());
+        assertThat(coordinator.reportLocalTests(sessionId, new ReportLocalTestsRequest("local-host", List.of(passed))))
+                .isEqualTo(1);
+        assertThat(coordinator.getSessionDetail(sessionId).orElseThrow().session().failedTests()).isZero();
+        assertThat(store.listTestExecutions(sessionId)).filteredOn(row -> "local".equals(row.partitionId()))
+                .singleElement().satisfies(row -> {
+                    assertThat(row.attempt()).isEqualTo(2);
+                    assertThat(row.flaky()).isTrue();
+                });
+
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder().build(), store, new CoordinatorEventStreamHub(store));
+        var finished = coordinator.completeSession(sessionId, new CompleteSessionRequest(0, 0, 0, 0L));
+        assertThat(finished.totalTests()).isEqualTo(1);
+        assertThat(finished.passedTests()).isEqualTo(1);
+        assertThat(finished.failedTests()).isZero();
+        assertThat(finished.status()).isEqualTo(SessionStatus.PASSED);
+    }
+
     private static WorkerTestEventPayload namedLocalResult(String session, String name, TestOutcomeStatus status) {
         return new WorkerTestEventPayload("local", session, 1, "test", "pkg.Tests", name, status, 5L, null, null, List.of());
     }

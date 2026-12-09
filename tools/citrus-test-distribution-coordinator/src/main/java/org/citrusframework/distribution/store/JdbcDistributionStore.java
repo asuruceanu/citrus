@@ -235,7 +235,7 @@ public class JdbcDistributionStore implements DistributionStore {
                         col("status", "VARCHAR(32)"), col("duration_ms", "BIGINT"), col("attempt", "INT"),
                         col("flaky", "BOOLEAN"), col("error_message", "VARCHAR(4096)"), col("stack_trace", longText),
                         col("endpoints_json", "VARCHAR(4096)"), col("recorded_at", "BIGINT"),
-                        col("unique_id", "VARCHAR(1024)")));
+                        col("unique_id", "VARCHAR(1024)"), col("identity_json", longText)));
         // A failed test's output is saved once; the upsert only keeps a repeated write from failing its batch.
         this.upsertFailureOutputSql = UpsertStatement.sql(dialect, "dist_test_failure_output",
                 List.of(col("execution_id", "VARCHAR(64)")),
@@ -1951,16 +1951,16 @@ public class JdbcDistributionStore implements DistributionStore {
 
     private static final String INSERT_TEST = "INSERT INTO dist_test_executions (id, session_id, partition_id, worker_id, " +
                 "work_unit_key, class_name, test_name, status, duration_ms, attempt, flaky, error_message, " +
-                "stack_trace, endpoints_json, recorded_at, unique_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                "stack_trace, endpoints_json, recorded_at, unique_id, identity_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
     private static void bindTestExecution(PreparedStatement ps, TestExecutionRecord t) throws SQLException {
         ps.setString(1, t.id());
         ps.setString(2, t.sessionId());
         ps.setString(3, t.partitionId());
         ps.setString(4, t.workerId());
-        ps.setString(5, truncate(t.workUnitKey(), 512));
-        ps.setString(6, truncate(t.className(), 512));
-        ps.setString(7, truncate(t.testName(), 512));
+        ps.setString(5, truncate(t.workUnitKey(), TEST_DISPLAY_FIELD_LIMIT));
+        ps.setString(6, truncate(t.className(), TEST_DISPLAY_FIELD_LIMIT));
+        ps.setString(7, truncate(t.testName(), TEST_DISPLAY_FIELD_LIMIT));
         ps.setString(8, t.status().name());
         ps.setLong(9, t.durationMs());
         ps.setInt(10, t.attempt());
@@ -1970,6 +1970,25 @@ public class JdbcDistributionStore implements DistributionStore {
         ps.setString(14, encodeEndpoints(t));
         ps.setLong(15, t.recordedAt());
         ps.setString(16, truncate(t.uniqueId(), 1024));
+        ps.setString(17, encodeTestIdentity(t));
+    }
+
+    private static final int TEST_DISPLAY_FIELD_LIMIT = 512;
+
+    private record TestIdentityFields(String workUnitKey, String className, String testName) {
+    }
+
+    private static String encodeTestIdentity(TestExecutionRecord result) {
+        if (!clipsTestIdentity(result.workUnitKey()) && !clipsTestIdentity(result.className())
+                && !clipsTestIdentity(result.testName())) {
+            return null;
+        }
+        // Keep indexed/display fields bounded without shortening the identity used for recovery.
+        return DistributionJson.toJson(new TestIdentityFields(result.workUnitKey(), result.className(), result.testName()));
+    }
+
+    private static boolean clipsTestIdentity(String value) {
+        return value != null && value.length() > TEST_DISPLAY_FIELD_LIMIT;
     }
 
     private static String encodeEndpoints(TestExecutionRecord result) {
@@ -2236,8 +2255,13 @@ public class JdbcDistributionStore implements DistributionStore {
 
     private static final String LOCAL_RESULT_RECEIPT = " LEFT JOIN dist_events receipt "
             + "ON receipt.delivery_id=e.id AND receipt.session_id=e.session_id";
+    // A batch's delivery ID belongs to its first event. Only its first result has a reliably linked receipt.
+    private static final String LEGACY_RESULT_RECEIPT = " LEFT JOIN dist_events receipt ON receipt.delivery_id="
+            + "CASE WHEN e.partition_id<>'local' AND e.id LIKE '%-0' "
+            + "THEN SUBSTRING(e.id FROM 1 FOR CHAR_LENGTH(e.id)-2) ELSE e.id END"
+            + " AND receipt.session_id=e.session_id AND receipt.partition_id=e.partition_id";
     // A display column clipped to 512 UTF-16 units can occupy as few as 256 SQL characters.
-    private static final String POSSIBLY_CLIPPED_TEST_IDENTITY = "(CHAR_LENGTH(e.work_unit_key)>=256 "
+    private static final String POSSIBLY_CLIPPED_TEST_IDENTITY = "e.identity_json IS NULL AND (CHAR_LENGTH(e.work_unit_key)>=256 "
             + "OR CHAR_LENGTH(e.class_name)>=256 OR CHAR_LENGTH(e.test_name)>=256)";
 
     @Override
@@ -2372,8 +2396,8 @@ public class JdbcDistributionStore implements DistributionStore {
 
     private List<TestExecutionRecord> readTestExecutions(String sessionId, boolean recovering) {
         String projection = recovering
-                ? "SELECT e.*, receipt.event_json AS identity_event FROM dist_test_executions e" + LOCAL_RESULT_RECEIPT
-                    + " AND e.partition_id='local' AND " + POSSIBLY_CLIPPED_TEST_IDENTITY
+                ? "SELECT e.*, receipt.event_json AS identity_event FROM dist_test_executions e" + LEGACY_RESULT_RECEIPT
+                    + " AND " + POSSIBLY_CLIPPED_TEST_IDENTITY
                 : "SELECT e.* FROM dist_test_executions e";
         String sql = projection + " WHERE e.session_id=? ORDER BY e.recorded_at ASC";
         List<TestExecutionRecord> records = new ArrayList<>();
@@ -2393,15 +2417,24 @@ public class JdbcDistributionStore implements DistributionStore {
 
     private static TestExecutionRecord mapRecoveredTestExecution(ResultSet rs) throws SQLException {
         TestExecutionRecord stored = mapTestExecution(rs);
+        String identity = rs.getString("identity_json");
+        if (identity != null) {
+            return withTestIdentity(stored, DistributionJson.fromJson(identity, TestIdentityFields.class));
+        }
         String receipt = rs.getString("identity_event");
         if (receipt == null) {
             return stored;
         }
         Map<String, Object> original = DistributionJson.fromJson(receipt, CoordinatorEvent.class).data();
-        return new TestExecutionRecord(stored.id(), stored.sessionId(), stored.partitionId(), stored.workerId(),
+        return withTestIdentity(stored, new TestIdentityFields(
                 receiptText(original, "workUnitKey", stored.workUnitKey()),
                 receiptText(original, "className", stored.className()),
-                receiptText(original, "testName", stored.testName()),
+                receiptText(original, "testName", stored.testName())));
+    }
+
+    private static TestExecutionRecord withTestIdentity(TestExecutionRecord stored, TestIdentityFields identity) {
+        return new TestExecutionRecord(stored.id(), stored.sessionId(), stored.partitionId(), stored.workerId(),
+                identity.workUnitKey(), identity.className(), identity.testName(),
                 stored.status(), stored.durationMs(), stored.attempt(), stored.flaky(), stored.errorMessage(),
                 stored.stackTrace(), stored.endpoints(), stored.recordedAt(), stored.uniqueId());
     }

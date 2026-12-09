@@ -112,6 +112,57 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    void migratesOriginalResultIdentityOnPostgresAndHsqlWithoutGuessingUnlinkedRows() throws Exception {
+        verifyResultIdentityUpgrade(newDatabaseUrl(), username(), password());
+        verifyResultIdentityUpgrade("jdbc:hsqldb:mem:identity_" + UUID.randomUUID(), "SA", "");
+    }
+
+    private static void verifyResultIdentityUpgrade(String url, String username, String password) throws Exception {
+        try (var store = new JdbcDistributionStore(url, username, password)) {
+            boolean postgres = url.startsWith("jdbc:postgresql:");
+            org.flywaydb.core.Flyway.configure().dataSource(store.dataSource()).target("17")
+                    .table("dist_schema_history").locations("classpath:org/citrusframework/distribution/migration")
+                    .placeholders(Map.of("longTextType", JdbcDistributionStore.resolveLongTextType(url),
+                            "failureOutputType", JdbcDistributionStore.resolveBinaryType(url), "postgresOnly", postgres ? "" : "-- "))
+                    .load().migrate();
+            String prefix = "legacy name ".repeat(60);
+            String standalone = prefix + "standalone";
+            String first = prefix + "first";
+            String later = prefix + "later";
+            try (var conn = store.connection()) {
+                insertLegacyRemoteTest(conn, "single", "single", standalone);
+                insertLegacyRemoteTest(conn, "batch-0", "batch", first);
+                insertLegacyRemoteTest(conn, "batch-1", null, later);
+            }
+            store.initialize();
+            store.initialize(); // An already upgraded store can open again without changing rows.
+
+            var persisted = new TestExecutionRecord("new", "s", "p", "worker", "unit", "Test",
+                    prefix + "new", TestOutcomeStatus.PASSED, 1L, 1, false, null, null, List.of(), 3L, null);
+            store.saveTestExecution(persisted);
+            assertThat(store.listTestExecutions("s")).hasSize(4)
+                    .allSatisfy(result -> assertThat(result.testName()).isEqualTo(prefix.substring(0, 512)));
+            assertThat(store.listTestExecutionsForRecovery("s")).extracting(TestExecutionRecord::id, TestExecutionRecord::testName)
+                    .containsExactlyInAnyOrder(tuple("single", standalone), tuple("batch-0", first),
+                            tuple("batch-1", prefix.substring(0, 512)), tuple("new", persisted.testName()));
+        }
+    }
+
+    private static void insertLegacyRemoteTest(Connection conn, String id, String receipt, String name) throws Exception {
+        JdbcAccountStore.update(conn, """
+                INSERT INTO dist_test_executions (id, session_id, partition_id, worker_id, work_unit_key, class_name,
+                    test_name, status, recorded_at)
+                VALUES (?, 's', 'p', 'worker', 'unit', 'Test', ?, 'FAILED', 2)
+                """, id, name.substring(0, 512));
+        var event = new CoordinatorEvent(0, "test.event", "s", "p", "worker", 2L,
+                Map.of("workUnitKey", "unit", "className", "Test", "testName", name));
+        JdbcAccountStore.update(conn, """
+                INSERT INTO dist_events (session_id, partition_id, delivery_id, event_json)
+                VALUES ('s', 'p', ?, ?)
+                """, receipt, DistributionJson.toJson(event));
+    }
+
+    @Test
     void upgradesVersionSevenRecordsOnHsql() throws Exception {
         verifyOldRows("jdbc:hsqldb:mem:version_seven", "SA", "");
     }
