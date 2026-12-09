@@ -1144,7 +1144,8 @@ curl -sS --cacert ca.pem -H "Authorization: Bearer $TOKEN" \
 
 The `/token` response has `access_token`, `token_type` (`bearer`) and `expires_in` in seconds. A token lasts at most four
 hours and never longer than its credential. The endpoint accepts only form posts (`415` otherwise) and answers `503`
-with `Retry-After` when four exchanges are already running. Calls without a token get `401`; calls outside the token's
+with `Retry-After` when four exchanges are already running. The Maven launcher waits for the requested interval and
+retries the token exchange up to three times within the request deadline. Calls without a token get `401`; calls outside the token's
 own sessions get `403`.
 
 .Coordinator service endpoints

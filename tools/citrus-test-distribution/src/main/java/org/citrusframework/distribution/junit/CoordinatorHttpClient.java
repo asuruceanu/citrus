@@ -29,6 +29,10 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -64,6 +68,8 @@ public class CoordinatorHttpClient {
     private static final System.Logger LOG = System.getLogger(CoordinatorHttpClient.class.getName());
     /** The coordinator refuses log blobs above this size, so a larger download is not a test log. */
     static final long MAX_TEST_LOG_BYTES = 64L * 1024L * 1024L;
+
+    private static final int MAX_TOKEN_EXCHANGE_ATTEMPTS = 4;
 
     private final String baseUrl;
     private final String clientId;
@@ -601,6 +607,14 @@ public class CoordinatorHttpClient {
                 .header("Authorization", "Basic " + basic).header("Content-Type", "application/x-www-form-urlencoded")
                 .POST(HttpRequest.BodyPublishers.ofString("grant_type=client_credentials")).build();
         var response = sendBefore(request, deadline);
+        for (int attempt = 1; response.statusCode() == 503 && attempt < MAX_TOKEN_EXCHANGE_ATTEMPTS; attempt++) {
+            long delayMs = tokenRetryDelayMs(response.headers().firstValue("Retry-After").orElse("1"));
+            if (TimeUnit.MILLISECONDS.toNanos(delayMs) >= deadline - System.nanoTime()) {
+                break;
+            }
+            Thread.sleep(delayMs);
+            response = sendBefore(request, deadline);
+        }
         if (response.statusCode() >= 400 && response.statusCode() < 500 && response.statusCode() != 429 && response.statusCode() != 408) {
             throw new CredentialRejected("Credential exchange returned HTTP " + response.statusCode());
         }
@@ -610,6 +624,19 @@ public class CoordinatorHttpClient {
         if (bearer.isBlank()) throw new IOException("Credential exchange did not return a bearer token");
         refreshAt = System.nanoTime() + Duration.ofSeconds(Math.max(0, body.path("expires_in").asInt() - 60)).toNanos();
         return bearer;
+    }
+
+    private static long tokenRetryDelayMs(String retryAfter) {
+        try {
+            return Math.max(100L, TimeUnit.SECONDS.toMillis(Long.parseLong(retryAfter)));
+        } catch (NumberFormatException ignored) {
+            try {
+                Instant retryAt = ZonedDateTime.parse(retryAfter, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant();
+                return Math.max(100L, Duration.between(Instant.now(), retryAt).toMillis());
+            } catch (DateTimeParseException invalidDate) {
+                return 1000L;
+            }
+        }
     }
 
     private static void ensureSuccess(HttpResponse<?> resp, String op) throws IOException {

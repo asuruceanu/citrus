@@ -1027,6 +1027,46 @@ class DistributedLauncherTest {
     }
 
     @Test
+    void retriesBusyTokenExchangeBeforePostingSessionOnce() throws Exception {
+        var tokenAttempts = new CopyOnWriteArrayList<Long>();
+        var sessionPosts = new AtomicInteger();
+        var server = io.vertx.core.Vertx.vertx();
+        try {
+            var http = server.createHttpServer().requestHandler(req -> {
+                if (req.path().equals("/token")) {
+                    tokenAttempts.add(System.nanoTime());
+                    if (tokenAttempts.size() == 1) {
+                        req.response().setStatusCode(503).putHeader("Retry-After", "1").end();
+                    } else {
+                        req.response().end("{\"access_token\":\"fixture\",\"expires_in\":3600}");
+                    }
+                } else if (req.path().equals("/api/v1/sessions") && "Bearer fixture".equals(req.getHeader("Authorization"))) {
+                    sessionPosts.incrementAndGet();
+                    req.response().end("{\"sessionId\":\"sess-test\"}");
+                } else {
+                    req.response().setStatusCode(400).end();
+                }
+            }).listen(0, "127.0.0.1").toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            String url = "http://127.0.0.1:" + http.actualPort();
+            var request = new CreateSessionRequest("citrus", "main", "abc", List.of(), 5, 0);
+            var client = new CoordinatorHttpClient(url, "fixture", "fixture", 3000, true);
+            assertThat(client.createSession(request).sessionId()).isEqualTo("sess-test");
+            assertThat(tokenAttempts).hasSize(2);
+            assertThat(tokenAttempts.get(1) - tokenAttempts.get(0)).isGreaterThanOrEqualTo(TimeUnit.SECONDS.toNanos(1));
+            assertThat(sessionPosts.get()).isOne();
+
+            tokenAttempts.clear();
+            var shortDeadline = new CoordinatorHttpClient(url, "fixture", "fixture", 500, true);
+            assertThatThrownBy(() -> shortDeadline.createSession(request)).isInstanceOf(IOException.class)
+                    .hasMessageContaining("503");
+            assertThat(tokenAttempts).hasSize(1);
+            assertThat(sessionPosts.get()).isOne();
+        } finally {
+            server.close().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
     void boundsCredentialExchangeAndRetriesOnlyTransientStreamFailures() throws Exception {
         var attempts = new java.util.concurrent.atomic.AtomicInteger();
         var mode = new java.util.concurrent.atomic.AtomicReference<>("stalled");

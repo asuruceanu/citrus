@@ -51,10 +51,16 @@ run_group="citrus-full-${run_dir:t}-LPT"
 print "Run group: $run_group"
 base_args=(-B -ntp "-Dmaven.repo.local.tail=$HOME/.m2/repository" -Dmaven.javadoc.skip=true -Dmaven.source.skip=true)
 print "Installing the reactor and CTD Maven extension from $revision (prepare.log)"
-sh tools/citrus-test-distribution/docker/bootstrap-maven-extension.sh "$run_dir/repository" --all > "$run_dir/prepare.log" 2>&1 || {
+if ! (
+  sh tools/citrus-test-distribution/docker/bootstrap-maven-extension.sh "$run_dir/repository" --all &&
+    # Surefire and Failsafe load the agent by file path in each shard's primary repository.
+    ./mvnw "${base_args[@]}" "-Dmaven.repo.local=$run_dir/repository" -N dependency:copy-dependencies \
+      -DincludeGroupIds=org.mockito -DincludeArtifactIds=mockito-core -Dmdep.useRepositoryLayout=true \
+      "-DoutputDirectory=$run_dir/repository" -Dcitrus.test.distribution.enabled=false
+) > "$run_dir/prepare.log" 2>&1; then
   tail -40 "$run_dir/prepare.log"
   exit 1
-}
+fi
 # Use the version actually installed into this run's fresh repository.
 extension=citrus-test-distribution-maven-extension
 installed_poms=("$run_dir/repository/org/citrusframework/mvn/$extension"/*/"$extension"-*.pom(N))
