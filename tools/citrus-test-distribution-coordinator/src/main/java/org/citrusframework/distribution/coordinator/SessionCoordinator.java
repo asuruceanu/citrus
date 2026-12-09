@@ -323,6 +323,10 @@ public final class SessionCoordinator {
     }
 
     synchronized BuildSessionResponse createSession(CreateSessionRequest request, String owner, String ownershipToken) {
+        return createSession(request, owner, ownershipToken, null);
+    }
+
+    synchronized BuildSessionResponse createSession(CreateSessionRequest request, String owner, String ownershipToken, String buildToken) {
         String sessionId = "sess-" + UUID.randomUUID().toString().substring(0, 12);
         long now = now();
         int maxPartSize = request.maxPartitionSize() > 0 ? request.maxPartitionSize() : config.defaultMaxPartitionSize();
@@ -350,7 +354,8 @@ public final class SessionCoordinator {
             providers.require(binding.providerId());
             store.createManagedSession(record, request.maxPartitionSize(), historyScope, maxRetries, owner,
                     new DistributionStore.SessionBinding(selected.poolId(), selected.provisioningRevision(),
-                            ownerVerifier(ownershipToken), now + config.sessionLeaseMs(), Boolean.TRUE.equals(request.prewarm())));
+                            ownerVerifier(ownershipToken), now + config.sessionLeaseMs(), Boolean.TRUE.equals(request.prewarm()),
+                            buildToken == null ? null : ownerVerifier(buildToken)));
         } else if (Boolean.TRUE.equals(request.prewarm())) {
             throw new IllegalArgumentException("Worker prewarm requires a selected pool");
         } else if (owner == null) {
@@ -852,6 +857,14 @@ public final class SessionCoordinator {
                 "serialDurationMs", summary.serialDurationMs(),
                 "wallDurationMs", summary.wallDurationMs()
         ));
+        for (var partitionId : session.partitionIds) {
+            var partition = partitions.get(partitionId);
+            if (partition == null || partition.activeConnectionId == null) continue;
+            var worker = workers.get(partition.activeConnectionId);
+            if (worker != null && worker.boundSession != null && !sessionId.equals(worker.boundSession)) {
+                releaseStalledWorker(partition, worker, partition.record.attempt());
+            }
+        }
         BuildSessionRecord updated = store.findSession(sessionId).orElse(session.record);
         discardSessionRuntime(sessionId);
         notifySessionFinished(sessionId);
@@ -2182,8 +2195,8 @@ public final class SessionCoordinator {
     /** A restarted worker may flush its result journal for attempts originally assigned through its pool key. */
     private boolean mayReplay(WorkerConnection conn, PartitionRecord partition, int attempt) {
         if (!conn.workerId.equals(partition.workerId())) return false;
-        if (conn.boundSession != null && (!conn.boundSession.equals(partition.sessionId())
-                || !store.workerReservations().mayReport(conn.reservationId, conn.boundSession, conn.workerId, conn.generation, conn.overflowSlot))) return false;
+        if (conn.boundSession != null && !store.workerReservations().mayReport(conn.reservationId, conn.boundSession,
+                conn.workerId, conn.generation, conn.overflowSlot, partition.sessionId())) return false;
         if (conn.transferHash == null) return true;
         if (!conn.warnings.isEmpty()) return false;
         return store.hasAssignment(partition.sessionId(), partition.partitionId(), attempt, conn.workerId,
@@ -2382,12 +2395,12 @@ public final class SessionCoordinator {
             if (matchingWorker == null) {
                 continue;
             }
-            pr.lastAssignedWorkerId = matchingWorker.workerId;
+            boolean borrowed = matchingWorker.boundSession != null && !matchingWorker.boundSession.equals(pr.record.sessionId());
             int nextAttempt = pr.retriesUsed + 1;
             long now = now();
             pr.lastProgressAt = now;
             pr.assignmentOrigin = matchingWorker.origin;
-            pr.record = pr.buildRecord(
+            var assignment = pr.buildRecord(
                     matchingWorker.workerId,
                     PartitionState.ASSIGNED,
                     nextAttempt,
@@ -2407,8 +2420,15 @@ public final class SessionCoordinator {
                     assigned.put("overflowSlot", matchingWorker.overflowSlot);
                 }
             }
-            eventHub.publish("partition.assigned", pr.record.sessionId(), pr.record.partitionId(), matchingWorker.workerId,
-                    assigned, null, null, List.of(pr.record));
+            if (borrowed) {
+                if (!store.workerReservations().assignBorrowed(matchingWorker.boundSession, matchingWorker.reservationId,
+                        matchingWorker.generation, matchingWorker.overflowSlot, assignment, assigned, now)) continue;
+            } else {
+                eventHub.publish("partition.assigned", assignment.sessionId(), assignment.partitionId(), matchingWorker.workerId,
+                        assigned, null, null, List.of(assignment));
+            }
+            pr.record = assignment;
+            pr.lastAssignedWorkerId = matchingWorker.workerId;
 
             matchingWorker.state = WorkerState.BUSY;
             matchingWorker.lastAssignedAt = ++assignmentSequence;
@@ -2673,13 +2693,17 @@ public final class SessionCoordinator {
 
     private boolean canPlace(PartitionRuntime partition, WorkerConnection candidate) {
         var session = sessions.get(partition.record.sessionId());
-        if (session == null || (session.selectedPoolId == null ? candidate.boundSession != null :
-                !session.selectedPoolId.equals(candidate.poolId()) || !session.record.sessionId().equals(candidate.boundSession))) {
-            return false;
-        }
-        if (candidate.boundSession != null && !store.workerReservations().assignable(candidate.reservationId, candidate.boundSession,
-                candidate.workerId, candidate.generation, candidate.overflowSlot)) {
-            return false;
+        if (session == null || (session.selectedPoolId == null) != (candidate.boundSession == null)) return false;
+        if (candidate.boundSession != null) {
+            if (!session.selectedPoolId.equals(candidate.poolId())) return false;
+            var ledger = store.workerReservations();
+            if (!session.record.sessionId().equals(candidate.boundSession)) {
+                if (session.record.runGroup() == null) return false;
+                String principal = ledger.siblingLauncher(session.record.sessionId(), candidate.boundSession, now());
+                if (!config.poolUsePolicy().allows(session.selectedPoolId, principal)) return false;
+            }
+            if (!ledger.assignable(candidate.reservationId, candidate.boundSession, candidate.workerId,
+                    candidate.generation, candidate.overflowSlot)) return false;
         }
         var siblings = connectionsByWorker.get(candidate.workerId);
         if (partition.isolated && !allowsIsolatedWork(siblings)) {

@@ -76,13 +76,19 @@ public final class JdbcProvisioningAuditStore {
             default -> null;
         };
         if (step == null || event.workerId() == null) return;
+        int attempt = event.data().get("attempt") instanceof Number n ? n.intValue() :
+                event.data().get("nextAttempt") instanceof Number next ? next.intValue() : 1;
         try (var stmt = conn.prepareStatement("""
-                SELECT reservation_id,operation_id FROM dist_worker_reservations
-                WHERE session_id=? AND worker_id=? AND registered_at IS NOT NULL
-                ORDER BY registered_at DESC FETCH FIRST 1 ROW ONLY
+                SELECT r.reservation_id,r.operation_id FROM dist_worker_reservations r
+                LEFT JOIN dist_partitions p ON p.partition_id=? AND p.attempt=?
+                WHERE (r.reservation_id=p.borrowed_reservation_id OR (p.borrowed_reservation_id IS NULL AND r.session_id=?))
+                    AND r.worker_id=? AND r.registered_at IS NOT NULL
+                ORDER BY r.registered_at DESC FETCH FIRST 1 ROW ONLY
                 """)) {
-            stmt.setString(1, event.sessionId());
-            stmt.setString(2, event.workerId());
+            stmt.setString(1, event.partitionId());
+            stmt.setInt(2, attempt);
+            stmt.setString(3, event.sessionId());
+            stmt.setString(4, event.workerId());
             try (var rows = stmt.executeQuery()) {
                 if (!rows.next()) return;
                 String id = rows.getString(1);
@@ -93,8 +99,6 @@ public final class JdbcProvisioningAuditStore {
                         try (var seen = check.executeQuery()) { if (seen.next()) return; }
                     }
                 }
-                int attempt = event.data().get("attempt") instanceof Number n ? n.intValue() :
-                        event.data().get("nextAttempt") instanceof Number next ? next.intValue() : 1;
                 append(conn, new Event(0, key, rows.getString(2), id, null, Math.max(1, attempt), Source.COORDINATOR, step,
                         step == Step.WORKER_LOST ? Outcome.FAILED : Outcome.PASSED, null, event.timestamp()));
             }

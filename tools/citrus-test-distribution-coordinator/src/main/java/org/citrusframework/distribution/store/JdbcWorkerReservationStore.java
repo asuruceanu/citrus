@@ -156,6 +156,11 @@ public final class JdbcWorkerReservationStore {
 
     public Placement resume(String sessionId, String launcher, String verifier, String pool, String project,
                             String commit, long now, long leaseMs, long graceMs) {
+        return resume(sessionId, launcher, verifier, pool, project, commit, now, leaseMs, graceMs, null);
+    }
+
+    public Placement resume(String sessionId, String launcher, String verifier, String pool, String project,
+                            String commit, long now, long leaseMs, long graceMs, String buildVerifier) {
         return store.transact("claim session ownership", conn -> {
             lockSession(conn, sessionId);
             Placement stored = placement(conn, sessionId);
@@ -173,6 +178,12 @@ public final class JdbcWorkerReservationStore {
             boolean sameOwner = verifier.equals(value(conn, "SELECT ownership_verifier FROM dist_session_placement WHERE session_id=?", sessionId));
             if (!sameOwner && now < stored.leaseUntil()) {
                 throw new JdbcAccountStore.Conflict("Session already has a live owner");
+            }
+            if (!sameOwner && value(conn, """
+                    SELECT session_id FROM dist_session_placement WHERE session_id=? AND build_verifier IS NOT NULL
+                        AND build_verifier IS DISTINCT FROM CAST(? AS VARCHAR(64))
+                    """, sessionId, buildVerifier) != null) {
+                throw new JdbcBrowserSessionStore.Forbidden();
             }
             update(conn, "UPDATE dist_session_placement SET lease_until=?,ownership_verifier=?,ownership_generation=? WHERE session_id=?",
                     now + leaseMs, verifier, stored.receipt().ownershipGeneration() + (sameOwner ? 0 : 1), sessionId);
@@ -460,6 +471,7 @@ public final class JdbcWorkerReservationStore {
             try (var parts = conn.prepareStatement("""
                     SELECT p.partition_id,p.required_caps_json%s FROM dist_partitions p
                     WHERE p.session_id=? AND p.state IN ('PENDING','ASSIGNED','RUNNING')
+                    AND p.borrowed_reservation_id IS NULL
                     AND (p.state='PENDING' OR NOT EXISTS (
                         SELECT 1 FROM dist_worker_reservations r WHERE r.session_id=p.session_id
                             AND r.worker_id=p.worker_id AND r.terminated_at IS NULL AND r.operator_draining))
@@ -742,22 +754,76 @@ public final class JdbcWorkerReservationStore {
     }
 
     public boolean assignable(String reservation, String session, String worker, long generation, boolean overflowSlot) {
-        return currentBinding(reservation, session, worker, generation, overflowSlot, false);
+        return currentBinding(reservation, session, worker, generation, overflowSlot, null);
+    }
+
+    public String siblingLauncher(String borrower, String lender, long now) {
+        return store.transact("authorize sibling reservation", conn -> siblingLauncher(conn, borrower, lender, now));
+    }
+
+    private static String siblingLauncher(Connection conn, String borrower, String lender, long now) throws SQLException {
+        return value(conn, """
+                SELECT b.launcher_id FROM dist_session_placement b JOIN dist_session_placement l
+                    ON b.pool_id=l.pool_id AND b.launcher_id=l.launcher_id AND b.build_verifier=l.build_verifier
+                JOIN dist_sessions bs ON bs.session_id=b.session_id
+                JOIN dist_sessions ls ON ls.session_id=l.session_id AND ls.run_group=bs.run_group
+                WHERE b.session_id=? AND l.session_id=? AND NOT b.admission_closed AND NOT l.admission_closed
+                    AND b.lease_until>? AND l.lease_until>? AND bs.status='RUNNING' AND ls.status='RUNNING'
+                    AND (b.registration_deadline IS NULL OR b.startup_state='READY' OR b.registration_deadline>=?)
+                """, borrower, lender, now, now, now);
+    }
+
+    /** Fence a sibling claim against expiry, reservation reclaim and slot replacement before publishing it. */
+    public boolean assignBorrowed(String lender, String reservation, long generation, boolean overflow,
+                                  PartitionRecord assignment, Map<String, Object> data, long now) {
+        String session = assignment.sessionId();
+        return withStartupEvents("assign borrowed worker", (conn, events) -> {
+            lockSession(conn, lender);
+            lockSession(conn, session);
+            lockReservation(conn, reservation);
+            if (siblingLauncher(conn, session, lender, now) == null || !currentBinding(conn, reservation, lender,
+                    assignment.workerId(), generation, overflow, null)) return false;
+            store.savePartition(conn, assignment);
+            update(conn, "UPDATE dist_partitions SET borrowed_reservation_id=? WHERE partition_id=? AND attempt=?",
+                    reservation, assignment.partitionId(), assignment.attempt());
+            if (update(conn, """
+                    UPDATE dist_session_placement SET startup_state='READY',startup_changed_at=?
+                    WHERE session_id=? AND startup_state='WAITING' AND NOT admission_closed
+                    """, now, session) == 1) startupEvent(conn, events, session, WorkerStartupState.READY, now);
+            var assigned = new CoordinatorEvent(0, "partition.assigned", session, assignment.partitionId(), assignment.workerId(), now, data);
+            long sequence = JdbcDistributionStore.insertEvent(conn, assigned, null);
+            JdbcProvisioningAuditStore.partitionTransition(conn, assigned, sequence);
+            events.add(new CoordinatorEvent(sequence, assigned.type(), session, assigned.partitionId(), assigned.workerId(), now, data));
+            return true;
+        });
     }
 
     public boolean mayReport(String reservation, String session, String worker, long generation, boolean overflowSlot) {
-        return currentBinding(reservation, session, worker, generation, overflowSlot, true);
+        return mayReport(reservation, session, worker, generation, overflowSlot, session);
+    }
+
+    public boolean mayReport(String reservation, String session, String worker, long generation, boolean overflowSlot,
+                             String resultSession) {
+        return currentBinding(reservation, session, worker, generation, overflowSlot, resultSession);
     }
 
     private boolean currentBinding(String reservation, String session, String worker, long generation, boolean overflowSlot,
-                                   boolean allowDraining) {
-        return generation > 0 && store.transact("check worker assignment binding", conn -> value(conn, """
+                                   String resultSession) {
+        return generation > 0 && store.transact("check worker assignment binding", conn ->
+                currentBinding(conn, reservation, session, worker, generation, overflowSlot, resultSession));
+    }
+
+    private static boolean currentBinding(Connection conn, String reservation, String session, String worker,
+                                          long generation, boolean overflowSlot, String resultSession) throws SQLException {
+        return value(conn, """
                 SELECT r.reservation_id FROM dist_worker_reservations r JOIN dist_session_placement p ON r.session_id=p.session_id
+                JOIN dist_session_placement target ON target.session_id=? AND NOT target.admission_closed
                 WHERE r.reservation_id=? AND r.session_id=? AND r.worker_id=? AND r.%s=?
                     AND r.registered_at IS NOT NULL AND r.terminated_at IS NULL AND r.cancel_requested_at IS NULL
-                    AND NOT p.admission_closed AND p.startup_state='READY'
+                    AND p.startup_state IN ('READY','NOT_STARTED')
                     AND (CAST(? AS BOOLEAN) OR NOT r.operator_draining)
-                """.formatted(generationColumn(overflowSlot)), reservation, session, worker, generation, allowDraining) != null);
+                """.formatted(generationColumn(overflowSlot)), resultSession == null ? session : resultSession,
+                reservation, session, worker, generation, resultSession != null) != null;
     }
 
     public boolean claimDispatch(Slot slot, boolean keyRequired, long now) {
@@ -830,6 +896,8 @@ public final class JdbcWorkerReservationStore {
                         terminated_at=CASE WHEN dispatch_claimed_at IS NULL THEN CAST(? AS BIGINT) ELSE terminated_at END,
                         provider_state=CASE WHEN dispatch_claimed_at IS NULL THEN 'ABSENT' ELSE provider_state END
                     WHERE reservation_id=? AND cancel_requested_at IS NULL AND terminated_at IS NULL
+                        AND NOT EXISTS (SELECT 1 FROM dist_partitions p
+                            WHERE p.borrowed_reservation_id=dist_worker_reservations.reservation_id AND p.state IN ('ASSIGNED','RUNNING'))
                     """, now, now, reservationId);
             if (changed == 1) {
                 event(conn, operation, reservationId, JdbcProvisioningAuditStore.Step.RELEASE_REQUESTED, now);

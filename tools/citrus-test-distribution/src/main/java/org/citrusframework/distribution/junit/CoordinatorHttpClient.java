@@ -136,7 +136,16 @@ public class CoordinatorHttpClient {
     }
 
     public BuildSessionResponse createSession(CreateSessionRequest request) throws IOException, InterruptedException {
-        HttpResponse<String> resp = sendJsonPost("/api/v1/sessions", request);
+        return createSession(request, System.getenv("CTD_SHARD_BUILD_SECRET"));
+    }
+
+    BuildSessionResponse createSession(CreateSessionRequest request, String buildSecret) throws IOException, InterruptedException {
+        var builder = requestBuilder("/api/v1/sessions").header("Content-Type", "application/json");
+        if (request.poolId() != null && request.runGroup() != null && buildSecret != null) {
+            builder.header("X-CTD-Build", buildSecret);
+        }
+        var resp = httpClient.send(builder.POST(HttpRequest.BodyPublishers.ofString(DistributionJson.toJson(request))).build(),
+                HttpResponse.BodyHandlers.ofString());
         ensureSuccess(resp, "createSession");
         return DistributionJson.fromJson(resp.body(), BuildSessionResponse.class);
     }
@@ -209,7 +218,12 @@ public class CoordinatorHttpClient {
         body.put("projectName", project);
         body.put("gitCommit", commit);
         body.put("poolId", pool);
-        var response = sendJsonPostWithDeadline("/api/v1/sessions/" + id + "/resume", body);
+        long deadline = deadlineAfter(optionalRequestTimeout.toMillis());
+        var builder = requestBuilder("/api/v1/sessions/" + id + "/resume", deadline)
+                .header("Content-Type", "application/json");
+        String secret = System.getenv("CTD_SHARD_BUILD_SECRET");
+        if (secret != null) builder.header("X-CTD-Build", secret);
+        var response = sendBefore(builder.POST(HttpRequest.BodyPublishers.ofString(DistributionJson.toJson(body))).build(), deadline);
         ensureSuccess(response, "claim managed session");
         return DistributionJson.fromJson(response.body(), BuildSessionResponse.class);
     }

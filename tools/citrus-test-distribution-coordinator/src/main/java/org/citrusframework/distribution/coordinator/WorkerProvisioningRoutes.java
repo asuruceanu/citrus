@@ -63,9 +63,10 @@ record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoo
                 }
                 var caller = http.identity(ctx);
                 config.poolUsePolicy().require(placement.receipt().poolId(), caller.owner());
+                String buildSecret = ctx.request().getHeader("X-CTD-Build");
                 var resumed = ledger.resume(session, caller.owner(), SessionCoordinator.ownerVerifier(ctx.request().getHeader("X-CTD-Owner")),
                         request.poolId(), request.projectName(), request.gitCommit(), now(), config.sessionLeaseMs(),
-                        config.sessionAbandonmentGraceMs());
+                        config.sessionAbandonmentGraceMs(), buildSecret == null ? null : SessionCoordinator.ownerVerifier(buildSecret));
                 return new BuildSessionResponse(session, SessionStatus.RUNNING, resumed.receipt(), config.sessionLeaseMs());
             }
         }));

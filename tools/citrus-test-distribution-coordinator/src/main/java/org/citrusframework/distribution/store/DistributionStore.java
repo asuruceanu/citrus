@@ -74,7 +74,8 @@ public interface DistributionStore extends AutoCloseable {
     }
 
 
-    record SessionBinding(String poolId, long revision, String ownershipVerifier, long leaseUntil, boolean prewarm) {
+    record SessionBinding(String poolId, long revision, String ownershipVerifier, long leaseUntil, boolean prewarm,
+                          String buildVerifier) {
         @Override
         public String toString() {
             return "SessionBinding[poolId=" + poolId + ", revision=" + revision + "]";

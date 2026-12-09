@@ -457,6 +457,10 @@ public class JdbcDistributionStore implements DistributionStore {
             JdbcAccountStore.update(conn, "INSERT INTO dist_run_owners (session_id,client_id) VALUES (?,?)", session.sessionId(), owner);
             JdbcWorkerReservationStore.bindSession(conn, session.sessionId(), binding.poolId(), binding.revision(), owner,
                     binding.ownershipVerifier(), binding.leaseUntil(), session.startedAt());
+            if (binding.buildVerifier() != null) {
+                JdbcAccountStore.update(conn, "UPDATE dist_session_placement SET build_verifier=? WHERE session_id=?",
+                        binding.buildVerifier(), session.sessionId());
+            }
             if (binding.prewarm()) {
                 JdbcWorkerReservationStore.prewarm(conn, session.sessionId(), session.startedAt());
             }
@@ -574,6 +578,10 @@ public class JdbcDistributionStore implements DistributionStore {
         try (Connection conn = connection()) {
             conn.setAutoCommit(false);
             updateSessionStatus(conn, event.sessionId(), status, event.timestamp(), summary, failureReason);
+            JdbcAccountStore.update(conn, """
+                    UPDATE dist_partitions SET state='LOST',finished_at=?,error_message='Borrowing session finished'
+                    WHERE session_id=? AND borrowed_reservation_id IS NOT NULL AND state IN ('ASSIGNED','RUNNING')
+                    """, event.timestamp(), event.sessionId());
             JdbcAccountStore.update(conn, "UPDATE dist_session_placement SET admission_closed=TRUE WHERE session_id=?", event.sessionId());
             long sequence = insertEvent(conn, event, null);
             conn.commit();
@@ -1301,7 +1309,7 @@ public class JdbcDistributionStore implements DistributionStore {
         }
     }
 
-    private void savePartition(Connection conn, PartitionRecord p) throws SQLException {
+    void savePartition(Connection conn, PartitionRecord p) throws SQLException {
         String capsJson = truncate(DistributionJson.toJson(p.requiredCapabilities() != null ? p.requiredCapabilities() : Map.of()), 4096);
         String unitsJson = DistributionJson.toJson(p.workUnits() != null ? p.workUnits() : List.of());
         String inputsJson = DistributionJson.toJson(p.inputPaths() != null ? p.inputPaths() : List.of());
@@ -1744,16 +1752,20 @@ public class JdbcDistributionStore implements DistributionStore {
     public boolean hasAssignment(String sessionId, String partitionId, int attempt, String workerId, String poolId, String keyId,
                           String reservationId, boolean overflowSlot) {
         try (var conn = connection(); var query = conn.prepareStatement(
-                "SELECT event_json FROM dist_events WHERE session_id=? AND partition_id=? AND is_assignment=TRUE")) {
-            query.setString(1, sessionId);
-            query.setString(2, partitionId);
+                """
+                SELECT event_json, (SELECT session_id FROM dist_worker_reservations WHERE reservation_id=?) AS reservation_session
+                FROM dist_events WHERE session_id=? AND partition_id=? AND is_assignment=TRUE
+                """)) {
+            query.setString(1, reservationId);
+            query.setString(2, sessionId);
+            query.setString(3, partitionId);
             try (var rows = query.executeQuery()) {
                 while (rows.next()) {
                     var event = DistributionJson.fromJson(rows.getString(1), CoordinatorEvent.class);
                     // Old managed assignments were primary-only. Unmanaged journals retain their worker-level scope.
                     Object assignedReservation = event.data().get("reservationId");
                     boolean sameSlot = assignedReservation == null
-                            ? reservationId == null || !overflowSlot
+                            ? reservationId == null || (!overflowSlot && sessionId.equals(rows.getString("reservation_session")))
                             : assignedReservation.equals(reservationId) && Boolean.valueOf(overflowSlot).equals(event.data().get("overflowSlot"));
                     if (sameSlot && "partition.assigned".equals(event.type()) && workerId.equals(event.workerId())
                             && event.data().get("attempt") instanceof Number number && number.intValue() == attempt
