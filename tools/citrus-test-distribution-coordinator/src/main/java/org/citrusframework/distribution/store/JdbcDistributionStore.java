@@ -2202,20 +2202,25 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     @Override
-    public Set<String> findLocalDeliveries(String sessionId, String workerId, List<String> ids) {
+    public List<TestExecutionRecord> findLocalDeliveries(String sessionId, String workerId, List<String> ids) {
+        if (ids.isEmpty()) {
+            return List.of();
+        }
         String parameters = String.join(",", java.util.Collections.nCopies(ids.size(), "?"));
-        String sql = "SELECT id FROM dist_test_executions WHERE session_id=? AND worker_id=? "
-                + "AND partition_id='local' AND id IN (" + parameters + ")";
+        String sql = "SELECT e.* FROM dist_test_executions e LEFT JOIN dist_events receipt "
+                + "ON receipt.delivery_id=e.id AND receipt.session_id=e.session_id "
+                + "WHERE e.session_id=? AND e.worker_id=? AND e.partition_id='local' AND e.id IN (" + parameters + ") "
+                + "ORDER BY receipt.sequence_id NULLS LAST, e.recorded_at, e.id";
         try (Connection conn = connection(); PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, sessionId);
             ps.setString(2, workerId);
             for (int i = 0; i < ids.size(); i++) {
                 ps.setString(i + 3, ids.get(i));
             }
-            Set<String> delivered = new HashSet<>();
+            List<TestExecutionRecord> delivered = new ArrayList<>();
             try (ResultSet rows = ps.executeQuery()) {
                 while (rows.next()) {
-                    delivered.add(rows.getString(1));
+                    delivered.add(mapTestExecution(rows));
                 }
             }
             return delivered;
@@ -2327,31 +2332,35 @@ public class JdbcDistributionStore implements DistributionStore {
             ps.setString(1, sessionId);
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    String endpointsRaw = rs.getString("endpoints_json");
-                    records.add(new TestExecutionRecord(
-                            rs.getString("id"),
-                            rs.getString("session_id"),
-                            rs.getString("partition_id"),
-                            rs.getString("worker_id"),
-                            rs.getString("work_unit_key"),
-                            rs.getString("class_name"),
-                            rs.getString("test_name"),
-                            TestOutcomeStatus.valueOf(rs.getString("status")),
-                            rs.getLong("duration_ms"),
-                            rs.getInt("attempt"),
-                            rs.getBoolean("flaky"),
-                            rs.getString("error_message"),
-                            rs.getString("stack_trace"),
-                            endpointsRaw == null || endpointsRaw.isBlank() ? List.of() : DistributionJson.fromJson(endpointsRaw, STRING_LIST_TYPE),
-                            rs.getLong("recorded_at"),
-                            rs.getString("unique_id")
-                    ));
+                    records.add(mapTestExecution(rs));
                 }
             }
             return records;
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to list test executions for " + sessionId, e);
         }
+    }
+
+    private static TestExecutionRecord mapTestExecution(ResultSet rs) throws SQLException {
+        String endpointsRaw = rs.getString("endpoints_json");
+        return new TestExecutionRecord(
+                rs.getString("id"),
+                rs.getString("session_id"),
+                rs.getString("partition_id"),
+                rs.getString("worker_id"),
+                rs.getString("work_unit_key"),
+                rs.getString("class_name"),
+                rs.getString("test_name"),
+                TestOutcomeStatus.valueOf(rs.getString("status")),
+                rs.getLong("duration_ms"),
+                rs.getInt("attempt"),
+                rs.getBoolean("flaky"),
+                rs.getString("error_message"),
+                rs.getString("stack_trace"),
+                endpointsRaw == null || endpointsRaw.isBlank() ? List.of() : DistributionJson.fromJson(endpointsRaw, STRING_LIST_TYPE),
+                rs.getLong("recorded_at"),
+                rs.getString("unique_id")
+        );
     }
 
     @Override

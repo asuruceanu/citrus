@@ -959,6 +959,121 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void reconcilesSingleLocalResultAfterCommitThrows() {
+        var fault = useCommittedLocalResultFailureStore();
+        String session = newSession(1);
+        var request = new ReportLocalTestsRequest("local-host", List.of(localResultFixture(session)),
+                "0000000000000000001-00000000-0000-0000-0000-000000000001");
+        fault.failSingle = true;
+
+        assertThatThrownBy(() -> coordinator.reportLocalTests(session, request)).hasMessage("Simulated lost commit response");
+        assertThat(store.listTestExecutions(session)).hasSize(1);
+        assertThat(coordinator.getSessionDetail(session).orElseThrow().session().passedTests()).isZero();
+
+        assertThat(coordinator.reportLocalTests(session, request)).isZero();
+        assertThat(coordinator.getSessionDetail(session).orElseThrow().session().passedTests()).isEqualTo(1);
+        assertThat(coordinator.reportLocalTests(session, request)).isZero();
+        assertThat(coordinator.completeSession(session, new CompleteSessionRequest(0, 0, 0, 0L)).passedTests())
+                .isEqualTo(1);
+        assertThat(store.listTestExecutions(session)).hasSize(1);
+    }
+
+    @Test
+    void restoresRunningSummaryWhenRetryFollowsACoordinatorRestart() {
+        var fault = useCommittedLocalResultFailureStore();
+        String session = newSession(1);
+        var request = new ReportLocalTestsRequest("local-host", List.of(localResultFixture(session)),
+                "0000000000000000001-00000000-0000-0000-0000-000000000001");
+        fault.failSingle = true;
+        assertThatThrownBy(() -> coordinator.reportLocalTests(session, request)).hasMessage("Simulated lost commit response");
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder().build(), store, new CoordinatorEventStreamHub(store));
+
+        assertThat(coordinator.reportLocalTests(session, request)).isZero();
+        assertThat(coordinator.getSessionDetail(session).orElseThrow().session().passedTests()).isEqualTo(1);
+        assertThat(store.listTestExecutions(session)).hasSize(1);
+    }
+
+    @Test
+    void reconcilesCommittedLocalBatchBeforeComputingAttemptsForNewResults() {
+        var fault = useCommittedLocalResultFailureStore();
+        String session = newSession(1);
+        String passId = "0000000000000000001-00000000-0000-0000-0000-000000000001";
+        String failureId = "0000000000000000002-00000000-0000-0000-0000-000000000002";
+        String recoveryId = "0000000000000000003-00000000-0000-0000-0000-000000000003";
+        var passed = localResultFixture(session);
+        var failed = new WorkerTestEventPayload("local", session, 1, "retry", "pkg.Tests", "retry",
+                TestOutcomeStatus.FAILED, 4L, "boom", null, List.of());
+        var recovered = new WorkerTestEventPayload("local", session, 1, "retry", "pkg.Tests", "retry",
+                TestOutcomeStatus.PASSED, 3L, null, null, List.of());
+        var original = ReportLocalTestsRequest.batch("local-host", List.of(
+                new ReportLocalTestsRequest.Delivery(passId, passed), new ReportLocalTestsRequest.Delivery(failureId, failed)));
+        fault.failBatch = true;
+
+        assertThatThrownBy(() -> coordinator.reportLocalTests(session, original)).hasMessage("Simulated lost commit response");
+        assertThat(store.listTestExecutions(session)).hasSize(2);
+        assertThat(coordinator.getSessionDetail(session).orElseThrow().session().totalTests()).isZero();
+
+        var retry = ReportLocalTestsRequest.batch("local-host", List.of(
+                new ReportLocalTestsRequest.Delivery(recoveryId, recovered),
+                new ReportLocalTestsRequest.Delivery(failureId, failed), new ReportLocalTestsRequest.Delivery(passId, passed)));
+        assertThat(coordinator.reportLocalTests(session, retry)).isEqualTo(1);
+        assertThat(coordinator.reportLocalTests(session, retry)).isZero();
+        assertThat(coordinator.getSessionDetail(session).orElseThrow().session().passedTests()).isEqualTo(2);
+        var finished = coordinator.completeSession(session, new CompleteSessionRequest(0, 0, 0, 0L));
+        assertThat(finished.passedTests()).isEqualTo(2);
+        assertThat(finished.failedTests()).isZero();
+        assertThat(store.listTestExecutions(session)).hasSize(3)
+                .filteredOn(result -> recoveryId.equals(result.id())).singleElement().satisfies(result -> {
+                    assertThat(result.attempt()).isEqualTo(2);
+                    assertThat(result.flaky()).isTrue();
+                });
+    }
+
+    private static WorkerTestEventPayload localResultFixture(String session) {
+        return new WorkerTestEventPayload("local", session, 1, "test", "pkg.Tests", "test",
+                TestOutcomeStatus.PASSED, 5L, null, null, List.of());
+    }
+
+    private CommittedLocalResultFailureStore useCommittedLocalResultFailureStore() {
+        var fault = new CommittedLocalResultFailureStore();
+        fault.initialize();
+        store = fault;
+        hub = new CoordinatorEventStreamHub(store);
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder().build(), store, hub);
+        return fault;
+    }
+
+    private static final class CommittedLocalResultFailureStore extends JdbcDistributionStore {
+        private boolean failSingle;
+        private boolean failBatch;
+
+        CommittedLocalResultFailureStore() {
+            super(newDatabaseUrl(), username(), password());
+        }
+
+        @Override
+        public long appendEvent(CoordinatorEvent event, String deliveryId, TestExecutionRecord result,
+                                List<PartitionRecord> partitions, FailureOutput output) {
+            long sequence = super.appendEvent(event, deliveryId, result, partitions, output);
+            if (deliveryId != null && "local".equals(event.partitionId()) && failSingle) {
+                failSingle = false;
+                throw new IllegalStateException("Simulated lost commit response");
+            }
+            return sequence;
+        }
+
+        @Override
+        public List<Long> appendLocalTestEvents(List<TestEventWrite> events) {
+            List<Long> sequences = super.appendLocalTestEvents(events);
+            if (failBatch) {
+                failBatch = false;
+                throw new IllegalStateException("Simulated lost commit response");
+            }
+            return sequences;
+        }
+    }
+
+    @Test
     void shouldPreservePartitionSizeCapForDeclaredOutputs() {
         assertFastUnitsScheduled(6, List.of("target/docs"), 12, 2);
     }

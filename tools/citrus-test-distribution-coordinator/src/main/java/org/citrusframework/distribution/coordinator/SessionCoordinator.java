@@ -612,7 +612,7 @@ public final class SessionCoordinator {
                 || deliveryId != null && (!validDeliveryId(deliveryId) || request.executions().size() != 1)) {
             throw new IllegalArgumentException("A local result delivery must contain one test and a valid delivery ID");
         }
-        if (deliveryId != null && store.findLocalDeliveries(sessionId, workerId, List.of(deliveryId)).contains(deliveryId)) {
+        if (deliveryId != null && reconcileLocalDeliveries(session, workerId, List.of(deliveryId)).contains(deliveryId)) {
             return 0;
         }
         int recorded = 0;
@@ -649,7 +649,7 @@ public final class SessionCoordinator {
         }
         String sessionId = session.record.sessionId();
         String worker = request.workerId();
-        Set<String> delivered = store.findLocalDeliveries(sessionId, worker, ids);
+        Set<String> delivered = reconcileLocalDeliveries(session, worker, ids);
         var identity = session.testIdentities.copy();
         Map<String, TestExecutionRecord> staged = new HashMap<>();
         Set<String> stagedFailures = new HashSet<>();
@@ -697,12 +697,34 @@ public final class SessionCoordinator {
         return new DistributionStore.TestEventWrite(event, result, failureOutputOf(evt));
     }
 
-    private static void recordLocalTest(SessionRuntime session, TestExecutionRecord result) {
+    /**
+     * A store failure can leave the delivery committed without advancing the live summary. Apply its stored result
+     * before acknowledging the delivery or using the current summary to number a new attempt.
+     */
+    private Set<String> reconcileLocalDeliveries(SessionRuntime session, String workerId, List<String> ids) {
+        Set<String> delivered = new HashSet<>();
+        boolean changed = false;
+        for (var result : store.findLocalDeliveries(session.record.sessionId(), workerId, ids)) {
+            delivered.add(result.id());
+            changed |= recordLocalTest(session, result);
+        }
+        if (changed) {
+            refreshRunningSessionSummary(session);
+        }
+        return delivered;
+    }
+
+    private static boolean recordLocalTest(SessionRuntime session, TestExecutionRecord result) {
+        if (session.appliedLocalResults.contains(result.id())) {
+            return false;
+        }
         session.recordExecution(result);
         if (result.workUnitKey() != null && !result.workUnitKey().isBlank()) {
             session.locallyExecutedWorkUnitKeys.add(result.workUnitKey());
         }
         session.reportedLocalTestCount++;
+        session.appliedLocalResults.add(result.id());
+        return true;
     }
 
     void reconcileProvisioning() {
@@ -2938,12 +2960,10 @@ public final class SessionCoordinator {
             }
         }
         for (TestExecutionRecord exec : store.listTestExecutions(sessionId)) {
-            rehydrated.recordExecution(exec);
             if ("local".equals(exec.partitionId())) {
-                rehydrated.reportedLocalTestCount++;
-                if (exec.workUnitKey() != null && !exec.workUnitKey().isBlank()) {
-                    rehydrated.locallyExecutedWorkUnitKeys.add(exec.workUnitKey());
-                }
+                recordLocalTest(rehydrated, exec);
+            } else {
+                rehydrated.recordExecution(exec);
             }
         }
         store.replayEvents(sessionId, 0, 0, event -> {
@@ -2954,6 +2974,10 @@ public final class SessionCoordinator {
             }
         });
         sessions.put(sessionId, rehydrated);
+        if (record.passedTests() != rehydrated.passed || record.failedTests() != rehydrated.failed
+                || record.skippedTests() != rehydrated.skipped || record.serialDurationMs() != rehydrated.serialDurationMs) {
+            refreshRunningSessionSummary(rehydrated);
+        }
         return rehydrated;
     }
 
@@ -2989,6 +3013,7 @@ public final class SessionCoordinator {
         private final Map<String, TestExecutionRecord> latestExecutionsByTest = new LinkedHashMap<>();
         private final TestExecutionIdentity testIdentities = new TestExecutionIdentity();
         private final Set<String> locallyExecutedWorkUnitKeys = new HashSet<>();
+        private final Set<String> appliedLocalResults = new HashSet<>();
         private int cachedBlobs;
         private int uploadedBlobs;
         private long previousShardWallMs = -1;

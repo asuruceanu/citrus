@@ -295,7 +295,8 @@ public interface DistributionStore extends AutoCloseable {
     /** Commits a local batch with each execution ID also serving as its delivery receipt. */
     List<Long> appendLocalTestEvents(List<TestEventWrite> events);
 
-    Set<String> findLocalDeliveries(String sessionId, String workerId, List<String> ids);
+    /** Previously committed local deliveries for this source and session, in their original commit order. */
+    List<TestExecutionRecord> findLocalDeliveries(String sessionId, String workerId, List<String> ids);
 
     /** Summaries (no chunks, no report file) of the failed tests' output saved for the session. */
     default List<TestLogRecord> listTestLogs(String sessionId) {
