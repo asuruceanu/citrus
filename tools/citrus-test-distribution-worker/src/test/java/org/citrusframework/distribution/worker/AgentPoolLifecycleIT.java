@@ -114,6 +114,61 @@ class AgentPoolLifecycleIT {
         }
     }
 
+    @Test
+    void packagedWorkerUsesExplicitPoolSlotsThenFallsBackAfterClearingTheSetting() throws Exception {
+        var config = AuthenticatedTestCluster.configuration().port(0).jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
+                .jdbcUsername(PostgresTestDatabase.username()).jdbcPassword(PostgresTestDatabase.password())
+                .cacheDir(tempDir.resolve("coordinator-cache")).requireAgentPool(true).build();
+        try (var coordinator = new DistributionCoordinatorServer(config)) {
+            AuthenticatedTestCluster.start(coordinator);
+            baseUrl = coordinator.baseUrl();
+            var pool = DistributionJson.fromJson(request("POST", POOLS, Map.of("displayName", "Independent",
+                    "capabilities", Map.of(), "maxSlotsPerWorker", 2, "generateRegistrationKey", true), 201),
+                    CreatedAgentPool.class);
+            var trust = tempDir.resolve("trust.p12");
+            AuthenticatedTestCluster.writeTrustStore(trust);
+            assertPackagedSlots(pool, trust, "explicit-two", 1, 2);
+            String path = POOLS + "/" + pool.pool().poolId();
+            var settings = new java.util.HashMap<String, Object>();
+            settings.put("displayName", "Independent");
+            settings.put("capabilities", Map.of());
+            settings.put("maxSlotsPerWorker", 1);
+            request("PUT", path, settings, 200);
+            assertPackagedSlots(pool, trust, "explicit-one", 2, 1);
+            settings.put("maxSlotsPerWorker", null);
+            request("PUT", path, settings, 200);
+            assertPackagedSlots(pool, trust, "environment-two", 2, 2);
+        }
+    }
+
+    private void assertPackagedSlots(CreatedAgentPool pool, Path trust, String id, int fallback, int expected) throws Exception {
+        var dir = Files.createDirectory(tempDir.resolve(id));
+        var jar = Path.of(System.getProperty("basedir", ".")).resolve("target/citrus-test-distribution-worker.jar").toAbsolutePath();
+        var builder = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin/java").toString(),
+                "-Djavax.net.ssl.trustStore=" + dir.relativize(trust), "-Djavax.net.ssl.trustStorePassword=changeit",
+                "-jar", jar.toString(), "--worker-id=" + id, "--cache-dir=" + dir.resolve("cache"))
+                .directory(dir.toFile()).redirectErrorStream(true).redirectOutput(dir.resolve("worker.log").toFile());
+        builder.environment().put("CITRUS_DIST_COORDINATOR_URL", baseUrl);
+        builder.environment().put("CITRUS_DIST_WORKER_POOL", pool.pool().poolId());
+        builder.environment().put("CITRUS_DIST_WORKER_REGISTRATION_KEY_ID", pool.generatedKey().metadata().keyId());
+        builder.environment().put("CITRUS_DIST_WORKER_REGISTRATION_KEY", pool.generatedKey().secretKey());
+        builder.environment().put("CITRUS_DIST_WORKER_MAX_SLOTS", Integer.toString(fallback));
+        var process = builder.start();
+        try {
+            await(() -> assertThat(Arrays.stream(get("/workers", WorkerRecord[].class))
+                    .filter(worker -> id.equals(worker.workerId()))).singleElement()
+                    .extracting(WorkerRecord::connectedSlots).isEqualTo(expected));
+            request("POST", "/workers/" + id + "/drain", null, 200);
+            assertThat(process.waitFor(15, TimeUnit.SECONDS)).as("worker drained").isTrue();
+            assertThat(process.exitValue()).isZero();
+        } finally {
+            if (process.isAlive()) {
+                process.destroy();
+                if (!process.waitFor(5, TimeUnit.SECONDS)) process.destroyForcibly().waitFor();
+            }
+        }
+    }
+
     private CreatedAgentPool createPool(String name) throws Exception {
         var body = request("POST", POOLS, Map.of("displayName", name, "capabilities", POOL_CAPABILITIES,
                 "generateRegistrationKey", true), 201);

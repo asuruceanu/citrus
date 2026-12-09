@@ -38,6 +38,15 @@ public record WorkerReservation(String reservationId, String sessionId, String p
         requirements = Map.copyOf(requirements);
     }
 
+    /** Execution slots authorized for each runner in this immutable pool revision. */
+    public static int maxSlotsPerWorker(Map<String, String> settings) {
+        return switch (settings.getOrDefault("maxSlotsPerWorker", "1")) {
+            case "1" -> 1;
+            case "2" -> 2;
+            default -> throw new IllegalArgumentException("maxSlotsPerWorker must be 1 or 2");
+        };
+    }
+
     /** Lookup and release use the same identity and original settings. The handle may still be unknown. */
     public record Lookup(WorkerReservation reservation, String handle, Instant dispatchClaimedAt) {
         public Lookup(WorkerReservation reservation, String handle) {

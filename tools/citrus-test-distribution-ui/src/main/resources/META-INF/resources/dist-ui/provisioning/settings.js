@@ -19,6 +19,7 @@ export function draftBinding(provider, stored = {}) {
   return {
     providerId: provider?.id || config.providerId || '', runnerProfile: config.runnerProfile || Object.keys(provider?.profiles || {})[0] || '',
     settings: Object.fromEntries((provider?.fields || []).map(f => [f.key, config.settings?.[f.key] ?? f.defaultValue ?? ''])),
+    maxSlotsPerWorker: Number(config.settings?.maxSlotsPerWorker ?? 1),
     maxConcurrentWorkers: config.maxConcurrentWorkers ?? '', registrationTimeoutMs: config.registrationTimeoutMs ?? 600000,
     expectedRevision: stored.revision || 0
   };
@@ -96,6 +97,10 @@ export function editor(state, providers, redraw, check, submit, back, cancel) {
       ${control('maxConcurrentWorkers','Maximum concurrent workers','Shared across builds, including a prewarmed worker.', attrs =>
         html`<input ...${attrs} type="number" required min="1" step="1" placeholder="Enter a limit" value=${binding.maxConcurrentWorkers}
           onInput=${e => { reset(); binding.maxConcurrentWorkers = e.target.value ? e.target.valueAsNumber : ''; }}/>`)}
+      ${control('maxSlotsPerWorker','Execution slots per worker','Maximum partitions that can run concurrently on one runner.', attrs =>
+        html`<select ...${attrs} onChange=${e => { reset(); binding.maxSlotsPerWorker = Number(e.target.value); }}>
+          ${[1, 2].map(n => html`<option value=${n} selected=${n === binding.maxSlotsPerWorker}>${n}</option>`)}
+        </select>`)}
       ${control('registrationTimeoutMs','Registration timeout (minutes)','Starts with the first remote submission.', attrs =>
         html`<input ...${attrs} type="number" required min="1" step="1"
           value=${binding.registrationTimeoutMs ? binding.registrationTimeoutMs / 60000 : ''}

@@ -24,8 +24,12 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import org.citrusframework.distribution.cache.BlobCacheDirectory;
+import org.citrusframework.distribution.cache.WorkspacePackager;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.model.ArtifactRef;
 import org.citrusframework.distribution.model.PartitionAssignPayload;
@@ -55,7 +59,7 @@ class HostedPartitionRunnerTest {
             }
             if (Files.exists(Path.of("/sys/class/net/eth0"))) throw new AssertionError("Unexpected external network");
             Files.createDirectories(Path.of("target/report"));
-            Files.writeString(Path.of("target/report/passed"), "passed");
+            Files.writeString(Path.of("target/report/passed"), System.getProperty("report.marker", "passed"));
         }
     }
 
@@ -134,14 +138,7 @@ class HostedPartitionRunnerTest {
             var assignment = ForkedPartitionRunnerTest.assignment(seeded, Map.of(), List.of(), outputs,
                     ForkedPartitionRunnerTest.unit(Workload.class, "writesReport"));
             try (var cache = WorkerFileCache.open(work.resolve("cache"), false, 0)) {
-                PartitionBlobs blobs = new PartitionBlobs() {
-                    public Path ensureCached(ArtifactRef ref) throws java.io.IOException { return cache.verifyOrInvalidate(ref.sha256()); }
-                    public void uploadMissing(List<String> digests) throws java.io.IOException {
-                        for (String id : digests) assertThat(cache.verifyOrInvalidate(id)).isRegularFile();
-                    }
-                    public ArtifactRef uploadTestLog(String session, Path file) { throw new AssertionError("Unexpected log upload"); }
-                };
-                var runner = new HostedPartitionRunner(work, System.getenv("CTD_TEST_WORKER_IMAGE"), cache, blobs);
+                var runner = new HostedPartitionRunner(work, System.getenv("CTD_TEST_WORKER_IMAGE"), cache, cachedBlobs(cache));
                 var events = new ArrayList<WorkerTestEventPayload>();
                 var result = runner.execute(assignment, CancellationToken.disabled(), events::add);
                 assertThat(result.success()).as(result.errorMessage()).isTrue();
@@ -149,5 +146,47 @@ class HostedPartitionRunnerTest {
                 assertThat(result.outputArtifacts()).hasSize(outputs.size());
             }
         }
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named="CTD_TEST_WORKER_IMAGE", matches=".+")
+    void concurrentSlotsReturnTheirOwnReportsForTheSameOutputPath() throws Exception {
+        var ready = new CyclicBarrier(2);
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var primary = executor.submit(() -> executeSlot("primary", ready));
+            var overflow = executor.submit(() -> executeSlot("overflow", ready));
+            assertThat(primary.get(2, TimeUnit.MINUTES)).isEqualTo("primary");
+            assertThat(overflow.get(2, TimeUnit.MINUTES)).isEqualTo("overflow");
+        }
+    }
+
+    private String executeSlot(String marker, CyclicBarrier ready) throws Exception {
+        Path cacheDir = work.resolve(marker);
+        var seeded = new BlobCacheDirectory(cacheDir);
+        var assignment = ForkedPartitionRunnerTest.assignment(seeded, Map.of("report.marker", marker),
+                List.of(), List.of("target/report"), ForkedPartitionRunnerTest.unit(Workload.class, "writesReport"));
+        try (var cache = WorkerFileCache.open(cacheDir, false, 0)) {
+            var runner = new HostedPartitionRunner(work, System.getenv("CTD_TEST_WORKER_IMAGE"), cache, cachedBlobs(cache));
+            var events = new ArrayList<WorkerTestEventPayload>();
+            ready.await(30, TimeUnit.SECONDS);
+            var result = runner.execute(assignment, CancellationToken.disabled(), events::add);
+            assertThat(result.success()).as(result.errorMessage()).isTrue();
+            assertThat(events).isNotEmpty().allMatch(event -> event.partitionId().equals(assignment.partitionId()))
+                    .anyMatch(event -> event.status() == TestOutcomeStatus.PASSED);
+            assertThat(result.outputArtifacts()).hasSize(1);
+            Path report = Files.createDirectory(work.resolve("result-" + marker));
+            WorkspacePackager.materializeIntoDirectory(seeded, result.outputArtifacts().getFirst(), report);
+            return Files.readString(report.resolve("target/report/passed"));
+        }
+    }
+
+    private static PartitionBlobs cachedBlobs(WorkerFileCache cache) {
+        return new PartitionBlobs() {
+            public Path ensureCached(ArtifactRef ref) throws IOException { return cache.verifyOrInvalidate(ref.sha256()); }
+            public void uploadMissing(List<String> digests) throws IOException {
+                for (String id : digests) assertThat(cache.verifyOrInvalidate(id)).isRegularFile();
+            }
+            public ArtifactRef uploadTestLog(String session, Path file) { throw new AssertionError("Unexpected log upload"); }
+        };
     }
 }

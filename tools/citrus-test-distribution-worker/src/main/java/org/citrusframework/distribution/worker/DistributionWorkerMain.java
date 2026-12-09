@@ -16,9 +16,11 @@
 
 package org.citrusframework.distribution.worker;
 
+import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.file.Paths;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -36,6 +38,9 @@ import org.citrusframework.distribution.config.WorkerCacheCliOptions;
 public final class DistributionWorkerMain {
 
     static final String DEFAULT_COORDINATOR_URL = "https://localhost:8765";
+
+    static final String OVERFLOW_SLOT = "citrus.test.distribution.worker.overflowSlot";
+    static final String PARENT_PIPE = "citrus.test.distribution.worker.parentPipe";
 
     private static final CommandLineOptions OPTIONS = CommandLineOptions
             .builder("Usage: java -jar citrus-test-distribution-worker.jar [options]")
@@ -121,23 +126,47 @@ public final class DistributionWorkerMain {
     }
 
     static int runWorker(DistributionWorkerConfig config, int durationSeconds, PrintStream out) {
-        CountDownLatch stopLatch = new CountDownLatch(1);
+        var stopped = new CompletableFuture<Void>();
+        Runnable stop = () -> stopped.complete(null);
         CountDownLatch closedLatch = new CountDownLatch(1);
-        Thread hook = shutdownHook(stopLatch, closedLatch, config.drainTimeout().toMillis());
+        Thread hook = shutdownHook(stop, closedLatch, config.drainTimeout().toMillis());
         Runtime.getRuntime().addShutdownHook(hook);
         // SIGTERM/SIGINT stop the worker without starting JVM shutdown, so main exits with the returned code;
         // the hook stays as the fallback for other shutdown paths
-        LauncherSignals.onTermination(stopLatch::countDown);
+        LauncherSignals.onTermination(stop);
+        if (Boolean.getBoolean(PARENT_PIPE)) {
+            // The parent closes this private pipe on drain. Its unexpected exit also closes the pipe.
+            Thread.startVirtualThread(() -> {
+                try {
+                    System.in.read();
+                } catch (IOException ignored) {
+                    // A broken parent pipe also means this slot should drain.
+                } finally {
+                    stop.run();
+                }
+            });
+        }
+        Process overflow = null;
 
         try (DistributionWorkerClient client = new DistributionWorkerClient(config)) {
-            client.onRejection(stopLatch::countDown);
-            client.onDrainRequested(stopLatch::countDown);
+            client.onRejection(stop);
+            client.onDrainRequested(stop);
             client.start();
             out.println("Citrus Test Distribution Worker " + config.workerId() + " connected to " + config.coordinatorUrl());
             if (durationSeconds > 0) {
-                stopLatch.await(durationSeconds, TimeUnit.SECONDS);
-            } else {
-                stopLatch.await();
+                stopped.completeOnTimeout(null, durationSeconds, TimeUnit.SECONDS);
+            }
+            if (config.hosted() == null && !Boolean.getBoolean(OVERFLOW_SLOT)) {
+                var policy = client.firstRegistrationSlotCount();
+                CompletableFuture.anyOf(stopped, policy).get();
+                if (!stopped.isDone() && slotCount(policy.get(), System.getenv("CITRUS_DIST_WORKER_MAX_SLOTS")) == 2) {
+                    overflow = IndependentOverflowSlot.start(config);
+                    overflow.onExit().thenRun(stop);
+                }
+            }
+            stopped.get();
+            if (overflow != null) {
+                overflow.getOutputStream().close();
             }
             var rejection = client.rejectionReason();
             if (rejection.isPresent()) {
@@ -145,10 +174,17 @@ public final class DistributionWorkerMain {
                 String message = "Worker registration rejected (" + reason.code() + "): " + reason.message();
                 String key = config.registrationKey();
                 out.println(key == null || key.isEmpty() ? message : message.replace(key, "[redacted]"));
-                return 1;
+            } else {
+                client.drain(config.effectiveDrainWait().toMillis(), TimeUnit.MILLISECONDS);
             }
-            client.drain(config.effectiveDrainWait().toMillis(), TimeUnit.MILLISECONDS);
-            return 0;
+            if (overflow != null) {
+                if (!overflow.waitFor(config.drainTimeout().toMillis(), TimeUnit.MILLISECONDS)) {
+                    out.println("Overflow slot timed out while draining");
+                    return 1;
+                }
+                if (overflow.exitValue() != 0) return overflow.exitValue();
+            }
+            return rejection.isPresent() ? 1 : 0;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return 0;
@@ -156,6 +192,9 @@ public final class DistributionWorkerMain {
             out.println("Failed to run Citrus Test Distribution Worker: " + e.getMessage());
             return 1;
         } finally {
+            if (overflow != null && overflow.isAlive()) {
+                overflow.destroyForcibly().onExit().join();
+            }
             // The client (and with it the cache lock) is closed by now; let a pending shutdown hook finish.
             closedLatch.countDown();
             try {
@@ -166,13 +205,23 @@ public final class DistributionWorkerMain {
         }
     }
 
+    static int slotCount(Object advertised, String fallback) {
+        if (advertised != null) {
+            if (advertised instanceof Integer count && (count == 1 || count == 2)) return count;
+            throw new IllegalArgumentException("Coordinator supplied an invalid maxSlotsPerWorker");
+        }
+        if (fallback == null || fallback.isEmpty() || fallback.equals("1")) return 1;
+        if (fallback.equals("2")) return 2;
+        throw new IllegalArgumentException("CITRUS_DIST_WORKER_MAX_SLOTS must be 1 or 2");
+    }
+
     /**
      * Shutdown hook that asks the running worker to stop and then holds JVM exit until the worker client has been
      * closed (releasing the cache lock) or the timeout elapses.
      */
-    static Thread shutdownHook(CountDownLatch stopLatch, CountDownLatch closedLatch, long timeoutMillis) {
+    static Thread shutdownHook(Runnable stop, CountDownLatch closedLatch, long timeoutMillis) {
         return new Thread(() -> {
-            stopLatch.countDown();
+            stop.run();
             try {
                 closedLatch.await(timeoutMillis, TimeUnit.MILLISECONDS);
             } catch (InterruptedException e) {
