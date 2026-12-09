@@ -288,7 +288,10 @@ quickstart. Use the Citrus version of the coordinator and the workers.
 Normal Maven builds without `-Dcitrus.test.distribution.enabled=true` execute locally with zero coordinator traffic. In multi-module Maven reactors, the extension automatically shares one coordinator `sessionId` across all modules, reports both remote partitions and `@LocalOnly` module executions into that session, and aborts the session on the coordinator if the Maven build is interrupted (`Ctrl+C`).
 
 If the local launcher fails during a mixed submission, it stops worker preparation when the request has not yet been sent.
-For a request already in flight, it recovers the receipt using the same submission ID and waits for its accepted partitions to finish or be reported lost before surfacing the local failure. Other modules can continue using the shared session. When the session owner finishes the build, the coordinator marks queued and unfinished attempts lost in the same transaction as the terminal status. It sends cancellation to connected workers and holds their slots until each worker stops its old attempt.
+For a request already in flight, the launcher retries an uncertain response using the same submission ID.
+With a receipt, it waits for that submission's partitions to finish or be reported lost. If receipt recovery or the wait fails,
+the launcher reports the local exception with the cleanup error attached. Workers can still be running at this point.
+Other modules can continue using the shared session. When the session owner finishes the build, the coordinator marks queued and unfinished attempts lost in the same transaction as the terminal status. It sends cancellation to connected workers and holds their slots until each worker stops its old attempt.
 
 The extension adds what the tests need to run distributed to the Surefire and Failsafe test classpath: the CTD
 runtime, Jackson and the SLF4J API. They come after the module's own dependencies, so a module that already has the
@@ -2158,8 +2161,15 @@ worker workspace. Quarkus versions with JSON model support can use either JSON o
 GitHub Actions runner profile `linux-jdk21` revision 2 advertises this capability. To update an existing managed
 pool, deploy the updated coordinator, pin the updated worker image in the trusted workflow, then save the
 pool's provisioning settings with `linux-jdk21` selected. New sessions use the saved capability profile.
-For rollback, let sessions using revision 2 finish and restore a compatible saved pool profile before
-reverting the workflow to a worker image that lacks Quarkus support.
+To roll back to a worker image without Quarkus support:
+
+. Pause builds that target this pool and let its active sessions finish.
+. Keep the revision 2 worker image pinned while restoring a coordinator release that provides revision 1 of `linux-jdk21`.
+. On that coordinator, open the pool's provisioning settings, select `linux-jdk21`, and save. Verify the saved
+  capabilities omit `citrus.workspace.quarkus.v1`. Saving the profile on the revision 2 coordinator would retain that capability.
+. Restore the earlier worker image digest in the trusted workflow, then resume builds.
+
+
 Custom Quarkus class output directories still need to be supported by the Quarkus test launcher, including
 `TEST_TO_MAIN_MAPPINGS` where applicable.
 
