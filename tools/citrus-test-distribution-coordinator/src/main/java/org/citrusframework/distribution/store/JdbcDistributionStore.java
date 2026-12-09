@@ -2161,6 +2161,38 @@ public class JdbcDistributionStore implements DistributionStore {
 
     @Override
     public List<Long> appendTestEvents(String deliveryId, List<TestEventWrite> events) {
+        return appendTestEvents(deliveryId, events, false);
+    }
+
+    @Override
+    public List<Long> appendLocalTestEvents(List<TestEventWrite> events) {
+        return appendTestEvents(null, events, true);
+    }
+
+    @Override
+    public Set<String> findLocalDeliveries(String sessionId, String workerId, List<String> ids) {
+        String parameters = String.join(",", java.util.Collections.nCopies(ids.size(), "?"));
+        String sql = "SELECT id FROM dist_test_executions WHERE session_id=? AND worker_id=? "
+                + "AND partition_id='local' AND id IN (" + parameters + ")";
+        try (Connection conn = connection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, sessionId);
+            ps.setString(2, workerId);
+            for (int i = 0; i < ids.size(); i++) {
+                ps.setString(i + 3, ids.get(i));
+            }
+            Set<String> delivered = new HashSet<>();
+            try (ResultSet rows = ps.executeQuery()) {
+                while (rows.next()) {
+                    delivered.add(rows.getString(1));
+                }
+            }
+            return delivered;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to read local delivery receipts", e);
+        }
+    }
+
+    private List<Long> appendTestEvents(String deliveryId, List<TestEventWrite> events, boolean local) {
         boolean insertingEvents = false;
         try (Connection conn = connection()) {
             conn.setAutoCommit(false);
@@ -2174,7 +2206,8 @@ public class JdbcDistributionStore implements DistributionStore {
                     history.setString(1, write.event().sessionId());
                     history.setString(2, write.eventJson());
                     // This receipt and every row in the envelope commit atomically.
-                    history.setString(3, i == 0 ? deliveryId : null);
+                    String receipt = local ? write.result().id() : (i == 0 ? deliveryId : null);
+                    history.setString(3, receipt);
                     history.setString(4, write.event().partitionId());
                     history.addBatch();
                     if (write.result() != null) {

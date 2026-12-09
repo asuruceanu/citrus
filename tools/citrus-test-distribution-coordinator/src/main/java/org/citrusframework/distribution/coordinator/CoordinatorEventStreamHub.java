@@ -149,11 +149,17 @@ public final class CoordinatorEventStreamHub {
      */
     void publishTestEvents(String deliveryId, List<DistributionStore.TestEventWrite> writes) {
         var encoded = writes.stream().map(DistributionStore.TestEventWrite::encodeEvent).toList();
-        commitAndBroadcastTestEvents(deliveryId, encoded);
+        commitAndBroadcastTestEvents(deliveryId, encoded, false);
     }
 
-    private synchronized void commitAndBroadcastTestEvents(String deliveryId, List<DistributionStore.TestEventWrite> writes) {
-        List<Long> sequences = store.appendTestEvents(deliveryId, writes);
+    void publishLocalTestEvents(List<DistributionStore.TestEventWrite> writes) {
+        var encoded = writes.stream().map(DistributionStore.TestEventWrite::encodeEvent).toList();
+        commitAndBroadcastTestEvents(null, encoded, true);
+    }
+
+    private synchronized void commitAndBroadcastTestEvents(
+            String deliveryId, List<DistributionStore.TestEventWrite> writes, boolean local) {
+        List<Long> sequences = local ? store.appendLocalTestEvents(writes) : store.appendTestEvents(deliveryId, writes);
         for (int i = 0; i < writes.size(); i++) {
             var event = writes.get(i).event();
             broadcastEvent(new CoordinatorEvent(sequences.get(i), event.type(), event.sessionId(), event.partitionId(),

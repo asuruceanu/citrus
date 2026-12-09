@@ -429,6 +429,25 @@ public class CoordinatorHttpClient {
         reportLocalTests(sessionId, request, true);
     }
 
+    boolean tryReportLocalTestBatch(String sessionId, ReportLocalTestsRequest request)
+            throws IOException, InterruptedException {
+        String path = "/api/v1/sessions/" + sessionId + "/local-tests";
+        HttpResponse<String> response = sendJsonPostWithDeadline(path, request);
+        ensureSuccess(response, "reportLocalTests");
+        try {
+            var receipt = DistributionJson.mapper().readTree(response.body());
+            if (receipt.path(ReportLocalTestsRequest.BATCH_ACCEPTED).asBoolean(false)) {
+                return true;
+            }
+            if (!receipt.has(ReportLocalTestsRequest.BATCH_ACCEPTED) && receipt.path("recorded").asInt(-1) == 0) {
+                return false;
+            }
+        } catch (JacksonException e) {
+            throw new IOException("Invalid local result batch acknowledgement", e);
+        }
+        throw new IOException("Coordinator did not acknowledge the local result batch");
+    }
+
     private void reportLocalTests(String sessionId, ReportLocalTestsRequest request, boolean useDeadline)
             throws IOException, InterruptedException {
         if (request == null || request.executions() == null || request.executions().isEmpty()) {

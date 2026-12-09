@@ -22,6 +22,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.function.Consumer;
 
 import org.citrusframework.distribution.config.DistributionJson;
@@ -288,6 +289,11 @@ public interface DistributionStore extends AutoCloseable {
     }
 
     List<Long> appendTestEvents(String deliveryId, List<TestEventWrite> events);
+
+    /** Commits a local batch with each execution ID also serving as its delivery receipt. */
+    List<Long> appendLocalTestEvents(List<TestEventWrite> events);
+
+    Set<String> findLocalDeliveries(String sessionId, String workerId, List<String> ids);
 
     /** Summaries (no chunks, no report file) of the failed tests' output saved for the session. */
     default List<TestLogRecord> listTestLogs(String sessionId) {

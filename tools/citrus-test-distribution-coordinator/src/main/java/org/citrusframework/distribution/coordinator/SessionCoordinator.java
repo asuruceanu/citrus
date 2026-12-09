@@ -601,69 +601,112 @@ public final class SessionCoordinator {
         if (session == null) {
             throw new IllegalArgumentException("Unknown sessionId: " + sessionId);
         }
-        if (request == null || request.executions().isEmpty()) {
+        if (request == null) {
             return 0;
         }
-        String workerId = (request.workerId() != null && !request.workerId().isBlank())
-                ? request.workerId()
-                : "local-host";
+        if (request.batch()) {
+            return reportLocalTestBatch(session, request);
+        }
+        if (request.executions().isEmpty()) {
+            return 0;
+        }
+        String workerId = request.workerId();
         String deliveryId = request.deliveryId();
-        if (deliveryId != null) {
-            if (!validDeliveryId(deliveryId) || request.executions().size() != 1) {
-                throw new IllegalArgumentException("A local result delivery must contain one test and a valid delivery ID");
-            }
-            if (store.hasDelivery(deliveryId)) {
-                return 0;
-            }
+        if (!request.deliveries().isEmpty()
+                || deliveryId != null && (!validDeliveryId(deliveryId) || request.executions().size() != 1)) {
+            throw new IllegalArgumentException("A local result delivery must contain one test and a valid delivery ID");
+        }
+        if (deliveryId != null && store.findLocalDeliveries(sessionId, workerId, List.of(deliveryId)).contains(deliveryId)) {
+            return 0;
         }
         int recorded = 0;
         for (WorkerTestEventPayload evt : request.executions()) {
-            if (evt == null || evt.status() == null || evt.status() == TestOutcomeStatus.STARTED) {
+            if (evt.status() == null || evt.status() == TestOutcomeStatus.STARTED) {
                 continue;
             }
             String testKey = session.testKey(evt.workUnitKey(), evt.className(), evt.testName(), evt.uniqueId());
-            int localAttempt = session.nextAttemptFor(testKey);
-            boolean flaky = localAttempt > 1
-                    && evt.status() == TestOutcomeStatus.PASSED
-                    && session.failedOrInterruptedTests.contains(testKey);
-            TestExecutionRecord execRecord = new TestExecutionRecord(
+            var write = prepareLocalTestEvent(sessionId, workerId, evt,
                     deliveryId == null ? UUID.randomUUID().toString() : deliveryId,
-                    sessionId,
-                    "local",
-                    workerId,
-                    evt.workUnitKey(),
-                    evt.className(),
-                    evt.testName(),
-                    evt.status(),
-                    evt.durationMs(),
-                    localAttempt,
-                    flaky,
-                    evt.errorMessage(),
-                    evt.stackTrace(),
-                    evt.endpoints() != null ? evt.endpoints() : List.of(),
-                    now(),
-                    evt.uniqueId()
-            );
-
-            session.recordExecution(execRecord);
-            if (evt.workUnitKey() != null && !evt.workUnitKey().isBlank()) {
-                session.locallyExecutedWorkUnitKeys.add(evt.workUnitKey());
-            }
-            session.reportedLocalTestCount++;
+                    session.nextAttemptFor(testKey), session.failedOrInterruptedTests.contains(testKey));
+            eventHub.publish("test.event", sessionId, "local", workerId, write.event().data(),
+                    deliveryId, write.result(), List.of(), write.output());
+            recordLocalTest(session, write.result());
             recorded++;
-
-            // The output is saved in its own table, never in the event history or the result row.
-            @SuppressWarnings("unchecked")
-            Map<String, Object> evtData = DistributionJson.convert(evt.withoutOutput(), Map.class);
-            evtData.put("sessionId", sessionId);
-            evtData.put("partitionId", "local");
-            eventHub.publish("test.event", sessionId, "local", workerId, evtData, deliveryId, execRecord, List.of(),
-                    failureOutputOf(evt));
         }
         if (recorded > 0) {
             refreshRunningSessionSummary(session);
         }
         return recorded;
+    }
+
+    private int reportLocalTestBatch(SessionRuntime session, ReportLocalTestsRequest request) {
+        var deliveries = request.deliveries();
+        if (!request.executions().isEmpty() || deliveries.isEmpty()
+                || deliveries.size() > ReportLocalTestsRequest.MAX_BATCH_EVENTS
+                || deliveries.stream().anyMatch(entry -> !validDeliveryId(entry.id()) || entry.execution() == null
+                        || entry.execution().status() == null || entry.execution().status() == TestOutcomeStatus.STARTED)) {
+            throw new IllegalArgumentException("A local result batch requires delivery IDs and completed tests");
+        }
+        List<String> ids = deliveries.stream().map(ReportLocalTestsRequest.Delivery::id).toList();
+        if (new HashSet<>(ids).size() != ids.size()) {
+            throw new IllegalArgumentException("Delivery IDs must be distinct within a local result batch");
+        }
+        String sessionId = session.record.sessionId();
+        String worker = request.workerId();
+        Set<String> delivered = store.findLocalDeliveries(sessionId, worker, ids);
+        var identity = session.testIdentities.copy();
+        Map<String, TestExecutionRecord> staged = new HashMap<>();
+        Set<String> stagedFailures = new HashSet<>();
+        List<DistributionStore.TestEventWrite> writes = new ArrayList<>();
+        for (var delivery : deliveries) {
+            String id = delivery.id();
+            if (delivered.contains(id)) {
+                continue;
+            }
+            var test = delivery.execution();
+            String key = identity.resolve(test.workUnitKey(), test.className(), test.testName(), test.uniqueId(),
+                    value -> staged.containsKey(value) || session.latestExecutionsByTest.containsKey(value));
+            var previous = staged.get(key);
+            int attempt = previous == null ? session.nextAttemptFor(key) : previous.attempt() + 1;
+            boolean previouslyFailed = stagedFailures.contains(key) || session.failedOrInterruptedTests.contains(key);
+            var write = prepareLocalTestEvent(sessionId, worker, test, id, attempt, previouslyFailed);
+            String trackingKey = "|#".equals(key) ? id : key;
+            staged.put(trackingKey, write.result());
+            if (test.status() == TestOutcomeStatus.FAILED) {
+                stagedFailures.add(trackingKey);
+            }
+            writes.add(write);
+        }
+        if (!writes.isEmpty()) {
+            eventHub.publishLocalTestEvents(writes);
+            writes.forEach(write -> recordLocalTest(session, write.result()));
+            refreshRunningSessionSummary(session);
+        }
+        return writes.size();
+    }
+
+    private DistributionStore.TestEventWrite prepareLocalTestEvent(
+            String sessionId, String workerId, WorkerTestEventPayload evt, String id, int attempt, boolean previouslyFailed) {
+        boolean flaky = attempt > 1 && evt.status() == TestOutcomeStatus.PASSED && previouslyFailed;
+        long timestamp = now();
+        var result = new TestExecutionRecord(id, sessionId, "local", workerId, evt.workUnitKey(), evt.className(),
+                evt.testName(), evt.status(), evt.durationMs(), attempt, flaky, evt.errorMessage(), evt.stackTrace(),
+                evt.endpoints() != null ? evt.endpoints() : List.of(), timestamp, evt.uniqueId());
+        // Captured output is saved separately and stays out of history and broadcasts.
+        @SuppressWarnings("unchecked")
+        Map<String, Object> data = DistributionJson.convert(evt.withoutOutput(), Map.class);
+        data.put("sessionId", sessionId);
+        data.put("partitionId", "local");
+        var event = new CoordinatorEvent(0, "test.event", sessionId, "local", workerId, timestamp, data);
+        return new DistributionStore.TestEventWrite(event, result, failureOutputOf(evt));
+    }
+
+    private static void recordLocalTest(SessionRuntime session, TestExecutionRecord result) {
+        session.recordExecution(result);
+        if (result.workUnitKey() != null && !result.workUnitKey().isBlank()) {
+            session.locallyExecutedWorkUnitKeys.add(result.workUnitKey());
+        }
+        session.reportedLocalTestCount++;
     }
 
     void reconcileProvisioning() {
@@ -2216,7 +2259,7 @@ public final class SessionCoordinator {
     }
 
     private static boolean validDeliveryId(String id) {
-        return id.matches("[0-9]{19}-[a-f0-9-]{36}");
+        return id != null && id.matches("[0-9]{19}-[a-f0-9-]{36}");
     }
 
     private void acknowledgeResult(WorkerConnection conn, String deliveryId) {

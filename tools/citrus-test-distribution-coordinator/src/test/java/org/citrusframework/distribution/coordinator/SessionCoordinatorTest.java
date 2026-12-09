@@ -907,6 +907,58 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void deduplicatesLocalBatchesByIndividualIdWhenRetriedOrRegrouped() {
+        String sessionId = newSession(1);
+        String firstId = "0000000000000000001-00000000-0000-0000-0000-000000000001";
+        String secondId = "0000000000000000002-00000000-0000-0000-0000-000000000002";
+        String thirdId = "0000000000000000003-00000000-0000-0000-0000-000000000003";
+        var output = new FailureOutput(TestOutputState.CAPTURED, List.of(OutputChunk.out("local failure output")),
+                20, 20, false);
+        var failed = new WorkerTestEventPayload("local", sessionId, 1, "unit", "pkg.Tests", "retries",
+                TestOutcomeStatus.FAILED, 10L, "boom", null, List.of(), "retry", null, output);
+        var passed = new WorkerTestEventPayload("local", sessionId, 1, "unit", "pkg.Tests", "retries",
+                TestOutcomeStatus.PASSED, 5L, null, null, List.of(), "retry");
+        var other = new WorkerTestEventPayload("local", sessionId, 1, "unit", "pkg.Tests", "other",
+                TestOutcomeStatus.PASSED, 5L, null, null, List.of(), "other");
+
+        var batch = ReportLocalTestsRequest.batch("local-host", List.of(
+                new ReportLocalTestsRequest.Delivery(firstId, failed), new ReportLocalTestsRequest.Delivery(secondId, passed)));
+        assertThat(coordinator.reportLocalTests(sessionId, batch)).isEqualTo(2);
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder().build(), store, new CoordinatorEventStreamHub(store));
+        assertThat(coordinator.reportLocalTests(sessionId, batch)).isZero();
+        assertThat(coordinator.reportLocalTests(sessionId, new ReportLocalTestsRequest("local-host", List.of(passed), secondId)))
+                .isZero();
+        var regrouped = ReportLocalTestsRequest.batch("local-host", List.of(
+                new ReportLocalTestsRequest.Delivery(secondId, passed), new ReportLocalTestsRequest.Delivery(thirdId, other)));
+        assertThat(coordinator.reportLocalTests(sessionId, regrouped)).isOne();
+
+        assertThat(store.listTestExecutions(sessionId)).extracting(TestExecutionRecord::id)
+                .containsExactlyInAnyOrder(firstId, secondId, thirdId);
+        assertThat(store.listTestExecutions(sessionId)).filteredOn(r -> r.id().equals(secondId)).singleElement()
+                .satisfies(result -> {
+                    assertThat(result.attempt()).isEqualTo(2);
+                    assertThat(result.flaky()).isTrue();
+                });
+        assertThat(coordinator.findTestLog(sessionId, firstId)).hasValueSatisfying(log ->
+                assertThat(log.chunks()).containsExactlyElementsOf(output.chunks()));
+        List<CoordinatorEvent> history = new ArrayList<>();
+        store.replayEvents(sessionId, 0, 0, history::add);
+        assertThat(history).filteredOn(event -> event.type().equals("test.event"))
+                .extracting(event -> event.data().get("testName")).containsExactly("retries", "retries", "other");
+        assertThat(history).allSatisfy(event ->
+                assertThat(DistributionJson.toJson(event)).doesNotContain("local failure output"));
+
+        var otherSession = newSession(1);
+        assertThatThrownBy(() -> coordinator.reportLocalTests(otherSession, batch))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(store.listTestExecutions(otherSession)).isEmpty();
+        var otherSource = ReportLocalTestsRequest.batch("local-fallback", batch.deliveries());
+        assertThatThrownBy(() -> coordinator.reportLocalTests(sessionId, otherSource))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(store.listTestExecutions(sessionId)).hasSize(3);
+    }
+
+    @Test
     void shouldPreservePartitionSizeCapForDeclaredOutputs() {
         assertFastUnitsScheduled(6, List.of("target/docs"), 12, 2);
     }
