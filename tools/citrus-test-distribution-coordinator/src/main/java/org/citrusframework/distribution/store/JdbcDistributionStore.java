@@ -2230,15 +2230,21 @@ public class JdbcDistributionStore implements DistributionStore {
         return appendTestEvents(null, events, true);
     }
 
+    private static final String LOCAL_RESULT_RECEIPT = " LEFT JOIN dist_events receipt "
+            + "ON receipt.delivery_id=e.id AND receipt.session_id=e.session_id";
+    // A display column clipped to 512 UTF-16 units can occupy as few as 256 SQL characters.
+    private static final String POSSIBLY_CLIPPED_TEST_IDENTITY = "(CHAR_LENGTH(e.work_unit_key)>=256 "
+            + "OR CHAR_LENGTH(e.class_name)>=256 OR CHAR_LENGTH(e.test_name)>=256)";
+
     @Override
     public List<TestExecutionRecord> findLocalDeliveries(String sessionId, String workerId, List<String> ids) {
         if (ids.isEmpty()) {
             return List.of();
         }
         String parameters = String.join(",", java.util.Collections.nCopies(ids.size(), "?"));
-        String sql = "SELECT e.* FROM dist_test_executions e LEFT JOIN dist_events receipt "
-                + "ON receipt.delivery_id=e.id AND receipt.session_id=e.session_id "
-                + "WHERE e.session_id=? AND e.worker_id=? AND e.partition_id='local' AND e.id IN (" + parameters + ") "
+        String sql = "SELECT e.*, CASE WHEN " + POSSIBLY_CLIPPED_TEST_IDENTITY
+                + " THEN receipt.event_json END AS identity_event FROM dist_test_executions e" + LOCAL_RESULT_RECEIPT
+                + " WHERE e.session_id=? AND e.worker_id=? AND e.partition_id='local' AND e.id IN (" + parameters + ") "
                 + "ORDER BY receipt.sequence_id NULLS LAST, e.recorded_at, e.id";
         try (Connection conn = connection(); PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, sessionId);
@@ -2249,7 +2255,7 @@ public class JdbcDistributionStore implements DistributionStore {
             List<TestExecutionRecord> delivered = new ArrayList<>();
             try (ResultSet rows = ps.executeQuery()) {
                 while (rows.next()) {
-                    delivered.add(mapTestExecution(rows));
+                    delivered.add(mapRecoveredTestExecution(rows));
                 }
             }
             return delivered;
@@ -2352,22 +2358,52 @@ public class JdbcDistributionStore implements DistributionStore {
 
     @Override
     public List<TestExecutionRecord> listTestExecutions(String sessionId) {
-        String sql = "SELECT id, session_id, partition_id, worker_id, work_unit_key, class_name, test_name, " +
-                "status, duration_ms, attempt, flaky, error_message, stack_trace, endpoints_json, recorded_at, unique_id " +
-                "FROM dist_test_executions WHERE session_id=? ORDER BY recorded_at ASC";
+        return readTestExecutions(sessionId, false);
+    }
+
+    @Override
+    public List<TestExecutionRecord> listTestExecutionsForRecovery(String sessionId) {
+        return readTestExecutions(sessionId, true);
+    }
+
+    private List<TestExecutionRecord> readTestExecutions(String sessionId, boolean recovering) {
+        String projection = recovering
+                ? "SELECT e.*, receipt.event_json AS identity_event FROM dist_test_executions e" + LOCAL_RESULT_RECEIPT
+                    + " AND e.partition_id='local' AND " + POSSIBLY_CLIPPED_TEST_IDENTITY
+                : "SELECT e.* FROM dist_test_executions e";
+        String sql = projection + " WHERE e.session_id=? ORDER BY e.recorded_at ASC";
         List<TestExecutionRecord> records = new ArrayList<>();
         try (Connection conn = connection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, sessionId);
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    records.add(mapTestExecution(rs));
+                    records.add(recovering ? mapRecoveredTestExecution(rs) : mapTestExecution(rs));
                 }
             }
             return records;
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to list test executions for " + sessionId, e);
         }
+    }
+
+    private static TestExecutionRecord mapRecoveredTestExecution(ResultSet rs) throws SQLException {
+        TestExecutionRecord stored = mapTestExecution(rs);
+        String receipt = rs.getString("identity_event");
+        if (receipt == null) {
+            return stored;
+        }
+        Map<String, Object> original = DistributionJson.fromJson(receipt, CoordinatorEvent.class).data();
+        return new TestExecutionRecord(stored.id(), stored.sessionId(), stored.partitionId(), stored.workerId(),
+                receiptText(original, "workUnitKey", stored.workUnitKey()),
+                receiptText(original, "className", stored.className()),
+                receiptText(original, "testName", stored.testName()),
+                stored.status(), stored.durationMs(), stored.attempt(), stored.flaky(), stored.errorMessage(),
+                stored.stackTrace(), stored.endpoints(), stored.recordedAt(), stored.uniqueId());
+    }
+
+    private static String receiptText(Map<String, Object> original, String field, String stored) {
+        return original != null && original.get(field) instanceof String value ? value : stored;
     }
 
     private static TestExecutionRecord mapTestExecution(ResultSet rs) throws SQLException {

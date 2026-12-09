@@ -1029,6 +1029,62 @@ class SessionCoordinatorTest {
                 });
     }
 
+    @Test
+    void recoversFullLegacyTestNamesInCommittedLocalBatch() {
+        var fault = useCommittedLocalResultFailureStore();
+        String session = newSession(1);
+        String prefix = "shared display name ".repeat(30);
+        String first = prefix + "first";
+        String second = prefix + "second";
+        var batch = ReportLocalTestsRequest.batch("local-host", List.of(
+                new ReportLocalTestsRequest.Delivery("0000000000000000001-00000000-0000-0000-0000-000000000001",
+                        namedLocalResult(session, first, TestOutcomeStatus.FAILED)),
+                new ReportLocalTestsRequest.Delivery("0000000000000000002-00000000-0000-0000-0000-000000000002",
+                        namedLocalResult(session, second, TestOutcomeStatus.FAILED))));
+        fault.failBatch = true;
+        assertThatThrownBy(() -> coordinator.reportLocalTests(session, batch)).hasMessage("Simulated lost commit response");
+        assertThat(coordinator.reportLocalTests(session, batch)).isZero();
+        assertThat(coordinator.getSessionDetail(session).orElseThrow().session().failedTests()).isEqualTo(2);
+
+        assertThat(coordinator.reportLocalTests(session, new ReportLocalTestsRequest("local-host",
+                List.of(namedLocalResult(session, first, TestOutcomeStatus.PASSED))))).isEqualTo(1);
+        var attempts = store.listTestExecutions(session);
+        assertThat(attempts).hasSize(3).filteredOn(result -> result.status() == TestOutcomeStatus.PASSED)
+                .singleElement().satisfies(result -> {
+                    assertThat(result.attempt()).isEqualTo(2);
+                    assertThat(result.flaky()).isTrue();
+                });
+        var finished = coordinator.completeSession(session, new CompleteSessionRequest(0, 0, 0, 0L));
+        assertThat(finished.totalTests()).isEqualTo(2);
+        assertThat(finished.passedTests()).isEqualTo(1);
+        assertThat(finished.failedTests()).isEqualTo(1);
+    }
+
+    @Test
+    void recoversFullLegacyTestNameFromAcknowledgedResultAfterRestart() {
+        String session = newSession(1);
+        String name = "long display name ".repeat(35);
+        assertThat(coordinator.reportLocalTests(session, new ReportLocalTestsRequest("local-host",
+                List.of(namedLocalResult(session, name, TestOutcomeStatus.FAILED))))).isEqualTo(1);
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder().build(), store, new CoordinatorEventStreamHub(store));
+
+        assertThat(coordinator.reportLocalTests(session, new ReportLocalTestsRequest("local-host",
+                List.of(namedLocalResult(session, name, TestOutcomeStatus.PASSED))))).isEqualTo(1);
+        assertThat(store.listTestExecutions(session)).filteredOn(result -> result.status() == TestOutcomeStatus.PASSED)
+                .singleElement().satisfies(result -> {
+                    assertThat(result.attempt()).isEqualTo(2);
+                    assertThat(result.flaky()).isTrue();
+                });
+        var finished = coordinator.completeSession(session, new CompleteSessionRequest(0, 0, 0, 0L));
+        assertThat(finished.totalTests()).isEqualTo(1);
+        assertThat(finished.passedTests()).isEqualTo(1);
+        assertThat(finished.failedTests()).isZero();
+    }
+
+    private static WorkerTestEventPayload namedLocalResult(String session, String name, TestOutcomeStatus status) {
+        return new WorkerTestEventPayload("local", session, 1, "test", "pkg.Tests", name, status, 5L, null, null, List.of());
+    }
+
     private static WorkerTestEventPayload localResultFixture(String session) {
         return new WorkerTestEventPayload("local", session, 1, "test", "pkg.Tests", "test",
                 TestOutcomeStatus.PASSED, 5L, null, null, List.of());

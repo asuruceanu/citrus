@@ -625,7 +625,7 @@ public final class SessionCoordinator {
                     deliveryId == null ? UUID.randomUUID().toString() : deliveryId,
                     session.nextAttemptFor(testKey), session.failedOrInterruptedTests.contains(testKey));
             eventHub.publish("test.event", sessionId, "local", workerId, write.event().data(),
-                    deliveryId, write.result(), List.of(), write.output());
+                    write.result().id(), write.result(), List.of(), write.output());
             recordLocalTest(session, write.result());
             recorded++;
         }
@@ -2982,7 +2982,7 @@ public final class SessionCoordinator {
                 rehydrated.submittedUnitCount += part.workUnits().size();
             }
         }
-        for (TestExecutionRecord exec : store.listTestExecutions(sessionId)) {
+        for (TestExecutionRecord exec : store.listTestExecutionsForRecovery(sessionId)) {
             if ("local".equals(exec.partitionId())) {
                 recordLocalTest(rehydrated, exec);
             } else {

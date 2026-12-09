@@ -335,6 +335,9 @@ public interface DistributionStore extends AutoCloseable {
 
     List<TestExecutionRecord> listTestExecutions(String sessionId);
 
+    /** Restores the original identity from durable local result events where display fields were clipped. */
+    List<TestExecutionRecord> listTestExecutionsForRecovery(String sessionId);
+
     default Map<String, Long> findHistoricalDurationsMs(Collection<String> workUnitKeys, int recentLimit) {
         return findHistoricalDurationsMs(workUnitKeys, recentLimit, null);
     }
