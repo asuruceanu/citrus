@@ -512,6 +512,9 @@ A worker ready before submission can start work immediately. A worker admitted j
 If registration expires, Maven reports an infrastructure failure and preserves results already produced locally.
 The Maven extension renews the session lease during the build. The coordinator defaults to a 90-second lease and a five-minute abandonment grace period, configurable with `CITRUS_DIST_SESSION_LEASE_MS` and `CITRUS_DIST_SESSION_ABANDONMENT_GRACE_MS`.
 
+When a completed session has recorded partition and session end times, its waterfall labels the interval after the
+last partition as *Last partition end to session end*. The interval can include local tests or other Maven work.
+
 [[tools-test-distribution-docker-images]]
 == Docker Images for Production Deployments
 

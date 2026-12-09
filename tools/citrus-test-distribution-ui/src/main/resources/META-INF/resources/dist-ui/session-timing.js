@@ -23,7 +23,7 @@ export function sessionTiming(session, partitions, submittedAt, now = Date.now()
   phase('Before submission', opened, submittedAt, '#91a1b7');
   phase('Time to first assignment', submittedAt, waitEnd, '#fbbf24');
   phase('Partitions', first, last, '#10b981');
-  if (!live) phase('Closing', last, end, '#91a1b7');
+  if (!live) phase('Last partition end to session end', last, end, '#91a1b7');
   const total = duration(opened, end) ?? (!live && session.wallDurationMs > 0 ? session.wallDurationMs : null);
   return { opened, end, phases, total, wait: duration(submittedAt, waitEnd),
     execution: duration(first, last), waiting, running };
