@@ -2139,15 +2139,15 @@ Profiling slows the run, so keep it out of wall-time measurements.
 
 === Citrus suites that require workers
 
-With distribution enabled, the Citrus JBang CLI `RunTest`, the four external-process methods in
-`JBangTestEngineTest`, and the Quarkus `DemoApplicationTest` require workers through `@RemoteOnly`.
+With distribution enabled, the Citrus JBang CLI `RunTest`, the five external-process methods in
+`JBangTestEngineProcessTest`, and the Quarkus `DemoApplicationTest` require workers through `@RemoteOnly`.
 Normal Maven builds with distribution disabled can run these tests locally.
 
 The JBang CLI test classpath includes its Groovy and Cucumber modules. Reactor builds require workers that preserve
-module names in classpath directory entries. The connector workers need Java and JBang.
-Set `CITRUS_JBANG_EXECUTABLE` on a worker to select a provisioned executable. Workers need access to the JBang app
-catalog and its dependencies or an already populated cache. Distribution serializes partitions containing Jupiter
-`@Isolated` classes or their nested tests that share the same JVM user home, including local distribution fallback.
+module names in classpath directory entries. The process tests in `tools/jbang` start the real Citrus CLI through an
+offline JBang script using the supplied test classpath. Workers need Java and JBang. Set `CITRUS_JBANG_EXECUTABLE` on
+a worker to select a provisioned executable. Distribution serializes partitions containing Jupiter `@Isolated`
+classes or their nested tests that share the same JVM user home, including local distribution fallback.
 
 Quarkus tests require workers advertising `citrus.workspace.quarkus.v1=true`. The build host reads the model path
 supplied by Quarkus, transfers the generated model and its dependencies, and remaps their paths in the forked
