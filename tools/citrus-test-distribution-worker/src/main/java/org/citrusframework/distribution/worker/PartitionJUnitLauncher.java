@@ -27,6 +27,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 import org.citrusframework.distribution.config.CitrusEndpointCollector;
@@ -69,7 +70,46 @@ public final class PartitionJUnitLauncher {
      * Outcome of executing a partition's work units. {@code success} is {@code false} only when execution itself
      * failed (for example a test class could not be loaded); failing tests are reported as test events.
      */
-    public record ExecutionSummary(boolean success, String errorMessage) {
+    public record ExecutionSummary(boolean success, String errorMessage, JUnitMeasurements timing) {
+        public ExecutionSummary(boolean success, String errorMessage) {
+            this(success, errorMessage, null);
+        }
+    }
+
+    /** Durations only. The fork and its parent never exchange absolute clock readings. */
+    public record JUnitMeasurements(Long startupMs, Long executionMs, long testSumMs, Long reportingMs) {
+    }
+
+    private static final class TestClock {
+        private final long origin = System.nanoTime();
+        private Long first;
+        private Long last;
+        private long sumMs;
+
+        synchronized long start() {
+            long now = System.nanoTime() - origin;
+            if (first == null) {
+                first = now;
+            }
+            return now;
+        }
+
+        synchronized long finish(Long started) {
+            if (started == null) {
+                return 0;
+            }
+            last = System.nanoTime() - origin;
+            long durationMs = TimeUnit.NANOSECONDS.toMillis(last - started);
+            sumMs += durationMs;
+            return durationMs;
+        }
+
+        synchronized JUnitMeasurements snapshot() {
+            Long execution = last == null ? null : TimeUnit.NANOSECONDS.toMillis(last - first);
+            Long reporting = last == null ? null : TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - origin - last);
+            return new JUnitMeasurements(
+                    first == null ? null : TimeUnit.NANOSECONDS.toMillis(first), execution, sumMs, reporting);
+        }
     }
 
     private PartitionJUnitLauncher() {
@@ -153,6 +193,15 @@ public final class PartitionJUnitLauncher {
                                                     CancellationToken cancellationToken,
                                                     Consumer<WorkerTestEventPayload> eventSink,
                                                     TestOutputHooks hooks) {
+        TestClock clock = new TestClock();
+        ExecutionSummary outcome = run(partitionId, sessionId, attempt, workUnits, testClassLoader, cancellationToken,
+                eventSink, hooks, clock);
+        return new ExecutionSummary(outcome.success(), outcome.errorMessage(), clock.snapshot());
+    }
+
+    private static ExecutionSummary run(String partitionId, String sessionId, int attempt, List<WorkUnitSpec> workUnits,
+                                        ClassLoader testClassLoader, CancellationToken cancellationToken,
+                                        Consumer<WorkerTestEventPayload> eventSink, TestOutputHooks hooks, TestClock clock) {
         TestOutputHooks outputHooks = hooks != null ? hooks : TestOutputHooks.NONE;
         Thread thread = Thread.currentThread();
         ClassLoader previous = thread.getContextClassLoader();
@@ -178,14 +227,14 @@ public final class PartitionJUnitLauncher {
             }
             if (!regular.isEmpty() && !isCancelled(cancellationToken)) {
                 executeTogether(partitionId, sessionId, attempt, regular, testClassLoader, endpointCollector,
-                        cancellationToken, eventSink, reported, outputHooks);
+                        cancellationToken, eventSink, reported, outputHooks, clock);
             }
             for (WorkUnitSpec unit : dynamic) {
                 if (isCancelled(cancellationToken)) {
                     break;
                 }
                 if (executeWorkUnit(new EventFactory(partitionId, sessionId, attempt, identifier -> unit),
-                        testClassLoader, endpointCollector, cancellationToken, eventSink, outputHooks)) {
+                        testClassLoader, endpointCollector, cancellationToken, eventSink, outputHooks, clock)) {
                     reported.add(unit.key());
                 }
             }
@@ -309,7 +358,7 @@ public final class PartitionJUnitLauncher {
     private static void executeTogether(String partitionId, String sessionId, int attempt, List<WorkUnitSpec> units,
                                         ClassLoader classLoader, CitrusEndpointCollector endpointCollector,
                                         CancellationToken cancellationToken, Consumer<WorkerTestEventPayload> eventSink,
-                                        Set<String> reported, TestOutputHooks hooks) throws ClassNotFoundException {
+                                        Set<String> reported, TestOutputHooks hooks, TestClock clock) throws ClassNotFoundException {
         List<DiscoverySelector> selectors = new ArrayList<>();
         for (WorkUnitSpec unit : units) {
             selectors.add(selectorFor(unit, classLoader));
@@ -321,7 +370,7 @@ public final class PartitionJUnitLauncher {
                     .selectors(selectors)
                     .build();
             EventListener listener = new EventListener(
-                    new EventFactory(partitionId, sessionId, attempt, null), endpointCollector, eventSink, hooks);
+                    new EventFactory(partitionId, sessionId, attempt, null), endpointCollector, eventSink, hooks, clock);
             listener.events = new EventFactory(partitionId, sessionId, attempt, listener::unitOf);
             listener.index = index;
             listener.reportedUnits = reported;
@@ -450,7 +499,7 @@ public final class PartitionJUnitLauncher {
                                            CitrusEndpointCollector endpointCollector,
                                            CancellationToken cancellationToken,
                                            Consumer<WorkerTestEventPayload> eventSink,
-                                           TestOutputHooks hooks) throws ClassNotFoundException {
+                                           TestOutputHooks hooks, TestClock clock) throws ClassNotFoundException {
         WorkUnitSpec unit = events.unit(null);
         DiscoverySelector selector = unit.dynamicSourceName() == null
                 ? selectorFor(unit, classLoader)
@@ -463,7 +512,7 @@ public final class PartitionJUnitLauncher {
             LauncherDiscoveryRequest discoveryRequest = LauncherDiscoveryRequestBuilder.request()
                     .selectors(selector)
                     .build();
-            EventListener listener = new EventListener(events, endpointCollector, eventSink, hooks);
+            EventListener listener = new EventListener(events, endpointCollector, eventSink, hooks, clock);
             LauncherExecutionRequestBuilder execution = LauncherExecutionRequestBuilder.request(discoveryRequest)
                     .listeners(listener);
             if (cancellationToken != null) {
@@ -584,11 +633,14 @@ public final class PartitionJUnitLauncher {
             return unit;
         }
 
+        private final TestClock clock;
+
         private EventListener(
                 EventFactory events,
                 CitrusEndpointCollector endpointCollector,
                 Consumer<WorkerTestEventPayload> eventSink,
-                TestOutputHooks hooks) {
+                TestOutputHooks hooks, TestClock clock) {
+            this.clock = clock;
             this.events = events;
             this.endpointCollector = endpointCollector;
             this.eventSink = eventSink;
@@ -598,12 +650,12 @@ public final class PartitionJUnitLauncher {
         @Override
         public void executionStarted(TestIdentifier testIdentifier) {
             if (testIdentifier.isTest()) {
+                startTimes.put(testIdentifier.getUniqueId(), clock.start());
                 String className = EventFactory.resolveClassName(testIdentifier, null);
                 guard(() -> hooks.testStarted(testIdentifier.getUniqueId(), className != null ? className : "",
                         testIdentifier.getDisplayName()));
                 markReported(testIdentifier);
                 endpointCollector.startTest();
-                startTimes.put(testIdentifier.getUniqueId(), System.currentTimeMillis());
                 eventSink.accept(events.event(testIdentifier, TestOutcomeStatus.STARTED, 0L, null, null, List.of()));
             } else if (testIdentifier.getSource().orElse(null) instanceof ClassSource cs) {
                 guard(() -> hooks.classStarted(cs.getClassName()));
@@ -620,6 +672,7 @@ public final class PartitionJUnitLauncher {
 
         @Override
         public void executionFinished(TestIdentifier testIdentifier, TestExecutionResult result) {
+            long durationMs = testIdentifier.isTest() ? clock.finish(startTimes.remove(testIdentifier.getUniqueId())) : 0;
             Throwable throwable = result.getThrowable().orElse(null);
             boolean failed = result.getStatus() == TestExecutionResult.Status.FAILED;
             if (!testIdentifier.isTest()) {
@@ -641,13 +694,12 @@ public final class PartitionJUnitLauncher {
                 return;
             }
             FailureOutput output = finishOutput(() -> hooks.testFinished(testIdentifier.getUniqueId(), failed));
-            long started = startTimes.getOrDefault(testIdentifier.getUniqueId(), System.currentTimeMillis());
             TestOutcomeStatus status = switch (result.getStatus()) {
                 case SUCCESSFUL -> TestOutcomeStatus.PASSED;
                 case ABORTED -> TestOutcomeStatus.SKIPPED;
                 case FAILED -> TestOutcomeStatus.FAILED;
             };
-            eventSink.accept(events.event(testIdentifier, status, Math.max(0L, System.currentTimeMillis() - started),
+            eventSink.accept(events.event(testIdentifier, status, durationMs,
                     throwable != null ? throwable.getMessage() : null,
                     throwable != null ? formatStackTrace(throwable) : null,
                     endpointCollector.drainEndpoints(),

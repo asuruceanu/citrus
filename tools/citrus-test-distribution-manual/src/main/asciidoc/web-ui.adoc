@@ -45,9 +45,19 @@ Find the build by project, branch, commit or session ID. In the example, searchi
 [.ctd-guide-shot]
 image::ctd/sessions.png[Build Sessions showing the Orders integration run on the feature branch,link={imagesdir}/ctd/sessions.png]
 
-Build Sessions (`#sessions`) are named after the root Maven project; point at the name to see the modules the session ran. Filter by session ID, Git branch, commit SHA or project name, and by status: `ALL`, `RUNNING`, `PASSED`, `FAILED` or `ABORTED`. A `RUNNING` session shows test progress, the blob cache hit rate and the elapsed time as partitions and `@LocalOnly` tests report.
+Build Sessions (`#sessions`) are named after the root Maven project; point at the name to see the modules the session ran. Filter by session ID, Git branch, commit SHA or project name, and by status: `ALL`, `RUNNING`, `PASSED`, `FAILED` or `ABORTED`. A `RUNNING` session shows test progress, the blob cache hit rate and the elapsed time as partitions and `@LocalOnly` tests report. While a session is running, the Sessions page fetches fresh counts every four seconds, including when the event stream is quiet. Hosted workers forward test results during partition execution.
 
-Select the *Local* or *GitHub Actions* icon beside a session to open *Maven submission*. For grouped builds, use *Shard* to see each invocation separately. The Maven extension records user properties when it creates the session, including the resolved values of repository paths, partition policy, pool, thresholds and run group. Other property names can appear with *Value hidden* to protect credentials. The popup loads these details on demand and indicates when the property count or size limit omitted additional settings. The popup also shows recorded project selectors (`-pl`) and the no-transfer-progress switch (`-ntp`) when observed. For sessions without a submission snapshot, it shows the available run context.
+Select the *Local* or *GitHub Actions* icon beside a session to open *Maven submission*. For grouped builds, use *Shard* to see each invocation separately. The Maven extension records user properties when it creates the session, including the resolved values of repository paths, partition policy, pool, thresholds and run group. Other property names can appear with *Value hidden* to protect credentials. The popup loads these details on demand and indicates when the property count or size limit omitted additional settings. The popup also shows recorded project selectors (`-pl`) and the no-transfer-progress switch (`-ntp`) when observed. For sessions without a submission snapshot, it shows the available run context and the first work submission with recorded test JVM properties. These values reflect the worker configuration and can differ from the original Maven command line.
+
+Maven loads the submitting extension before it builds the reactor. For shards using private Maven repositories, bootstrap the seed from the checkout containing submission capture, before copying it to the shards:
+
+[source,shell]
+----
+tools/citrus-test-distribution/docker/bootstrap-maven-extension.sh "$seed_repository"
+----
+
+Run each shard with its copy as `-Dmaven.repo.local` and the extension enabled in `.mvn/extensions.xml`. An older extension can have the same SNAPSHOT version and submit a session without its Maven flags. Updating the coordinator alone cannot supply those flags. The Docker test runner performs this bootstrap automatically.
+
 
 A session page (`#session/<sessionId>/<tab>`) shows five counts: *Passed Tests*, *Failed Tests*, *Flaky Recovered*, *Total session time* (with its serial sum) and *Blob Cache Hit*. While the session is `RUNNING`, *✕ Abort Session* stops it. A `FAILED` session shows a banner with the failure reason, for example the failing module and its number of failed tests. The page has four tabs: *Waterfall & Partitions* (`waterfall`), *Test Executions* (`tests`), *Failing Tests* (`failures`) and *Changed Files* (`files`).
 
@@ -79,9 +89,11 @@ Select a bar or partition ID for the attempt number, assigned worker, required c
 [.ctd-guide-shot]
 image::ctd/partition.png[Partition detail showing assignment and work units,link={imagesdir}/ctd/partition.png]
 
-*Where the time went* splits the partition into *Shared input wait* (when the partition waited for compiled classes and resources), *Before first test* or *Other startup* (the private workspace, the JVM start and test discovery, estimated from the first test result), *Tests* with the sum of the individual test times, and *Wrap-up*.
+*Where the time went* shows coordinator elapsed time from assignment to completion. The worker reports input download time, bytes received from the coordinator, download count, local cache hits, file preparation, executor and JUnit startup, test execution, and reporting. A worker that reuses its JVM can report zero JVM startup time. Managed executor startup includes launching the isolated container and its test JVM. Reporting includes worker-side teardown and output collection. Completion journaling and delivery occur after the worker takes its final reading.
+Test execution spans the first test start through the last finish. The sum of individual test durations can exceed this span when tests run concurrently.
+Unattributed time is the remainder after measured phases are counted once, allowing for overlap. Missing measurements appear as *Unavailable*, including on older workers and unfinished attempts. A historical attempt can still show the sum of its recorded test durations.
 
-The partition detail window shows the state, attempt number, worker, required capabilities, the failure or eviction reason (`errorMessage`), the work units and the tests that ran. Under *Workspace & External Test Resources* it lists the module (`moduleName`), the isolation mode (`forkWorkspace`), `workingDirectory`, the materialized `inputPaths`, the declared `outputPaths` and the collected `producedOutputs`.
+The partition detail window shows the state, attempt number, worker, required capabilities, the failure or eviction reason (`errorMessage`), the work units and the tests that ran. Under *Workspace & External Test Resources* it lists the module (`moduleName`), the recorded isolation mode, `workingDirectory`, the materialized `inputPaths`, the declared `outputPaths` and the collected `producedOutputs`.
 
 === Test Executions
 

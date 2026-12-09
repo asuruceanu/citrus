@@ -1532,25 +1532,27 @@ tbody tr.clickable-row:hover {
   background: var(--border-color);
 }
 
-.partition-timing-legend {
+.partition-timing header {
   display: flex;
+  align-items: baseline;
+  justify-content: space-between;
   flex-wrap: wrap;
-  gap: 14px;
-  margin-top: 6px;
-  font-size: 12px;
+  gap: 4px 12px;
+  margin-bottom: 8px;
 }
-
-.timing-swatch {
-  display: inline-block;
-  width: 10px;
-  height: 10px;
-  border-radius: 3px;
-  vertical-align: middle;
+.partition-timing h3 { margin: 0; font-size: 16px; }
+.partition-timing-bar { margin-bottom: 12px; }
+.partition-phase {
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: start;
+  padding: 8px 0;
+  border-top: 1px solid var(--border-color);
 }
-
-.timing-setup { background: #f59e0b; }
-.timing-tests { background: #10b981; }
-.timing-wrapup { background: #94a3b8; }
+.partition-phase i { width: 9px; height: 9px; border-radius: 3px; margin-top: 5px; }
+.partition-phase strong, .partition-timing header strong { font-variant-numeric: tabular-nums; }
+.partition-timing small { display: block; color: var(--text-muted); font-size: 12px; margin-top: 2px; }
 
 .pager {
   display: flex;

@@ -41,12 +41,21 @@ final class SharedBaseInputs {
         return !directories.isEmpty() && directories.stream().distinct().count() == directories.size();
     }
 
-    static synchronized InputPreparation materialize(Path root, String sessionId, List<ArtifactRef> entries,
-            WorkerFileCache cache, PartitionBlobs blobs, Path privateInputs) throws IOException, InterruptedException {
-        long requested = System.currentTimeMillis();
+    static InputPreparation materialize(Path root, String sessionId, List<ArtifactRef> entries,
+            WorkerFileCache cache, PartitionBlobs blobs, Path privateInputs, WorkerInputMetrics metrics)
+            throws IOException, InterruptedException {
         Files.createDirectories(root);
+        long lockRequested = System.nanoTime();
+        return materializeLocked(root, sessionId, entries, cache, blobs, privateInputs, metrics, lockRequested);
+    }
+
+    private static synchronized InputPreparation materializeLocked(Path root, String sessionId, List<ArtifactRef> entries,
+            WorkerFileCache cache, PartitionBlobs blobs, Path privateInputs, WorkerInputMetrics metrics,
+            long lockRequested) throws IOException, InterruptedException {
+        long requested = System.currentTimeMillis();
         try (var channel = FileChannel.open(root.resolve("lock"), StandardOpenOption.WRITE, StandardOpenOption.CREATE);
              var lock = channel.lock()) {
+            metrics.excludeSince(lockRequested);
             var directories = entries.stream().filter(entry -> entry.kind() == ArtifactKind.DIRECTORY_ZIP).distinct().toList();
             if (directories.isEmpty()) {
                 return null;
@@ -58,6 +67,7 @@ final class SharedBaseInputs {
             long started;
             long ready;
             if (saved.size() == 3 && saved.get(0).equals(key)) {
+                metrics.cacheHits(directories.size());
                 started = Long.parseLong(saved.get(1));
                 ready = Long.parseLong(saved.get(2));
             } else {
@@ -71,7 +81,7 @@ final class SharedBaseInputs {
                     }
                 }
                 for (ArtifactRef directory : directories) {
-                    var verified = blobs.ensureCached(directory);
+                    var verified = blobs.ensureCached(directory, metrics);
                     cache.materializeIntoDirectory(new WorkspaceFileSet(directory.sha256(), directory), verified, snapshot);
                 }
                 ready = System.currentTimeMillis();

@@ -21,6 +21,7 @@ import java.io.StringWriter;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.model.WorkerTestEventPayload;
 
+import tools.jackson.core.JsonGenerator;
 import tools.jackson.core.ObjectWriteContext;
 import tools.jackson.core.json.JsonFactory;
 
@@ -71,8 +72,24 @@ final class ForkEventJson {
             json.writeBooleanProperty("success", summary.success());
             json.writeStringProperty("errorMessage", summary.errorMessage());
             json.writeNumberProperty("eventCount", summary.eventCount());
+            var timing = summary.timing();
+            json.writeName("timing");
+            json.writeStartObject();
+            nullableNumber(json, "startupMs", timing.startupMs());
+            nullableNumber(json, "executionMs", timing.executionMs());
+            json.writeNumberProperty("testSumMs", timing.testSumMs());
+            nullableNumber(json, "reportingMs", timing.reportingMs());
+            json.writeEndObject();
             json.writeEndObject();
         }
         return text.toString();
+    }
+
+    private static void nullableNumber(JsonGenerator json, String name, Long value) {
+        if (value == null) {
+            json.writeNullProperty(name);
+        } else {
+            json.writeNumberProperty(name, value);
+        }
     }
 }

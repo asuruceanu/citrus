@@ -228,8 +228,20 @@ class PartitionJUnitLauncherAndCwdGuardTest {
 
     @Test
     void inProcessRunReportsNotCapturedInWorker() {
+        var timing = new WorkerAttemptTiming();
         IsolatedPartitionRunner.PartitionExecutionResult captured = runner(WorkerCwdCheckMode.OFF).execute(
-                assignment(Map.of(), unit(OverloadedFixture.class, "named()")), CancellationToken.create(), e -> { });
+                assignment(Map.of(), unit(OverloadedFixture.class, "named()")), CancellationToken.create(), e -> { }, timing);
+        var measured = timing.snapshot();
+        assertThat(measured.downloadBytes()).isZero();
+        assertThat(measured.downloads()).isZero();
+        assertThat(measured.cacheHits()).isZero();
+        assertThat(measured.preparationMs()).isNotNegative();
+        assertThat(measured.reusedJvm()).isTrue();
+        assertThat(measured.executorStartupMs()).isZero();
+        assertThat(measured.junitStartupMs()).isNotNegative();
+        assertThat(measured.executionMs()).isNotNegative();
+        assertThat(measured.testSumMs()).isNotNegative();
+        assertThat(measured.reportingMs()).isNotNegative();
         assertThat(captured.success()).as(captured.errorMessage()).isTrue();
         assertThat(captured.outputCapture()).isEqualTo(TestOutputState.NOT_CAPTURED_IN_WORKER);
         assertThat(captured.testLogs()).isNull();
@@ -282,6 +294,10 @@ class PartitionJUnitLauncherAndCwdGuardTest {
         PartitionJUnitLauncher.ExecutionSummary empty = PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1,
                 List.of(unit(NoTestsFixture.class, null)), getClass().getClassLoader(), CancellationToken.create(), e -> { });
         assertThat(empty.success()).isFalse();
+        assertThat(empty.timing().startupMs()).isNull();
+        assertThat(empty.timing().executionMs()).isNull();
+        assertThat(empty.timing().testSumMs()).isZero();
+        assertThat(empty.timing().reportingMs()).isNull();
         assertThat(empty.errorMessage()).contains(NoTestsFixture.class.getName()).contains("no tests");
 
         List<WorkerTestEventPayload> unresolved = new CopyOnWriteArrayList<>();
@@ -612,6 +628,9 @@ class PartitionJUnitLauncherAndCwdGuardTest {
                     getClass().getClassLoader(), CancellationToken.create(), events::add);
 
             assertThat(summary.success()).isTrue();
+            assertThat(summary.timing().testSumMs()).isEqualTo(finished(events).stream()
+                    .mapToLong(WorkerTestEventPayload::durationMs).sum());
+            assertThat(summary.timing().executionMs()).isLessThan(summary.timing().testSumMs());
             assertThat(finished(events)).as("both classes waited for each other at the barrier")
                     .extracting(WorkerTestEventPayload::workUnitKey, WorkerTestEventPayload::status)
                     .containsExactlyInAnyOrder(
@@ -735,7 +754,10 @@ class PartitionJUnitLauncherAndCwdGuardTest {
     }
 
     public static class BarrierFixtureA {
-        static final java.util.concurrent.CyclicBarrier BARRIER = new java.util.concurrent.CyclicBarrier(2);
+        static final java.util.concurrent.CyclicBarrier BARRIER = new java.util.concurrent.CyclicBarrier(2, () -> {
+            // Both test callbacks are active throughout this interval.
+            java.util.concurrent.locks.LockSupport.parkNanos(java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(40));
+        });
 
         @Test
         void meet() throws Exception {

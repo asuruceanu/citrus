@@ -51,6 +51,7 @@ import org.citrusframework.distribution.model.GeneratedRegistrationKey;
 import org.citrusframework.distribution.model.HistoricalUsageResponse;
 import org.citrusframework.distribution.model.PartitionAssignPayload;
 import org.citrusframework.distribution.model.PartitionCompletedPayload;
+import org.citrusframework.distribution.model.PartitionTiming;
 import org.citrusframework.distribution.model.PartitionPolicy;
 import org.citrusframework.distribution.model.PartitionRecord;
 import org.citrusframework.distribution.model.PartitionState;
@@ -2267,7 +2268,7 @@ public final class SessionCoordinator {
                     started,
                     now,
                     producedOutputs,
-                    done.errorMessage()
+                    done.errorMessage(), done.timing()
             );
             Map<String, Object> data = new LinkedHashMap<>();
             data.put("state", endState.name());
@@ -3067,6 +3068,18 @@ public final class SessionCoordinator {
                                             long finishedAt,
                                             List<String> producedOutputs,
                                             String errorMessage) {
+            return buildRecord(workerId, state, attempt, startedAt, finishedAt, producedOutputs, errorMessage,
+                    attempt == record.attempt() ? record.timing() : null);
+        }
+
+        private PartitionRecord buildRecord(String workerId,
+                                            PartitionState state,
+                                            int attempt,
+                                            long startedAt,
+                                            long finishedAt,
+                                            List<String> producedOutputs,
+                                            String errorMessage,
+                                            PartitionTiming timing) {
             if (attempt != record.attempt()) {
                 inputPreparation = null;
             }
@@ -3087,7 +3100,7 @@ public final class SessionCoordinator {
                     inputPaths,
                     outputPaths,
                     producedOutputs,
-                    errorMessage, inputPreparation, workerId == null ? null : assignmentOrigin
+                    errorMessage, inputPreparation, workerId == null ? null : assignmentOrigin, timing
             );
         }
     }

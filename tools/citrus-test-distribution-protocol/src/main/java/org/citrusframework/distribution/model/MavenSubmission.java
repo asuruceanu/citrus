@@ -25,12 +25,14 @@ import java.util.regex.Pattern;
 import org.citrusframework.distribution.config.DistributionSettings;
 
 /** Displayable Maven user properties and observed CLI options at session creation. */
-public record MavenSubmission(Map<String, String> properties, String projects, boolean noTransferProgress, boolean truncated) {
+public record MavenSubmission(Map<String, String> properties, String projects, boolean noTransferProgress, boolean truncated,
+                              String workSubmissionId) {
     private static final int MAX_PROPERTIES = 64;
     private static final int MAX_PROPERTY_CHARS = 8192;
     private static final Pattern PROPERTY_NAME = Pattern.compile("[A-Za-z0-9_][A-Za-z0-9_.-]{0,191}");
     private static final Set<String> VISIBLE = Set.of(
             "maven.repo.local", "maven.repo.local.tail", "skipTests", "maven.test.skip", "skipITs",
+            "aether.checksums.algorithms", "maven.javadoc.skip", "maven.source.skip", "maven.test.failure.ignore",
             DistributionSettings.ENABLED_PROPERTY, DistributionSettings.PARTITION_POLICY_PROPERTY,
             DistributionSettings.POOL_ID_PROPERTY, DistributionSettings.PROJECT_NAME_PROPERTY,
             DistributionSettings.PROJECT_KEY_PROPERTY, DistributionSettings.RUN_GROUP_PROPERTY,
@@ -39,6 +41,10 @@ public record MavenSubmission(Map<String, String> properties, String projects, b
             DistributionSettings.MAX_PARTITION_SIZE_PROPERTY, DistributionSettings.MAX_RETRIES_PROPERTY,
             DistributionSettings.DEFAULT_DURATION_MS_PROPERTY, DistributionSettings.LOCAL_EXECUTORS_PROPERTY,
             DistributionSettings.FORK_PROPERTY, DistributionSettings.SKIP_PROPERTY, DistributionSettings.OUTPUT_CAPTURE_PROPERTY);
+
+    public MavenSubmission(Map<String, String> properties, String projects, boolean noTransferProgress, boolean truncated) {
+        this(properties, projects, noTransferProgress, truncated, null);
+    }
 
     public MavenSubmission(Map<String, String> properties, String projects, boolean noTransferProgress) {
         this(properties, projects, noTransferProgress, false);
