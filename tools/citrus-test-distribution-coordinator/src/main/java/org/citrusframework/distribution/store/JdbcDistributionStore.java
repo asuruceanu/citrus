@@ -1170,8 +1170,15 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     @Override
-    public void deleteFinishedSessions(List<String> sessionIds) {
+    public void deleteFinishedSessions(List<String> sessionIds, long now) {
         inTransaction("delete finished sessions", conn -> {
+            // Lock the same session rows used to admit borrowed assignments, before any cascading deletion.
+            for (String id : sessionIds.stream().sorted().toList()) {
+                JdbcBrowserSessionStore.value(conn, "SELECT session_id FROM dist_sessions WHERE session_id=? FOR UPDATE", id);
+                if (JdbcWorkerReservationStore.protectsSession(conn, id, now)) {
+                    throw new JdbcAccountStore.Conflict("A borrowed worker still needs this session for execution, recovery or cancellation");
+                }
+            }
             try (PreparedStatement ps = conn.prepareStatement(
                     "DELETE FROM dist_sessions WHERE session_id=? AND status IN ('PASSED','FAILED','ABORTED')")) {
                 for (String id : sessionIds) {
@@ -1737,13 +1744,12 @@ public class JdbcDistributionStore implements DistributionStore {
             }
             for (PartitionRecord partition : partitions) {
                 savePartition(conn, partition);
-                if (partition.state() == PartitionState.LOST && !Boolean.TRUE.equals(event.data().get("cancelBorrowedAttempt"))) {
-                    // A closed lender cannot admit this slot again normally. Keep a fixed replay window for its journal.
+                if (partition.state() == PartitionState.COMPLETED || partition.state() == PartitionState.FAILED
+                        || (partition.state() == PartitionState.LOST && !Boolean.TRUE.equals(event.data().get("cancelBorrowedAttempt")))) {
+                    // Completion may precede the last journal delivery, and the lender may close on either side of it.
                     JdbcAccountStore.update(conn, """
                             UPDATE dist_partitions SET borrowed_recovery_until=?
-                            WHERE partition_id=? AND attempt=? AND borrowed_recovery_until IS NULL AND borrowed_reservation_id IN (
-                                SELECT r.reservation_id FROM dist_worker_reservations r JOIN dist_session_placement l
-                                ON l.session_id=r.session_id WHERE l.admission_closed)
+                            WHERE partition_id=? AND attempt=? AND borrowed_recovery_until IS NULL AND borrowed_reservation_id IS NOT NULL
                             """, partition.finishedAt() + java.util.concurrent.TimeUnit.MINUTES.toMillis(1),
                             partition.partitionId(), partition.attempt());
                 }

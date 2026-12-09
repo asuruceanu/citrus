@@ -100,8 +100,6 @@ public final class SessionCoordinator {
     private static final Logger LOG = LoggerFactory.getLogger(SessionCoordinator.class);
     /** How long finishing a session waits for test result batches that are being written. */
     private static final long PENDING_RESULTS_WAIT_MS = 30_000L;
-    /** Sessions deleted per database transaction when a shard group is removed. */
-    private static final int DELETE_CHUNK_SESSIONS = 8;
 
     private final DistributionCoordinatorConfig config;
     private final DistributionStore store;
@@ -983,8 +981,8 @@ public final class SessionCoordinator {
     }
 
     /**
-     * Deletes a finished shard group. Only the membership checks and in-memory removal run under the coordinator lock.
-     * The cascading database delete runs afterwards in chunks, so other builds keep running while it proceeds.
+     * Deletes a finished shard group in one transaction outside the coordinator lock.
+     * A conflict preserves the entire group.
      */
     Deletion deleteRunGroup(String runGroup, String expectedCounts) {
         var members = runGroupMembers(runGroup);
@@ -1015,13 +1013,13 @@ public final class SessionCoordinator {
             }
             // Requests for these sessions now see them as unknown and cannot rehydrate them from the store.
             deletingSessions.addAll(sessionIds);
-            sessionIds.forEach(sessions::remove);
-            Set<String> ids = Set.copyOf(sessionIds);
-            partitions.values().removeIf(p -> ids.contains(p.record.sessionId()));
         }
         try {
-            for (int from = 0; from < sessionIds.size(); from += DELETE_CHUNK_SESSIONS) {
-                store.deleteFinishedSessions(sessionIds.subList(from, Math.min(sessionIds.size(), from + DELETE_CHUNK_SESSIONS)));
+            store.deleteFinishedSessions(sessionIds, now());
+            synchronized (this) {
+                sessionIds.forEach(sessions::remove);
+                Set<String> ids = Set.copyOf(sessionIds);
+                partitions.values().removeIf(p -> ids.contains(p.record.sessionId()));
             }
         } finally {
             synchronized (this) {
@@ -2206,8 +2204,9 @@ public final class SessionCoordinator {
     /** A restarted worker may flush its result journal for attempts originally assigned through its pool key. */
     private boolean mayReplay(WorkerConnection conn, PartitionRecord partition, int attempt) {
         if (!conn.workerId.equals(partition.workerId())) return false;
-        if (conn.recoveryOnly && !store.workerReservations().mayRecoverAttempt(conn.reservationId, conn.overflowSlot,
-                partition.partitionId(), attempt, now())) return false;
+        if (conn.boundSession != null && !conn.boundSession.equals(partition.sessionId())
+                && !store.workerReservations().mayReplayBorrowedAttempt(conn.reservationId, conn.overflowSlot,
+                        partition.partitionId(), attempt, now())) return false;
         if (conn.boundSession != null && !store.workerReservations().mayReport(conn.reservationId, conn.boundSession,
                 conn.workerId, conn.generation, conn.overflowSlot, partition.sessionId())) return false;
         if (conn.transferHash == null) return true;
@@ -2934,12 +2933,12 @@ public final class SessionCoordinator {
     }
 
     private SessionRuntime getOrRehydrateSession(String sessionId) {
+        if (deletingSessions.contains(sessionId)) {
+            return null;
+        }
         SessionRuntime existing = sessions.get(sessionId);
         if (existing != null) {
             return existing;
-        }
-        if (deletingSessions.contains(sessionId)) {
-            return null;
         }
         Optional<BuildSessionRecord> stored = store.findSession(sessionId);
         if (stored.isEmpty()) {

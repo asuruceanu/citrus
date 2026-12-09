@@ -187,7 +187,11 @@ public interface DistributionStore extends AutoCloseable {
 
     Map<String, RunGroupMember> findRunGroupMembers(String runGroup);
 
-    void deleteFinishedSessions(List<String> sessionIds);
+    default void deleteFinishedSessions(List<String> sessionIds) {
+        deleteFinishedSessions(sessionIds, System.currentTimeMillis());
+    }
+
+    void deleteFinishedSessions(List<String> sessionIds, long now);
 
     boolean deleteOfflineWorker(String workerId);
 

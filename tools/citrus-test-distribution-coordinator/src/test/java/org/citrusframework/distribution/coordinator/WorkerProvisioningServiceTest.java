@@ -16,10 +16,14 @@
 
 package org.citrusframework.distribution.coordinator;
 
+import java.lang.management.ManagementFactory;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 
 import org.citrusframework.distribution.auth.SessionService;
 import org.citrusframework.distribution.model.AgentPoolRecord;
@@ -226,14 +230,65 @@ class WorkerProvisioningServiceTest {
         verifyBorrowedCapacity(2, List.of(true), false, 1);
     }
 
+    @Test
+    void fencesSiblingClaimsWhileReadingDemandAndAdmittingCapacity() throws Exception {
+        try (var db = database("fake", Map.of(), 2)) {
+            createSiblings(db);
+            // Install the production publisher, whose commit-order lock is distinct from the ledger monitor.
+            new CoordinatorEventStreamHub(db);
+            var service = service(db);
+            var ledger = db.workerReservations();
+            service.prewarm("endpoints");
+            service.reconcile();
+            var slot = ledger.outstanding().getFirst();
+            String id = slot.reservation().reservationId();
+            assertThat(ledger.authorizeRegistration(id, "pool", slot.handle(), "1", SessionService.digest("secret"),
+                    provider.now + 1000, provider.now)).isTrue();
+            var caps = Map.of("os", "linux");
+            var worker = new WorkerRegisterPayload("runner", "host", "v", "pool", null, caps, null, false,
+                    null, id, "endpoints", "secret", "a".repeat(64));
+            assertThat(ledger.register("pool", worker, provider.now)).isNotNull();
+            saveSubmission(db, "camel", "module", List.of(new PartitionRecord("pending", "camel", null,
+                    PartitionState.PENDING, 0, 10, 0, 0, caps, List.of())));
+            var assigned = new PartitionRecord("pending", "camel", "runner", PartitionState.ASSIGNED, 1,
+                    10, 0, 0, caps, List.of());
+            var claim = new FutureTask<>(() -> ledger.assignBorrowed("endpoints", id, 1, false,
+                    assigned, Map.of(), provider.now));
+            synchronized (ledger) {
+                assertThat(ledger.demand(ledger.placement("camel"), provider.now)).hasSize(1);
+                var claimant = Thread.ofPlatform().start(claim);
+                var threads = ManagementFactory.getThreadMXBean();
+                long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+                while (!claim.isDone() && System.nanoTime() < deadline) {
+                    var info = threads.getThreadInfo(claimant.threadId());
+                    if (info != null && info.getThreadState() == Thread.State.BLOCKED
+                            && info.getLockOwnerId() == Thread.currentThread().threadId()) break;
+                    Thread.sleep(1);
+                }
+                assertThat(claimant.getState()).isEqualTo(Thread.State.BLOCKED);
+                assertThat(ledger.borrowedSlots()).isEmpty();
+            }
+            assertThat(claim.get(5, TimeUnit.SECONDS)).isTrue();
+            // Admission after the claim sees zero camel demand and leaves the second slot for another build.
+            submit(db, "a", "unrelated", demand());
+            service.reconcile();
+            assertThat(ledger.outstanding()).extracting(r -> r.reservation().sessionId())
+                    .containsExactlyInAnyOrder("endpoints", "a");
+        }
+    }
+
+    private static void createSiblings(JdbcDistributionStore db) {
+        for (String session : List.of("endpoints", "camel")) {
+            var record = new BuildSessionRecord(session, session, "main", "abc", SessionStatus.RUNNING,
+                    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, List.of(), "group");
+            db.createManagedSession(record, 1, "history", 0, "launcher",
+                    new DistributionStore.SessionBinding("pool", 1, "owner", 1_000_000, false, "build"));
+        }
+    }
+
     private void verifyBorrowedCapacity(int slots, List<Boolean> borrowedIsolation, boolean localIsolated, int expectedRunners) {
         try (var db = database("fake", Map.of("maxSlotsPerWorker", Integer.toString(slots)), 3)) {
-            for (String session : List.of("endpoints", "camel")) {
-                var record = new BuildSessionRecord(session, session, "main", "abc", SessionStatus.RUNNING,
-                        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, List.of(), "group");
-                db.createManagedSession(record, 1, "history", 0, "launcher",
-                        new DistributionStore.SessionBinding("pool", 1, "owner", 1_000_000, false, "build"));
-            }
+            createSiblings(db);
             var service = service(db);
             service.prewarm("endpoints");
             service.reconcile();

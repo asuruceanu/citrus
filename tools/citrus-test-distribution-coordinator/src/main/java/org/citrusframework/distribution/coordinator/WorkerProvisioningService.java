@@ -97,6 +97,7 @@ final class WorkerProvisioningService {
         // Provider calls can block. Observe them before reading demand and outside the drain/admission lock.
         ledger.outstanding().stream().filter(Slot::dispatchClaimed).filter(slot -> now >= slot.nextRetryAt())
                 .forEach(slot -> observe(slot, now));
+        // A sibling claim would change both demand and occupied slots. Hold its monitor through admission.
         synchronized (ledger) {
             planCapacity(live, now);
         }
