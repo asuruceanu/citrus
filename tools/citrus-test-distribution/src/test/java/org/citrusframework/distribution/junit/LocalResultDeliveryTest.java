@@ -22,7 +22,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
 
 import com.sun.net.httpserver.HttpServer;
@@ -37,6 +37,7 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LocalResultDeliveryTest {
@@ -70,7 +71,7 @@ class LocalResultDeliveryTest {
                     .isEqualTo(executions);
             LocalResultDelivery.flushSession(client, "run");
             assertThat(requests).hasSize(Math.ceilDiv(executions, ReportLocalTestsRequest.MAX_BATCH_EVENTS));
-        }, new AtomicBoolean(), false);
+        }, 0, false);
     }
 
     @Test
@@ -87,7 +88,26 @@ class LocalResultDeliveryTest {
             assertThat(requests.getLast()).isEqualTo(requests.getFirst());
             LocalResultDelivery.flushSession(client, "run");
             assertThat(requests).hasSize(2);
-        }, new AtomicBoolean(true), false);
+        }, 1, false);
+    }
+
+    @Test
+    void finalUploadAttemptsIndependentForkJournalsAfterOneFails() throws Exception {
+        withJournal((client, requests) -> {
+            for (int i = 0; i < 3; i++) {
+                new LocalResultDelivery(client, "run", "fork-" + i).accept(event(i, null));
+            }
+            assertThatThrownBy(() -> LocalResultDelivery.flushSession(client, "run")).hasMessageContaining("503")
+                    .satisfies(first -> assertThat(first.getSuppressed()).singleElement()
+                            .satisfies(second -> assertThat(second).hasMessageContaining("503")));
+            assertThat(requests).extracting(ReportLocalTestsRequest::workerId)
+                    .containsExactlyInAnyOrder("fork-0", "fork-1", "fork-2");
+
+            // A subsequent flush before completion retries only the unacknowledged entries with their original IDs.
+            LocalResultDelivery.flushSession(client, "run");
+            assertThat(requests).hasSize(5);
+            assertThat(requests.subList(3, 5)).containsExactlyInAnyOrderElementsOf(requests.subList(0, 2));
+        }, 2, false);
     }
 
     @Test
@@ -104,7 +124,7 @@ class LocalResultDeliveryTest {
                     .containsExactlyElementsOf(batch.deliveries().stream().map(ReportLocalTestsRequest.Delivery::id).toList());
             LocalResultDelivery.flushSession(client, "run");
             assertThat(requests).hasSize(3);
-        }, new AtomicBoolean(), true);
+        }, 0, true);
     }
 
     @Test
@@ -124,7 +144,7 @@ class LocalResultDeliveryTest {
             assertThat(requests.getLast().batch()).isTrue();
             assertThat(requests.stream().flatMap(request -> executions(request).stream())
                     .map(WorkerTestEventPayload::testName)).containsExactly("test-1", "test-2", "test-3", "test-4");
-        }, new AtomicBoolean(), false);
+        }, 0, false);
     }
 
     private static List<WorkerTestEventPayload> executions(ReportLocalTestsRequest request) {
@@ -137,7 +157,8 @@ class LocalResultDeliveryTest {
                 error == null ? TestOutcomeStatus.PASSED : TestOutcomeStatus.FAILED, 1L, error, null, List.of());
     }
 
-    private void withJournal(Scenario scenario, AtomicBoolean failFirst, boolean legacyCoordinator) throws Exception {
+    private void withJournal(Scenario scenario, int failedRequests, boolean legacyCoordinator) throws Exception {
+        var attempts = new AtomicInteger();
         String previousHome = System.getProperty("user.home");
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         List<ReportLocalTestsRequest> requests = new CopyOnWriteArrayList<>();
@@ -147,7 +168,7 @@ class LocalResultDeliveryTest {
                         new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8),
                         ReportLocalTestsRequest.class);
                 requests.add(request);
-                if (failFirst.getAndSet(false)) {
+                if (attempts.getAndIncrement() < failedRequests) {
                     exchange.sendResponseHeaders(503, -1);
                 } else {
                     var body = DistributionJson.mapper().writeValueAsBytes(request.batch() && !legacyCoordinator

@@ -123,9 +123,18 @@ public final class LocalResultDelivery implements Consumer<WorkerTestEventPayloa
             return;
         }
         try (var children = Files.list(parent)) {
+            RuntimeException failure = null;
             for (Path path : children.filter(Files::isDirectory).toList()) {
-                deliver(client, sessionId, new ResultJournal(path));
+                try {
+                    deliver(client, sessionId, new ResultJournal(path));
+                } catch (RuntimeException e) {
+                    // Fork journals have independent delivery IDs. A failed fork keeps its pending entries on disk.
+                    if (failure == null) failure = e;
+                    else failure.addSuppressed(e);
+                    if (Thread.currentThread().isInterrupted()) break;
+                }
             }
+            if (failure != null) throw failure;
         }
     }
 
