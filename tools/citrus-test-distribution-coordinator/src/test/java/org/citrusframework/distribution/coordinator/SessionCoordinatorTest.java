@@ -2094,6 +2094,61 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void completionRetryReconcilesLiveWorkerWhenTheTerminalCommitAlreadySucceeded() {
+        String session = newSession(1);
+        Worker worker = register("conn", "ordinary", Map.of());
+        submit(session, "unseen", List.of(), List.of(), false, unit("a.Active"));
+        var active = worker.lastAssignment();
+        // Simulate loss of the commit acknowledgement before the coordinator could send the cancellation.
+        var terminal = new CoordinatorEvent(0, "session.completed", session, null, null, fixtureClock.get(), Map.of());
+        store.finishSession(terminal, SessionStatus.FAILED, new SessionSummary(0, 0, 0, 0, 0, 0, 0, 1), "original failure");
+
+        var retry = coordinator.completeSession(session, new CompleteSessionRequest(0, 0, 0, 0, true, "retry"));
+        assertThat(retry.failureReason()).isEqualTo("original failure");
+        assertThat(worker.messagesOfType(WorkerWsMessage.PARTITION_CANCEL)).singleElement().satisfies(cancel ->
+                assertThat(cancel.payload()).containsEntry("partitionId", active.partitionId()));
+        List<CoordinatorEvent> events = new ArrayList<>();
+        store.replayEvents(session, 0, 0, events::add);
+        assertThat(events).filteredOn(e -> e.type().equals("session.completed")).hasSize(1);
+        assertThat(store.listRecoverableWork()).isEmpty();
+    }
+
+    @Test
+    void terminalCompletionFencesOutstandingSharedWorkerAndQueuedAttempts() {
+        String session = newSession(1);
+        String sibling = newSession(1);
+        Worker worker = register("ordinary", "ordinary", Map.of());
+        submit(session, "lost-receipt", List.of(), List.of(), false, unit("a.Active"));
+        var active = worker.lastAssignment();
+        worker.send(WorkerWsMessage.PARTITION_STARTED,
+                Map.of("partitionId", active.partitionId(), "sessionId", session, "attempt", active.attempt()));
+        submit(session, "queued", List.of(), List.of(), false, unit("a.Queued"));
+        submit(sibling, "sibling", List.of(), List.of(), false, unit("a.Other"));
+        var failed = new CompleteSessionRequest(0, 0, 0, 0, true, "Local launcher failed");
+
+        assertThat(coordinator.completeSession(session, failed).status()).isEqualTo(SessionStatus.FAILED);
+        assertThat(store.listPartitions(session)).hasSize(2).allSatisfy(attempt -> {
+            assertThat(attempt.state()).isEqualTo(PartitionState.LOST);
+            assertThat(attempt.finishedAt()).isPositive();
+        });
+        assertThat(worker.messagesOfType(WorkerWsMessage.PARTITION_CANCEL)).singleElement()
+                .satisfies(cancel -> assertThat(cancel.payload()).containsEntry("partitionId", active.partitionId())
+                        .containsEntry("attempt", active.attempt()));
+        assertThat(coordinator.completeSession(session, failed).status()).isEqualTo(SessionStatus.FAILED);
+        // If the cancel frame was lost, a heartbeat naming the old attempt must trigger another.
+        worker.heartbeat(active.partitionId());
+        assertThat(worker.messagesOfType(WorkerWsMessage.PARTITION_CANCEL)).hasSize(2);
+        assertThat(worker.assignments()).hasSize(1);
+        assertThat(partition(sibling).state()).isEqualTo(PartitionState.PENDING);
+        worker.testEvent(active, active.attempt(), "late");
+        worker.complete(active, active.attempt(), List.of());
+        assertThat(store.listTestExecutions(session)).isEmpty();
+        assertThat(worker.lastAssignment().sessionId()).isEqualTo(sibling);
+        assertThat(store.listPartitions(session)).extracting(PartitionRecord::state).containsOnly(PartitionState.LOST);
+        assertThat(store.listRecoverableWork()).extracting(DistributionStore.RecoverableWork::sessionId).containsOnly(sibling);
+    }
+
+    @Test
     void shouldMarkSessionFailedOnBuildExceptionWithoutInflatingFailedTestCount() {
         String sessionWithFailedTest = newSession(0);
         Worker worker = register("conn-bf", "worker-bf", Map.of());

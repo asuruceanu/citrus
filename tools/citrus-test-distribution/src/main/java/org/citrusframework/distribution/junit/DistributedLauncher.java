@@ -539,7 +539,7 @@ public class DistributedLauncher implements Launcher {
             SubmitWorkResponse receipt = awaitSubmission(submission);
             Set<String> pending = new HashSet<>(receipt.partitionIds());
             streamPartitions(client, sessionId, pool, receipt, event -> {
-                if ("session.aborted".equals(event.type())) return true;
+                if ("session.aborted".equals(event.type()) || "session.completed".equals(event.type())) return true;
                 if ("partition.completed".equals(event.type()) || "partition.lost".equals(event.type())) {
                     pending.remove(event.partitionId());
                 }

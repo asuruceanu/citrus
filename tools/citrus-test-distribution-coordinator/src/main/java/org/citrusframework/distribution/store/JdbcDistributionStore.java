@@ -545,7 +545,7 @@ public class JdbcDistributionStore implements DistributionStore {
     public void updateSessionStatus(String sessionId, SessionStatus status, long finishedAt,
                                     SessionSummary summary, String failureReason) {
         try (Connection conn = connection()) {
-            updateSessionStatus(conn, sessionId, status, finishedAt, summary, failureReason);
+            updateSessionStatus(conn, sessionId, status, finishedAt, summary, failureReason, false);
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to update session status for " + sessionId, e);
         }
@@ -579,15 +579,23 @@ public class JdbcDistributionStore implements DistributionStore {
                               String failureReason, List<PartitionRecord> endedPartitions) {
         try (Connection conn = connection()) {
             conn.setAutoCommit(false);
-            updateSessionStatus(conn, event.sessionId(), status, event.timestamp(), summary, failureReason);
+            if (!updateSessionStatus(conn, event.sessionId(), status, event.timestamp(), summary, failureReason, true)) {
+                // A retry after an uncertain commit must keep the first terminal status and event.
+                conn.rollback();
+                return 0;
+            }
             holdBorrowedCancellations(conn, event.sessionId(), null);
             for (PartitionRecord partition : endedPartitions) {
                 savePartition(conn, partition);
             }
+            // An accepted POST can outlive the launcher that sent it. Fence every unfinished attempt
+            // with the session's terminal commit, even when its receipt never reached a client.
+            String partitionReason = failureReason == null ? "Session finished before partition completion" : failureReason;
             JdbcAccountStore.update(conn, """
-                    UPDATE dist_partitions SET state='LOST',finished_at=?,error_message='Borrowing session finished'
-                    WHERE session_id=? AND borrowed_reservation_id IS NOT NULL AND state IN ('ASSIGNED','RUNNING')
-                    """, event.timestamp(), event.sessionId());
+                    UPDATE dist_partitions SET state='LOST',finished_at=?,error_message=?,
+                        started_at=CASE WHEN state='PENDING' THEN 0 WHEN started_at>0 THEN started_at ELSE ? END
+                    WHERE session_id=? AND state IN ('PENDING','ASSIGNED','RUNNING')
+                    """, event.timestamp(), truncate(partitionReason, 4096), event.timestamp(), event.sessionId());
             JdbcAccountStore.update(conn, "UPDATE dist_session_placement SET admission_closed=TRUE WHERE session_id=?", event.sessionId());
             long sequence = insertEvent(conn, event, null);
             conn.commit();
@@ -613,11 +621,11 @@ public class JdbcDistributionStore implements DistributionStore {
         }
     }
 
-    private static void updateSessionStatus(Connection conn, String sessionId, SessionStatus status, long finishedAt,
-                                            SessionSummary summary, String failureReason) throws SQLException {
+    private static boolean updateSessionStatus(Connection conn, String sessionId, SessionStatus status, long finishedAt,
+                                               SessionSummary summary, String failureReason, boolean onlyRunning) throws SQLException {
         String sql = "UPDATE dist_sessions SET status=?, finished_at=?, total_tests=?, passed_tests=?, " +
                 "failed_tests=?, skipped_tests=?, total_blobs=?, cached_blobs=?, serial_duration_ms=?, wall_duration_ms=?, " +
-                "failure_reason=? WHERE session_id=?";
+                "failure_reason=? WHERE session_id=?" + (onlyRunning ? " AND status='RUNNING'" : "");
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, status.name());
             ps.setLong(2, finishedAt);
@@ -631,7 +639,7 @@ public class JdbcDistributionStore implements DistributionStore {
             ps.setLong(10, summary.wallDurationMs());
             ps.setString(11, truncate(failureReason, 4096));
             ps.setString(12, sessionId);
-            ps.executeUpdate();
+            return ps.executeUpdate() == 1;
         }
     }
 

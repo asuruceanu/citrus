@@ -126,6 +126,7 @@ class DistributedLauncherTest {
         System.clearProperty(DistributionSettings.FALLBACK_LOCAL_PROPERTY);
         System.clearProperty(DistributionSettings.REPORT_DIR_PROPERTY);
         System.clearProperty(DistributionSettings.CONNECT_TIMEOUT_MS_PROPERTY);
+        System.clearProperty(DistributionSettings.SESSION_TIMEOUT_MS_PROPERTY);
         System.clearProperty(DistributionSettings.SESSION_ID_PROPERTY);
         System.clearProperty(DistributionSettings.BASEDIR_PROPERTY);
         System.clearProperty(DistributionSettings.INPUTS_PROPERTY);
@@ -856,6 +857,15 @@ class DistributedLauncherTest {
 
     @Test
     void drainsOnlyItsAcceptedWorkWhenLocalLauncherThrowsBeforeReceivingReceipt() throws Exception {
+        verifyDrainAfterLocalFailure(false);
+    }
+
+    @Test
+    void finishesDrainingWhenSessionOwnerClosesTheAcceptedAttempt() throws Exception {
+        verifyDrainAfterLocalFailure(true);
+    }
+
+    private void verifyDrainAfterLocalFailure(boolean sessionFinished) throws Exception {
         try (LogStubCoordinator coordinator = LogStubCoordinator.start(true, null)) {
             coordinator.configure(tempDir);
             var accepted = new CountDownLatch(1);
@@ -868,6 +878,8 @@ class DistributedLauncherTest {
                 accepted.countDown();
                 await(localFailed);
             };
+            coordinator.endSessionBeforePartition = sessionFinished;
+            System.setProperty(DistributionSettings.SESSION_TIMEOUT_MS_PROPERTY, "2000");
             coordinator.loseFirstReceipt.set(true);
             coordinator.beforeOwnEvents = () -> {
                 siblingFinished.countDown();
@@ -887,6 +899,7 @@ class DistributedLauncherTest {
                 finishOwnPartition.countDown();
             }
             assertThat(result.get(10, TimeUnit.SECONDS)).isSameAs(failure);
+            assertThat(failure.getSuppressed()).isEmpty();
             assertThat(submissionIds).hasSize(2).containsOnly(submissionIds.getFirst());
             assertThat(coordinator.eventQuery).contains("submissionId=" + submissionIds.getFirst());
             assertThat(coordinator.requests).noneMatch(path -> path.endsWith("/abort") || path.endsWith("/complete"));
@@ -1059,6 +1072,7 @@ class DistributedLauncherTest {
         volatile Runnable onSubmission = () -> {};
         final AtomicBoolean loseFirstReceipt = new AtomicBoolean();
         volatile Runnable beforeOwnEvents;
+        volatile boolean endSessionBeforePartition;
         volatile String eventQuery;
         volatile String submissionError;
         private final HttpServer server;
@@ -1119,6 +1133,12 @@ class DistributedLauncherTest {
                             exchange.getResponseBody().write(sseFrame(sibling).getBytes(StandardCharsets.UTF_8));
                             exchange.getResponseBody().flush();
                             stub.beforeOwnEvents.run();
+                            if (stub.endSessionBeforePartition) {
+                                var terminal = new org.citrusframework.distribution.model.CoordinatorEvent(seq,
+                                        "session.completed", SESSION_ID, null, null, 0, Map.of("status", "FAILED"));
+                                exchange.getResponseBody().write(sseFrame(terminal).getBytes(StandardCharsets.UTF_8));
+                                return;
+                            }
                         }
                         for (TestOutcomeStatus status : List.of(TestOutcomeStatus.STARTED, TestOutcomeStatus.PASSED)) {
                             WorkerTestEventPayload payload = new WorkerTestEventPayload("p1", SESSION_ID, 1,

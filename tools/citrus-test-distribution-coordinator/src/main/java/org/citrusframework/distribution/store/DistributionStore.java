@@ -111,6 +111,7 @@ public interface DistributionStore extends AutoCloseable {
         return finishSession(event, status, summary, failureReason, List.of());
     }
 
+    /** Returns the new terminal event sequence, or zero if the session was already terminal. */
     long finishSession(CoordinatorEvent event, SessionStatus status, SessionSummary summary, String failureReason,
                        List<PartitionRecord> endedPartitions);
 
