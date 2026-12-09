@@ -49,6 +49,16 @@ Build Sessions (`#sessions`) are named after the root Maven project; point at th
 
 Select the *Local* or *GitHub Actions* icon beside a session to open *Maven submission*. For grouped builds, use *Shard* to see each invocation separately. The Maven extension records user properties when it creates the session, including the resolved values of repository paths, partition policy, pool, thresholds and run group. Other property names can appear with *Value hidden* to protect credentials. The popup loads these details on demand and indicates when the property count or size limit omitted additional settings. The popup also shows recorded project selectors (`-pl`) and the no-transfer-progress switch (`-ntp`) when observed. For sessions without a submission snapshot, it shows the available run context and the first work submission with recorded test JVM properties. These values reflect the worker configuration and can differ from the original Maven command line.
 
+Maven loads the submitting extension before it builds the reactor. For shards using private Maven repositories, bootstrap the seed from the checkout containing submission capture, before copying it to the shards:
+
+[source,shell]
+----
+tools/citrus-test-distribution/docker/bootstrap-maven-extension.sh "$seed_repository"
+----
+
+Run each shard with its copy as `-Dmaven.repo.local` and the extension enabled in `.mvn/extensions.xml`. An older extension can have the same SNAPSHOT version and submit a session without its Maven flags. Updating the coordinator alone cannot supply those flags. The Docker test runner performs this bootstrap automatically.
+
+
 A session page (`#session/<sessionId>/<tab>`) shows five counts: *Passed Tests*, *Failed Tests*, *Flaky Recovered*, *Total session time* (with its serial sum) and *Blob Cache Hit*. While the session is `RUNNING`, *✕ Abort Session* stops it. A `FAILED` session shows a banner with the failure reason, for example the failing module and its number of failed tests. The page has four tabs: *Waterfall & Partitions* (`waterfall`), *Test Executions* (`tests`), *Failing Tests* (`failures`) and *Changed Files* (`files`).
 
 === Session Waterfall
