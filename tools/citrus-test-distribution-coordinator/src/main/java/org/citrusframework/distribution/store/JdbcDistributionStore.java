@@ -703,6 +703,15 @@ public class JdbcDistributionStore implements DistributionStore {
         }
     }
 
+    @Override
+    public boolean isSessionRunning(String sessionId) {
+        try (Connection conn = connection()) {
+            return readRunningSession(conn, sessionId, false);
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to read status of session " + sessionId, e);
+        }
+    }
+
     /** One test across its retried attempts; mirrors the identity the UI uses to group attempts. */
     private static final String TEST_IDENTITY = "COALESCE(e.work_unit_key, e.class_name, '') || '#' || "
             + "COALESCE(e.class_name, '') || '#' || COALESCE(e.test_name, '')";
@@ -1763,7 +1772,12 @@ public class JdbcDistributionStore implements DistributionStore {
 
     /** Serializes admission and attempt state changes with session completion. */
     private static boolean lockRunningSession(Connection conn, String sessionId) throws SQLException {
-        try (var query = conn.prepareStatement("SELECT status FROM dist_sessions WHERE session_id=? FOR UPDATE")) {
+        return readRunningSession(conn, sessionId, true);
+    }
+
+    private static boolean readRunningSession(Connection conn, String sessionId, boolean lock) throws SQLException {
+        String querySql = "SELECT status FROM dist_sessions WHERE session_id=?" + (lock ? " FOR UPDATE" : "");
+        try (var query = conn.prepareStatement(querySql)) {
             query.setString(1, sessionId);
             try (var rows = query.executeQuery()) {
                 return rows.next() && "RUNNING".equals(rows.getString(1));

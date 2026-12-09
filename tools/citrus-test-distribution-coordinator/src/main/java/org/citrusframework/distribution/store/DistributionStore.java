@@ -134,6 +134,8 @@ public interface DistributionStore extends AutoCloseable {
 
     Optional<BuildSessionRecord> findSession(String sessionId);
 
+    boolean isSessionRunning(String sessionId);
+
     Optional<MavenSubmission> findMavenSubmission(String sessionId);
 
     default List<BuildSessionRecord> listSessions(int limit) {

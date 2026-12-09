@@ -25,6 +25,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -2392,6 +2393,27 @@ class SessionCoordinatorTest {
         store.replayEvents(session, 0, 0, events::add);
         assertThat(events).filteredOn(e -> e.type().equals("session.completed")).hasSize(1);
         assertThat(store.listRecoverableWork()).isEmpty();
+    }
+
+    @Test
+    void localReceiptRetryAfterUncertainTerminalCommitDoesNotAcceptNewResults() {
+        String session = newSession(1);
+        String firstId = "0000000000000000001-" + UUID.randomUUID();
+        String lateId = "0000000000000000002-" + UUID.randomUUID();
+        var result = namedLocalResult(session, "finished", TestOutcomeStatus.PASSED);
+        var first = new ReportLocalTestsRequest("local-host", List.of(result), firstId);
+        assertThat(coordinator.reportLocalTests(session, first)).isEqualTo(1);
+
+        // The database committed completion while the coordinator still holds the old running runtime.
+        var terminal = new CoordinatorEvent(0, "session.completed", session, null, null, fixtureClock.get(), Map.of());
+        store.finishSession(terminal, SessionStatus.PASSED, new SessionSummary(1, 1, 0, 0, 0, 0, 5, 1), null);
+
+        var late = new ReportLocalTestsRequest.Delivery(lateId, namedLocalResult(session, "late", TestOutcomeStatus.FAILED));
+        var batch = ReportLocalTestsRequest.batch("local-host", List.of(new ReportLocalTestsRequest.Delivery(firstId, result), late));
+        assertThatThrownBy(() -> coordinator.reportLocalTests(session, batch)).hasMessage("Run is closed");
+        assertThat(coordinator.reportLocalTests(session, first)).isZero();
+        assertThat(store.listTestExecutions(session)).extracting(TestExecutionRecord::id).containsExactly(firstId);
+        assertThat(coordinator.getSessionDetail(session).orElseThrow().session().totalTests()).isEqualTo(1);
     }
 
     @Test

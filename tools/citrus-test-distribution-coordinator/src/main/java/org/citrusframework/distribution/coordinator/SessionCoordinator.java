@@ -210,7 +210,7 @@ public final class SessionCoordinator {
 
     /** Whether the store holds {@code sessionId} as running. Reads the store without this coordinator's monitor. */
     boolean isSessionRunning(String sessionId) {
-        return store.findSession(sessionId).map(session -> session.status() == SessionStatus.RUNNING).orElse(false);
+        return store.isSessionRunning(sessionId);
     }
 
     /** Writes the pending worker rows and running summaries, then stops the writers. Call before closing the store. */
@@ -618,14 +618,19 @@ public final class SessionCoordinator {
                 || deliveryId != null && (!validDeliveryId(deliveryId) || request.executions().size() != 1)) {
             throw new IllegalArgumentException("A local result delivery must contain one test and a valid delivery ID");
         }
-        if (deliveryId != null && reconcileLocalDeliveries(session, workerId, List.of(deliveryId)).contains(deliveryId)) {
+        List<WorkerTestEventPayload> completed = request.executions().stream()
+                .filter(evt -> evt.status() != null && evt.status() != TestOutcomeStatus.STARTED)
+                .toList();
+        if (completed.isEmpty()) {
+            return 0;
+        }
+        if (deliveryId == null) {
+            requireRunningLocalResultSession(session);
+        } else if (reconcileLocalDeliveries(session, workerId, List.of(deliveryId)).contains(deliveryId)) {
             return 0;
         }
         int recorded = 0;
-        for (WorkerTestEventPayload evt : request.executions()) {
-            if (evt.status() == null || evt.status() == TestOutcomeStatus.STARTED) {
-                continue;
-            }
+        for (WorkerTestEventPayload evt : completed) {
             String testKey = session.testKey(evt.workUnitKey(), evt.className(), evt.testName(), evt.uniqueId());
             var write = prepareLocalTestEvent(sessionId, workerId, evt,
                     deliveryId == null ? UUID.randomUUID().toString() : deliveryId,
@@ -708,16 +713,37 @@ public final class SessionCoordinator {
      * before acknowledging the delivery or using the current summary to number a new attempt.
      */
     private Set<String> reconcileLocalDeliveries(SessionRuntime session, String workerId, List<String> ids) {
+        List<TestExecutionRecord> receipts = store.findLocalDeliveries(session.record.sessionId(), workerId, ids);
         Set<String> delivered = new HashSet<>();
+        receipts.forEach(result -> delivered.add(result.id()));
+        if (delivered.size() < ids.size()) {
+            // Validate the entire delivery before applying any part of a mixed batch.
+            requireRunningLocalResultSession(session);
+        } else if (receipts.stream().allMatch(result -> session.appliedLocalResults.contains(result.id()))
+                || !acceptsLocalTestResults(session)) {
+            // A terminal session can acknowledge receipts, but its summary is already frozen.
+            return delivered;
+        }
         boolean changed = false;
-        for (var result : store.findLocalDeliveries(session.record.sessionId(), workerId, ids)) {
-            delivered.add(result.id());
-            changed |= recordLocalTest(session, result);
+        for (var receipt : receipts) {
+            changed |= recordLocalTest(session, receipt);
         }
         if (changed) {
             refreshRunningSessionSummary(session);
         }
         return delivered;
+    }
+
+    private void requireRunningLocalResultSession(SessionRuntime session) {
+        if (!acceptsLocalTestResults(session)) {
+            throw new JdbcAccountStore.Conflict("Run is closed");
+        }
+    }
+
+    private boolean acceptsLocalTestResults(SessionRuntime session) {
+        // Completion and result delivery hold this coordinator's monitor. Check durable status as well in case
+        // completion committed but its acknowledgement failed before discarding the cached running session.
+        return session.record.status() == SessionStatus.RUNNING && isSessionRunning(session.record.sessionId());
     }
 
     private static boolean recordLocalTest(SessionRuntime session, TestExecutionRecord result) {
