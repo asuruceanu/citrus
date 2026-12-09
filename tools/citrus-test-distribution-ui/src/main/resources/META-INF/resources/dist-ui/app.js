@@ -544,8 +544,9 @@ function ensurePollingLoop() {
     } else if (shouldPollWorkers()) {
       // Heartbeats update worker telemetry without publishing a lifecycle event.
       pollWorkers();
-    } else if (state.view === 'sessions' && state.sessions.some(s => s.status === 'RUNNING')) {
-      renderApp();
+    } else if (state.sseConnected && !state.authError && !refreshInFlight && state.view === 'sessions'
+        && state.sessions.some(s => s.status === 'RUNNING')) {
+      refreshAll(false);
     }
   }, POLL_INTERVAL_MS);
 }

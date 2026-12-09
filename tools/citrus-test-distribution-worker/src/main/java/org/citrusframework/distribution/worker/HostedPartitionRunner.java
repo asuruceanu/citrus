@@ -16,15 +16,12 @@
 
 package org.citrusframework.distribution.worker;
 
-import java.io.BufferedReader;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermissions;
-import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
@@ -39,7 +36,7 @@ import org.citrusframework.distribution.worker.IsolatedPartitionRunner.Partition
 import org.junit.platform.engine.CancellationToken;
 
 /** Trusted supervisor side of a file exchange with one credential-free, network-isolated test container. */
-final class HostedPartitionRunner implements PartitionRunner {
+class HostedPartitionRunner implements PartitionRunner {
     private final Path exchange;
     private final String image;
     private final PartitionBlobs blobs;
@@ -64,6 +61,11 @@ final class HostedPartitionRunner implements PartitionRunner {
                 "--mount", "type=bind,src=" + output + ",dst=/outputs", "--entrypoint=java", image, "-cp",
                 "/opt/citrus/worker/citrus-test-distribution-worker.jar:/opt/citrus/worker/lib/*",
                 HostedPartitionRunner.class.getName());
+    }
+
+    Process startExecutor(String name, Path input, Path output) throws IOException {
+        return new ProcessBuilder(command(name, image, input, output))
+                .redirectOutput(ProcessBuilder.Redirect.DISCARD).redirectError(ProcessBuilder.Redirect.DISCARD).start();
     }
 
     @Override
@@ -93,30 +95,28 @@ final class HostedPartitionRunner implements PartitionRunner {
             Files.setPosixFilePermissions(Files.writeString(input.resolve("assignment.json"), DistributionJson.toJson(assignment)),
                     PosixFilePermissions.fromString("r--r--r--"));
             Files.createFile(input.resolve("measure-startup"));
-            timing.inputs.finishPreparation();
-            timing.hostedFinished(null);
-            long launchStart = System.nanoTime();
-            process = new ProcessBuilder(command(name, image, input, output))
-                    .redirectOutput(ProcessBuilder.Redirect.DISCARD).redirectError(ProcessBuilder.Redirect.DISCARD).start();
-            // The workload waits for our acknowledgement before staging local files or launching JUnit.
-            // This keeps container startup on the supervisor clock, separate from child-local durations.
-            while (process.isAlive() && !Files.isRegularFile(output.resolve("executor-ready"), LinkOption.NOFOLLOW_LINKS)) {
-                if (cancel.isCancellationRequested()) throw new IOException("Partition cancelled");
-                process.waitFor(10, TimeUnit.MILLISECONDS);
-            }
-            if (process.isAlive()) {
-                timing.hostedReady(launchStart);
-                Files.createFile(input.resolve("startup-recorded"));
-            }
-            while (!process.waitFor(250, TimeUnit.MILLISECONDS)) {
-                if (cancel.isCancellationRequested()) throw new IOException("Partition cancelled");
+            try (var events = new HostedEventStream(output.resolve("events.jsonl"), assignment, sink)) {
+                timing.inputs.finishPreparation();
+                timing.hostedFinished(null);
+                long launchStart = System.nanoTime();
+                process = startExecutor(name, input, output);
+                boolean startupAcknowledged = false;
+                while (process.isAlive()) {
+                    if (cancel.isCancellationRequested()) throw new IOException("Partition cancelled");
+                    if (!startupAcknowledged && Files.isRegularFile(output.resolve("executor-ready"), LinkOption.NOFOLLOW_LINKS)) {
+                        timing.hostedReady(launchStart);
+                        Files.createFile(input.resolve("startup-recorded"));
+                        startupAcknowledged = true;
+                    }
+                    // Older images omit the startup handshake but use the same event file.
+                    events.drain(false);
+                    process.waitFor(startupAcknowledged ? 50 : 10, TimeUnit.MILLISECONDS);
+                }
+                events.drain(true);
             }
             if (process.exitValue() != 0) throw new IOException("Isolated executor exited with status " + process.exitValue());
             timing.hostedFinished(readTiming(output));
             var result = DistributionJson.fromJson(Files.readString(regular(output, "result.json", 4L << 20)), PartitionExecutionResult.class);
-            try (var events = Files.newBufferedReader(regular(output, "events.jsonl", 256L << 20))) {
-                replayEvents(events, assignment, sink);
-            }
             for (var file : result.outputArtifacts()) {
                 if (!assignment.outputPaths().contains(file.relativePath())) throw new IOException("Undeclared partition output");
                 Path data = exportedBlob(output, file.artifact());
@@ -159,47 +159,6 @@ final class HostedPartitionRunner implements PartitionRunner {
                 }
             }
         }
-    }
-
-    static void replayEvents(BufferedReader events, PartitionAssignPayload assignment,
-                             Consumer<WorkerTestEventPayload> sink) throws IOException {
-        var pending = new ArrayList<WorkerTestEventPayload>();
-        int pendingBytes = 0;
-        boolean missingStatus = false;
-        try {
-            String line;
-            while ((line = events.readLine()) != null) {
-                var event = DistributionJson.fromJson(line, WorkerTestEventPayload.class);
-                if (event == null) throw new IOException("Missing partition result");
-                if (!assignment.sessionId().equals(event.sessionId()) || !assignment.partitionId().equals(event.partitionId())
-                        || assignment.attempt() != event.attempt()) {
-                    throw new IOException("Unrelated partition result");
-                }
-                if (event.status() == null) {
-                    missingStatus = true;
-                    continue;
-                }
-                if (sink instanceof ForkedPartitionRunner.BatchSink batches) {
-                    int eventBytes = line.getBytes(StandardCharsets.UTF_8).length;
-                    if (!pending.isEmpty() && (pending.size() == WorkerWsMessage.MAX_BATCH_EVENTS
-                            || pendingBytes + eventBytes > ForkedPartitionRunner.EVENT_BATCH_BYTES)) {
-                        var ready = List.copyOf(pending);
-                        pending.clear();
-                        batches.send(ready);
-                        pendingBytes = 0;
-                    }
-                    pending.add(event);
-                    pendingBytes += eventBytes;
-                } else {
-                    sink.accept(event);
-                }
-            }
-        } finally {
-            if (!pending.isEmpty() && sink instanceof ForkedPartitionRunner.BatchSink batches) {
-                batches.send(List.copyOf(pending));
-            }
-        }
-        if (missingStatus) throw new IOException("Partition returned a test event without a status");
     }
 
     // Keep the slot occupied until the engine acknowledges removal (also succeeds for an absent container).
@@ -325,6 +284,7 @@ final class HostedPartitionRunner implements PartitionRunner {
                 try {
                     events.write(DistributionJson.toJson(event));
                     events.newLine();
+                    events.flush();
                 } catch (IOException e) {
                     throw new java.io.UncheckedIOException(e);
                 }

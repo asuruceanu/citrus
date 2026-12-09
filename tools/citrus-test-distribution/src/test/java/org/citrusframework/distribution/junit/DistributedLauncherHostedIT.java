@@ -35,6 +35,8 @@ import org.citrusframework.distribution.coordinator.DistributionCoordinatorServe
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.model.CreateSessionRequest;
+import org.citrusframework.distribution.model.TestOutcomeStatus;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -280,7 +282,7 @@ class DistributedLauncherHostedIT {
         System.setProperty(DistributionSettings.MAX_PARTITION_SIZE_PROPERTY, "1");
         try (var executor = Executors.newSingleThreadExecutor()) {
             var rendezvous = executor.submit(() -> {
-                releaseConcurrentWorkloads(exchange);
+                releaseConcurrentWorkloads(exchange, server, sessionId);
                 return null;
             });
             try {
@@ -301,7 +303,7 @@ class DistributedLauncherHostedIT {
         assertThat(module.resolve("target/reports/second.txt")).hasContent("second");
     }
 
-    private static void releaseConcurrentWorkloads(Path exchange) throws Exception {
+    private static void releaseConcurrentWorkloads(Path exchange, DistributionCoordinatorServer server, String sessionId) throws Exception {
         // Only the host can see both private output mounts.
         Path first = null;
         Path second = null;
@@ -316,13 +318,28 @@ class DistributedLauncherHostedIT {
             }
             if (first != null && second != null) {
                 assertThat(first).isNotEqualTo(second);
-                Files.createFile(first.resolve("release"));
-                Files.createFile(second.resolve("release"));
+                try {
+                    // The first fixture has finished its test and is blocked in class teardown.
+                    // Observe the coordinator while both partition containers are still running.
+                    long timeout = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+                    while (!hasEarlyResult(server, sessionId) && System.nanoTime() < timeout) {
+                        Thread.sleep(100);
+                    }
+                    assertThat(hasEarlyResult(server, sessionId)).as("completed test visible before partition exit").isTrue();
+                } finally {
+                    Files.createFile(first.resolve("release"));
+                    Files.createFile(second.resolve("release"));
+                }
                 return;
             }
             Thread.sleep(100);
         }
         throw new AssertionError("Timed out waiting for both hosted workloads to start");
+    }
+
+    private static boolean hasEarlyResult(DistributionCoordinatorServer server, String sessionId) {
+        return server.store().listTestExecutions(sessionId).stream().anyMatch(test ->
+                PrimaryReportFixture.class.getName().equals(test.className()) && test.status() == TestOutcomeStatus.PASSED);
     }
 
     private static void awaitSibling(String marker) throws Exception {
@@ -337,9 +354,13 @@ class DistributedLauncherHostedIT {
 
     @RemoteOnly
     public static class PrimaryReportFixture {
+        @AfterAll
+        static void keepPartitionOpen() throws Exception {
+            awaitSibling("first");
+        }
+
         @Test
         void writesFirstReport() throws Exception {
-            awaitSibling("first");
             Files.createDirectories(Path.of("target/reports"));
             Files.writeString(Path.of("target/reports/first.txt"), "first");
         }

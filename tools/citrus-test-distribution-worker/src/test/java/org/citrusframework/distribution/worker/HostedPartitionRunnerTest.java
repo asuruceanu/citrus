@@ -16,9 +16,7 @@
 
 package org.citrusframework.distribution.worker;
 
-import java.io.BufferedReader;
 import java.io.IOException;
-import java.io.StringReader;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -27,6 +25,9 @@ import java.util.Map;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import org.citrusframework.distribution.cache.BlobCacheDirectory;
 import org.citrusframework.distribution.cache.WorkspacePackager;
@@ -88,7 +89,57 @@ class HostedPartitionRunnerTest {
     }
 
     @Test
-    void replaysBoundedBatchesInFileOrderAndSupportsSingleEventSinks() throws Exception {
+    void deliversHostedEventsBeforeExecutorExitAndDrainsTheFinalFrameOnce() throws Exception {
+        var assignment = new PartitionAssignPayload("partition", "session", 1, List.of(), Map.of(), List.of());
+        var first = new WorkerTestEventPayload("partition", "session", 1, "unit", "Test", "first",
+                TestOutcomeStatus.PASSED, 1, null, null, List.of());
+        var last = new WorkerTestEventPayload("partition", "session", 1, "unit", "Test", "last",
+                TestOutcomeStatus.PASSED, 1, null, null, List.of());
+        var child = new AtomicReference<Process>();
+        var acknowledged = work.resolve("first-received");
+        try (var cache = WorkerFileCache.open(work.resolve("cache"), false, 0)) {
+            var runner = new HostedPartitionRunner(work, "ghcr.io/fixture/ctd-worker@sha256:" + "0".repeat(64),
+                    cache, cachedBlobs(cache)) {
+                @Override
+                Process startExecutor(String name, Path input, Path output) throws IOException {
+                    // An older image can produce events without participating in the startup handshake.
+                    var command = new ProcessBuilder("sh", "-c", """
+                            printf '%s' "$1" > events.jsonl
+                            sleep 0.2
+                            printf '\n' >> events.jsonl
+                            for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+                                [ -f "$3" ] && break
+                                sleep 0.1
+                            done
+                            printf '%s\n' "$2" >> events.jsonl
+                            printf '{"success":true,"outputArtifacts":[]}' > result.json
+                            """, "fixture", DistributionJson.toJson(first), DistributionJson.toJson(last),
+                            acknowledged.toString()).directory(output.toFile());
+                    child.set(command.start());
+                    return child.get();
+                }
+            };
+            var received = new ArrayList<WorkerTestEventPayload>();
+            var aliveAtFirstEvent = new AtomicBoolean();
+            var result = runner.execute(assignment, CancellationToken.disabled(), (ForkedPartitionRunner.BatchSink) batch -> {
+                received.addAll(batch);
+                if (batch.contains(first)) {
+                    aliveAtFirstEvent.set(child.get().isAlive());
+                    try {
+                        Files.createFile(acknowledged);
+                    } catch (IOException failure) {
+                        throw new java.io.UncheckedIOException(failure);
+                    }
+                }
+            });
+            assertThat(result.success()).as(result.errorMessage()).isTrue();
+            assertThat(aliveAtFirstEvent).as("executor alive when the first result arrives").isTrue();
+            assertThat(received).containsExactly(first, last);
+        }
+    }
+
+    @Test
+    void drainsBoundedBatchesInFileOrderAndSupportsSingleEventSinks() throws Exception {
         var assignment = new PartitionAssignPayload("partition", "session", 1, List.of(), Map.of(), List.of());
         var events = new ArrayList<WorkerTestEventPayload>();
         var file = new StringBuilder();
@@ -102,13 +153,13 @@ class HostedPartitionRunnerTest {
         }
 
         var batches = new ArrayList<List<WorkerTestEventPayload>>();
-        HostedPartitionRunner.replayEvents(new BufferedReader(new StringReader(file.toString())), assignment,
+        drainEvents(file.toString(), assignment,
                 (ForkedPartitionRunner.BatchSink) batches::add);
         assertThat(batches).extracting(List::size).containsExactly(WorkerWsMessage.MAX_BATCH_EVENTS, 2, 1, 1);
         assertThat(batches.stream().flatMap(List::stream).toList()).containsExactlyElementsOf(events);
 
         var singles = new ArrayList<WorkerTestEventPayload>();
-        HostedPartitionRunner.replayEvents(new BufferedReader(new StringReader(file.toString())), assignment, singles::add);
+        drainEvents(file.toString(), assignment, singles::add);
         assertThat(singles).containsExactlyElementsOf(events);
     }
 
@@ -122,7 +173,7 @@ class HostedPartitionRunnerTest {
             lines.append(DistributionJson.toJson(event)).append('\n');
         }
         var batches = new ArrayList<List<WorkerTestEventPayload>>();
-        assertThatThrownBy(() -> HostedPartitionRunner.replayEvents(new BufferedReader(new StringReader(lines.toString())),
+        assertThatThrownBy(() -> drainEvents(lines.toString(),
                 assignment, (ForkedPartitionRunner.BatchSink) batches::add)).isInstanceOf(IOException.class)
                 .hasMessageContaining("without a status");
         assertThat(batches).singleElement().satisfies(batch ->
@@ -139,11 +190,38 @@ class HostedPartitionRunnerTest {
             lines.append(DistributionJson.toJson(event)).append('\n');
         }
         var batches = new ArrayList<List<WorkerTestEventPayload>>();
-        var reader = new BufferedReader(new StringReader(lines.toString()));
-        assertThatThrownBy(() -> HostedPartitionRunner.replayEvents(reader, assignment,
+        assertThatThrownBy(() -> drainEvents(lines.toString(), assignment,
                 (ForkedPartitionRunner.BatchSink) batches::add)).isInstanceOf(IOException.class);
         assertThat(batches).singleElement().satisfies(batch ->
                 assertThat(batch).extracting(WorkerTestEventPayload::attempt).containsExactly(1));
+    }
+
+    @Test
+    void waitsForNewlineAndRejectsAnIncompleteFinalFrame() throws Exception {
+        var assignment = new PartitionAssignPayload("partition", "session", 1, List.of(), Map.of(), List.of());
+        var event = new WorkerTestEventPayload("partition", "session", 1, "unit", "Test", "test",
+                TestOutcomeStatus.PASSED, 1, null, null, List.of());
+        String json = DistributionJson.toJson(event);
+        var received = new ArrayList<WorkerTestEventPayload>();
+        Path file = work.resolve("events.jsonl");
+        try (var stream = new HostedEventStream(file, assignment, received::add)) {
+            Files.writeString(file, json);
+            stream.drain(false);
+            assertThat(received).isEmpty();
+            Files.writeString(file, "\n" + json, java.nio.file.StandardOpenOption.APPEND);
+            assertThatThrownBy(() -> stream.drain(true)).isInstanceOf(IOException.class)
+                    .hasMessageContaining("Incomplete");
+            assertThat(received).containsExactly(event);
+        }
+    }
+
+    private void drainEvents(String contents, PartitionAssignPayload assignment,
+                             Consumer<WorkerTestEventPayload> sink) throws IOException {
+        Path file = Files.createTempDirectory(work, "stream").resolve("events.jsonl");
+        try (var stream = new HostedEventStream(file, assignment, sink)) {
+            Files.writeString(file, contents);
+            stream.drain(true);
+        }
     }
 
     @Test
