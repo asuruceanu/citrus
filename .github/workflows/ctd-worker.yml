@@ -71,10 +71,22 @@ jobs:
           docker rm -fv "$id" >/dev/null
           trap - EXIT
           bash "$dir/prepare-hosted-docker.sh" "$RUNNER_TEMP/ctd-docker"
+      - name: Verify Docker capability before requesting the registration credential
+        if: inputs.docker_enabled
+        id: docker_probe
+        run: |
+          set -euo pipefail
+          fixtures="$RUNNER_TEMP/ctd-docker"
+          docker run --rm --pull=never --network=none --group-add "$(stat -c %g /var/run/docker.sock)" \
+            -v /var/run/docker.sock:/var/run/docker.sock --mount "type=bind,src=$fixtures,dst=$fixtures,readonly" \
+            --entrypoint=java "$CTD_IMAGE" -cp '/opt/citrus/worker/citrus-test-distribution-worker.jar:/opt/citrus/worker/lib/*' \
+            org.citrusframework.distribution.worker.HostedDockerDaemon "$fixtures/images.tar"
+          printf 'archive=%s/images.tar\n' "$fixtures" >> "$GITHUB_OUTPUT"
       - name: Exchange the workflow identity for the reservation credential
         env:
           POOL_KEY: ${{ secrets.CTD_POOL_KEY }}
           REQUESTED_DOCKER: ${{ inputs.docker_enabled }}
+          VERIFIED_DOCKER_ARCHIVE: ${{ steps.docker_probe.outputs.archive }}
         shell: python
         run: |
           import json, os, pathlib, secrets, time, urllib.error, urllib.parse, urllib.request
@@ -86,6 +98,9 @@ jobs:
           origin = urllib.parse.urlsplit(env["CTD_ORIGIN"])
           if origin.scheme != "https" or not origin.hostname or origin.username or origin.password or origin.path not in ("", "/") or origin.query or origin.fragment:
               raise SystemExit("Invalid coordinator origin")
+          archive = env["VERIFIED_DOCKER_ARCHIVE"] or None
+          if (archive is not None) != (env["REQUESTED_DOCKER"] == "true"):
+              raise SystemExit("Docker capability probe did not verify the requested profile")
           key = json.loads(env["POOL_KEY"])
           pool, reservation = env["POOL"], env["RESERVATION"]
           if key["poolId"] != pool:
@@ -121,7 +136,7 @@ jobs:
           exchange.mkdir()
           (root / "bootstrap.json").write_text(json.dumps(dict(receipt, reservationId=reservation, poolId=pool,
               poolSecret=key["secret"], keyId=key["keyId"], reconnectSecret=secrets.token_urlsafe(32),
-              image=env["CTD_IMAGE"], exchange=str(exchange))))
+              image=env["CTD_IMAGE"], exchange=str(exchange), verifiedDockerArchive=archive)))
       - name: Run the packaged supervisor
         env:
           DOCKER_PROFILE: ${{ inputs.docker_enabled }}
@@ -133,8 +148,7 @@ jobs:
           runtime=()
           if [[ "$DOCKER_PROFILE" == "true" ]]; then
             fixtures="$RUNNER_TEMP/ctd-docker"
-            runtime+=(--mount "type=bind,src=$fixtures,dst=$fixtures,readonly"
-              -e "CITRUS_DIST_HOSTED_DOCKER_ARCHIVE=$fixtures/images.tar")
+            runtime+=(--mount "type=bind,src=$fixtures,dst=$fixtures,readonly")
           fi
           docker run "${runtime[@]}" --rm --pull=never --init --group-add "$(stat -c %g /var/run/docker.sock)" \
             -v /var/run/docker.sock:/var/run/docker.sock \

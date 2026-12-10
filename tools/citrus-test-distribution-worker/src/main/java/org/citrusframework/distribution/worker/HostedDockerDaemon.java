@@ -72,22 +72,13 @@ final class HostedDockerDaemon implements AutoCloseable {
         }
     }
 
-    static Path verifyProfile() {
-        String archiveSetting = System.getenv("CITRUS_DIST_HOSTED_DOCKER_ARCHIVE");
-        if (archiveSetting == null || archiveSetting.isBlank()) {
-            throw new IllegalStateException("Docker-enabled reservation is missing its hosted fixture archive");
-        }
-        Path archive = Path.of(archiveSetting);
+    /** The trusted workflow runs this probe once, before acquiring the registration credential shared by both slots. */
+    public static void main(String[] args) throws IOException, InterruptedException {
+        if (args.length != 1) throw new IllegalArgumentException("Expected the path to the prepared Docker fixture archive");
         var cancel = CancellationToken.disabled();
-        try (var probe = start("ctd-probe-" + UUID.randomUUID(), archive, cancel)) {
+        try (var probe = start("ctd-probe-" + UUID.randomUUID(), Path.of(args[0]), cancel)) {
             require(List.of("docker", "exec", probe.name, "docker", "run", "--rm", "--pull=never", "busybox:latest", "true"),
                     null, cancel, System.nanoTime() + TimeUnit.SECONDS.toNanos(10), "Isolated Docker fixture probe failed");
-            return archive;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IllegalStateException("Interrupted while checking isolated Docker", e);
-        } catch (IOException e) {
-            throw new IllegalStateException("Could not verify the isolated Docker runtime", e);
         }
     }
 

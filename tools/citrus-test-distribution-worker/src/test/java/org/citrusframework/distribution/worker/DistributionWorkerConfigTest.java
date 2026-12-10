@@ -114,7 +114,7 @@ class DistributionWorkerConfigTest {
     @Test
     void hostedWorkerAdvertisesQuarkusWithoutSupervisorCapabilities(@TempDir Path directory) throws Exception {
         var hosted = new DistributionWorkerConfig.Hosted("reservation", "session", "registration", "reconnect",
-                "pool", "key", "secret", "image", directory, false);
+                "pool", "key", "secret", "image", directory, false, null);
         var bootstrap = Files.writeString(directory.resolve("bootstrap.json"), DistributionJson.toJson(hosted));
         var config = new DistributionWorkerConfig.Builder(new Properties(), Map.of(
                 "CITRUS_DIST_HOSTED_BOOTSTRAP", bootstrap.toString(),
@@ -130,11 +130,27 @@ class DistributionWorkerConfigTest {
                 "registrationCredential", "short-lived", "reconnectSecret", "reconnect", "poolId", "pool",
                 "keyId", "key", "poolSecret", "secret", "image", "image", "exchange", directory.toString()));
         if (!"legacy".equals(value)) receipt.put("dockerEnabled", value);
+        if (enabled) receipt.put("verifiedDockerArchive", Files.createFile(directory.resolve("images.tar")).toString());
         var file = Files.writeString(directory.resolve("bootstrap.json"), DistributionJson.toJson(receipt));
         var config = new DistributionWorkerConfig.Builder(new Properties(), Map.of(
                 "CITRUS_DIST_HOSTED_BOOTSTRAP", file.toString(), "TEST_DISTRIBUTION_AGENT_CAPABILITIES", "docker")).build();
         assertThat(config.hosted().dockerEnabled()).isEqualTo(enabled);
         assertThat(config.capabilities()).doesNotContainKey("docker");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,missing", "true,relative", "true,absent", "false,unexpected"})
+    void refusesUnverifiedOrMismatchedHostedDocker(String enabled, String proof, @TempDir Path directory) throws Exception {
+        var receipt = new java.util.HashMap<>(Map.of("reservationId", "reservation", "sessionId", "session",
+                "registrationCredential", "short-lived", "reconnectSecret", "reconnect", "poolId", "pool",
+                "keyId", "key", "poolSecret", "secret", "image", "image", "exchange", directory.toString(),
+                "dockerEnabled", enabled));
+        if (!"missing".equals(proof)) {
+            receipt.put("verifiedDockerArchive", "relative".equals(proof) ? "relative.tar" : directory.resolve("images.tar").toString());
+        }
+        var file = Files.writeString(directory.resolve("bootstrap.json"), DistributionJson.toJson(receipt));
+        assertThatThrownBy(() -> new DistributionWorkerConfig.Builder(new Properties(), Map.of(
+                "CITRUS_DIST_HOSTED_BOOTSTRAP", file.toString())).build()).isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test

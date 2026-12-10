@@ -163,8 +163,7 @@ public final class DistributionWorkerClient implements AutoCloseable {
             blobs = new CoordinatorBlobClient(config, cache);
             if (config.hosted() != null) {
                 var hosted = config.hosted();
-                var archive = hosted.dockerEnabled() ? HostedDockerDaemon.verifyProfile() : null;
-                hostedRunner = new HostedPartitionRunner(hosted.exchange(), hosted.image(), cache, blobs, archive);
+                hostedRunner = new HostedPartitionRunner(hosted.exchange(), hosted.image(), cache, blobs, hosted.verifiedDockerArchive());
             }
             inProcessRunner = new IsolatedPartitionRunner(config, cache, blobs);
             forkedRunner = new ForkedPartitionRunner(config, cache, blobs, (assignment, preparation) ->

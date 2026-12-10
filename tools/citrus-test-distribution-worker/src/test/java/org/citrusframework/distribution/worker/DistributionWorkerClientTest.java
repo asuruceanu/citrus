@@ -278,6 +278,26 @@ class DistributionWorkerClientTest {
     }
 
     @Test
+    void hostedSlotRegistersFromVerifiedBootstrapWithoutRepeatingTheDockerProbe() throws Exception {
+        var receipt = new java.util.HashMap<>(Map.of("reservationId", "reservation", "sessionId", "session",
+                "registrationCredential", "short-lived", "reconnectSecret", "reconnect", "poolId", "pool",
+                "keyId", "key", "poolSecret", "secret", "image", "ghcr.io/fixture/ctd-worker@sha256:" + "0".repeat(64),
+                "exchange", tempDir.toString(), "dockerEnabled", "true"));
+        receipt.put("verifiedDockerArchive", Files.createFile(tempDir.resolve("images.tar")).toString());
+        var bootstrap = Files.writeString(tempDir.resolve("bootstrap.json"), DistributionJson.toJson(receipt));
+        try (var peer = new WorkerPeer()) {
+            var config = new DistributionWorkerConfig.Builder(new Properties(), Map.of("CITRUS_DIST_HOSTED_BOOTSTRAP", bootstrap.toString()))
+                    .cacheDir(tempDir.resolve("cache")).coordinatorUrl("https://127.0.0.1:" + peer.server.actualPort()).build();
+            try (var worker = new DistributionWorkerClient(config)) {
+                worker.start();
+                var register = peer.nextMessage(WorkerWsMessage.WORKER_REGISTER);
+                assertThat(register.payload()).containsEntry("registrationCredential", "short-lived");
+                assertThat(((Map<?, ?>) register.payload().get("capabilities")).get("docker")).isEqualTo("true");
+            }
+        }
+    }
+
+    @Test
     void shouldRenewOnlyAfterRegistrationOnEachConnectionAndStopOnRejection() throws Exception {
         try (var peer = new WorkerPeer(); var worker = new DistributionWorkerClient(peer.config(tempDir))) {
             worker.start();

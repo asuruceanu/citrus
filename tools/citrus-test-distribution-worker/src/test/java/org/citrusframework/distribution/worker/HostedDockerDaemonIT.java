@@ -38,6 +38,7 @@ class HostedDockerDaemonIT {
     @Test
     void independentPartitionsCanPublishTheSamePortAndLeaveNoDaemonBehind() throws Exception {
         Path archive = Path.of(System.getenv("CTD_TEST_HOSTED_DOCKER_ARCHIVE"));
+        HostedDockerDaemon.main(new String[] {archive.toString()});
         String prefix = "ctd-partition-" + UUID.randomUUID();
         String first = prefix + "-a-docker";
         String second = prefix + "-b-docker";
