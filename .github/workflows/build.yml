@@ -51,7 +51,8 @@ concurrency:
 # take an OS-assigned port (port 0) or a dynamic one instead of a fixed port.
 jobs:
   distribution-browser:
-    runs-on: ubuntu-latest
+    # Playwright installs its Chromium dependencies from the Ubuntu 24.04 package set.
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
