@@ -5,7 +5,9 @@ on:
     paths:
       - .github/workflows/ctd-partition-docker-test.yml
       - .github/workflows/ctd-worker.yml
+      - tools/citrus-test-distribution/docker/Dockerfile
       - tools/citrus-test-distribution/docker/*hosted*docker*
+      - tools/citrus-test-distribution/docker/hosted-docker-localstack/**
       - tools/citrus-test-distribution-worker/**/HostedDocker*
       - tools/citrus-test-distribution-worker/**/HostedPartitionRunner.java
 
