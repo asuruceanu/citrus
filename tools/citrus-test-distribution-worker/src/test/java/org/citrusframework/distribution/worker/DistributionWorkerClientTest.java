@@ -328,7 +328,7 @@ class DistributionWorkerClientTest {
     }
 
     @Test
-    void quarantinedSlotDrainsBeforeCompletionAndRetiresAfterAcknowledgement() throws Exception {
+    void quarantinedSlotReplaysOlderEventsAfterTheCompletionIsAcknowledged() throws Exception {
         try (var peer = new WorkerPeer(); var worker = new DistributionWorkerClient(peer.config(tempDir))) {
             var retired = new CompletableFuture<Void>();
             worker.onDrainRequested(() -> retired.complete(null));
@@ -341,6 +341,8 @@ class DistributionWorkerClientTest {
             // Use a real executor exit with an unavailable Docker cleanup command.
             var runner = new HostedPartitionRunner(tempDir, "ghcr.io/fixture/ctd-worker@sha256:" + "0".repeat(64), null, null) {
                 @Override Process startExecutor(String name, Path input, Path output) throws java.io.IOException {
+                    Files.writeString(output.resolve("events.jsonl"),
+                            "{\"partitionId\":\"p\",\"sessionId\":\"s\",\"attempt\":1,\"unitKey\":\"test\",\"status\":\"PASSED\"}\n");
                     return new ProcessBuilder("sh", "-c", "exit 17").start();
                 }
                 @Override boolean tryRemove(String name) {
@@ -356,6 +358,7 @@ class DistributionWorkerClientTest {
                     "classpathArtifacts", List.of(), "workUnits", List.of());
             peer.write(socket, WorkerWsMessage.PARTITION_ASSIGN, assignment);
             peer.nextPartitionMessage(WorkerWsMessage.PARTITION_STARTED);
+            var event = peer.nextPartitionMessage(WorkerWsMessage.TEST_EVENT);
             peer.nextPartitionMessage(WorkerWsMessage.WORKER_DRAINING);
             var completion = peer.nextPartitionMessage(WorkerWsMessage.PARTITION_COMPLETED);
             assertThat(completion.payload()).containsEntry("success", false)
@@ -366,14 +369,29 @@ class DistributionWorkerClientTest {
             var reconnect = peer.nextSocket();
             // The previous connection can replay the unacknowledged result on its final heartbeat.
             peer.nextPartitionMessage(WorkerWsMessage.WORKER_REGISTER, WorkerWsMessage.WORKER_DRAINING,
-                    WorkerWsMessage.PARTITION_COMPLETED);
+                    WorkerWsMessage.PARTITION_COMPLETED, WorkerWsMessage.TEST_EVENT);
             peer.write(reconnect, WorkerWsMessage.WORKER_REGISTERED, Map.of("poolId", "pool1", "connectionCredential", "test-connection"));
             peer.write(reconnect, WorkerWsMessage.PARTITION_ASSIGN, assignment);
             peer.nextPartitionMessage(WorkerWsMessage.WORKER_DRAINING);
+            var replayedEvent = peer.nextPartitionMessage(WorkerWsMessage.TEST_EVENT);
+            assertThat(replayedEvent.payload()).isEqualTo(event.payload());
             var replay = peer.nextPartitionMessage(WorkerWsMessage.PARTITION_COMPLETED);
             assertThat(replay.payload()).isEqualTo(completion.payload());
             peer.write(reconnect, WorkerWsMessage.RESULT_ACK,
                     Map.of(WorkerWsMessage.DELIVERY_ID, replay.payload().get(WorkerWsMessage.DELIVERY_ID)));
+            peer.write(reconnect, WorkerWsMessage.WORKER_DRAIN, Map.of());
+            reconnect.close((short) 1012, "older test event still needs acknowledgement");
+            var finalSocket = peer.nextSocket();
+            peer.nextPartitionMessage(WorkerWsMessage.WORKER_REGISTER, WorkerWsMessage.WORKER_DRAINING,
+                    WorkerWsMessage.PARTITION_COMPLETED, WorkerWsMessage.TEST_EVENT);
+            peer.write(finalSocket, WorkerWsMessage.WORKER_REGISTERED,
+                    Map.of("poolId", "pool1", "connectionCredential", "test-connection"));
+            peer.nextPartitionMessage(WorkerWsMessage.WORKER_DRAINING);
+            var remaining = peer.nextPartitionMessage(WorkerWsMessage.TEST_EVENT);
+            assertThat(remaining.payload()).isEqualTo(event.payload());
+            assertThat(retired).isNotDone();
+            peer.write(finalSocket, WorkerWsMessage.RESULT_ACK,
+                    Map.of(WorkerWsMessage.DELIVERY_ID, remaining.payload().get(WorkerWsMessage.DELIVERY_ID)));
             retired.get(5, TimeUnit.SECONDS);
         }
     }

@@ -97,8 +97,9 @@ public final class DistributionWorkerClient implements AutoCloseable {
     private volatile IsolatedPartitionRunner inProcessRunner;
     private volatile ForkedPartitionRunner forkedRunner;
     private HostedPartitionRunner hostedRunner;
-    // Guarded by the client monitor. A quarantined slot stays connected for result replay until this ACK.
-    private String retirementDeliveryId;
+    // Guarded by the client monitor. Keep reconnecting until all durable results have been acknowledged.
+    private boolean retirementPending;
+    private WebSocket retirementDrainSocket;
     private boolean registrationSent;
 
     public DistributionWorkerClient(DistributionWorkerConfig config) {
@@ -524,8 +525,9 @@ public final class DistributionWorkerClient implements AutoCloseable {
     }
 
     private synchronized void sendJournaledResult(WorkerWsMessage message) {
-        if (retirementDeliveryId != null && retirementDeliveryId.equals(message.payload().get(WorkerWsMessage.DELIVERY_ID))) {
+        if (retirementPending && retirementDrainSocket != activeWebSocket.get()) {
             if (!sendMessageSafe(WorkerWsMessage.WORKER_DRAINING, Map.of("workerId", config.workerId()))) return;
+            retirementDrainSocket = activeWebSocket.get();
         }
         sendMessageSafe(message.type(), message.payload());
     }
@@ -604,7 +606,7 @@ public final class DistributionWorkerClient implements AutoCloseable {
             case WorkerWsMessage.RESULT_ACK -> {
                 var deliveryId = (String) message.payload().get(WorkerWsMessage.DELIVERY_ID);
                 resultOutbox.acknowledge(deliveryId);
-                if (retirementDeliveryId != null && retirementDeliveryId.equals(deliveryId)) {
+                if (retirementPending && resultOutbox.isEmpty()) {
                     draining.set(true);
                     scheduler.execute(() -> drainRequestedNotification.complete(null));
                 }
@@ -650,9 +652,7 @@ public final class DistributionWorkerClient implements AutoCloseable {
                         Map<String, Object> completedMap = DistributionJson.convert(completed, Map.class);
                         synchronized (this) {
                             var durableCompletion = resultOutbox.persist(WorkerWsMessage.PARTITION_COMPLETED, completedMap);
-                            if (hostedRunner != null && hostedRunner.isQuarantined() && retirementDeliveryId == null) {
-                                retirementDeliveryId = (String) durableCompletion.payload().get(WorkerWsMessage.DELIVERY_ID);
-                            }
+                            if (hostedRunner != null && hostedRunner.isQuarantined()) retirementPending = true;
                             // Healthy slots can accept the coordinator's next assignment immediately.
                             assignments.finish(assignment);
                             finished = true;
@@ -674,6 +674,8 @@ public final class DistributionWorkerClient implements AutoCloseable {
                         attempt instanceof Number number ? number.intValue() : 0);
             }
             case WorkerWsMessage.WORKER_DRAIN -> {
+                // Retiring slots already refuse assignments. Reconnect until the coordinator confirms their journal.
+                if (retirementPending) break;
                 // The coordinator already marked this worker draining, so only stop reconnecting and let the
                 // running assignment finish; the notification is completed off the listener thread.
                 draining.set(true);

@@ -152,7 +152,9 @@ public final class ResultJournal {
     }
 
     /** Returns the single-event replacements of a batch, or {@code null} if the batch is malformed and stays as is. */
-    private java.util.List<WorkerWsMessage> splitBatch(Path batchPath, WorkerWsMessage batch) throws IOException {
+    private synchronized java.util.List<WorkerWsMessage> splitBatch(Path batchPath, WorkerWsMessage batch) throws IOException {
+        // A concurrent ACK may have removed the batch after replay read it.
+        if (Files.notExists(batchPath)) return java.util.List.of();
         if (!(batch.payload() != null && batch.payload().get("events") instanceof java.util.List<?> events)
                 || events.isEmpty() || !events.stream().allMatch(Map.class::isInstance)) {
             return null;
@@ -175,7 +177,16 @@ public final class ResultJournal {
         return singles;
     }
 
-    public void acknowledge(String id) {
+    /** True once every durable delivery, including any single-event replacements for a batch, has been acknowledged. */
+    public synchronized boolean isEmpty() {
+        try (var files = Files.list(directory)) {
+            return files.noneMatch(path -> isMessage(path.getFileName().toString()));
+        } catch (IOException e) {
+            throw new UncheckedIOException("Cannot check pending test results", e);
+        }
+    }
+
+    public synchronized void acknowledge(String id) {
         if (id == null || !isMessage(id + ".json")) {
             return;
         }

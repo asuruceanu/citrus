@@ -81,6 +81,9 @@ class WorkerResultOutboxTest {
         var remaining = new ArrayList<WorkerWsMessage>();
         new ResultJournal(cache).replay(remaining::add, true);
         assertThat(remaining).containsExactly(completion);
+        assertThat(journal.isEmpty()).isFalse();
+        journal.acknowledge((String) completion.payload().get(WorkerWsMessage.DELIVERY_ID));
+        assertThat(new ResultJournal(cache).isEmpty()).isTrue();
     }
 
     @Test
