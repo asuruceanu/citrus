@@ -71,6 +71,25 @@ import static org.mockito.Mockito.when;
 
 class TestDistributionMavenExtensionTest {
 
+    @Test
+    void exposesEnvironmentOnlyEnablementToMavenProfiles() throws Exception {
+        MavenSession session = Mockito.mock(MavenSession.class);
+        Properties system = new Properties();
+        system.setProperty("env." + DistributionSettings.ENABLED_ENV, "true");
+        when(session.getSystemProperties()).thenReturn(system);
+        Properties user = new Properties();
+        when(session.getUserProperties()).thenReturn(user);
+        var participant = new TestDistributionLifecycleParticipant();
+
+        user.setProperty(DistributionSettings.ENABLED_PROPERTY, "false");
+        participant.afterSessionStart(session);
+        assertThat(system.getProperty(DistributionSettings.ENABLED_PROPERTY)).isNull();
+
+        user.remove(DistributionSettings.ENABLED_PROPERTY);
+        participant.afterSessionStart(session);
+        assertThat(system.getProperty(DistributionSettings.ENABLED_PROPERTY)).isEqualTo("true");
+    }
+
     @BeforeAll
     static void configureTrust() throws Exception {
         AuthenticatedTestCluster.trustTestCoordinator();

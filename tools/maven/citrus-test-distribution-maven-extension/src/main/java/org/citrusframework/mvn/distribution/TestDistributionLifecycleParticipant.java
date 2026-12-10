@@ -65,6 +65,15 @@ public class TestDistributionLifecycleParticipant extends AbstractMavenLifecycle
     private Path ownerFile;
 
     @Override
+    public void afterSessionStart(MavenSession session) {
+        // Maven evaluates property-activated profiles before afterProjectsRead.
+        if (resolveProperty(session, DistributionSettings.ENABLED_PROPERTY, null) == null
+                && Boolean.parseBoolean(session.getSystemProperties().getProperty("env." + DistributionSettings.ENABLED_ENV))) {
+            session.getSystemProperties().setProperty(DistributionSettings.ENABLED_PROPERTY, "true");
+        }
+    }
+
+    @Override
     public void afterProjectsRead(MavenSession session) throws MavenExecutionException {
         if (!isDistributionEnabled(session)) {
             return;
