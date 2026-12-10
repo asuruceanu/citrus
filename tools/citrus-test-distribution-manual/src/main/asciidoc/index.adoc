@@ -1829,7 +1829,10 @@ A `?` before or after a path marks it optional (skipped when absent); a missing 
 anything is submitted.
 |none
 |`citrus.test.distribution.inputs.<fully-qualified-class-name>`
-|Additional module-relative input paths used by this class or its nested tests. Set this in the test JVM's system
+|Additional module-relative input paths used by this class or its nested tests. To target a nested class alone, use
+its Java binary name. In a shell, quote the argument to preserve the dollar sign, for example
+`'-Dcitrus.test.distribution.inputs.com.example.Outer$Inner=fixtures'`.
+Set this in the test JVM's system
 properties when the files are already available for local execution. Duration placement still applies. The launcher
 packages the inputs if a matching class is in the worker submission. All partitions of that submission receive them.
 |none
