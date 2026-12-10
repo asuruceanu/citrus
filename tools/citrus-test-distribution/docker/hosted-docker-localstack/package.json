@@ -1,0 +1,7 @@
+{
+  "name": "citrus-hosted-kinesis-fixture",
+  "private": true,
+  "dependencies": {
+    "kinesis-local": "0.5.2"
+  }
+}
