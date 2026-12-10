@@ -1411,6 +1411,85 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    void shouldListTheStoredCountsOfAFinishedSessionUntilALateResultArrives() throws Exception {
+        try (JdbcDistributionStore store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
+            store.initialize();
+            store.saveSession(new BuildSessionRecord("done", "demo", "main", "abc", SessionStatus.RUNNING,
+                    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, List.of(), null));
+            store.saveTestExecution(new TestExecutionRecord("l1", "done", "local", null, "unit", "Test",
+                    "a", TestOutcomeStatus.PASSED, 1, 1, false, null, null, List.of(), 20));
+            store.saveTestExecution(new TestExecutionRecord("w1", "done", "p1", "w1", "unit", "Test",
+                    "b", TestOutcomeStatus.PASSED, 1, 1, false, null, null, List.of(), 21));
+            store.updateSessionStatus("done", SessionStatus.PASSED, 2, new SessionSummary(2, 2, 0, 0, 0, 0, 0L, 0L));
+            assertThat(storedCounts(store, "done")).containsExactly(1L, 1L);
+
+            // The list reads the stored counts of a finished session instead of counting its results again.
+            try (Connection conn = store.connection()) {
+                JdbcAccountStore.update(conn, "UPDATE dist_sessions SET local_count=7, worker_count=8 WHERE session_id='done'");
+            }
+            assertThat(store.listSessions(10)).singleElement().extracting(BuildSessionRecord::executionCounts)
+                    .isEqualTo(new BuildSessionRecord.ExecutionCounts(7, 8));
+
+            // A result recorded after the session finished clears the stored counts, so the list counts again.
+            store.saveTestExecution(new TestExecutionRecord("w2", "done", "p1", "w1", "unit", "Test",
+                    "c", TestOutcomeStatus.PASSED, 1, 1, false, null, null, List.of(), 22));
+            assertThat(storedCounts(store, "done")).containsExactly(null, null);
+            assertThat(store.listSessions(10)).singleElement().extracting(BuildSessionRecord::executionCounts)
+                    .isEqualTo(new BuildSessionRecord.ExecutionCounts(1, 2));
+        }
+    }
+
+    @Test
+    void shouldStoreTheCountsOfFinishedSessionsWhenUpgradingPostgresAndHsql() throws Exception {
+        verifyStoredCountsUpgrade(newDatabaseUrl(), username(), password());
+        verifyStoredCountsUpgrade("jdbc:hsqldb:mem:counts_" + UUID.randomUUID(), "SA", "");
+    }
+
+    private static void verifyStoredCountsUpgrade(String url, String username, String password) throws Exception {
+        try (var store = new JdbcDistributionStore(url, username, password)) {
+            org.flywaydb.core.Flyway.configure().dataSource(store.dataSource()).target("18")
+                    .table("dist_schema_history").locations("classpath:org/citrusframework/distribution/migration")
+                    .placeholders(Map.of("longTextType", JdbcDistributionStore.resolveLongTextType(url),
+                            "failureOutputType", JdbcDistributionStore.resolveBinaryType(url),
+                            "postgresOnly", url.startsWith("jdbc:postgresql:") ? "" : "-- "))
+                    .load().migrate();
+            try (Connection conn = store.connection()) {
+                JdbcAccountStore.update(conn, """
+                        INSERT INTO dist_sessions (session_id, status, started_at, finished_at)
+                        VALUES ('finished', 'PASSED', 1, 2), ('running', 'RUNNING', 1, 0)
+                        """);
+                for (String session : List.of("finished", "running")) {
+                    for (String[] row : List.of(new String[] {"l", "local", "a"}, new String[] {"w", "p1", "a"},
+                            new String[] {"r", "p1", "a"}, new String[] {"x", "p1", "b"})) {
+                        JdbcAccountStore.update(conn, """
+                                INSERT INTO dist_test_executions (id, session_id, partition_id, work_unit_key,
+                                    class_name, test_name, status, recorded_at)
+                                VALUES (?, ?, ?, 'unit', 'Test', ?, 'PASSED', 2)
+                                """, session + "-" + row[0], session, row[1], row[2]);
+                    }
+                }
+            }
+            store.initialize();
+            assertThat(storedCounts(store, "finished")).containsExactly(1L, 2L);
+            assertThat(storedCounts(store, "running")).containsExactly(null, null);
+        }
+    }
+
+    private static List<Long> storedCounts(JdbcDistributionStore store, String sessionId) throws Exception {
+        try (Connection conn = store.connection();
+             var query = conn.prepareStatement("SELECT local_count, worker_count FROM dist_sessions WHERE session_id=?")) {
+            query.setString(1, sessionId);
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                var counts = new ArrayList<Long>();
+                counts.add(rows.getObject(1) == null ? null : rows.getLong(1));
+                counts.add(rows.getObject(2) == null ? null : rows.getLong(2));
+                return counts;
+            }
+        }
+    }
+
+    @Test
     void shouldListTheModulesOfEachSessionInTheOrderTheyStarted() {
         String jdbcUrl = newDatabaseUrl();
         try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, username(), password())) {
