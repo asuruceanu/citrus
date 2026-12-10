@@ -14,11 +14,12 @@ it('administrators can search, change a role and reset local passwords',async ({
   await actor.attemptsTo(signIn(c.url,c.admin),open(c.url,'users'),Wait.until(screenTitle(),equals('User Management')));
   await page.getByRole('searchbox').fill('searchab');
   await page.getByLabel('Filter by role').selectOption('ROLE_MEMBER');
-  await actor.attemptsTo(Click.on(button('Edit')),Wait.until(dialogTitle(),equals('Edit user')));
+  await page.getByRole('row').filter({hasText:c.member.email}).getByRole('button',{name:'Edit',exact:true}).click();
+  await actor.attemptsTo(Wait.until(dialogTitle(),equals('Edit user')));
   await page.locator('[name=role]').selectOption('ROLE_MAINTAINER');
   const password=c.member.password+'-reset';
-  await actor.attemptsTo(Enter.theValue(Masked.valueOf(password)).into(field('password')),Click.on(dialogButton('Save changes')),
-    Wait.until(screenTitle(),equals('User Management')));
+  await actor.attemptsTo(Enter.theValue(Masked.valueOf(password)).into(field('password')),Click.on(dialogButton('Save changes')));
+  await it.expect(page.getByRole('dialog')).toHaveCount(0);
   const login=await request.post(c.url+'/api/authenticate',{form:{username:c.member.email,password}});
   it.expect(login.status()).toBe(200);
   it.expect((await (await request.get(c.url+'/api/account')).json()).authorities).toEqual(['ROLE_MAINTAINER']);

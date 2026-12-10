@@ -59,9 +59,8 @@ def main(directory):
         settings = json.loads(compose("config", "--format", "json").stdout)
         assert settings["services"]["coordinator"]["environment"].get("CITRUS_DIST_AUDIT_RETENTION_DAYS") == "7"
         if not override:
-            build = compose("build", "coordinator", "worker", check=False)
-            if build.returncode:
-                raise RuntimeError("Image build failed\n" + build.stderr[-4000:])
+            subprocess.run([*command, "--progress=plain", "build", "coordinator", "worker"],
+                           env=env, check=True, timeout=2400)
         compose("up", "--no-build", "-d", "--wait", "postgres", "coordinator")
         address = compose("port", "coordinator", "8765").stdout.strip()
         base = "https://" + address
