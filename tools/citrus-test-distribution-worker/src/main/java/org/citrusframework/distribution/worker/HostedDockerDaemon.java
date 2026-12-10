@@ -22,6 +22,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import org.junit.platform.engine.CancellationToken;
 
@@ -30,8 +31,10 @@ final class HostedDockerDaemon implements AutoCloseable {
     private static final String ENGINE = "docker.io/library/docker@sha256:9e79b879b177fbd72c34376a3dd3d91747da5db49e1f560f76aea59561471977";
     private static final String REGISTRY = "docker.io/library/registry@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373";
     private final String name;
+    private final Consumer<String> cleanup;
 
-    private HostedDockerDaemon(String name) {
+    private HostedDockerDaemon(String name, Consumer<String> cleanup) {
+        this.cleanup = cleanup;
         this.name = name;
     }
 
@@ -47,10 +50,19 @@ final class HostedDockerDaemon implements AutoCloseable {
     }
 
     static HostedDockerDaemon start(String name, Path archive, CancellationToken cancel) throws IOException, InterruptedException {
+        return start(name, archive, cancel, container -> {
+            if (!HostedPartitionRunner.removeContainer(container)) {
+                throw new IllegalStateException("Could not remove hosted probe container " + container);
+            }
+        });
+    }
+
+    static HostedDockerDaemon start(String name, Path archive, CancellationToken cancel, Consumer<String> cleanup)
+            throws IOException, InterruptedException {
         if (!name.matches("[a-zA-Z0-9][a-zA-Z0-9_.-]{0,100}")) throw new IllegalArgumentException("Invalid Docker daemon name");
         Path registry = archive.toAbsolutePath().resolveSibling("registry");
         if (!Files.isRegularFile(archive) || !Files.isDirectory(registry)) throw new StartFailure("Docker fixture archive or registry is missing");
-        var daemon = new HostedDockerDaemon(name);
+        var daemon = new HostedDockerDaemon(name, cleanup);
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
         try {
             require(command(name), null, cancel, deadline, "Could not start the isolated Docker engine");
@@ -67,7 +79,11 @@ final class HostedDockerDaemon implements AutoCloseable {
                     "Could not load the offline Docker probe image");
             return daemon;
         } catch (IOException | RuntimeException | InterruptedException e) {
-            daemon.close();
+            try {
+                daemon.close();
+            } catch (RuntimeException cleanupFailure) {
+                e.addSuppressed(cleanupFailure);
+            }
             throw e;
         }
     }
@@ -102,7 +118,7 @@ final class HostedDockerDaemon implements AutoCloseable {
             while (!process.waitFor(100, TimeUnit.MILLISECONDS)) checkDeadline(cancel, deadline);
             return process.exitValue() == 0;
         } finally {
-            if (process.isAlive()) process.destroyForcibly().onExit().join();
+            if (process.isAlive()) process.destroyForcibly();
         }
     }
 
@@ -116,7 +132,10 @@ final class HostedDockerDaemon implements AutoCloseable {
     }
 
     @Override public void close() {
-        HostedPartitionRunner.removeContainer(name + "-registry");
-        HostedPartitionRunner.removeContainer(name);
+        try {
+            cleanup.accept(name + "-registry");
+        } finally {
+            cleanup.accept(name);
+        }
     }
 }

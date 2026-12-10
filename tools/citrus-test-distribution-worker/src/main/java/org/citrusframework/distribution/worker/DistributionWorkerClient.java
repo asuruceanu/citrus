@@ -97,6 +97,8 @@ public final class DistributionWorkerClient implements AutoCloseable {
     private volatile IsolatedPartitionRunner inProcessRunner;
     private volatile ForkedPartitionRunner forkedRunner;
     private HostedPartitionRunner hostedRunner;
+    // Guarded by the client monitor. A quarantined slot stays connected for result replay until this ACK.
+    private String retirementDeliveryId;
     private boolean registrationSent;
 
     public DistributionWorkerClient(DistributionWorkerConfig config) {
@@ -506,17 +508,26 @@ public final class DistributionWorkerClient implements AutoCloseable {
         sendHeartbeatSafe();
     }
 
-    private synchronized void sendMessageSafe(String type, Map<String, Object> payload) {
+    private synchronized boolean sendMessageSafe(String type, Map<String, Object> payload) {
         WebSocket ws = activeWebSocket.get();
         if (ws == null || ws.isOutputClosed()) {
-            return;
+            return false;
         }
         try {
             String json = DistributionJson.toJson(new WorkerWsMessage(type, payload));
             ws.sendText(json, true).get(10, TimeUnit.SECONDS);
+            return true;
         } catch (Exception e) {
             LOG.debug("Failed sending WS message {} from worker {}", type, config.workerId(), e);
+            return false;
         }
+    }
+
+    private synchronized void sendJournaledResult(WorkerWsMessage message) {
+        if (retirementDeliveryId != null && retirementDeliveryId.equals(message.payload().get(WorkerWsMessage.DELIVERY_ID))) {
+            if (!sendMessageSafe(WorkerWsMessage.WORKER_DRAINING, Map.of("workerId", config.workerId()))) return;
+        }
+        sendMessageSafe(message.type(), message.payload());
     }
 
     private void replayPendingResults() {
@@ -526,7 +537,7 @@ public final class DistributionWorkerClient implements AutoCloseable {
             return;
         }
         try {
-            outbox.replay(message -> sendMessageSafe(message.type(), message.payload()), supportsEventBatches,
+            outbox.replay(this::sendJournaledResult, supportsEventBatches,
                     supportsTestOutput);
         } catch (RuntimeException e) {
             LOG.warn("Worker {} could not replay pending test results", config.workerId(), e);
@@ -590,11 +601,17 @@ public final class DistributionWorkerClient implements AutoCloseable {
             case WorkerWsMessage.WORKER_RENEWED -> {
                 // The next renewal is already scheduled for this connection.
             }
-            case WorkerWsMessage.RESULT_ACK -> resultOutbox.acknowledge(
-                    (String) message.payload().get(WorkerWsMessage.DELIVERY_ID));
+            case WorkerWsMessage.RESULT_ACK -> {
+                var deliveryId = (String) message.payload().get(WorkerWsMessage.DELIVERY_ID);
+                resultOutbox.acknowledge(deliveryId);
+                if (retirementDeliveryId != null && retirementDeliveryId.equals(deliveryId)) {
+                    draining.set(true);
+                    scheduler.execute(() -> drainRequestedNotification.complete(null));
+                }
+            }
             case WorkerWsMessage.PARTITION_ASSIGN -> {
                 PartitionAssignPayload assign = DistributionJson.convert(message.payload(), PartitionAssignPayload.class);
-                if (closed.get()) {
+                if (closed.get() || (hostedRunner != null && hostedRunner.isQuarantined())) {
                     return;
                 }
                 if (!assignments.canAccept()) {
@@ -631,11 +648,16 @@ public final class DistributionWorkerClient implements AutoCloseable {
                                 result.outputCapture(), timing.snapshot());
                         @SuppressWarnings("unchecked")
                         Map<String, Object> completedMap = DistributionJson.convert(completed, Map.class);
-                        var durableCompletion = resultOutbox.persist(WorkerWsMessage.PARTITION_COMPLETED, completedMap);
-                        // Free the slot before reporting: the coordinator may answer with the next assignment at once.
-                        assignments.finish(assignment);
-                        finished = true;
-                        sendMessageSafe(durableCompletion.type(), durableCompletion.payload());
+                        synchronized (this) {
+                            var durableCompletion = resultOutbox.persist(WorkerWsMessage.PARTITION_COMPLETED, completedMap);
+                            if (hostedRunner != null && hostedRunner.isQuarantined() && retirementDeliveryId == null) {
+                                retirementDeliveryId = (String) durableCompletion.payload().get(WorkerWsMessage.DELIVERY_ID);
+                            }
+                            // Healthy slots can accept the coordinator's next assignment immediately.
+                            assignments.finish(assignment);
+                            finished = true;
+                            sendJournaledResult(durableCompletion);
+                        }
                     } finally {
                         if (!finished) {
                             assignments.finish(assignment);

@@ -33,6 +33,7 @@ import java.util.stream.Stream;
 import org.citrusframework.distribution.cache.ClasspathPackager;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.model.*;
+import org.citrusframework.distribution.scheduler.CapabilityMatcher;
 import org.citrusframework.distribution.worker.IsolatedPartitionRunner.PartitionExecutionResult;
 import org.junit.platform.engine.CancellationToken;
 
@@ -43,6 +44,7 @@ class HostedPartitionRunner implements PartitionRunner {
     private final PartitionBlobs blobs;
     private final WorkerFileCache cache;
     private final Path dockerArchive;
+    private volatile boolean quarantined;
 
     HostedPartitionRunner(Path exchange, String image, WorkerFileCache cache, PartitionBlobs blobs) {
         this(exchange, image, cache, blobs, null);
@@ -95,6 +97,7 @@ class HostedPartitionRunner implements PartitionRunner {
     @Override
     public PartitionExecutionResult execute(PartitionAssignPayload assignment, CancellationToken cancel,
                                             Consumer<WorkerTestEventPayload> sink, WorkerAttemptTiming timing) {
+        if (quarantined) return new PartitionExecutionResult(false, "Hosted slot is awaiting runner teardown");
         String name = "ctd-partition-" + UUID.randomUUID();
         Path root = null;
         Process process = null;
@@ -122,10 +125,10 @@ class HostedPartitionRunner implements PartitionRunner {
             Files.createFile(input.resolve("measure-startup"));
             try (var events = new HostedEventStream(output.resolve("events.jsonl"), assignment, sink)) {
                 boolean needsDocker = assignment.workUnits().stream()
-                        .anyMatch(unit -> "true".equals(unit.requiredCapabilities().get("docker")));
+                        .anyMatch(unit -> CapabilityMatcher.matchesRequirement("docker", unit.requiredCapabilities().get("docker"), "true"));
                 if (needsDocker) {
                     if (dockerArchive == null) return new PartitionExecutionResult(false, "Hosted worker has no isolated Docker runtime");
-                    daemon = HostedDockerDaemon.start(name + "-docker", dockerArchive, cancel);
+                    daemon = HostedDockerDaemon.start(name + "-docker", dockerArchive, cancel, this::cleanContainer);
                 }
                 timing.inputs.finishPreparation();
                 timing.hostedFinished(null);
@@ -182,11 +185,11 @@ class HostedPartitionRunner implements PartitionRunner {
             return new PartitionExecutionResult(false, "Hosted partition failed: " + e.getClass().getSimpleName());
         } finally {
             if (process != null && (process.isAlive() || process.exitValue() != 0)) {
-                process.destroyForcibly().onExit().join();
-                removeContainer(name);
+                process.destroyForcibly();
+                cleanContainer(name);
             }
             if (daemon != null) daemon.close();
-            if (root != null) {
+            if (root != null && !quarantined) {
                 try (var paths = Files.walk(root)) {
                     for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(path);
                 } catch (IOException e) {
@@ -196,34 +199,36 @@ class HostedPartitionRunner implements PartitionRunner {
         }
     }
 
-    // Keep the slot occupied until the engine acknowledges removal (also succeeds for an absent container).
-    static void removeContainer(String name) {
-        boolean interrupted = Thread.interrupted();
+    boolean isQuarantined() {
+        return quarantined;
+    }
+
+    private void cleanContainer(String name) {
+        if (!tryRemove(name)) {
+            quarantined = true;
+            System.getLogger(HostedPartitionRunner.class.getName()).log(System.Logger.Level.WARNING,
+                    "Retiring hosted slot after unconfirmed removal of " + name + "; runner teardown owns remaining containers");
+        }
+    }
+
+    boolean tryRemove(String name) {
+        return removeContainer(name);
+    }
+
+    static boolean removeContainer(String name) {
+        Process removal = null;
         try {
-            while (true) {
-                Process removal = null;
-                try {
-                    removal = new ProcessBuilder("docker", "rm", "-fv", name)
-                            .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                            .redirectError(ProcessBuilder.Redirect.DISCARD).start();
-                    if (removal.waitFor(10, TimeUnit.SECONDS) && removal.exitValue() == 0) return;
-                } catch (InterruptedException e) {
-                    interrupted = true;
-                } catch (IOException unavailable) {
-                    // Retry when the engine or CLI becomes available again.
-                } finally {
-                    if (removal != null && removal.isAlive()) removal.destroyForcibly().onExit().join();
-                }
-                System.getLogger(HostedPartitionRunner.class.getName()).log(System.Logger.Level.WARNING,
-                        "Could not confirm removal of " + name + ", retrying");
-                try {
-                    TimeUnit.SECONDS.sleep(5);
-                } catch (InterruptedException e) {
-                    interrupted = true;
-                }
-            }
+            removal = new ProcessBuilder("docker", "rm", "-fv", name)
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .redirectError(ProcessBuilder.Redirect.DISCARD).start();
+            return removal.waitFor(5, TimeUnit.SECONDS) && removal.exitValue() == 0;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (IOException unavailable) {
+            return false;
         } finally {
-            if (interrupted) Thread.currentThread().interrupt();
+            if (removal != null && removal.isAlive()) removal.destroyForcibly();
         }
     }
 

@@ -328,6 +328,57 @@ class DistributionWorkerClientTest {
     }
 
     @Test
+    void quarantinedSlotDrainsBeforeCompletionAndRetiresAfterAcknowledgement() throws Exception {
+        try (var peer = new WorkerPeer(); var worker = new DistributionWorkerClient(peer.config(tempDir))) {
+            var retired = new CompletableFuture<Void>();
+            worker.onDrainRequested(() -> retired.complete(null));
+            worker.start();
+            var socket = peer.nextSocket();
+            peer.nextMessage(WorkerWsMessage.WORKER_REGISTER);
+            peer.write(socket, WorkerWsMessage.WORKER_REGISTERED, Map.of("poolId", "pool1", "connectionCredential", "test-connection"));
+            assertThat(worker.awaitRegistration(2, TimeUnit.SECONDS)).isTrue();
+
+            // Use a real executor exit with an unavailable Docker cleanup command.
+            var runner = new HostedPartitionRunner(tempDir, "ghcr.io/fixture/ctd-worker@sha256:" + "0".repeat(64), null, null) {
+                @Override Process startExecutor(String name, Path input, Path output) throws java.io.IOException {
+                    return new ProcessBuilder("sh", "-c", "exit 17").start();
+                }
+                @Override boolean tryRemove(String name) {
+                    return false;
+                }
+            };
+            var field = DistributionWorkerClient.class.getDeclaredField("hostedRunner");
+            field.setAccessible(true);
+            synchronized (worker) {
+                field.set(worker, runner);
+            }
+            var assignment = Map.<String, Object>of("partitionId", "p", "sessionId", "s", "attempt", 1,
+                    "classpathArtifacts", List.of(), "workUnits", List.of());
+            peer.write(socket, WorkerWsMessage.PARTITION_ASSIGN, assignment);
+            peer.nextPartitionMessage(WorkerWsMessage.PARTITION_STARTED);
+            peer.nextPartitionMessage(WorkerWsMessage.WORKER_DRAINING);
+            var completion = peer.nextPartitionMessage(WorkerWsMessage.PARTITION_COMPLETED);
+            assertThat(completion.payload()).containsEntry("success", false)
+                    .containsEntry("errorMessage", "Hosted partition failed: IOException");
+            assertThat(retired).isNotDone();
+
+            socket.close((short) 1012, "lost completion acknowledgement");
+            var reconnect = peer.nextSocket();
+            // The previous connection can replay the unacknowledged result on its final heartbeat.
+            peer.nextPartitionMessage(WorkerWsMessage.WORKER_REGISTER, WorkerWsMessage.WORKER_DRAINING,
+                    WorkerWsMessage.PARTITION_COMPLETED);
+            peer.write(reconnect, WorkerWsMessage.WORKER_REGISTERED, Map.of("poolId", "pool1", "connectionCredential", "test-connection"));
+            peer.write(reconnect, WorkerWsMessage.PARTITION_ASSIGN, assignment);
+            peer.nextPartitionMessage(WorkerWsMessage.WORKER_DRAINING);
+            var replay = peer.nextPartitionMessage(WorkerWsMessage.PARTITION_COMPLETED);
+            assertThat(replay.payload()).isEqualTo(completion.payload());
+            peer.write(reconnect, WorkerWsMessage.RESULT_ACK,
+                    Map.of(WorkerWsMessage.DELIVERY_ID, replay.payload().get(WorkerWsMessage.DELIVERY_ID)));
+            retired.get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
     void drainMessageNotifiesAndStopsReconnecting() throws Exception {
         try (var peer = new WorkerPeer(); var worker = new DistributionWorkerClient(peer.config(tempDir))) {
             var drainRequested = new CompletableFuture<Boolean>();
@@ -532,6 +583,18 @@ class DistributionWorkerClientTest {
             var socket = sockets.poll(5, TimeUnit.SECONDS);
             assertThat(socket).isNotNull();
             return socket;
+        }
+
+        WorkerWsMessage nextPartitionMessage(String type, String... ignored) throws InterruptedException {
+            var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            WorkerWsMessage message;
+            do {
+                message = messages.poll(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
+                assertThat(message).as(type).isNotNull();
+            } while (WorkerWsMessage.WORKER_HEARTBEAT.equals(message.type()) || WorkerWsMessage.WORKER_RENEW.equals(message.type())
+                    || List.of(ignored).contains(message.type()));
+            assertThat(message.type()).isEqualTo(type);
+            return message;
         }
 
         WorkerWsMessage nextMessage(String type) throws InterruptedException {

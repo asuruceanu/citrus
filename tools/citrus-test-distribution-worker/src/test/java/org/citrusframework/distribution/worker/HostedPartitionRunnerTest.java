@@ -34,6 +34,7 @@ import org.citrusframework.distribution.cache.WorkspacePackager;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.model.ArtifactRef;
 import org.citrusframework.distribution.model.PartitionAssignPayload;
+import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
 import org.citrusframework.distribution.model.WorkerWsMessage;
 import org.citrusframework.distribution.model.WorkerTestEventPayload;
@@ -78,6 +79,38 @@ class HostedPartitionRunnerTest {
         assertThat(HostedPartitionRunner.readTiming(work)).isNull();
         Files.writeString(work.resolve("timing.json"), "{\"executionMs\":0}");
         assertThat(HostedPartitionRunner.readTiming(work).executionMs()).isZero();
+    }
+
+    @Test
+    void honorsTheSameDockerCapabilityValuesAsTheScheduler() {
+        var runner = new HostedPartitionRunner(work, "ghcr.io/fixture/ctd-worker@sha256:" + "0".repeat(64), null, null) {
+            @Override Process startExecutor(String name, Path input, Path output) throws IOException {
+                throw new IOException("Unexpected non-Docker execution");
+            }
+        };
+        var unit = new WorkUnitSpec("key", "Test", null, null, Map.of("docker", " TRUE "), 1);
+        var assign = new PartitionAssignPayload("partition", "session", 1, List.of(), Map.of(), List.of(unit));
+        var result = runner.execute(assign, CancellationToken.disabled(), event -> {});
+        assertThat(result.errorMessage()).isEqualTo("Hosted worker has no isolated Docker runtime");
+    }
+
+    @Test
+    void retainsTheAttemptOutcomeAndQuarantinesAnExecutorThatCannotBeRemoved() {
+        var runner = new HostedPartitionRunner(work, "ghcr.io/fixture/ctd-worker@sha256:" + "0".repeat(64), null, null) {
+            @Override Process startExecutor(String name, Path input, Path output) throws IOException {
+                return new ProcessBuilder("sh", "-c", "exit 17").start();
+            }
+
+            @Override boolean tryRemove(String name) {
+                return false;
+            }
+        };
+        var assign = new PartitionAssignPayload("partition", "session", 1, List.of(), Map.of(), List.of());
+        var result = runner.execute(assign, CancellationToken.disabled(), event -> {});
+        assertThat(result.errorMessage()).isEqualTo("Hosted partition failed: IOException");
+        assertThat(runner.isQuarantined()).isTrue();
+        assertThat(runner.execute(assign, CancellationToken.disabled(), event -> {}).errorMessage())
+                .contains("runner teardown");
     }
 
     @Test
