@@ -34,8 +34,8 @@ public class CamelCustomizedRunIntegrationIT implements TestActionSupport {
     @Test
     @CitrusTest
     public void runCustomIntegrationWithResourceIT(@CitrusResource TestCaseRunner runner) {
-        Assumptions.assumeTrue(TestUtils.isNetworkReachable(),
-                "Test skipped because network is not reachable. We are probably running behind a proxy and JBang download is not possible.");
+        Assumptions.assumeTrue(OfflineCamelCli.configured() || TestUtils.isNetworkReachable(),
+                "Camel requires the staged CLI or network access to resolve the JBang application.");
 
         runner.given(doFinally().actions(
             catchException().actions(camel().cli().stop().integration("route"))
@@ -44,6 +44,8 @@ public class CamelCustomizedRunIntegrationIT implements TestActionSupport {
         runner.when(camel().cli()
                 .custom("run", "--name", "route")
                 .processName("route")
+                .withArgs(OfflineCamelCli.arguments())
+                .withSystemProperties(OfflineCamelCli.systemProperties())
                 .addResource(Resources.fromClasspath("route.yaml", CamelCustomizedRunIntegrationIT.class))
                 .withEnv("GREETING", "Hello Camel"));
 

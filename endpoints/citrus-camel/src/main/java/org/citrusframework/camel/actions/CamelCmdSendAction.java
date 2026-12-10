@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 
 import org.citrusframework.api.actions.camel.CamelCliCmdSendActionBuilder;
+import org.citrusframework.camel.cli.CamelCliSettings;
 import org.citrusframework.camel.cli.CamelCliTransientException;
 import org.citrusframework.context.TestContext;
 import org.citrusframework.jbang.ProcessAndOutput;
@@ -106,7 +107,8 @@ public class CamelCmdSendAction extends AbstractCamelCliAction {
 
         if (StringUtils.hasText(body)) {
             commandArgs.add("--body");
-            commandArgs.add(StringUtils.quote(context.replaceDynamicContentInString(body), true));
+            commandArgs.add(StringUtils.quote(context.replaceDynamicContentInString(body),
+                    !"launcher".equalsIgnoreCase(CamelCliSettings.getCliType())));
         } else if (bodyResource != null) {
             commandArgs.add("--body");
             commandArgs.add("file:" + bodyResource.location());

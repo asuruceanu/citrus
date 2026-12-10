@@ -19,6 +19,7 @@ package org.citrusframework.camel.integration;
 import org.citrusframework.TestCaseRunner;
 import org.citrusframework.annotations.CitrusResource;
 import org.citrusframework.annotations.CitrusTest;
+import org.citrusframework.api.actions.camel.CamelIntegrationRunActionBuilder;
 import org.citrusframework.dsl.TestActionSupport;
 import org.citrusframework.junit.jupiter.CitrusSupport;
 import org.citrusframework.spi.Resources;
@@ -29,6 +30,12 @@ import org.junit.jupiter.api.parallel.Isolated;
 @CitrusSupport
 public class CamelCliIT implements TestActionSupport {
 
+    private CamelIntegrationRunActionBuilder<?, ?> run() {
+        return camel().cli().run()
+                .withArgs(OfflineCamelCli.arguments())
+                .withSystemProperties(OfflineCamelCli.systemProperties());
+    }
+
     @Test
     @CitrusTest(name = "RunIntegration_SourceCode_IT")
     public void runIntegrationWithSourceCodeIT(@CitrusResource TestCaseRunner runner) {
@@ -36,8 +43,8 @@ public class CamelCliIT implements TestActionSupport {
                 catchException().actions(camel().cli().stop().integration("hello"))
         ));
 
-        runner.when(camel().cli()
-                .run("hello", """
+        runner.when(run()
+                .integration("hello", """
                 - from:
                     uri: "timer:tick"
                     parameters:
@@ -65,8 +72,8 @@ public class CamelCliIT implements TestActionSupport {
                 catchException().actions(camel().cli().stop().integration("echo"))
         ));
 
-        runner.given(camel().cli()
-                .run("echo", """
+        runner.given(run()
+                .integration("echo", """
                 - from:
                     uri: "direct:echo"
                     steps:
@@ -125,8 +132,7 @@ public class CamelCliIT implements TestActionSupport {
             catchException().actions(camel().cli().stop().integration("route"))
         ));
 
-        runner.when(camel().cli()
-                .run()
+        runner.when(run()
                 .integration(Resources.fromClasspath("route.yaml", CamelCliIT.class))
                 .withEnv("GREETING", "Hello Camel"));
 
