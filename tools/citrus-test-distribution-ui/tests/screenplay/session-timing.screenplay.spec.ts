@@ -28,3 +28,18 @@ it('keeps the first assignment wait and worker bars on the session axis when fil
   await it.expect(metrics).toHaveText(['8m 33s', '50.8s', '7m 23s']);
   await it.expect(wait).toBeVisible();
 });
+
+it('shows minutes and seconds along a 271-second waterfall', async ({coordinator: c, actorCalled, page}) => {
+  await serveRetryOrigins(page);
+  await page.route('**/api/v1/sessions/sess-origin', route => route.fulfill({json: {
+    session: {sessionId: 'sess-origin', startedAt: 100000, finishedAt: 371000, status: 'PASSED', modules: ['core']},
+    partitions: [{partitionId: 'core', moduleName: 'core', workerId: 'one', state: 'COMPLETED', attempt: 1,
+      startedAt: 110000, finishedAt: 370000, workUnits: []}],
+    tests: [],
+  }}));
+  await actorCalled(administrator).attemptsTo(setup(c.url, c.admin), signIn(c.url, c.admin),
+    open(c.url, 'session/sess-origin/waterfall'));
+  for (const label of ['0ms', '1m 8s', '2m 16s', '3m 23s', '4m 31s']) {
+    await it.expect(page.locator('svg').getByText(label, {exact: true})).toBeVisible();
+  }
+});
