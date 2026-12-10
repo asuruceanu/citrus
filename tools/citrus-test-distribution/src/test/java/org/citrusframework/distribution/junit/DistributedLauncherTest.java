@@ -719,6 +719,8 @@ class DistributedLauncherTest {
     @Test
     @AgentRequirement(key = "docker")
     void placesWarmClassesIndependentlyInOneForkedModuleSubmission() throws Exception {
+        // Exercise Maven's fork placement policy even when the enclosing test runs on a worker.
+        String previousSurefireClasspath = System.setProperty("surefire.real.class.path", System.getProperty("java.class.path"));
         try (Cluster cluster = Cluster.start(tempDir)) {
             System.setProperty(DistributionSettings.PROJECT_NAME_PROPERTY, "citrus");
             System.setProperty(DistributionSettings.COORDINATOR_URL_PROPERTY, cluster.coordinator.baseUrl());
@@ -741,6 +743,11 @@ class DistributedLauncherTest {
         } finally {
             System.clearProperty(DistributionSettings.PROJECT_NAME_PROPERTY);
             System.clearProperty(DistributionSettings.FORK_PROPERTY);
+            if (previousSurefireClasspath == null) {
+                System.clearProperty("surefire.real.class.path");
+            } else {
+                System.setProperty("surefire.real.class.path", previousSurefireClasspath);
+            }
         }
     }
 
