@@ -94,7 +94,6 @@ import static org.citrusframework.distribution.coordinator.WorkerTestClient.conn
 import static org.citrusframework.distribution.coordinator.WorkerTestClient.postJson;
 import static org.citrusframework.distribution.coordinator.WorkerTestClient.sendWs;
 
-@AgentRequirement(key = "docker")
 class DistributionCoordinatorServerTest {
 
     private static final TypeReference<Map<String, Object>> JSON_OBJECT = new TypeReference<>() { };
@@ -169,6 +168,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldAcceptWorkerTrafficOverPlainHttpOnlyWhenAllowed() throws Exception {
         for (boolean allowed : new boolean[] {false, true}) {
             var config = DistributionCoordinatorConfig.builder().host("127.0.0.1").port(0)
@@ -205,6 +205,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldManagePoolsAndReturnSecretsOnlyOnCreation() throws Exception {
         var config = poolConfig().build();
         try (var server = new DistributionCoordinatorServer(config)) {
@@ -282,6 +283,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldReorderPoolsThroughPriorityRoute() throws Exception {
         try (var server = new DistributionCoordinatorServer(poolConfig().build())) {
             AuthenticatedTestCluster.start(server);
@@ -304,6 +306,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void independentPoolSlotsCanBeSetPreservedAndCleared() throws Exception {
         try (var server = new DistributionCoordinatorServer(poolConfig().build())) {
             AuthenticatedTestCluster.start(server);
@@ -331,6 +334,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void updatesSplitAheadWorkersOfAPoolWithoutChangingOtherFields() throws Exception {
         try (var server = new DistributionCoordinatorServer(poolConfig().build())) {
             AuthenticatedTestCluster.start(server);
@@ -350,6 +354,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void rejectsSplitAheadWorkersOutsideZeroToOneHundred() throws Exception {
         try (var server = new DistributionCoordinatorServer(poolConfig().build())) {
             AuthenticatedTestCluster.start(server);
@@ -365,6 +370,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldQueryAndSampleFilteredHistoricalUsage() throws Exception {
         try (var server = new DistributionCoordinatorServer(poolConfig().usageSampleIntervalMs(100).build())) {
             AuthenticatedTestCluster.start(server);
@@ -406,6 +412,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldRecordUsageOnStartupBeforeTheFirstPeriodicSample() throws Exception {
         try (var server = new DistributionCoordinatorServer(poolConfig().usageSampleIntervalMs(60_000).build())) {
             AuthenticatedTestCluster.start(server);
@@ -414,6 +421,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldCloseAfterRejectingTheInitialWorkerRegistration() throws Exception {
         try (var server = new DistributionCoordinatorServer(poolConfig().requireAgentPool(true).build())) {
             AuthenticatedTestCluster.start(server);
@@ -424,6 +432,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldSendDashboardChangeTypesWithoutReplayingEarlierEvents() throws Exception {
         try (var server = new DistributionCoordinatorServer(poolConfig().build())) {
             AuthenticatedTestCluster.start(server);
@@ -441,6 +450,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldSendSafePoolAndWarningEventsAndRejectWorkerBeforeClosing() throws Exception {
         try (var server = new DistributionCoordinatorServer(poolConfig().build())) {
             AuthenticatedTestCluster.start(server);
@@ -510,6 +520,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldStopTheWriterThreadsWhenStartFailsAfterCreatingTheCoordinator() throws InterruptedException {
         var duringStart = new java.util.concurrent.atomic.AtomicReference<Set<Thread>>();
         UnaryOperator<DistributionStore> failRestore = delegate -> (DistributionStore) Proxy.newProxyInstance(
@@ -558,6 +569,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldServeSessionDetailWhileAWorkerMessageIsBlocked() throws Exception {
         var appendStarted = new CountDownLatch(1);
         var release = new CountDownLatch(1);
@@ -640,6 +652,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldServeHistoricalDurationsEndpointAndValidateBounds() throws Exception {
         DistributionCoordinatorConfig config = AuthenticatedTestCluster.configuration()
                 .port(0)
@@ -686,6 +699,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldEnforceBearerAuthExceptHealthEndpoint() throws Exception {
         DistributionCoordinatorConfig config = AuthenticatedTestCluster.configuration()
                 .port(0)
@@ -728,6 +742,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void drainEndpointReturns404ForUnknownWorkerAnd401WithoutToken() throws Exception {
         DistributionCoordinatorConfig config = AuthenticatedTestCluster.configuration()
                 .port(0)
@@ -758,6 +773,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void streamingBlobUploadsRequireTheToken() throws Exception {
         Path cacheDir = tempDir.resolve("auth-blob-cache");
         DistributionCoordinatorConfig config = AuthenticatedTestCluster.configuration()
@@ -817,6 +833,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldDeduplicateAndValidateContentAddressedBlobs() throws Exception {
         DistributionCoordinatorConfig config = AuthenticatedTestCluster.configuration()
                 .port(0)
@@ -870,6 +887,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void putBlobStreamsToDisk() throws Exception {
         Path cacheDir = tempDir.resolve("stream-cache");
         byte[] payload = randomBytes(8 * 1024 * 1024);
@@ -895,6 +913,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void putBlobRejectsDigestMismatch() throws Exception {
         Path cacheDir = tempDir.resolve("mismatch-cache");
         byte[] payload = randomBytes(512 * 1024);
@@ -912,6 +931,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void putBlobRejectsOversizedBody() throws Exception {
         Path cacheDir = tempDir.resolve("oversized-cache");
         byte[] payload = randomBytes(2 * 1024 * 1024);
@@ -937,6 +957,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void putBlobRejectsOversizedContentLengthBeforeReadingTheBody() throws Exception {
         Path cacheDir = tempDir.resolve("content-length-cache");
         byte[] payload = randomBytes(2 * 1024 * 1024);
@@ -954,6 +975,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void putBlobDeletesTheTemporaryFileWhenTheClientDisconnects() throws Exception {
         Path cacheDir = tempDir.resolve("disconnect-cache");
         String sha256 = "c".repeat(64);
@@ -987,6 +1009,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void logBlobUploadDownloadDelete() throws Exception {
         Path cacheDir = tempDir.resolve("log-cache");
         byte[] log = randomBytes(300 * 1024);
@@ -1034,6 +1057,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void logBlobsDeletedWhenSessionCompletes() throws Exception {
         Path cacheDir = tempDir.resolve("log-cleanup-cache");
         // Left by an earlier run for a session the store does not know: removed on startup.
@@ -1076,6 +1100,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void terminalSessionsOnlyAcknowledgePreviouslyCommittedLocalReceiptsOverHttp() throws Exception {
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(
                 blobConfig(tempDir.resolve("terminal-local-receipts"), "terminal_local_receipts"))) {
@@ -1126,6 +1151,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void testLogsRestEndpoints() throws Exception {
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(
                 blobConfig(tempDir.resolve("test-logs-cache"), "test_logs"))) {
@@ -1174,6 +1200,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void failedEventWithFullOutputPassesWebSocket() throws Exception {
         try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(
                 blobConfig(tempDir.resolve("full-output-cache"), "full_output"))) {
@@ -1311,6 +1338,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldDispatchPartitionsMatchCapabilitiesRequeueOnDisconnectAndReplaySse() throws Exception {
         DistributionCoordinatorConfig config = AuthenticatedTestCluster.configuration()
                 .port(0)
@@ -1465,6 +1493,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldRejectConflictingCapabilitiesForSharedOutputsWithBadRequest() throws Exception {
         DistributionCoordinatorConfig config = AuthenticatedTestCluster.configuration()
                 .port(0)
@@ -1492,6 +1521,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldDeduplicateWorkSubmissionAcrossCoordinatorRestart() throws Exception {
         String jdbcUrl = PostgresTestDatabase.newDatabaseUrl();
         Path sharedCache = tempDir.resolve("restart-cache");
@@ -1569,6 +1599,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldSupportLocalTestsReportingHistoryFieldsAndAbortEndpointOverHttp() throws Exception {
         DistributionCoordinatorConfig config = AuthenticatedTestCluster.configuration()
                 .port(0)
@@ -1622,6 +1653,7 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldMarkItsBlobCacheAsCoordinatorOwnedButKeepAnExistingOwner() throws Exception {
         Path fresh = tempDir.resolve("owned-cache");
         Path adopted = tempDir.resolve("adopted-cache");
@@ -1649,17 +1681,11 @@ class DistributionCoordinatorServerTest {
         DistributionCoordinatorConfig ephemeralWildcard = AuthenticatedTestCluster.configuration()
             .host("0.0.0.0")
             .port(0)
-            .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
-            .jdbcUsername(PostgresTestDatabase.username())
-            .jdbcPassword(PostgresTestDatabase.password())
             .cacheDir(tempDir.resolve("ephemeral-cache"))
             .build();
         DistributionCoordinatorConfig explicitPortWildcard = AuthenticatedTestCluster.configuration()
             .host("0.0.0.0")
             .port(8765)
-            .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
-            .jdbcUsername(PostgresTestDatabase.username())
-            .jdbcPassword(PostgresTestDatabase.password())
             .cacheDir(tempDir.resolve("explicit-cache"))
             .build();
 

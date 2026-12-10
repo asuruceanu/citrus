@@ -59,11 +59,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.tuple;
 
-@AgentRequirement(key = "docker")
 class JdbcDistributionStoreTest {
 
 
     @Test
+    @AgentRequirement(key = "docker")
     void storesWholeEndpointNamesAtTheColumnBoundaryForIndividualAndBatchWrites() {
         try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
@@ -89,6 +89,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void readsLegacyTruncatedEndpointArraysForSessionDetailAndLocalReceipts() throws Exception {
         try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
@@ -114,6 +115,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void migratesOriginalResultIdentityOnPostgresAndHsqlWithoutGuessingUnlinkedRows() throws Exception {
         verifyResultIdentityUpgrade(newDatabaseUrl(), username(), password());
         verifyResultIdentityUpgrade("jdbc:hsqldb:mem:identity_" + UUID.randomUUID(), "SA", "");
@@ -332,6 +334,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldPoolPreparedStatements() {
         try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             assertThat(store.dataSource().isPoolPreparedStatements()).isTrue();
@@ -340,6 +343,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void calibratesWallTimeOnlyForTheSameCompleteWorkSelection() {
         try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
@@ -357,6 +361,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void estimatesWallTimeFromPerClassHistoryWhenAClassIsAddedOrRenamed() {
         try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
@@ -380,6 +385,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void estimatesWallTimeAfterAShardFailure() {
         try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
@@ -393,6 +399,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void prefersCompletedPartitionsOverAMoreRecentFailFastPartition() {
         try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
@@ -413,6 +420,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void keepsTheSplitWidthOnceTheSerialBaselineAgesOut() {
         try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
@@ -429,6 +437,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void matchesHistoryOfASubmissionWithoutModuleName() {
         try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
@@ -459,6 +468,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void persistsLendingPreferencesWithTheSubmissionAndDeletesThemWithTheSession() {
         String url = newDatabaseUrl();
         var request = new org.citrusframework.distribution.model.SubmitWorkRequest("sub", "core", List.of(), Map.of(),
@@ -484,6 +494,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldNotReopenAFinishedSession() {
         try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
@@ -527,6 +538,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldStorePartitionIdOnEvents() {
         try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
@@ -545,6 +557,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldReplayEventsWithoutStoredPartitionId() throws Exception {
         String url = newDatabaseUrl();
         try (var store = new JdbcDistributionStore(url, username(), password())) {
@@ -566,6 +579,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldThrowDuplicateDeliveryForAReusedDeliveryId() {
         try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
@@ -592,6 +606,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void rollsBackBatchReceiptAndEventsWhenAResultInsertFails() {
         try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
@@ -610,6 +625,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void persistsSplitAheadWorkersOfAPool() {
         try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
@@ -623,6 +639,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void savesFailureOutputCompressedAndDeletesWithSession() throws Exception {
         String url = newDatabaseUrl();
         try (var store = new JdbcDistributionStore(url, username(), password())) {
@@ -673,6 +690,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void trimsOversizedFailureOutputFromAClientToHeadAndTail() throws Exception {
         String url = newDatabaseUrl();
         try (var store = new JdbcDistributionStore(url, username(), password())) {
@@ -719,6 +737,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void listTestLogsReturnsSummariesWithoutChunks() {
         try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
@@ -753,6 +772,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldPersistPoolEditsAndPrioritiesAndDeleteOnlyTheOwnedKeys() {
         String url = newDatabaseUrl();
         var older = new AgentPoolRecord("pool1", "Older", Map.of("jdk", "21"), 0, 10, 10);
@@ -786,6 +806,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldRollBackPoolCreationIfTheInitialKeyCannotBeInserted() {
         var first = new AgentPoolRecord("pool1", "First", Map.of(), 0, 1, 1);
         var second = new AgentPoolRecord("pool2", "Second", Map.of(), 1, 2, 2);
@@ -804,6 +825,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldRollBackAllPriorityChangesIfReorderingFails() {
         var first = new AgentPoolRecord("pool1", "First", Map.of(), 0, 1, 1);
         var second = new AgentPoolRecord("pool2", "Second", Map.of(), 1, 2, 2);
@@ -827,6 +849,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldRecordUsageForActiveKeysAndPreserveTheFirstRevocation() {
         var key = registrationKey("key", "pool");
         try (DistributionStore store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
@@ -852,6 +875,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldPersistUsageSamplesAndReadInclusiveRangesInTimeOrder() {
         String url = newDatabaseUrl();
         var capabilities = Map.of("docker", "true", "jdk", "21");
@@ -877,6 +901,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldRollBackUsageSampleIfPruningFails() throws Exception {
         String url = newDatabaseUrl();
         var earlier = new UsageSampleRecord(1, List.of(), List.of(), List.of());
@@ -894,6 +919,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void readsWorkerStateWhenReservationDataIsUnavailable() throws Exception {
         try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
@@ -909,6 +935,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void reportsHostedWorkerTerminationOnlyAfterReservationEnds() throws Exception {
         try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
@@ -933,6 +960,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldPersistAndClearWorkerPoolMetadataAndWarnings() {
         var warnings = List.of(new WorkerWarning(WorkerWarningCode.KEY_REVOKED, "Key revoked", 2, 8),
                 new WorkerWarning(WorkerWarningCode.POOL_DELETED, "Pool deleted", 3, 9));
@@ -950,6 +978,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldKeepSessionSettingsButOverwriteOtherColumnsWithNull() {
         try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
@@ -968,6 +997,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldUpsertTheSameNewWorkerConcurrently() throws Exception {
         try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
@@ -998,6 +1028,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldSaveDistinctPartitionsAndResultsConcurrently() throws Exception {
         try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
@@ -1037,6 +1068,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldBoundWorkerVersionOnInsert() {
         String prefix = "v".repeat(64);
         try (DistributionStore store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
@@ -1047,6 +1079,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldBoundWorkerTestDisplayOnUpdateWithoutSplittingACharacter() {
         String prefix = "t".repeat(511);
         try (DistributionStore store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
@@ -1064,6 +1097,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void keepsTimingHistorySeparateForProjectsWithTheSameDisplayNameAndTestClass() {
         String key = "pkg.SharedTest";
         String jdbcUrl = newDatabaseUrl();
@@ -1097,6 +1131,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldSumMethodDurationsPerSessionAndKeepOnlyLatestAttemptWhenComputingHistoricalDurations() {
         String key = "pkg.MultiMethodTest";
         try (JdbcDistributionStore store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
@@ -1118,6 +1153,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldKeepHighestRemoteAttemptAndRankSessionsBySelectedRunRecency() {
         String key = "pkg.RetryTest";
         try (JdbcDistributionStore store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
@@ -1131,6 +1167,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldFindRecentTimedSessionsBeyondTheFirstCandidatePageIncludingTies() {
         String key = "pkg.PagedHistoryTest";
         try (JdbcDistributionStore store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
@@ -1150,6 +1187,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldOnlySumLatestLocalResultsForDistinctTestIdentities() {
         String key = "pkg.LocalHistoryTest";
         try (JdbcDistributionStore store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
@@ -1175,6 +1213,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldKeepLegacyRowsSeparateAndAverageLargeDurationsWithoutOverflow() {
         String key = "pkg.LegacyTest";
         try (JdbcDistributionStore store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
@@ -1199,6 +1238,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldPersistSessionsWorkersPartitionsAndTestDurationsAcrossRestart() {
         String jdbcUrl = newDatabaseUrl();
 
@@ -1288,6 +1328,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldPersistSessionFailureReasonAcrossRestartAndClearItWhenUnset() {
         String jdbcUrl = newDatabaseUrl();
         SessionSummary summary = new SessionSummary(0, 0, 0, 0, 0, 0, 0L, 926L);
@@ -1317,6 +1358,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldRoundTripNullAndNonNullWorkerCacheStats() {
         WorkerCacheStats stats = new WorkerCacheStats(true, 2_048L, 7, 4_096L, 9_999L, 3L, true);
         try (JdbcDistributionStore store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
@@ -1336,6 +1378,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldListWorkersWhenOneRowContainsMalformedTelemetry() throws Exception {
         String jdbcUrl = newDatabaseUrl();
         WorkerCacheStats stats = new WorkerCacheStats(true, 1L, 2, 3L, 4L, 5L, false);
@@ -1357,6 +1400,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldKeepWorkerTelemetryAfterRestart() {
         String jdbcUrl = newDatabaseUrl();
         WorkerCacheStats stats = new WorkerCacheStats(true, 1L, 2, 3L, 4L, 5L, false);
@@ -1373,6 +1417,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldStoreTheJUnitUniqueIdOfEachExecution() {
         String jdbcUrl = newDatabaseUrl();
         String uid = "[engine:junit-jupiter]/[class:a.A]/[test-template:p(int)]/[test-template-invocation:#2]";
@@ -1387,6 +1432,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldCountDistinctTestsNotRetriedAttemptsAndIncludeOlderSiblingsWhenListingCompleteGroups() {
         try (JdbcDistributionStore store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
@@ -1413,6 +1459,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldListTheModulesOfEachSessionInTheOrderTheyStarted() {
         String jdbcUrl = newDatabaseUrl();
         try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, username(), password())) {
@@ -1438,6 +1485,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldSummarizeLargeTestHistoriesQuicklyWithTheLatestOutcomePerTest() {
         try (JdbcDistributionStore store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
@@ -1473,6 +1521,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldPickLatestStatusByAttemptThenIdOnRecordedAtTies() {
         try (JdbcDistributionStore store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
@@ -1496,6 +1545,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldKeepTestsWhoseRunsHaveNoRecordedTime() throws Exception {
         String jdbcUrl = newDatabaseUrl();
         try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, username(), password())) {
@@ -1526,6 +1576,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldReturnOnlyTheSlowestTestsWithTheirLatestStatus() {
         try (JdbcDistributionStore store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
@@ -1556,6 +1607,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldPersistMultiplePartitionAttemptsWithExternalResourceMetadataAndComputeRichTestHistory() {
         String jdbcUrl = newDatabaseUrl();
 
@@ -1671,6 +1723,7 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldStorePartitionAttemptsAndSeparateClassLevelWorkUnitHistory() {
         String jdbcUrl = newDatabaseUrl();
         try (JdbcDistributionStore store = new JdbcDistributionStore(jdbcUrl, username(), password())) {
