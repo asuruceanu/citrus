@@ -13,11 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-FROM eclipse-temurin:21-jdk-jammy AS build
+# Match the Maven distribution in .mvn/wrapper/maven-wrapper.properties.
+FROM maven:3.9.8-eclipse-temurin-21 AS build
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/root/.m2,sharing=locked \
-    ./mvnw -B -ntp -pl tools/citrus-test-distribution-coordinator,tools/citrus-test-distribution-worker -am install \
+    mvn -B -ntp -pl tools/citrus-test-distribution-coordinator,tools/citrus-test-distribution-worker -am install \
       -DskipTests -Dmaven.source.skip=true -Dmaven.javadoc.skip=true \
     && for module in coordinator worker; do \
          mkdir -p "/opt/citrus/$module" \
@@ -27,8 +28,8 @@ RUN --mount=type=cache,target=/root/.m2,sharing=locked \
 
 FROM build AS playwright-cli
 RUN --mount=type=cache,target=/root/.m2,sharing=locked \
-    ./mvnw -B -ntp -pl connectors/citrus-playwright -am install -DskipTests -Dmaven.source.skip=true -Dmaven.javadoc.skip=true \
-    && ./mvnw -B -ntp -pl connectors/citrus-playwright dependency:copy-dependencies \
+    mvn -B -ntp -pl connectors/citrus-playwright -am install -DskipTests -Dmaven.source.skip=true -Dmaven.javadoc.skip=true \
+    && mvn -B -ntp -pl connectors/citrus-playwright dependency:copy-dependencies \
       -DincludeScope=runtime -DoutputDirectory=/opt/playwright-cli
 
 FROM eclipse-temurin:21-jdk-jammy AS runtime
