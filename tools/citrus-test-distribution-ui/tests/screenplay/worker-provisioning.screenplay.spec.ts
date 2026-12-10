@@ -175,7 +175,7 @@ it('creates a pool on demand, preserves the draft across Back and checks both in
   await it.expect(page.locator('.audit-detail .first-failure')).toContainText('First failure');
   await actor.attemptsTo(open(c.url,'users'));
   await page.getByRole('searchbox').fill('PoolMaintainer');
-  await page.getByRole('button',{name:'Edit',exact:true}).click();
+  await page.getByRole('row').filter({hasText:'PoolMaintainer'}).getByRole('button',{name:'Edit',exact:true}).click();
   await page.locator('[name=role]').selectOption('ROLE_MAINTAINER');
   await page.getByRole('button',{name:'Save changes'}).click();
   await it.expect(page.getByRole('dialog')).toHaveCount(0);
