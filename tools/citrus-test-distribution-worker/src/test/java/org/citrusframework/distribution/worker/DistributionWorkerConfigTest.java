@@ -123,6 +123,20 @@ class DistributionWorkerConfigTest {
                 .doesNotContainKey("docker");
     }
 
+    @ParameterizedTest
+    @CsvSource({"legacy,false", "false,false", "true,true"})
+    void hostedDockerProfileComesFromTheIdentityReceipt(String value, boolean enabled, @TempDir Path directory) throws Exception {
+        var receipt = new java.util.HashMap<>(Map.of("reservationId", "reservation", "sessionId", "session",
+                "registrationCredential", "short-lived", "reconnectSecret", "reconnect", "poolId", "pool",
+                "keyId", "key", "poolSecret", "secret", "image", "image", "exchange", directory.toString()));
+        if (!"legacy".equals(value)) receipt.put("dockerEnabled", value);
+        var file = Files.writeString(directory.resolve("bootstrap.json"), DistributionJson.toJson(receipt));
+        var config = new DistributionWorkerConfig.Builder(new Properties(), Map.of(
+                "CITRUS_DIST_HOSTED_BOOTSTRAP", file.toString(), "TEST_DISTRIBUTION_AGENT_CAPABILITIES", "docker")).build();
+        assertThat(config.hosted().dockerEnabled()).isEqualTo(enabled);
+        assertThat(config.capabilities()).doesNotContainKey("docker");
+    }
+
     @Test
     void shouldResolvePoolIdentityAndCapabilitiesFromEnvironmentAliases() {
         var builder = new DistributionWorkerConfig.Builder(new Properties(), Map.of(
