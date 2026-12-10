@@ -1,0 +1,47 @@
+name: Hosted partition Docker verification
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/ctd-partition-docker-test.yml
+      - .github/workflows/ctd-worker.yml
+      - tools/citrus-test-distribution/docker/*hosted*docker*
+      - tools/citrus-test-distribution-worker/**/HostedDocker*
+      - tools/citrus-test-distribution-worker/**/HostedPartitionRunner.java
+
+permissions:
+  contents: read
+
+jobs:
+  isolated-daemons:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CTD_TEST_HOSTED_DOCKER_CLIENT: docker.io/library/docker@sha256:5e6baf67325a79f64ed3bed6863954d5e05d0f3d4e57cbdb14809346814bbfdb
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Prepare the hosted runner and the offline Docker fixtures
+        run: |
+          bash tools/citrus-test-distribution/docker/prepare-hosted-docker.sh "$RUNNER_TEMP/ctd-docker"
+          docker pull "$CTD_TEST_HOSTED_DOCKER_CLIENT"
+      - name: Verify partition isolation, published ports and cleanup
+        run: |
+          export CTD_TEST_HOSTED_DOCKER_ARCHIVE="$RUNNER_TEMP/ctd-docker/images.tar"
+          ./mvnw -B -ntp -pl :citrus-test-distribution-worker -am verify \
+            -Dtest=HostedPartitionRunnerTest -Dsurefire.failIfNoSpecifiedTests=false \
+            -Dit.test=HostedDockerDaemonIT -Dfailsafe.failIfNoSpecifiedTests=false \
+            -Dmaven.javadoc.skip=true -Dmaven.source.skip=true
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          report = Path("tools/citrus-test-distribution-worker/target/failsafe-reports/TEST-org.citrusframework.distribution.worker.HostedDockerDaemonIT.xml")
+          suite = ET.parse(report).getroot()
+          assert [suite.get(k) for k in ("tests", "errors", "failures", "skipped")] == ["1", "0", "0", "0"]
+          PY

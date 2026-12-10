@@ -147,6 +147,12 @@ detects the socket group and adds it to each worker. Tests connect to published 
 the engine's host gateway. Run trusted tests on this local stack because the socket gives
 worker code control over the developer's Docker engine.
 
+### Docker in a managed GitHub Actions pool
+
+The Compose socket settings above apply to the local worker service. The GitHub Actions workflow starts a supervisor, which creates a separate container for each test partition. Its Docker socket belongs to the supervisor.
+
+For tests that start containers, select the `linux-jdk21-docker` runner profile after publishing and pinning a compatible worker image. Tests declare `@AgentRequirement(key = "docker")`. The hosted worker supplies a fresh Docker daemon to each partition that requests it. Concurrent partitions have separate containers, volumes, and published ports. The ordinary `linux-jdk21` profile continues to run tests that need only the Java workspace.
+
 ## Profile Java processes
 
 Use [capture-jfr.sh](capture-jfr.sh) to collect a bounded Java Flight Recorder profile from a running Docker

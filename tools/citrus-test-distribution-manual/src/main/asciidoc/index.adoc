@@ -2148,6 +2148,26 @@ one JVM in a running container without restarting it, for example
 `capture-jfr.sh citrus-test-distribution-coordinator-1 7 60 target/coordinator.jfr` for process 7 over 60 seconds.
 Profiling slows the run, so keep it out of wall-time measurements.
 
+=== Docker-dependent suites on GitHub Actions
+
+The Testcontainers connector integration tests, the Cucumber Testcontainers scenarios, and the distribution
+tests that start PostgreSQL containers require the `docker=true` worker capability. The managed
+`linux-jdk21-docker` profile adds this capability to the Java 21 workspace profile. Each Docker partition
+uses a disposable daemon. A fixture can bind its normal port even when another partition uses the same port.
+
+To enable this on an existing managed pool:
+
+. Deploy the coordinator version that offers `linux-jdk21-docker`. Publish the matching reviewed worker
+  image and pin its digest in the protected worker workflow.
+. In *Worker Pools*, open the pool's provisioning settings, select `linux-jdk21-docker`, and save.
+  Verify the saved configuration includes `docker=true`.
+. Submit a Docker-dependent test. Check the worker's registered capabilities, then check that the completed
+  partition lists `docker=true` and names that worker. The session's submission-origin badge identifies
+  the Maven host.
+
+To withdraw Docker support, drain sessions using the Docker-capable revision, then save the pool with
+`linux-jdk21` selected before reverting the worker image.
+
 === Citrus suites that require workers
 
 With distribution enabled, the Citrus JBang CLI `RunTest`, the five external-process methods in
