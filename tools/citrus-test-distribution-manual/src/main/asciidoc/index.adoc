@@ -2166,7 +2166,9 @@ uses a disposable daemon. A fixture can bind its normal port even when another p
 The workflow starts a probe daemon and runs a smoke test before requesting the 60-second registration
 credential. Both slots on a two-slot runner share that readiness check. If the worker cannot confirm
 that it removed a partition's containers, the affected slot stops accepting work. It delivers the
-partition result before retiring and leaves any remaining containers for GitHub runner teardown.
+partition result before retiring. A separate process retries removal of that partition's containers and
+volumes while the sibling slot continues. It deletes the partition exchange directory once Docker
+confirms removal. GitHub reclaims any remaining resources when the hosted VM shuts down.
 
 To enable this on an existing managed pool:
 

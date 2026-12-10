@@ -104,7 +104,8 @@ class HostedPartitionRunner implements PartitionRunner {
         HostedDockerDaemon daemon = null;
         try {
             timing.inputs.beginPreparation();
-            root = Files.createTempDirectory(exchange, "partition-");
+            root = Files.createDirectory(exchange.resolve(name),
+                    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
             Path input = Files.createDirectory(root.resolve("inputs"));
             Path output = Files.createDirectory(root.resolve("outputs"));
             Files.setPosixFilePermissions(input, PosixFilePermissions.fromString("rwxr-xr-x"));
@@ -189,7 +190,9 @@ class HostedPartitionRunner implements PartitionRunner {
                 cleanContainer(name);
             }
             if (daemon != null) daemon.close();
-            if (root != null && !quarantined) {
+            if (root != null && quarantined) {
+                deferCleanup(root);
+            } else if (root != null) {
                 try (var paths = Files.walk(root)) {
                     for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(path);
                 } catch (IOException e) {
@@ -207,7 +210,17 @@ class HostedPartitionRunner implements PartitionRunner {
         if (!tryRemove(name)) {
             quarantined = true;
             System.getLogger(HostedPartitionRunner.class.getName()).log(System.Logger.Level.WARNING,
-                    "Retiring hosted slot after unconfirmed removal of " + name + "; runner teardown owns remaining containers");
+                    "Retiring hosted slot after unconfirmed removal of " + name);
+        }
+    }
+
+    // A separate process in the trusted supervisor can outlive this slot while its sibling finishes.
+    void deferCleanup(Path root) {
+        try {
+            new ProcessBuilder("/usr/local/bin/citrus-partition-cleanup", root.toString()).inheritIO().start();
+        } catch (IOException unavailable) {
+            System.getLogger(HostedPartitionRunner.class.getName()).log(System.Logger.Level.WARNING,
+                    "Could not launch deferred cleanup for " + root.getFileName() + ". Hosted VM teardown will reclaim it");
         }
     }
 

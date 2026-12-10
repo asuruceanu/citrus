@@ -50,6 +50,9 @@ fi
 trap 'echo "$slot" > report; exit 0' TERM
 echo "$slot" > ready
 while [[ ! -f finish ]]; do sleep 0.05; done
+if [[ "$slot" == primary && -n ${TEST_PARTITION:-} ]]; then
+    "$TEST_REAPER" "$TEST_EXCHANGE" </dev/null >"$TEST_STATE/reaper.log" 2>&1 &
+fi
 echo "$slot" > report
 JAVA
 chmod +x "$root/bin/java"
@@ -83,7 +86,28 @@ touch probe.jar
 export CITRUS_DIST_WORKER_JAVA_OPTS="-javaagent:probe.jar=tag=x=y -agentlib:jdwp=transport=dt_socket,server=y,address=5005"
 check_slots 2
 
-# An idle hosted slot can be released before its sibling has reported.
+# A retired slot hands cleanup to the supervisor container while the sibling continues.
+TEST_REAPER="$(dirname "$entrypoint")/hosted-partition-cleanup.sh"
+export TEST_REAPER
+export TEST_PARTITION=ctd-partition-cf7ca65c-6b68-4b3b-8d23-452ec1df2d07
+export TEST_EXCHANGE="$root/$TEST_PARTITION"
+export TEST_STATE="$root/cleanup"
+mkdir "$TEST_EXCHANGE" "$TEST_STATE"
+cat > "$root/bin/docker" <<'DOCKER'
+#!/bin/bash
+set -eu
+[[ "$#" == 4 && "$1" == rm && "$2" == -fv && "$3" == -- ]]
+case "$4" in
+    "$TEST_PARTITION"|"$TEST_PARTITION-docker-registry"|"$TEST_PARTITION-docker") ;;
+    *) exit 2 ;;
+esac
+echo "$4" >> "$TEST_STATE/removals"
+if [[ "$4" == "$TEST_PARTITION-docker" && ! -f "$TEST_STATE/engine-recovered" ]]; then
+    touch "$TEST_STATE/retry-needed"
+    exit 1
+fi
+DOCKER
+chmod +x "$root/bin/docker"
 rm overflow-slot/ready overflow-slot/report
 bash "$entrypoint" &
 supervisor=$!
@@ -95,8 +119,15 @@ done
 touch finish
 for ((i=0; i<100; i++)); do [[ ! -f report ]] || break; sleep 0.05; done
 [[ $(cat report) = primary ]]
-# A second TERM hook would write the report before this release.
-sleep 0.3
+for ((i=0; i<100; i++)); do [[ ! -f "$TEST_STATE/retry-needed" ]] || break; sleep 0.05; done
+[[ -f "$TEST_STATE/retry-needed" && -d "$TEST_EXCHANGE" ]]
+touch "$TEST_STATE/engine-recovered"
+for ((i=0; i<200; i++)); do [[ -d "$TEST_EXCHANGE" ]] || break; sleep 0.05; done
+[[ ! -e "$TEST_EXCHANGE" ]]
+[[ $(grep -Fxc "$TEST_PARTITION" "$TEST_STATE/removals") == 1 ]]
+[[ $(grep -Fxc "$TEST_PARTITION-docker-registry" "$TEST_STATE/removals") == 1 ]]
+[[ $(grep -Fxc "$TEST_PARTITION-docker" "$TEST_STATE/removals") -ge 2 ]]
+# The sibling must still be running when background removal succeeds, before its own release.
 [[ ! -f overflow-slot/report ]]
 touch overflow-slot/finish
 wait "$supervisor"

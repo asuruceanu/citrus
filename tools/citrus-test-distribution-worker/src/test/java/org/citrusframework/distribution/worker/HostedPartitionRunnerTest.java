@@ -96,19 +96,29 @@ class HostedPartitionRunnerTest {
 
     @Test
     void retainsTheAttemptOutcomeAndQuarantinesAnExecutorThatCannotBeRemoved() {
+        var exactName = new AtomicReference<String>();
+        var deferredDirectory = new AtomicReference<Path>();
         var runner = new HostedPartitionRunner(work, "ghcr.io/fixture/ctd-worker@sha256:" + "0".repeat(64), null, null) {
             @Override Process startExecutor(String name, Path input, Path output) throws IOException {
                 return new ProcessBuilder("sh", "-c", "exit 17").start();
             }
 
             @Override boolean tryRemove(String name) {
+                exactName.set(name);
                 return false;
+            }
+
+            @Override void deferCleanup(Path directory) {
+                assertThat(directory.getFileName().toString()).isEqualTo(exactName.get());
+                deferredDirectory.set(directory);
             }
         };
         var assign = new PartitionAssignPayload("partition", "session", 1, List.of(), Map.of(), List.of());
         var result = runner.execute(assign, CancellationToken.disabled(), event -> {});
         assertThat(result.errorMessage()).isEqualTo("Hosted partition failed: IOException");
         assertThat(runner.isQuarantined()).isTrue();
+        assertThat(deferredDirectory.get()).isDirectory();
+        assertThat(deferredDirectory.get().getParent()).isEqualTo(work);
         assertThat(runner.execute(assign, CancellationToken.disabled(), event -> {}).errorMessage())
                 .contains("runner teardown");
     }

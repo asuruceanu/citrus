@@ -64,5 +64,6 @@ ENV CITRUS_DIST_WORKER_CACHE_DIR=/var/lib/citrus/cache
 COPY --from=build /opt/citrus/worker/ /opt/citrus/worker/
 COPY tools/citrus-test-distribution/docker/prepare-hosted-docker.sh tools/citrus-test-distribution/docker/hosted-docker-fixtures.txt tools/citrus-test-distribution/docker/hosted-docker-registry.yml /opt/citrus/hosted-docker/
 COPY tools/citrus-test-distribution/docker/hosted-docker-localstack/ /opt/citrus/hosted-docker/hosted-docker-localstack/
+COPY --chmod=755 tools/citrus-test-distribution/docker/hosted-partition-cleanup.sh /usr/local/bin/citrus-partition-cleanup
 COPY --chmod=755 tools/citrus-test-distribution/docker/worker-entrypoint.sh /usr/local/bin/citrus-worker
 ENTRYPOINT ["/usr/local/bin/citrus-worker"]
