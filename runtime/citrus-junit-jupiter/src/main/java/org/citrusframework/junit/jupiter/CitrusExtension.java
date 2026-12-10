@@ -29,7 +29,6 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
@@ -40,7 +39,6 @@ import org.citrusframework.GherkinTestActionRunner;
 import org.citrusframework.TestActionRunner;
 import org.citrusframework.TestCase;
 import org.citrusframework.TestCaseRunner;
-import org.citrusframework.TestResult;
 import org.citrusframework.annotations.CitrusResource;
 import org.citrusframework.api.common.TestLoader;
 import org.citrusframework.api.container.AfterSuite;
@@ -284,13 +282,9 @@ public class CitrusExtension implements BeforeAllCallback, InvocationInterceptor
                         invocationContext.getArguments());
             }
 
-            var aborted = new AtomicReference<TestAbortedException>();
             testLoader.doWithTestCase(testCase -> {
                 try {
                     invocation.proceed();
-                } catch (TestAbortedException e) {
-                    testCase.setTestResult(TestResult.skipped(testCase.getName(), testCase.getTestClass().getName()));
-                    aborted.set(e);
                 } catch (RuntimeException e) {
                     throw e;
                 } catch (Throwable e) {
@@ -300,9 +294,6 @@ public class CitrusExtension implements BeforeAllCallback, InvocationInterceptor
 
             try {
                 testLoader.load();
-                if (aborted.get() != null) {
-                    throw aborted.get();
-                }
             } catch (TestCaseFailedException e) {
                 throw new CitrusJUnitException(e.getMessage());
             }

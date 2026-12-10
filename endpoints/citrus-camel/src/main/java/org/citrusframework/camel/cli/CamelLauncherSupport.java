@@ -23,6 +23,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 import org.citrusframework.jbang.ProcessAndOutput;
 import org.citrusframework.jbang.ProcessLauncher;
@@ -110,13 +111,33 @@ public class CamelLauncherSupport implements ProcessLauncher {
     }
 
     List<String> buildCommand(String command, List<String> args) {
-        List<String> invocation = new ArrayList<>();
-        invocation.add("java");
-        systemProperties.forEach((name, value) -> invocation.add("-D" + name + "=" + value));
-        invocation.add("-jar");
-        invocation.add(jarPath);
-        invocation.add(command);
-        invocation.addAll(args);
-        return invocation;
+        List<String> shellCommand = new ArrayList<>();
+        if (IS_OS_CYGWIN) {
+            shellCommand.add("/bin/bash");
+            shellCommand.add("-c");
+        } else if (IS_OS_WINDOWS) {
+            shellCommand.add("cmd.exe");
+            shellCommand.add("/c");
+        } else {
+            shellCommand.add("sh");
+            shellCommand.add("-c");
+        }
+
+        shellCommand.add("java");
+
+        if (!systemProperties.isEmpty()) {
+            shellCommand.add(systemProperties.entrySet()
+                    .stream()
+                    .map(entry -> "-D%s=\"%s\"".formatted(entry.getKey(), entry.getValue()))
+                    .collect(Collectors.joining(" ")));
+        }
+
+        shellCommand.add("-jar");
+        shellCommand.add(jarPath);
+        shellCommand.add(command);
+
+        shellCommand.addAll(args);
+
+        return shellCommand;
     }
 }

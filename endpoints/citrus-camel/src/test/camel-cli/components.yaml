@@ -1,9 +1,0 @@
-# Resolve the components used by CamelCliIT into its private offline Maven repository.
-- from:
-    uri: "timer:prepare?repeatCount=1"
-    steps:
-      - to: "direct:prepare"
-- from:
-    uri: "direct:prepare"
-    steps:
-      - to: "log:prepare"

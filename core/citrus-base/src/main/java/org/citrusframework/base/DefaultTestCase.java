@@ -341,8 +341,6 @@ public class DefaultTestCase extends AbstractActionContainer implements TestCase
             if (testResult != null) {
                 if (testResult.isSuccess()) {
                     context.getTestListeners().onTestSuccess(this);
-                } else if (testResult.isSkipped()) {
-                    context.getTestListeners().onTestSkipped(this);
                 } else {
                     context.getTestListeners().onTestFailure(this, testResult.getCause());
                 }

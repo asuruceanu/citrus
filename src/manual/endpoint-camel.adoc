@@ -1163,13 +1163,7 @@ export CITRUS_CAMEL_CLI_TYPE=launcher
 export CITRUS_CAMEL_CLI_LAUNCHER_JAR_PATH=/path/to/camel-launcher.jar
 ----
 
-Citrus executes the configured launcher as `java -jar <path-to-jar> <command> <args>`. Arguments and system property values may contain spaces.
-
-When the Citrus project runs its own `citrus-camel` integration tests with test distribution enabled,
-Maven prepares the launcher and the timer, direct, and log components during `pre-integration-test`.
-The two CLI test classes can run on the build host or on workers according to their duration history.
-When either class goes to workers, Maven submits the launcher and the prepared repository as workspace inputs
-so the routes can run with downloads disabled.
+When configured, Citrus will execute Camel CLI commands as `java -jar <path-to-jar> <command> <args>` instead of using JBang.
 
 === Run Camel integrations
 

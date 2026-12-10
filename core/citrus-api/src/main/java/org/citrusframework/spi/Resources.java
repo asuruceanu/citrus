@@ -153,13 +153,7 @@ public class Resources {
 
             @Override
             public InputStream getInputStream() {
-                ClassLoader loader = ClassLoaderHelper.getClassLoader();
-                URL url = loader.getResource(location);
-                if (url != null && "jar".equals(url.getProtocol())) {
-                    // A sibling URLClassLoader can close a cached JarFile while this stream is still in use.
-                    return new UrlResource(url).getInputStream();
-                }
-                return loader.getResourceAsStream(location);
+                return ClassLoaderHelper.getClassLoader().getResourceAsStream(location);
             }
 
             @Override
