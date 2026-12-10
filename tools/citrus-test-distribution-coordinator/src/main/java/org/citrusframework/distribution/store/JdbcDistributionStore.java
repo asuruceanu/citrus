@@ -662,7 +662,44 @@ public class JdbcDistributionStore implements DistributionStore {
             ps.setLong(10, summary.wallDurationMs());
             ps.setString(11, truncate(failureReason, 4096));
             ps.setString(12, sessionId);
-            return ps.executeUpdate() == 1;
+            if (ps.executeUpdate() != 1) {
+                return false;
+            }
+        }
+        if (status != SessionStatus.RUNNING) {
+            storeExecutionCounts(conn, sessionId);
+        }
+        return true;
+    }
+
+    /**
+     * Stores the distinct tests per location of a finished session, so listing sessions reads them instead of counting
+     * every result again. The hub serializes result writes with session completion, so no result commits in between.
+     */
+    private static void storeExecutionCounts(Connection conn, String sessionId) throws SQLException {
+        long local;
+        long workers;
+        try (var query = conn.prepareStatement("SELECT " + EXECUTION_COUNTS
+                + " FROM dist_test_executions e WHERE e.session_id=?")) {
+            query.setString(1, sessionId);
+            try (var rows = query.executeQuery()) {
+                rows.next();
+                local = rows.getLong("local_count");
+                workers = rows.getLong("worker_count");
+            }
+        }
+        JdbcAccountStore.update(conn, "UPDATE dist_sessions SET local_count=?, worker_count=? "
+                + "WHERE session_id=? AND status<>'RUNNING'", local, workers, sessionId);
+    }
+
+    /** A result recorded after its session finished makes the stored counts stale; the list then counts again. */
+    private static void clearExecutionCounts(Connection conn, Collection<String> sessionIds) throws SQLException {
+        for (String sessionId : sessionIds) {
+            if (sessionId == null) {
+                continue;
+            }
+            JdbcAccountStore.update(conn, "UPDATE dist_sessions SET local_count=NULL, worker_count=NULL "
+                    + "WHERE session_id=? AND local_count IS NOT NULL", sessionId);
         }
     }
 
@@ -716,22 +753,29 @@ public class JdbcDistributionStore implements DistributionStore {
     private static final String TEST_IDENTITY = "COALESCE(e.work_unit_key, e.class_name, '') || '#' || "
             + "COALESCE(e.class_name, '') || '#' || COALESCE(e.test_name, '')";
 
+    /** Counted per location, like the session detail: a test that ran locally and on a worker counts in both. */
+    private static final String EXECUTION_COUNTS =
+            "COUNT(DISTINCT CASE WHEN e.partition_id='local' THEN " + TEST_IDENTITY + " END) AS local_count, "
+            + "COUNT(DISTINCT CASE WHEN COALESCE(e.partition_id,'')<>'local' THEN " + TEST_IDENTITY + " END) AS worker_count";
+
     @Override
     public List<BuildSessionRecord> listSessions(int limit, boolean completeGroups) {
+        String columns = SESSION_COLUMNS + ", local_count AS stored_local, worker_count AS stored_workers";
         String selected = completeGroups
-                ? "SELECT " + SESSION_COLUMNS + " FROM dist_sessions s WHERE s.session_id IN (SELECT session_id FROM recent) "
+                ? "SELECT " + columns + " FROM dist_sessions s WHERE s.session_id IN (SELECT session_id FROM recent) "
                     + "OR s.run_group IN (SELECT run_group FROM recent WHERE run_group IS NOT NULL)"
                 : "SELECT * FROM recent";
-        String sql = "WITH recent AS (SELECT " + SESSION_COLUMNS + " FROM dist_sessions ORDER BY started_at DESC, session_id FETCH FIRST ? ROWS ONLY), "
+        // Only sessions without stored counts, running or with a late result, have their results counted here.
+        String sql = "WITH recent AS (SELECT " + columns + " FROM dist_sessions ORDER BY started_at DESC, session_id FETCH FIRST ? ROWS ONLY), "
                 + "selected AS (" + selected + "), "
-                // Counted per location, like the session detail: a test that ran locally and on a worker counts in both.
-                + "counts AS (SELECT e.session_id, "
-                + "COUNT(DISTINCT CASE WHEN e.partition_id='local' THEN " + TEST_IDENTITY + " END) AS local_count, "
-                + "COUNT(DISTINCT CASE WHEN COALESCE(e.partition_id,'')<>'local' THEN " + TEST_IDENTITY + " END) AS worker_count "
-                + "FROM dist_test_executions e "
-                + "JOIN selected s ON s.session_id=e.session_id GROUP BY e.session_id) "
-                + "SELECT s.*, COALESCE(c.local_count,0) AS local_count, "
-                + "COALESCE(c.worker_count,0) AS worker_count FROM selected s "
+                + "counts AS (SELECT e.session_id, " + EXECUTION_COUNTS + " FROM dist_test_executions e "
+                + "JOIN selected s ON s.session_id=e.session_id "
+                + "WHERE s.status='RUNNING' OR s.stored_local IS NULL OR s.stored_workers IS NULL GROUP BY e.session_id) "
+                + "SELECT s.*, "
+                + "CASE WHEN s.status<>'RUNNING' AND s.stored_local IS NOT NULL AND s.stored_workers IS NOT NULL "
+                + "THEN s.stored_local ELSE COALESCE(c.local_count,0) END AS local_count, "
+                + "CASE WHEN s.status<>'RUNNING' AND s.stored_local IS NOT NULL AND s.stored_workers IS NOT NULL "
+                + "THEN s.stored_workers ELSE COALESCE(c.worker_count,0) END AS worker_count FROM selected s "
                 + "LEFT JOIN counts c ON c.session_id=s.session_id ORDER BY s.started_at DESC, s.session_id";
         List<BuildSessionRecord> result = new ArrayList<>();
         try (Connection conn = connection();
@@ -1977,6 +2021,7 @@ public class JdbcDistributionStore implements DistributionStore {
             bindTestExecution(ps, t);
             ps.executeUpdate();
         }
+        clearExecutionCounts(conn, java.util.Collections.singleton(t.sessionId()));
     }
 
     private static final String INSERT_TEST = "INSERT INTO dist_test_executions (id, session_id, partition_id, worker_id, " +
@@ -2364,6 +2409,8 @@ public class JdbcDistributionStore implements DistributionStore {
                 }
                 if (events.stream().anyMatch(write -> write.result() != null)) {
                     results.executeBatch();
+                    clearExecutionCounts(conn, events.stream().filter(write -> write.result() != null)
+                            .map(write -> write.result().sessionId()).collect(java.util.stream.Collectors.toSet()));
                 }
                 if (hasOutputs) {
                     outputs.executeBatch();

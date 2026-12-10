@@ -1026,6 +1026,9 @@ A reverse proxy gives the coordinator a public hostname and certificate. The coo
 * *Not buffer responses.* The session event streams (`/api/v1/sessions/<id>/events`) and the Web UI's live updates are
   Server-Sent Events and must reach the client as they are written.
 * *Accept request bodies up to 256 MiB*, the coordinator's upload limit for classpath and input blobs.
+* *Compress JSON and Web UI responses* with gzip or zstd, but not the event streams or blobs. The coordinator sends
+  responses uncompressed, and a session's detail lists every test: about 10 MB for a 13,000-test build, which
+  shrinks to about 0.6 MB compressed.
 * *Allow long-lived requests.* Set read timeouts of at least an hour on event streams and WebSockets, or turn them off.
 * *Keep first-admin setup private.* Block `/api/setup/admin` and `/internal/*` from outside, and send
   `X-CTD-Public-Proxy: 1` on every request. The coordinator then refuses first-admin setup through the proxy. To keep
@@ -1050,6 +1053,20 @@ Caddy forwards WebSocket upgrades on its own and accepts large bodies by default
 
 {$CTD_PUBLIC_HOST} {
 	route {
+		# Compresses JSON and the Web UI assets; a session detail shrinks about 17 times.
+		# The live event stream and blobs stay uncompressed so events are not buffered and archives are not packed twice.
+		encode zstd gzip {
+			minimum_length 1024
+			match {
+				header Content-Type application/json*
+				header Content-Type application/javascript*
+				header Content-Type text/html*
+				header Content-Type text/css*
+				header Content-Type text/javascript*
+				header Content-Type text/plain*
+				header Content-Type image/svg+xml*
+			}
+		}
 		@private path /api/setup/admin /api/setup/admin/* /internal/*
 		respond @private 403
 		forward_auth https://coordinator:8765 {
@@ -1090,6 +1107,10 @@ location / {
     proxy_buffering off;
     proxy_read_timeout 1h;
     client_max_body_size 256m;
+    gzip on;
+    gzip_proxied any;
+    gzip_min_length 1024;
+    gzip_types application/json application/javascript text/css text/javascript text/plain image/svg+xml;
 }
 ----
 

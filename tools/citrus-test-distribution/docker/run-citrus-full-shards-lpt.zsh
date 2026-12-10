@@ -41,6 +41,7 @@ if [[ ${1:-} == --list-modules ]]; then
 fi
 export JAVA_HOME=$(/usr/libexec/java_home -v 21)
 export PATH="$JAVA_HOME/bin:$PATH"
+export MAVEN_OPTS="${MAVEN_OPTS:+$MAVEN_OPTS }-Dorg.slf4j.simpleLogger.showDateTime=true"
 export CITRUS_DIST_COORDINATOR_URL=https://78.232.44.40
 export CITRUS_DIST_CI_CLIENT_ID=1eabe7c2-b4d4-4137-81ed-fdbddbd1d278
 read -rs 'CITRUS_DIST_CI_CLIENT_SECRET?Citrus launcher client secret (hidden): '

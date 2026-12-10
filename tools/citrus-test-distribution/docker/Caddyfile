@@ -6,6 +6,20 @@
 
 {$CTD_PUBLIC_HOST} {
 	route {
+		# Compresses JSON and the Web UI assets; a session detail shrinks about 17 times.
+		# The live event stream and blobs stay uncompressed so events are not buffered and archives are not packed twice.
+		encode zstd gzip {
+			minimum_length 1024
+			match {
+				header Content-Type application/json*
+				header Content-Type application/javascript*
+				header Content-Type text/html*
+				header Content-Type text/css*
+				header Content-Type text/javascript*
+				header Content-Type text/plain*
+				header Content-Type image/svg+xml*
+			}
+		}
 		@private path /api/setup/admin /api/setup/admin/* /internal/*
 		respond @private 403
 		forward_auth https://coordinator:8765 {
