@@ -1167,7 +1167,9 @@ Citrus executes the configured launcher as `java -jar <path-to-jar> <command> <a
 
 When the Citrus project runs its own `citrus-camel` integration tests with test distribution enabled,
 Maven prepares the launcher and the timer, direct, and log components during `pre-integration-test`.
-The worker receives both the launcher and its Maven repository as workspace inputs and runs the routes with downloads disabled.
+The two CLI test classes can run on the build host or on workers according to their duration history.
+When either class goes to workers, Maven submits the launcher and the prepared repository as workspace inputs
+so the routes can run with downloads disabled.
 
 === Run Camel integrations
 

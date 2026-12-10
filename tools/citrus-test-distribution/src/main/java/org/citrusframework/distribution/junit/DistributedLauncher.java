@@ -474,7 +474,7 @@ public class DistributedLauncher implements Launcher {
         PackagedClasspath packaged = packageCurrentClasspath(launchClasspath.artifacts(), mavenOutputs);
         TestJvmClasspath.JavaRelease javaRelease = launchClasspath.javaRelease(testJvmOptions.contains("--enable-preview"));
         Map<String, ClasspathPackager.PackagedArtifact> uploadable = new LinkedHashMap<>(packaged.byDigest());
-        List<WorkspaceFileSet> inputs = new ArrayList<>(workspace.inputArtifacts());
+        List<WorkspaceFileSet> inputs = new ArrayList<>(workspace.inputsFor(selectedUnits));
         boolean requireFork = jvmLayout != null || !testJvmOptions.isEmpty();
         boolean requireJvmLayout = requireFork || properties.containsKey(ForkedJvmOptions.ASSERTIONS_PROPERTY);
         List<WorkUnitSpec> remoteUnits = selectedUnits.stream().map(unit -> requireJava(unit, javaRelease, requireJvmLayout)).toList();
@@ -516,7 +516,7 @@ public class DistributedLauncher implements Launcher {
                     uploadedCount,
                     inputs,
                     workspace.outputPaths(),
-                    workspace.forkWorkspace() || requireFork,
+                    workspace.forkWorkspace() || requireFork || !inputs.isEmpty(),
                     workspace.partitionPolicy(),
                     workspace.workingDirectory(), notice == null ? null : notice.submission));
         }
@@ -575,7 +575,7 @@ public class DistributedLauncher implements Launcher {
             DiscoveredWorkExtractor.ExtractedWork work, WorkspaceSettings workspace, CoordinatorHttpClient client,
             String historyScope, boolean managed) {
         // An explicit worker fork is compatible with local execution inside Maven's own test fork.
-        // Worker-only classpaths and private workspace inputs/outputs still require the worker path.
+        // Worker-only classpaths and module-wide workspace inputs/outputs still require the worker path.
         if (workspace.requiresWorkerWorkspace()
                 || (workspace.explicitFork() && System.getProperty("surefire.real.class.path") == null)) {
             return Set.of();
@@ -1052,14 +1052,37 @@ public class DistributedLauncher implements Launcher {
             return cache;
         }
 
-        static WorkspaceSettings resolve() {
-            List<Path> additionalClasspath = additionalWorkerClasspath();
-            Path hostBaseDir = resolveHostBaseDir();
-            String buildSetting = setting(DistributionSettings.BUILD_DIRECTORY_PROPERTY, null);
-            Path hostBuildDir = hostBaseDir.resolve(buildSetting == null ? "target" : buildSetting).normalize();
-            String cacheDir = setting(DistributionSettings.CACHE_DIR_PROPERTY, DistributionSettings.CACHE_DIR_ENV);
-            BlobCacheDirectory cache = new BlobCacheDirectory(hostBuildDir.resolve(
-                    cacheDir == null ? ".citrus-dist/cache" : cacheDir));
+        List<WorkspaceFileSet> inputsFor(List<WorkUnitSpec> units) {
+            Set<String> classes = new LinkedHashSet<>();
+            for (WorkUnitSpec unit : units) {
+                if (unit.className() != null) {
+                    classes.add(unit.className());
+                }
+                classes.addAll(unit.enclosingClassNames());
+            }
+            String paths = classes.stream()
+                    .map(name -> setting(DistributionSettings.INPUTS_PROPERTY + "." + name, null))
+                    .filter(value -> value != null && !DistributionSettings.NONE_SENTINEL.equalsIgnoreCase(value.trim()))
+                    .distinct()
+                    .collect(Collectors.joining(","));
+            if (paths.isEmpty()) {
+                return inputArtifacts;
+            }
+
+            Map<String, WorkspaceFileSet> combined = new LinkedHashMap<>();
+            inputArtifacts.forEach(input -> combined.put(input.relativePath(), input));
+            var declared = DistributionSettings.parseDeclaredPaths(paths);
+            for (WorkspaceFileSet input : packageInputs(hostBaseDir, hostBuildDir, cache, declared)) {
+                combined.putIfAbsent(input.relativePath(), input);
+            }
+            return List.copyOf(combined.values());
+        }
+
+        private static List<WorkspaceFileSet> packageInputs(Path hostBaseDir, Path hostBuildDir,
+                BlobCacheDirectory cache, List<DistributionSettings.DeclaredPathSpec> declaredInputs) {
+            if (declaredInputs.isEmpty()) {
+                return List.of();
+            }
             List<String> internal = new ArrayList<>(List.of("target/.citrus-dist-outputs", "target/.citrus-dist"));
             internal.add(hostBaseDir.relativize(HostOutputCommitter.outputsDirectory(hostBaseDir, hostBuildDir))
                     .toString().replace('\\', '/'));
@@ -1068,8 +1091,6 @@ public class DistributedLauncher implements Launcher {
             }
             internal.addAll(cacheExclusion(hostBaseDir, cache));
 
-            List<DistributionSettings.DeclaredPathSpec> declaredInputs = DistributionSettings.parseDeclaredPaths(
-                    setting(DistributionSettings.INPUTS_PROPERTY, DistributionSettings.INPUTS_ENV));
             List<WorkspaceFileSet> inputs = new ArrayList<>();
             for (DistributionSettings.DeclaredPathSpec input : declaredInputs) {
                 try {
@@ -1081,6 +1102,20 @@ public class DistributedLauncher implements Launcher {
                     throw new java.io.UncheckedIOException("Failed to package declared input '" + input.relativePath() + "'", e);
                 }
             }
+            return List.copyOf(inputs);
+        }
+
+        static WorkspaceSettings resolve() {
+            List<Path> additionalClasspath = additionalWorkerClasspath();
+            Path hostBaseDir = resolveHostBaseDir();
+            String buildSetting = setting(DistributionSettings.BUILD_DIRECTORY_PROPERTY, null);
+            Path hostBuildDir = hostBaseDir.resolve(buildSetting == null ? "target" : buildSetting).normalize();
+            String cacheDir = setting(DistributionSettings.CACHE_DIR_PROPERTY, DistributionSettings.CACHE_DIR_ENV);
+            BlobCacheDirectory cache = new BlobCacheDirectory(hostBuildDir.resolve(
+                    cacheDir == null ? ".citrus-dist/cache" : cacheDir));
+            List<DistributionSettings.DeclaredPathSpec> declaredInputs = DistributionSettings.parseDeclaredPaths(
+                    setting(DistributionSettings.INPUTS_PROPERTY, DistributionSettings.INPUTS_ENV));
+            List<WorkspaceFileSet> inputs = packageInputs(hostBaseDir, hostBuildDir, cache, declaredInputs);
             List<String> outputs = DistributionSettings.parseDeclaredOutputPaths(
                             setting(DistributionSettings.OUTPUTS_PROPERTY, DistributionSettings.OUTPUTS_ENV)).stream()
                     .map(spec -> WorkspacePackager.validateRelativePath(spec.relativePath()))
@@ -1108,7 +1143,7 @@ public class DistributedLauncher implements Launcher {
             if (workingDirectory.isEmpty() && !external.isEmpty()) {
                 workingDirectory = externalWorkingDirectory(hostBuildDir, cwd, external);
             }
-            return new WorkspaceSettings(hostBaseDir, hostBuildDir, cache, List.copyOf(inputs), outputs,
+            return new WorkspaceSettings(hostBaseDir, hostBuildDir, cache, inputs, outputs,
                     fork, quarkusModel != null || !additionalClasspath.isEmpty() || !declaredInputs.isEmpty()
                             || !outputs.isEmpty() || !external.isEmpty(), policy, additionalClasspath, quarkusModel, workingDirectory);
         }

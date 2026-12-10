@@ -445,6 +445,29 @@ class DistributedLauncherTest {
     }
 
     @Test
+    void packagesClassInputsOnlyWhenMatchingWorkGoesToWorkers() throws Exception {
+        var matching = unit(RemoteWorkspaceFixture.class);
+        var other = unit(SiblingOutputFixture.class);
+        String property = DistributionSettings.INPUTS_PROPERTY + "." + matching.className();
+        System.setProperty(DistributionSettings.BASEDIR_PROPERTY, tempDir.toString());
+        System.setProperty(property, "fixture.txt");
+        try {
+            var settings = DistributedLauncher.WorkspaceSettings.resolve();
+            assertThat(settings.requiresWorkerWorkspace()).isFalse();
+            assertThat(settings.inputsFor(List.of(other))).isEmpty();
+            assertThatThrownBy(() -> settings.inputsFor(List.of(matching))).hasMessageContaining("fixture.txt");
+
+            Files.writeString(tempDir.resolve("fixture.txt"), "fixture");
+            var nested = new WorkUnitSpec("nested", "Outer$Nested", null, null, Map.of(), 0L, List.of(matching.className()));
+            assertThat(settings.inputsFor(List.of(nested))).extracting(input -> input.relativePath()).containsExactly("fixture.txt");
+            assertThat(settings.inputsFor(List.of(other, matching, matching)))
+                    .extracting(input -> input.relativePath()).containsExactly("fixture.txt");
+        } finally {
+            System.clearProperty(property);
+        }
+    }
+
+    @Test
     void shouldTreatBlankAndPlaceholderSettingsAsUnsetAndNoneAsClear() {
         System.setProperty(DistributionSettings.INPUTS_PROPERTY, "");
         assertThat(DistributedLauncher.WorkspaceSettings.setting(DistributionSettings.INPUTS_PROPERTY, null))

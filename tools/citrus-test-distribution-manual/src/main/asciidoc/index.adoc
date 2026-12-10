@@ -1828,6 +1828,11 @@ All settings are plain Maven properties, so `./mvnw test` behaves the same with 
 A `?` before or after a path marks it optional (skipped when absent); a missing required path fails the build before
 anything is submitted.
 |none
+|`citrus.test.distribution.inputs.<fully-qualified-class-name>`
+|Additional module-relative input paths used by this class or its nested tests. Set this in the test JVM's system
+properties when the files are already available for local execution. Duration placement still applies. The launcher
+packages the inputs if a matching class is in the worker submission. All partitions of that submission receive them.
+|none
 |`citrus.test.distribution.outputs`
 |Comma-separated paths, relative to the module directory. Files the tests create or change under them on the worker
 are copied back into the module afterwards (see <<tools-test-distribution-external-resources-outputs>>). The optional
