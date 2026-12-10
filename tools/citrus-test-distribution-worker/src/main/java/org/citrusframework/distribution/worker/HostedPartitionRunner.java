@@ -22,6 +22,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
@@ -41,8 +42,14 @@ class HostedPartitionRunner implements PartitionRunner {
     private final String image;
     private final PartitionBlobs blobs;
     private final WorkerFileCache cache;
+    private final Path dockerArchive;
 
     HostedPartitionRunner(Path exchange, String image, WorkerFileCache cache, PartitionBlobs blobs) {
+        this(exchange, image, cache, blobs, null);
+    }
+
+    HostedPartitionRunner(Path exchange, String image, WorkerFileCache cache, PartitionBlobs blobs, Path dockerArchive) {
+        this.dockerArchive = dockerArchive;
         if (image == null || !image.matches("ghcr\\.io/[a-z0-9_-]+/ctd-worker@sha256:[0-9a-f]{64}")) {
             throw new IllegalArgumentException("Hosted partition execution requires a pinned worker image");
         }
@@ -53,18 +60,35 @@ class HostedPartitionRunner implements PartitionRunner {
     }
 
     static List<String> command(String name, String image, Path input, Path output) {
-        return List.of("docker", "run", "--rm", "--pull=never", "--name", name, "--network=none",
+        return command(name, image, input, output, null);
+    }
+
+    static List<String> command(String name, String image, Path input, Path output, String daemon) {
+        var command = new ArrayList<>(List.of("docker", "run", "--rm", "--pull=never", "--name", name));
+        if (daemon == null) {
+            command.add("--network=none");
+        } else {
+            command.addAll(List.of("--network=container:" + daemon, "--env", "DOCKER_HOST=tcp://127.0.0.1:2375",
+                    "--env", "TESTCONTAINERS_HOST_OVERRIDE=127.0.0.1",
+                    "--env", "TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/var/run/docker.sock"));
+        }
+        command.addAll(List.of(
                 "--user=10002:10002", "--cap-drop=ALL", "--security-opt=no-new-privileges",
                 "--read-only", "--pids-limit=512", "--memory=4g", "--log-driver=none",
                 "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=3g,mode=1777", "--workdir=/tmp",
                 "--env", "HOME=/tmp", "--mount", "type=bind,src=" + input + ",dst=/inputs,readonly",
                 "--mount", "type=bind,src=" + output + ",dst=/outputs", "--entrypoint=java", image, "-cp",
                 "/opt/citrus/worker/citrus-test-distribution-worker.jar:/opt/citrus/worker/lib/*",
-                HostedPartitionRunner.class.getName());
+                HostedPartitionRunner.class.getName()));
+        return List.copyOf(command);
     }
 
     Process startExecutor(String name, Path input, Path output) throws IOException {
-        return new ProcessBuilder(command(name, image, input, output))
+        return startExecutor(command(name, image, input, output));
+    }
+
+    private Process startExecutor(List<String> command) throws IOException {
+        return new ProcessBuilder(command)
                 .redirectOutput(ProcessBuilder.Redirect.DISCARD).redirectError(ProcessBuilder.Redirect.DISCARD).start();
     }
 
@@ -74,6 +98,7 @@ class HostedPartitionRunner implements PartitionRunner {
         String name = "ctd-partition-" + UUID.randomUUID();
         Path root = null;
         Process process = null;
+        HostedDockerDaemon daemon = null;
         try {
             timing.inputs.beginPreparation();
             root = Files.createTempDirectory(exchange, "partition-");
@@ -96,10 +121,17 @@ class HostedPartitionRunner implements PartitionRunner {
                     PosixFilePermissions.fromString("r--r--r--"));
             Files.createFile(input.resolve("measure-startup"));
             try (var events = new HostedEventStream(output.resolve("events.jsonl"), assignment, sink)) {
+                boolean needsDocker = assignment.workUnits().stream()
+                        .anyMatch(unit -> "true".equals(unit.requiredCapabilities().get("docker")));
+                if (needsDocker) {
+                    if (dockerArchive == null) return new PartitionExecutionResult(false, "Hosted worker has no isolated Docker runtime");
+                    daemon = HostedDockerDaemon.start(name + "-docker", dockerArchive, cancel);
+                }
                 timing.inputs.finishPreparation();
                 timing.hostedFinished(null);
                 long launchStart = System.nanoTime();
-                process = startExecutor(name, input, output);
+                process = daemon == null ? startExecutor(name, input, output)
+                        : startExecutor(command(name, image, input, output, daemon.name()));
                 boolean startupAcknowledged = false;
                 while (process.isAlive()) {
                     if (cancel.isCancellationRequested()) throw new IOException("Partition cancelled");
@@ -141,6 +173,8 @@ class HostedPartitionRunner implements PartitionRunner {
                 }
             }
             return result;
+        } catch (HostedDockerDaemon.StartFailure e) {
+            return new PartitionExecutionResult(false, e.getMessage());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return new PartitionExecutionResult(false, "Hosted partition interrupted");
@@ -151,6 +185,7 @@ class HostedPartitionRunner implements PartitionRunner {
                 process.destroyForcibly().onExit().join();
                 removeContainer(name);
             }
+            if (daemon != null) daemon.close();
             if (root != null) {
                 try (var paths = Files.walk(root)) {
                     for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(path);
@@ -162,13 +197,13 @@ class HostedPartitionRunner implements PartitionRunner {
     }
 
     // Keep the slot occupied until the engine acknowledges removal (also succeeds for an absent container).
-    private static void removeContainer(String name) {
+    static void removeContainer(String name) {
         boolean interrupted = Thread.interrupted();
         try {
             while (true) {
                 Process removal = null;
                 try {
-                    removal = new ProcessBuilder("docker", "rm", "-f", name)
+                    removal = new ProcessBuilder("docker", "rm", "-fv", name)
                             .redirectOutput(ProcessBuilder.Redirect.DISCARD)
                             .redirectError(ProcessBuilder.Redirect.DISCARD).start();
                     if (removal.waitFor(10, TimeUnit.SECONDS) && removal.exitValue() == 0) return;

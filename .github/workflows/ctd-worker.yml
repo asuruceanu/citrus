@@ -7,6 +7,10 @@ on:
         description: Coordinator reservation ID
         type: string
         required: true
+      docker_enabled:
+        description: Prepare the isolated Docker profile
+        type: boolean
+        default: false
       pool:
         description: Stable CTD pool ID
         type: string
@@ -55,9 +59,22 @@ jobs:
           trap 'rm -rf "$DOCKER_CONFIG"' EXIT
           printf '%s' "$PACKAGE_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker pull "$CTD_IMAGE"
+      - name: Prepare Docker fixtures from the approved worker image
+        if: inputs.docker_enabled
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/ctd-docker-setup"
+          mkdir "$dir"
+          id=$(docker create --entrypoint /bin/true "$CTD_IMAGE")
+          trap 'docker rm -fv "$id" >/dev/null' EXIT
+          docker cp "$id:/opt/citrus/hosted-docker/." "$dir/"
+          docker rm -fv "$id" >/dev/null
+          trap - EXIT
+          bash "$dir/prepare-hosted-docker.sh" "$RUNNER_TEMP/ctd-docker"
       - name: Exchange the workflow identity for the reservation credential
         env:
           POOL_KEY: ${{ secrets.CTD_POOL_KEY }}
+          REQUESTED_DOCKER: ${{ inputs.docker_enabled }}
         shell: python
         run: |
           import json, os, pathlib, secrets, time, urllib.error, urllib.parse, urllib.request
@@ -90,6 +107,8 @@ jobs:
                   if error.code not in (403, 503) or attempt == 11:
                       raise SystemExit("Worker identity exchange failed (HTTP %d)" % error.code)
                   time.sleep(5)
+          if receipt.get("dockerEnabled", "false") != env["REQUESTED_DOCKER"]:
+              raise SystemExit("Prepared Docker runtime does not match reservation profile")
           slots = receipt.pop("maxSlotsPerWorker", "1")
           if slots not in ("1", "2"):
               raise SystemExit("Invalid reservation slot limit")
@@ -104,12 +123,20 @@ jobs:
               poolSecret=key["secret"], keyId=key["keyId"], reconnectSecret=secrets.token_urlsafe(32),
               image=env["CTD_IMAGE"], exchange=str(exchange))))
       - name: Run the packaged supervisor
+        env:
+          DOCKER_PROFILE: ${{ inputs.docker_enabled }}
         run: |
           set -euo pipefail
           root="$RUNNER_TEMP/ctd-supervisor"
           trap 'sudo rm -rf -- "$root"' EXIT
           sudo chown -R 10001:10001 "$root"
-          docker run --rm --pull=never --init --group-add "$(stat -c %g /var/run/docker.sock)" \
+          runtime=()
+          if [[ "$DOCKER_PROFILE" == "true" ]]; then
+            fixtures="$RUNNER_TEMP/ctd-docker"
+            runtime+=(--mount "type=bind,src=$fixtures,dst=$fixtures,readonly"
+              -e "CITRUS_DIST_HOSTED_DOCKER_ARCHIVE=$fixtures/images.tar")
+          fi
+          docker run "${runtime[@]}" --rm --pull=never --init --group-add "$(stat -c %g /var/run/docker.sock)" \
             -v /var/run/docker.sock:/var/run/docker.sock \
             -v "$root/bootstrap.json:/run/ctd/bootstrap.json:ro" -v "$root/exchange:$root/exchange" \
             -e CITRUS_DIST_HOSTED_BOOTSTRAP=/run/ctd/bootstrap.json \

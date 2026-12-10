@@ -114,7 +114,7 @@ class DistributionWorkerConfigTest {
     @Test
     void hostedWorkerAdvertisesQuarkusWithoutSupervisorCapabilities(@TempDir Path directory) throws Exception {
         var hosted = new DistributionWorkerConfig.Hosted("reservation", "session", "registration", "reconnect",
-                "pool", "key", "secret", "image", directory);
+                "pool", "key", "secret", "image", directory, false);
         var bootstrap = Files.writeString(directory.resolve("bootstrap.json"), DistributionJson.toJson(hosted));
         var config = new DistributionWorkerConfig.Builder(new Properties(), Map.of(
                 "CITRUS_DIST_HOSTED_BOOTSTRAP", bootstrap.toString(),

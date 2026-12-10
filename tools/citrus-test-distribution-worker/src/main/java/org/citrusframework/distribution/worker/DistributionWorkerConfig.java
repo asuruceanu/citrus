@@ -43,7 +43,7 @@ public final class DistributionWorkerConfig {
     private static final String DEFAULT_VERSION = resolveVersion();
 
     record Hosted(String reservationId, String sessionId, String registrationCredential, String reconnectSecret,
-                  String poolId, String keyId, String poolSecret, String image, Path exchange) {
+                  String poolId, String keyId, String poolSecret, String image, Path exchange, boolean dockerEnabled) {
         Hosted {
             if (java.util.stream.Stream.of(reservationId, sessionId, registrationCredential, reconnectSecret, poolId,
                     keyId, poolSecret, image).anyMatch(v -> v == null || v.isBlank()) || exchange == null || !exchange.isAbsolute()) {

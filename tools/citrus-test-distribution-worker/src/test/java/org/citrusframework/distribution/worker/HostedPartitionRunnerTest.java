@@ -81,6 +81,24 @@ class HostedPartitionRunnerTest {
     }
 
     @Test
+    void dockerPartitionKeepsItsMountsAndReachesOnlyItsOwnDaemonOnLoopback() {
+        var command = HostedPartitionRunner.command("fixture", "image", work.resolve("in"), work.resolve("out"), "ctd-test-docker");
+        assertThat(command).contains("--network=container:ctd-test-docker", "DOCKER_HOST=tcp://127.0.0.1:2375",
+                "TESTCONTAINERS_HOST_OVERRIDE=127.0.0.1", "--read-only", "--cap-drop=ALL", "--user=10002:10002");
+        assertThat(command.stream().filter("--mount"::equals)).hasSize(2);
+        assertThat(command.toString()).doesNotContain("src=/var/run/docker.sock", "--privileged", "--network=host", "/run/ctd/");
+    }
+
+    @Test
+    void isolatedDaemonHasNoRunnerMountsOrExternalNetwork() {
+        var command = HostedDockerDaemon.command("ctd-test-docker");
+        assertThat(command).contains("--runtime=sysbox-runc", "--network=none", "--pull=never",
+                "--host=tcp://127.0.0.1:2375", "--host=unix:///var/run/docker.sock");
+        assertThat(command).doesNotContain("--privileged", "-v", "--mount", "--device", "--network=host", "--userns=host");
+        assertThat(command.toString()).doesNotContain("/run/ctd/", "/outputs", "/inputs", "--cap-add");
+    }
+
+    @Test
     void executorHasTwoScopedMountsAndAnUnprivilegedIdentity() {
         var command = HostedPartitionRunner.command("fixture","image",work.resolve("in"),work.resolve("out"));
         assertThat(command).contains("--network=none","--read-only","--cap-drop=ALL","--user=10002:10002");

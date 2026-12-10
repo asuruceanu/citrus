@@ -162,7 +162,9 @@ public final class DistributionWorkerClient implements AutoCloseable {
         try {
             blobs = new CoordinatorBlobClient(config, cache);
             if (config.hosted() != null) {
-                hostedRunner = new HostedPartitionRunner(config.hosted().exchange(), config.hosted().image(), cache, blobs);
+                var hosted = config.hosted();
+                var archive = hosted.dockerEnabled() ? HostedDockerDaemon.verifyProfile() : null;
+                hostedRunner = new HostedPartitionRunner(hosted.exchange(), hosted.image(), cache, blobs, archive);
             }
             inProcessRunner = new IsolatedPartitionRunner(config, cache, blobs);
             forkedRunner = new ForkedPartitionRunner(config, cache, blobs, (assignment, preparation) ->
@@ -383,6 +385,7 @@ public final class DistributionWorkerClient implements AutoCloseable {
         Map<String, String> caps = new LinkedHashMap<>(config.capabilities());
         caps.put("citrus-worker", "true");
         var hosted = config.hosted();
+        if (hosted != null && hosted.dockerEnabled()) caps.put("docker", "true");
         WorkerRegisterPayload register = new WorkerRegisterPayload(config.workerId(), config.hostName(),
                 config.version(), config.poolId(), null, caps, cacheStats(),
                 Boolean.getBoolean("citrus.test.distribution.worker.overflowSlot"), hosted == null && "true".equals(System.getenv("CITRUS_DIST_COMPOSE_WORKER")) ? "local" : null,
