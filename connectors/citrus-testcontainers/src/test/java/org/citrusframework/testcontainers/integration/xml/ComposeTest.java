@@ -18,11 +18,13 @@ package org.citrusframework.testcontainers.integration.xml;
 
 import org.citrusframework.TestCase;
 import org.citrusframework.TestCaseMetaInfo;
+import org.citrusframework.distribution.annotations.AgentRequirement;
 import org.citrusframework.testcontainers.compose.ComposeUpAction;
 import org.citrusframework.xml.XmlTestLoader;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+@AgentRequirement(key = "docker")
 public class ComposeTest extends AbstractXmlActionTest {
 
     @Test

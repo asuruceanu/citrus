@@ -40,6 +40,7 @@ class GitHubActionsProvisionerTest {
         var runState = new java.util.concurrent.atomic.AtomicReference<>("queued");
         var duplicateOnSecondPage = new java.util.concurrent.atomic.AtomicBoolean();
         var sent = new java.util.concurrent.atomic.AtomicInteger();
+        var dispatchInputs = new java.util.concurrent.atomic.AtomicReference<tools.jackson.databind.JsonNode>();
         var installationStatus = new java.util.concurrent.atomic.AtomicInteger(200);
         var cancelStatus = new java.util.concurrent.atomic.AtomicInteger(202);
         var cancellation = new java.util.concurrent.atomic.AtomicInteger();
@@ -67,7 +68,12 @@ class GitHubActionsProvisionerTest {
             else if (path.endsWith("/access_tokens")) { status = 201; data = Map.of("token", "local", "permissions", Map.of("actions", grant.get())); }
             else if (path.equals("/repos/org/repo")) data = Map.of("id", 8, "full_name", "org/repo");
             else if (path.endsWith("/worker.yml")) data = Map.of("state", "active", "path", ".github/workflows/worker.yml");
-            else if (path.endsWith("/dispatches")) { sent.incrementAndGet(); status = 502; data = Map.of(); }
+            else if (path.endsWith("/dispatches")) {
+                dispatchInputs.set(GitHubActionsClient.JSON.readTree(x.getRequestBody()).path("inputs"));
+                sent.incrementAndGet();
+                status = 502;
+                data = Map.of();
+            }
             else if (path.endsWith("/runs") && duplicateOnSecondPage.get() && x.getRequestURI().getQuery().endsWith("page=1")) {
                 var page = new java.util.ArrayList<Object>(java.util.Collections.nCopies(99, Map.of()));
                 page.add(run);
@@ -108,6 +114,7 @@ class GitHubActionsProvisionerTest {
             assertThat(sent).hasValue(0);
             installationStatus.set(200);
             assertThat(provider.request(reservation).state()).isEqualTo(WorkerReservation.State.UNKNOWN);
+            assertThat(dispatchInputs.get().has("docker_enabled")).isFalse();
             var lost = new WorkerReservation.Lookup(reservation, null);
             duplicateOnSecondPage.set(true);
             assertThat(provider.lookup(lost).state()).isEqualTo(WorkerReservation.State.UNKNOWN);
@@ -135,6 +142,12 @@ class GitHubActionsProvisionerTest {
             assertThat(provider.release(lost).state()).isEqualTo(WorkerReservation.State.TERMINAL);
             assertThat(cancellation).hasValue(2);
             assertThat(sent).hasValue(1);
+
+            var dockerSettings = new java.util.HashMap<>(provider.snapshot(settings));
+            dockerSettings.put("dockerEnabled", "true");
+            var docker = new WorkerReservation("r2", "docker-session", "docker-pool", 1, dockerSettings, Map.of());
+            assertThat(provider.request(docker).state()).isEqualTo(WorkerReservation.State.UNKNOWN);
+            assertThat(dispatchInputs.get().path("docker_enabled").asString()).isEqualTo("true");
         } finally {
             server.stop(0);
         }
@@ -146,6 +159,18 @@ class GitHubActionsProvisionerTest {
         var profile = provider.descriptor().profiles().get("linux-jdk21");
         assertThat(profile.version()).isEqualTo(2);
         assertThat(profile.capabilities()).containsEntry("citrus.workspace.quarkus.v1", "true");
+    }
+
+    @Test
+    void dockerRequiresAnOptInRunnerProfile() {
+        var provider = ServiceLoader.load(WorkerProvisioner.class).findFirst().orElseThrow();
+        var profiles = provider.descriptor().profiles();
+        var standard = profiles.get("linux-jdk21");
+        assertThat(standard.capabilities()).doesNotContainKey("docker");
+        assertThat(profiles).containsKey("linux-jdk21-docker");
+        var docker = profiles.get("linux-jdk21-docker");
+        assertThat(docker.version()).isOne();
+        assertThat(docker.capabilities()).containsAllEntriesOf(standard.capabilities()).containsEntry("docker", "true");
     }
 
     @Test

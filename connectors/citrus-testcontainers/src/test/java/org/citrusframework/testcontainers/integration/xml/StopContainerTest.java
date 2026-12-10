@@ -18,12 +18,14 @@ package org.citrusframework.testcontainers.integration.xml;
 
 import org.citrusframework.TestCase;
 import org.citrusframework.TestCaseMetaInfo;
+import org.citrusframework.distribution.annotations.AgentRequirement;
 import org.citrusframework.testcontainers.actions.StopTestcontainersAction;
 import org.citrusframework.xml.XmlTestLoader;
 import org.testcontainers.containers.GenericContainer;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+@AgentRequirement(key = "docker")
 public class StopContainerTest extends AbstractXmlActionTest {
 
     @Test

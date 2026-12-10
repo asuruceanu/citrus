@@ -38,6 +38,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.IntStream;
 
+import org.citrusframework.distribution.annotations.AgentRequirement;
 import org.citrusframework.distribution.auth.SessionService;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
@@ -93,6 +94,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.tuple;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+@AgentRequirement(key = "docker")
 class SessionCoordinatorTest {
 
     private static final long LEASE_MS = 50L;

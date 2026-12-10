@@ -102,6 +102,10 @@ class WorkerProvisioningServiceTest {
             assertThatThrownBy(() -> submit(database, "a", "quarkus", quarkus))
                     .hasMessage("UNSATISFIABLE_POOL_CAPABILITIES: runner profile small (revision 1) cannot satisfy "
                             + "citrus.workspace.quarkus.v1=true (missing)");
+            var docker = new WorkerDemandRequest(List.of(new WorkerDemandRequest.Group(Map.of("docker", "true"), 1)));
+            assertThatThrownBy(() -> submit(database, "a", "docker", docker))
+                    .hasMessage("UNSATISFIABLE_POOL_CAPABILITIES: runner profile small (revision 1) cannot satisfy "
+                            + "docker=true (missing)");
             assertThat(service.receipt("a").startupState()).isEqualTo(WorkerStartupState.NOT_STARTED);
             provider.now = 100;
             submit(database, "a", "first", demand());
@@ -514,6 +518,34 @@ class WorkerProvisioningServiceTest {
         db.saveWorkSubmission(new DistributionStore.RecoverableWork(session, req, receipt, 0), partitions, event);
     }
 
+    @Test
+    void dockerProfileAdmitsOnlyWorkersThatReportDocker() {
+        var required = Map.of("os", "linux", "docker", "true");
+        for (var capabilities : List.of(Map.of("os", "linux"), required)) {
+            try (var db = database("fake", Map.of(), 1, required)) {
+                var service = service(db);
+                var ledger = db.workerReservations();
+                var docker = new WorkerDemandRequest(List.of(new WorkerDemandRequest.Group(required, 1)));
+                submit(db, "a", "docker", docker);
+                service.reconcile();
+                var slot = ledger.outstanding().getFirst();
+                String id = slot.reservation().reservationId();
+                assertThat(ledger.authorizeRegistration(id, "pool", slot.handle(), "1", SessionService.digest("secret"),
+                        provider.now + 1000, provider.now)).isTrue();
+                var worker = new WorkerRegisterPayload("w", "host", "v", "pool", null, capabilities,
+                        null, false, null, id, "a", "secret", "a".repeat(64));
+
+                if (capabilities.containsKey("docker")) {
+                    assertThat(ledger.register("pool", worker, provider.now)).isNotNull();
+                    assertThat(service.receipt("a").startupState()).isEqualTo(WorkerStartupState.READY);
+                } else {
+                    assertThat(ledger.register("pool", worker, provider.now)).isNull();
+                    assertThat(service.receipt("a").failureReason()).isEqualTo("UNSATISFIABLE_POOL_CAPABILITIES");
+                }
+            }
+        }
+    }
+
     private WorkerProvisioningService service(JdbcDistributionStore database) {
         return new WorkerProvisioningService(database.workerReservations(), id -> provider,
                 new PoolUsePolicy(Map.of("pool", Set.of("launcher"))), () -> provider.now, 60_000, ignored -> {});
@@ -536,12 +568,17 @@ class WorkerProvisioningServiceTest {
     }
 
     private static JdbcDistributionStore database(String providerId, Map<String, String> settings, int runnerLimit) {
+        return database(providerId, settings, runnerLimit, Map.of("os", "linux"));
+    }
+
+    private static JdbcDistributionStore database(String providerId, Map<String, String> settings, int runnerLimit,
+                                                   Map<String, String> capabilities) {
         var database = new JdbcDistributionStore("jdbc:hsqldb:mem:" + UUID.randomUUID(), "SA", "");
         database.initialize();
         database.upsertAgentPool(new AgentPoolRecord("pool", "Workers", Map.of(), 1, 1, 1));
         var ledger = database.workerReservations();
         ledger.configure("pool", 0, new JdbcWorkerReservationStore.Configuration(providerId, "small", 1,
-                Map.of("os", "linux"), settings, runnerLimit, 600_000));
+                capabilities, settings, runnerLimit, 600_000));
         for (String session : List.of("a", "b")) {
             database.saveSession(new BuildSessionRecord(session, session, "main", "abc", SessionStatus.RUNNING,
                     1, 0, 0, 0, 0, 0, 0, 0, 0, 0));

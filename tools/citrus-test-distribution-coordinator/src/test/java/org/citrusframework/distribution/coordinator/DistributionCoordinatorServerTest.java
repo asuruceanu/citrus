@@ -41,6 +41,7 @@ import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
+import org.citrusframework.distribution.annotations.AgentRequirement;
 import org.citrusframework.testsupport.PostgresTestDatabase;
 import org.citrusframework.distribution.cache.BlobCacheDirectory;
 import org.citrusframework.distribution.cache.ClasspathPackager;
@@ -93,6 +94,7 @@ import static org.citrusframework.distribution.coordinator.WorkerTestClient.conn
 import static org.citrusframework.distribution.coordinator.WorkerTestClient.postJson;
 import static org.citrusframework.distribution.coordinator.WorkerTestClient.sendWs;
 
+@AgentRequirement(key = "docker")
 class DistributionCoordinatorServerTest {
 
     private static final TypeReference<Map<String, Object>> JSON_OBJECT = new TypeReference<>() { };

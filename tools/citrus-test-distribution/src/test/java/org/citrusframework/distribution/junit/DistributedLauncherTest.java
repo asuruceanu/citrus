@@ -16,6 +16,7 @@
 
 package org.citrusframework.distribution.junit;
 
+import org.citrusframework.distribution.annotations.AgentRequirement;
 import org.citrusframework.distribution.coordinator.AuthenticatedTestCluster;
 
 import java.io.File;
@@ -47,7 +48,6 @@ import java.util.stream.Stream;
 
 import com.sun.net.httpserver.HttpServer;
 import org.citrusframework.testsupport.PostgresTestDatabase;
-import org.citrusframework.distribution.annotations.AgentRequirement;
 import org.citrusframework.distribution.annotations.LocalOnly;
 import org.citrusframework.distribution.annotations.RemoteOnly;
 import org.citrusframework.distribution.coordinator.DistributionCoordinatorConfig;
@@ -166,6 +166,7 @@ class DistributedLauncherTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldExecuteEndToEndWithDeclaredInputsOutputsBasedirRewriteAndSiblingSessionIsolation() throws Exception {
         try (Cluster cluster = Cluster.start(tempDir)) {
             Path module = Files.createDirectories(tempDir.resolve("module"));
@@ -206,6 +207,7 @@ class DistributedLauncherTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldFailRunWhenRemotePartitionCrashesWithoutTestEvents() throws Exception {
         try (Cluster cluster = Cluster.start(tempDir)) {
             Path module = Files.createDirectories(tempDir.resolve("module-crash"));
@@ -222,6 +224,7 @@ class DistributedLauncherTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldReplayRemoteResultsAgainstTheTestPlanInsideStartedClassContainers() throws Exception {
         try (Cluster cluster = Cluster.start(tempDir)) {
             System.setProperty(DistributionSettings.ENABLED_PROPERTY, "true");
@@ -244,6 +247,7 @@ class DistributedLauncherTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldReportAClassSplitBetweenLocalAndRemoteUnitsAsOneTestSet() throws Exception {
         try (Cluster cluster = Cluster.start(tempDir)) {
             System.setProperty(DistributionSettings.ENABLED_PROPERTY, "true");
@@ -263,6 +267,7 @@ class DistributedLauncherTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldReportEachTestOnceToListenersRegisteredOnTheLauncher() throws Exception {
         try (Cluster cluster = Cluster.start(tempDir)) {
             System.setProperty(DistributionSettings.ENABLED_PROPERTY, "true");
@@ -287,6 +292,7 @@ class DistributedLauncherTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldReportLocallyRunTestsLiveWithTheirRealDurationAndOutcome() throws Exception {
         try (Cluster cluster = Cluster.start(tempDir)) {
             System.setProperty(DistributionSettings.ENABLED_PROPERTY, "true");
@@ -389,6 +395,7 @@ class DistributedLauncherTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldFailRunAndWriteNothingWhenPartitionsProduceConflictingOutputs() throws Exception {
         String previousPolicy = System.getProperty(DistributionSettings.PARTITION_POLICY_PROPERTY);
         try (Cluster cluster = Cluster.start(tempDir)) {
@@ -419,6 +426,7 @@ class DistributedLauncherTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldFailBeforeSubmittingWhenRequiredInputIsMissing() throws Exception {
         try (Cluster cluster = Cluster.start(tempDir)) {
             Path module = Files.createDirectories(tempDir.resolve("module-missing"));
@@ -586,6 +594,7 @@ class DistributedLauncherTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldDistributeRemoteTestsPinLocalOnlyAndWriteSurefireXml() throws Exception {
         LocalPinnedFixture.EXECUTED_ON_LAUNCHER_HOST.set(false);
         RemoteSampleFixture.EXECUTED_ON_LAUNCHER_HOST.set(false);
@@ -668,6 +677,7 @@ class DistributedLauncherTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldRunSmallModuleLocallyOnWarmHistorySkipRemoteDispatchAndReportLocalTests() throws Exception {
         try (Cluster cluster = Cluster.start(tempDir)) {
             System.setProperty(DistributionSettings.COORDINATOR_URL_PROPERTY, cluster.coordinator.baseUrl());
@@ -707,6 +717,7 @@ class DistributedLauncherTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void placesWarmClassesIndependentlyInOneForkedModuleSubmission() throws Exception {
         try (Cluster cluster = Cluster.start(tempDir)) {
             System.setProperty(DistributionSettings.PROJECT_NAME_PROPERTY, "citrus");
@@ -734,6 +745,7 @@ class DistributedLauncherTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void knownMethodStaysRemoteWhenColdPlacementIsEnabled() throws Exception {
         try (Cluster cluster = Cluster.start(tempDir)) {
             System.setProperty(DistributionSettings.PROJECT_NAME_PROPERTY, "citrus");
@@ -774,6 +786,7 @@ class DistributedLauncherTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldKeepDistributingWhenRemoteOnlyPresentOrHistoryEndpointUnavailable() throws Exception {
         try (Cluster cluster = Cluster.start(tempDir)) {
             System.setProperty(DistributionSettings.COORDINATOR_URL_PROPERTY, cluster.coordinator.baseUrl());
@@ -1206,6 +1219,7 @@ class DistributedLauncherTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldBypassOnColdHistoryWhenMinRemoteColdUnitsThresholdMatches() throws Exception {
         try (Cluster cluster = Cluster.start(tempDir)) {
             System.setProperty(DistributionSettings.COORDINATOR_URL_PROPERTY, cluster.coordinator.baseUrl());
@@ -1517,6 +1531,7 @@ class DistributedLauncherTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldReportLocalOnlyModuleExecutionsInSharedReactorSession() throws Exception {
         try (Cluster cluster = Cluster.start(tempDir)) {
             String sessionId = cluster.createSession();
@@ -1636,6 +1651,7 @@ class DistributedLauncherTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldReuseWorkerLocalFileCacheAcrossSessionsAndPersistAfterWorkerRestart() throws Exception {
         Path coordinatorCacheDir = tempDir.resolve("coordinator-cache");
         Path workerCacheDir = tempDir.resolve("worker-file-cache");

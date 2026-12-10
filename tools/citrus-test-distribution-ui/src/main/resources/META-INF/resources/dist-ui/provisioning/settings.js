@@ -17,7 +17,7 @@ export function editable(provider) {
 export function draftBinding(provider, stored = {}) {
   const config = stored.configuration || {};
   return {
-    providerId: provider?.id || config.providerId || '', runnerProfile: config.runnerProfile || Object.keys(provider?.profiles || {})[0] || '',
+    providerId: provider?.id || config.providerId || '', runnerProfile: config.runnerProfile || Object.keys(provider?.profiles || {}).sort()[0] || '',
     settings: Object.fromEntries((provider?.fields || []).map(f => [f.key, config.settings?.[f.key] ?? f.defaultValue ?? ''])),
     maxSlotsPerWorker: Number(config.settings?.maxSlotsPerWorker ?? 1),
     maxConcurrentWorkers: config.maxConcurrentWorkers ?? '', registrationTimeoutMs: config.registrationTimeoutMs ?? 600000,
@@ -85,7 +85,7 @@ export function editor(state, providers, redraw, check, submit, back, cancel) {
       ${initialFields.filter(f => f.control !== 'credential-reference').map(field)}
       ${control('runnerProfile','Runner profile','Capabilities guaranteed by each worker.', attrs => html`<select ...${attrs}
         required onChange=${e => { reset(); binding.runnerProfile = e.target.value; }}>
-        ${Object.keys(provider?.profiles || {}).map(p => html`<option selected=${p === binding.runnerProfile}>${p}</option>`)}
+        ${Object.keys(provider?.profiles || {}).sort().map(p => html`<option selected=${p === binding.runnerProfile}>${p}</option>`)}
       </select>`)}
       ${initialFields.filter(f => f.control === 'credential-reference').map(field)}
       </div>

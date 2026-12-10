@@ -16,6 +16,7 @@
 
 package org.citrusframework.distribution.junit;
 
+import org.citrusframework.distribution.annotations.AgentRequirement;
 import org.citrusframework.distribution.coordinator.AuthenticatedTestCluster;
 
 import java.nio.file.Path;
@@ -45,6 +46,7 @@ import org.testng.annotations.DataProvider;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.platform.engine.discovery.DiscoverySelectors.selectClass;
 
+@AgentRequirement(key = "docker")
 class TestNgDistributionTest {
     @org.junit.jupiter.api.BeforeAll
     static void trustCoordinator() throws java.security.NoSuchAlgorithmException {

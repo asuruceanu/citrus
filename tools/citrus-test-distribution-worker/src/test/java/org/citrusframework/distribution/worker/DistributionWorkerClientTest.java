@@ -16,6 +16,7 @@
 
 package org.citrusframework.distribution.worker;
 
+import org.citrusframework.distribution.annotations.AgentRequirement;
 import org.citrusframework.distribution.coordinator.AuthenticatedTestCluster;
 
 import java.net.URI;
@@ -328,6 +329,7 @@ class DistributionWorkerClientTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void drainMessageLetsTheRunningBatchFinish() throws Exception {
         try (DistributionCoordinatorServer coordinator = startCoordinator("worker_drain_msg_");
              var executor = Executors.newVirtualThreadPerTaskExecutor();
@@ -360,6 +362,7 @@ class DistributionWorkerClientTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void drainingWorkerThatLosesItsConnectionStopsTheForkedBatch() throws Exception {
         var executor = Executors.newVirtualThreadPerTaskExecutor();
         DistributionCoordinatorServer coordinator = startCoordinator("worker_drain_lost_");
@@ -530,6 +533,7 @@ class DistributionWorkerClientTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldDownloadClasspathBlobExecuteJUnitTestAndStreamResultsToCoordinator() throws Exception {
         DistributionCoordinatorConfig coordinatorConfig = AuthenticatedTestCluster.configuration()
                 .port(0)
@@ -629,6 +633,7 @@ class DistributionWorkerClientTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldIsolatePartitionSystemPropertiesAcrossConcurrentWorkersInSameJvm() throws Exception {
         DistributionCoordinatorConfig coordinatorConfig = AuthenticatedTestCluster.configuration()
                 .port(0)
@@ -773,6 +778,7 @@ class DistributionWorkerClientTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldFailFastWhenSecondWorkerClientSharesCacheDirAndAllowReuseAfterClose() throws Exception {
         try (DistributionCoordinatorServer coordinator = startCoordinator("worker_shared_cache_");
              var executor = Executors.newVirtualThreadPerTaskExecutor()) {
@@ -859,6 +865,7 @@ class DistributionWorkerClientTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldKeepClasspathInputsAndOutputsPinnedUnderZeroFreeSpaceAndAllowCacheInsideUserDir() throws Exception {
         try (DistributionCoordinatorServer coordinator = startCoordinator("worker_pinned_")) {
             Path cacheDir = tempDir.resolve("pressure-cache");

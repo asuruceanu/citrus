@@ -53,15 +53,24 @@ public final class GitHubActionsProvisioner implements WorkerProvisioner {
                 !key.equals("registrationKeyId"), List.of(), Map.of("pattern", pattern), value, help);
     }
 
+    private static final Map<String, String> LINUX_JDK21_CAPABILITIES = Map.of(
+            "os", "linux", "jdk", "21", "citrus.workspace.v1", "true", "citrus.workspace.quarkus.v1", "true",
+            "citrus.workspace.jvm-layout.v1", "true", "citrus.workspace.jvm-options.v1", "true");
+
     private static final ProviderDescriptor DESCRIPTOR = new ProviderDescriptor("github-actions", "GitHub Actions", 1, null,
             List.of(field("repository", "Repository", "[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+", null, "Trusted workflow repository (owner/name)."),
                     field("workflow", "Workflow", "[A-Za-z0-9_-][A-Za-z0-9_.-]*\\.ya?ml", "ctd-worker.yml", "Workflow filename."),
                     field("ref", "Allowed ref", "[A-Za-z0-9_-][A-Za-z0-9_./-]*", "main", "Protected branch containing the reviewed workflow."),
                     field("credentialRef", "Credential reference", "[A-Za-z0-9_-]{1,80}", null, "Alias in the coordinator credential catalogue."),
                     field("registrationKeyId", "Registration key ID", "[A-Za-z0-9_-]+", null, "Configure after issuing the pool key.")),
-            Map.of("linux-jdk21", new ProviderDescriptor.RunnerProfile(2, Map.of("os", "linux", "jdk", "21",
-                    "citrus.workspace.v1", "true", "citrus.workspace.quarkus.v1", "true",
-                    "citrus.workspace.jvm-layout.v1", "true", "citrus.workspace.jvm-options.v1", "true"))));
+            Map.of("linux-jdk21", new ProviderDescriptor.RunnerProfile(2, LINUX_JDK21_CAPABILITIES),
+                    "linux-jdk21-docker", new ProviderDescriptor.RunnerProfile(1, dockerCapabilities())));
+
+    private static Map<String, String> dockerCapabilities() {
+        var capabilities = new HashMap<>(LINUX_JDK21_CAPABILITIES);
+        capabilities.put("docker", "true");
+        return capabilities;
+    }
 
     @Override public ProviderDescriptor descriptor() { return DESCRIPTOR; }
 
@@ -138,8 +147,12 @@ public final class GitHubActionsProvisioner implements WorkerProvisioner {
             return new Result(State.ABSENT, null, "Credential unavailable before dispatch", Instant.now(), WorkerReservation.Diagnostic.ACCESS_DENIED);
         }
         try {
+            var inputs = new HashMap<>(Map.of("reservation", reservation.reservationId(), "pool", reservation.poolId()));
+            if ("true".equals(settings.get("dockerEnabled"))) {
+                inputs.put("docker_enabled", "true");
+            }
             var response = api.call("POST", workflow(settings) + "/dispatches", access.token(), Map.of("ref", settings.get("ref"),
-                    "inputs", Map.of("reservation", reservation.reservationId(), "pool", reservation.poolId())));
+                    "inputs", inputs));
             if (response.status() == 200 || response.status() == 204) {
                 long id = response.body().path("workflow_run_id").asLong(0);
                 return result(State.QUEUED, id > 0 ? Long.toString(id) : null, "Dispatch accepted");

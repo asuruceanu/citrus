@@ -1507,8 +1507,11 @@ public final class SessionCoordinator {
         if (!ledger.authorizeRegistration(reservationId, binding.poolId(), identity.handle(), identity.attempt(),
                 org.citrusframework.distribution.auth.SessionService.digest(secret),
                 Math.min(now + 60_000, identity.expiresAt().toEpochMilli()), now)) throw new JdbcBrowserSessionStore.Forbidden();
+        boolean dockerEnabled = "github-actions".equals(slot.providerId())
+                && "true".equals(slot.reservation().settings().get("dockerEnabled"));
         return Map.of("sessionId", slot.reservation().sessionId(), "registrationCredential", secret,
-                "maxSlotsPerWorker", slot.reservation().settings().getOrDefault("maxSlotsPerWorker", "1"));
+                "maxSlotsPerWorker", slot.reservation().settings().getOrDefault("maxSlotsPerWorker", "1"),
+                "dockerEnabled", Boolean.toString(dockerEnabled));
     }
 
     synchronized void reconnectBoundWorker(String connectionId, WorkerBinding binding, WorkerRegisterPayload reg,

@@ -16,6 +16,7 @@
 
 package org.citrusframework.distribution.worker;
 
+import org.citrusframework.distribution.annotations.AgentRequirement;
 import org.citrusframework.distribution.coordinator.AuthenticatedTestCluster;
 
 import java.io.ByteArrayOutputStream;
@@ -330,6 +331,7 @@ class DistributionWorkerMainTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldStartWorkerAgainstCoordinatorWithBoundedDuration() throws Exception {
         try (DistributionCoordinatorServer coordinator = startCoordinator("bounded")) {
             assertThat(DistributionWorkerMain.run(new String[]{
@@ -345,6 +347,7 @@ class DistributionWorkerMainTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldStartWorkerWithCacheOptionsAndBoundedDuration() throws Exception {
         try (DistributionCoordinatorServer coordinator = startCoordinator("cache_opts")) {
             assertThat(DistributionWorkerMain.run(new String[]{
@@ -362,6 +365,7 @@ class DistributionWorkerMainTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldReleaseWorkerCacheLockBeforeRunReturns() throws Exception {
         Path workerCache = tempDir.resolve("lock-wcache");
         try (DistributionCoordinatorServer coordinator = startCoordinator("lock")) {
@@ -381,6 +385,7 @@ class DistributionWorkerMainTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldExitIndefiniteWorkerOnRegistrationRejection() throws Exception {
         var config = AuthenticatedTestCluster.configuration().port(0).requireAgentPool(true)
                 .cacheDir(tempDir.resolve("coordinator"))
@@ -435,6 +440,7 @@ class DistributionWorkerMainTest {
 
     @Test
     @DisabledOnOs(OS.WINDOWS)
+    @AgentRequirement(key = "docker")
     void shouldExitZeroOnInterruptSignal() throws Exception {
         Path trustStore = tempDir.resolve("trust.p12");
         AuthenticatedTestCluster.writeTrustStore(trustStore);

@@ -16,6 +16,7 @@
 
 package org.citrusframework.cucumber.steps.testcontainers;
 
+import org.citrusframework.distribution.annotations.AgentRequirement;
 import org.junit.platform.suite.api.ConfigurationParameter;
 import org.junit.platform.suite.api.IncludeEngines;
 import org.junit.platform.suite.api.SelectPackages;
@@ -29,5 +30,6 @@ import static io.cucumber.junit.platform.engine.Constants.PLUGIN_PROPERTY_NAME;
 @SelectPackages("org.citrusframework.cucumber.steps.testcontainers")
 @ConfigurationParameter(key = GLUE_PROPERTY_NAME, value = "org.citrusframework.cucumber.steps.testcontainers,org.citrusframework.cucumber.steps.core,org.citrusframework.cucumber.steps.http,org.citrusframework.cucumber.steps.camel,org.citrusframework.cucumber.steps.jdbc,org.citrusframework.cucumber.steps.kafka")
 @ConfigurationParameter(key = PLUGIN_PROPERTY_NAME, value = "pretty,org.citrusframework.cucumber.CitrusReporter")
+@AgentRequirement(key = "docker")
 public class TestContainersFeature_IT {
 }

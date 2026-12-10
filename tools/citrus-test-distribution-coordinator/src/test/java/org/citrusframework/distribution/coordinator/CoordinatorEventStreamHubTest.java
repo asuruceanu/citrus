@@ -31,6 +31,7 @@ import java.util.concurrent.locks.LockSupport;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.http.HttpServerResponse;
+import org.citrusframework.distribution.annotations.AgentRequirement;
 import org.citrusframework.testsupport.PostgresTestDatabase;
 import org.citrusframework.distribution.model.CoordinatorEvent;
 import org.citrusframework.distribution.model.BuildSessionRecord;
@@ -49,6 +50,7 @@ import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+@AgentRequirement(key = "docker")
 class CoordinatorEventStreamHubTest {
 
     private static final String SESSION = "session-1";

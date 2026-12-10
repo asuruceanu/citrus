@@ -148,6 +148,9 @@ record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoo
         if (!errors.isEmpty()) throw new IllegalArgumentException("Invalid provider settings: " + errors);
         var settings = new HashMap<>(provider.snapshot(binding.settings()));
         settings.put("maxSlotsPerWorker", Integer.toString(slots));
+        if ("github-actions".equals(descriptor.id()) && "true".equals(profile.capabilities().get("docker"))) {
+            settings.put("dockerEnabled", "true");
+        }
         return new Configuration(descriptor.id(), binding.runnerProfile(), profile.version(), profile.capabilities(),
                 settings, binding.maxConcurrentWorkers(), binding.registrationTimeoutMs() == null ? 600_000 : binding.registrationTimeoutMs());
     }

@@ -28,6 +28,15 @@ test('defaults to one execution slot and edits a saved two-slot pool', () => {
   expect(binding.maxSlotsPerWorker).toBe(1);
 });
 
+test('defaults to the standard profile and restores an explicitly selected Docker profile', () => {
+  const github = {...provider, profiles:{'linux-jdk21-docker':{}, 'linux-jdk21':{}}};
+  expect(draftBinding(github).runnerProfile).toBe('linux-jdk21');
+  const stored = {configuration:{runnerProfile:'linux-jdk21-docker'}};
+  const binding = draftBinding(github, stored);
+  const root = editor({binding}, [github], ()=>{}, ()=>{}, ()=>{});
+  expect(root.querySelector('select[name=runnerProfile]').value).toBe('linux-jdk21-docker');
+});
+
 test('reports the origins recorded with the observation', () => {
   expect(originLabel([null])).toBe('Unknown');
   expect(originLabel(['github-actions','local'])).toBe('Mixed origins');

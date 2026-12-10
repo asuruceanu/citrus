@@ -29,12 +29,14 @@ import com.github.dockerjava.api.model.Frame;
 import org.citrusframework.TestCase;
 import org.citrusframework.TestCaseMetaInfo;
 import org.citrusframework.context.TestContext;
+import org.citrusframework.distribution.annotations.AgentRequirement;
 import org.citrusframework.exceptions.CitrusRuntimeException;
 import org.citrusframework.testcontainers.actions.StartTestcontainersAction;
 import org.citrusframework.xml.XmlTestLoader;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+@AgentRequirement(key = "docker")
 public class StartContainerTest extends AbstractXmlActionTest {
 
     @Test

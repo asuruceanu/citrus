@@ -16,6 +16,7 @@
 
 package org.citrusframework.distribution.worker;
 
+import org.citrusframework.distribution.annotations.AgentRequirement;
 import org.citrusframework.distribution.coordinator.AuthenticatedTestCluster;
 
 import java.net.URI;
@@ -57,6 +58,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+@AgentRequirement(key = "docker")
 class AgentPoolLifecycleIT {
     @org.junit.jupiter.api.BeforeAll
     static void trustLocalCoordinator() throws java.security.NoSuchAlgorithmException {

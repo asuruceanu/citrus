@@ -36,6 +36,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsServer;
 
+import org.citrusframework.distribution.annotations.AgentRequirement;
 import org.citrusframework.testsupport.PostgresTestDatabase;
 import org.apache.maven.execution.DefaultMavenExecutionResult;
 import org.apache.maven.execution.MavenExecutionResult;
@@ -104,6 +105,7 @@ class TestDistributionMavenExtensionTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldOpenReactorSessionMutateSurefireAndFailsafeAndCompleteSession() throws Exception {
         DistributionCoordinatorConfig coordinatorConfig = AuthenticatedTestCluster.configuration()
                 .port(0)
@@ -240,6 +242,7 @@ class TestDistributionMavenExtensionTest {
     }
 
     @Test
+    @AgentRequirement(key = "docker")
     void shouldNotDoubleCountRemoteTestFailureAndShouldAbortOnInterruptedBuild() throws Exception {
         DistributionCoordinatorConfig coordinatorConfig = AuthenticatedTestCluster.configuration()
                 .port(0)
