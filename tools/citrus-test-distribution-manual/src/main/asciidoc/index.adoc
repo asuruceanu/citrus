@@ -2160,6 +2160,11 @@ tests that start PostgreSQL containers require the `docker=true` worker capabili
 `linux-jdk21-docker` profile adds this capability to the Java 21 workspace profile. Each Docker partition
 uses a disposable daemon. A fixture can bind its normal port even when another partition uses the same port.
 
+The workflow starts a probe daemon and runs a smoke test before requesting the 60-second registration
+credential. Both slots on a two-slot runner share that readiness check. If the worker cannot confirm
+that it removed a partition's containers, the affected slot stops accepting work. It delivers the
+partition result before retiring and leaves any remaining containers for GitHub runner teardown.
+
 To enable this on an existing managed pool:
 
 . Deploy the coordinator version that offers `linux-jdk21-docker`. Publish the matching reviewed worker
