@@ -104,7 +104,8 @@ public final class JdbcWorkerReservationStore {
     /**
      * A session's pool placement. {@code observedCapabilities} holds the built-in capabilities ({@code jdk},
      * {@code citrus.workspace.*}) the revision's most recently registered worker reported; it is empty until a worker
-     * registers, and built-in requirements are skipped until then.
+     * registers. Until then, built-in requirements are compared with the built-ins the revision declares (revisions saved
+     * before workers reported them), or skipped when it declares none.
      */
     public record Placement(String sessionId, String launcherId, long leaseUntil, boolean closed,
                             Configuration config, ManagedSessionReceipt receipt, Map<String, String> observedCapabilities) {
@@ -126,8 +127,9 @@ public final class JdbcWorkerReservationStore {
                 group.forEach((key, required) -> {
                     if (!satisfies(java.util.Collections.singletonMap(key, required))) {
                         String actual = config.capabilities().get(key);
-                        if (actual == null && CapabilityMatcher.isWorkerReported(key)) {
-                            actual = observedCapabilities.get(key);
+                        var builtIns = observedBuiltIns();
+                        if (actual == null && builtIns != null && CapabilityMatcher.isWorkerReported(key)) {
+                            actual = builtIns.get(key);
                         }
                         unmet.add(key + "=" + required + (actual == null ? " (missing)" : " (advertises " + actual + ")"));
                     }
@@ -139,8 +141,16 @@ public final class JdbcWorkerReservationStore {
             }
         }
 
+        /**
+         * The built-ins to compare with: those a worker reported, else those a revision saved before the upgrade
+         * declares, so it schedules exactly as before; {@code null} (skip built-ins) when there are neither.
+         */
         private Map<String, String> observedBuiltIns() {
-            return observedCapabilities.isEmpty() ? null : observedCapabilities;
+            if (!observedCapabilities.isEmpty()) {
+                return observedCapabilities;
+            }
+            var declared = CapabilityMatcher.builtIns(config.capabilities());
+            return declared.isEmpty() ? null : declared;
         }
     }
 
@@ -760,9 +770,12 @@ public final class JdbcWorkerReservationStore {
                 }
                 return null;
             }
-            update(conn, "UPDATE dist_worker_pool_revisions SET observed_capabilities_json=? WHERE pool_id=? AND revision=?",
-                    DistributionJson.toJson(CapabilityMatcher.builtIns(worker.capabilities())), pool,
-                    p.receipt().configurationRevision());
+            var reported = CapabilityMatcher.builtIns(worker.capabilities());
+            if (!reported.isEmpty()) {
+                // A worker that reports no built-ins must not reset the revision to skipping them.
+                update(conn, "UPDATE dist_worker_pool_revisions SET observed_capabilities_json=? WHERE pool_id=? AND revision=?",
+                        DistributionJson.toJson(reported), pool, p.receipt().configurationRevision());
+            }
             if (!acceptedDemandSatisfied(conn, placement(conn, worker.sessionId()))) {
                 // The image cannot run this build. Other builds on the revision may still fit it, so only this one fails.
                 evidenceOnce(conn, operation, worker.reservationId(), JdbcProvisioningAuditStore.Step.REGISTRATION_REJECTED, true, now);

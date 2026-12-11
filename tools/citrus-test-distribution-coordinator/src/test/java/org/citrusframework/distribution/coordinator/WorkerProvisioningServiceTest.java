@@ -155,6 +155,31 @@ class WorkerProvisioningServiceTest {
     }
 
     @Test
+    void comparesBuiltInsDeclaredByRevisionsSavedBeforeTheUpgrade() {
+        try (var db = database()) {
+            var ledger = db.workerReservations();
+            long revision = ledger.configure("pool", 1, new JdbcWorkerReservationStore.Configuration("fake",
+                    Map.of("os", "linux", "jdk", "21", "citrus.workspace.v1", "true"), Map.of(), 1, 600_000, null));
+            db.saveSession(new BuildSessionRecord("c", "c", "main", "abc", SessionStatus.RUNNING,
+                    1, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+            ledger.bindSession("c", "pool", revision, "launcher", "verifier", 1_000_000, 1);
+            var placement = ledger.placement("c");
+            assertThat(placement.observedCapabilities()).isEmpty();
+            placement.requireCapabilities(List.of(Map.of("jdk", "21")));
+            assertThat(placement.satisfies(Map.of("jdk", "21", "citrus.workspace.v1", "true"))).isTrue();
+            assertThatThrownBy(() -> placement.requireCapabilities(List.of(Map.of("jdk", "25"))))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageStartingWith("UNSATISFIABLE_POOL_CAPABILITIES: pool revision")
+                    .hasMessage("UNSATISFIABLE_POOL_CAPABILITIES: pool revision 2 cannot satisfy jdk=25 (advertises 21)");
+            assertThatThrownBy(() -> placement.requireCapabilities(List.of(Map.of("citrus.workspace.quarkus.v1", "true"))))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage("UNSATISFIABLE_POOL_CAPABILITIES: pool revision 2 cannot satisfy "
+                            + "citrus.workspace.quarkus.v1=true (missing)");
+            assertThat(placement.satisfies(Map.of("citrus.workspace.quarkus.v1", "true"))).isFalse();
+        }
+    }
+
+    @Test
     void withdrawalTombstonePreventsLateAcceptanceAndReleasesTheSlot() {
         try (var database = database()) {
             var service = service(database);

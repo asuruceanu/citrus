@@ -387,8 +387,8 @@ class JdbcDistributionStoreTest {
         var reservations = store.workerReservations();
         store.upsertAgentPool(new AgentPoolRecord("pool", "On demand", Map.of(), 1, 1, 1));
         long revision = reservations.configure("pool", 0, new JdbcWorkerReservationStore.Configuration(
-                "fixture", Map.of("os", "linux"), Map.of(), 2, 600_000, null));
-        for (String id : List.of("first", "second")) {
+                "fixture", Map.of("os", "linux"), Map.of(), 3, 600_000, null));
+        for (String id : List.of("first", "second", "third")) {
             store.saveSession(new BuildSessionRecord(id, id, "main", "abc", SessionStatus.RUNNING,
                     1, 0, 0, 0, 0, 0, 0, 0, 0, 0));
             reservations.bindSession(id, "pool", revision, "launcher", "verifier", 1_000_000, 1);
@@ -407,6 +407,9 @@ class JdbcDistributionStoreTest {
         assertThat(registerObserved(store, "first", advertised, 3)).isNotNull();
         assertThat(reservations.placement("first").observedCapabilities()).isEqualTo(builtIns);
         assertThat(reservations.placement("second").observedCapabilities()).isEqualTo(builtIns);
+        // A worker that reports no built-ins registers, but does not reset what the revision learned.
+        assertThat(registerObserved(store, "third", Map.of("os", "linux"), 3)).isNotNull();
+        assertThat(reservations.placement("third").observedCapabilities()).isEqualTo(builtIns);
 
         assertThat(registerObserved(store, "second", advertised, 4)).isNull();
         var failed = reservations.placement("second");
