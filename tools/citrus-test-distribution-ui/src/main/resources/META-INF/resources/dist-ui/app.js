@@ -15,7 +15,7 @@ import { sessionTiming } from './session-timing.js';
 import { html } from './vendor/htm-mini.js';
 import { openPicker } from './search-picker.js';
 import { submissionButton } from './maven-submission.js';
-import { draftBinding, editor as provisioningEditor } from './provisioning/settings.js';
+import { draftBinding, editor as provisioningEditor, fieldError } from './provisioning/settings.js';
 import { originLabel, originIcon, originIndicator, originHint, showHint } from './provisioning/origins.js';
 import { renderUsageChart } from './usage-chart.js';
 
@@ -331,7 +331,9 @@ async function apiWrite(method, path, body) {
   const res = await client.response(path, { method, headers, body: JSON.stringify(body), cache: 'no-store' });
   requireApiAccess(res);
   if (!res.ok) {
-    throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
+    // The coordinator explains a rejected write in an `error` field.
+    const reason = await res.json().then(json => json?.error, () => undefined);
+    throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status, reason });
   }
   return res.json();
 }
@@ -2617,18 +2619,20 @@ function commitCapabilityChips(editor) {
 
 const capabilityRules = { capabilities: value => !capabilityEntries(value) && capabilityHint };
 
-function renderCapabilityEditor({ label, id, editor, touched, disabled, onChange, onInput }) {
+// With `attrs`, the caller renders the label, help and error, and `attrs` identifies and describes the input.
+function renderCapabilityEditor({ label, id, editor, touched, disabled, onChange, onInput, onInvalid, attrs }) {
   const add = () => {
-    touched.add('capabilities');
+    touched?.add('capabilities');
     if (commitCapabilityChips(editor)) onChange?.();
+    else onInvalid?.();
     renderApp();
   };
   return html`
     <div class="capability-editor">
-      <label class="dashboard-label" for=${id}>${label}</label>
+      ${attrs ? null : html`<label class="dashboard-label" for=${id}>${label}</label>`}
       <div class="dashboard-actions">
         <input class="search-input" id=${id} name="capabilities" data-focus-id=${id} type="text" autocomplete="off"
-          placeholder="e.g. docker, jdk=21" value=${editor.input} disabled=${disabled}
+          placeholder="e.g. docker, jdk=21" value=${editor.input} disabled=${disabled} ...${attrs}
           onInput=${e => { editor.input = e.target.value; onInput?.(); }}
           onKeyDown=${e => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); add(); } }} />
         <button class="btn btn-sm" type="button" disabled=${disabled} onClick=${add}>Add</button>
@@ -2643,9 +2647,36 @@ function renderCapabilityEditor({ label, id, editor, touched, disabled, onChange
           </span>
         `)}
       </div>
-      <small class="form-error" id=${`${id}-error`} hidden></small>
+      ${attrs ? null : html`<small class="form-error" id=${`${id}-error`} hidden></small>`}
     </div>
   `;
+}
+
+function renderReadOnlyCapabilities(capabilities) {
+  const entries = Object.entries(capabilities || {});
+  return html`
+    <div class="capability-editor">
+      <span class="dashboard-label" id="pool-capabilities-label">Mandatory capabilities</span>
+      <div class="dashboard-actions" role="list" aria-labelledby="pool-capabilities-label" aria-describedby="pool-capabilities-help">
+        ${entries.map(([key, value]) => html`<span class="tag mono" role="listitem">${key}=${value}</span>`)}
+        ${entries.length ? null : html`<span class="muted" role="listitem">None</span>`}
+      </div>
+      <small class="muted" id="pool-capabilities-help">Edit in the pool's provisioning settings.</small>
+    </div>
+  `;
+}
+
+// The pool's capabilities, edited as part of a provisioning revision.
+function provisioningCapabilities(current) {
+  return (binding, reset, attrs) => {
+    const editor = current.capabilityEditor ||= { input: '' };
+    editor.chips = binding.capabilities;
+    return renderCapabilityEditor({
+      id: attrs.id, editor, disabled: attrs.disabled, attrs, onInput: reset,
+      onChange: () => { reset(); binding.capabilities = editor.chips; },
+      onInvalid: () => { current.errors = { ...current.errors, capabilities: capabilityHint }; }
+    });
+  };
 }
 
 async function runPoolMutation(action, operation) {
@@ -2698,7 +2729,8 @@ function saveAgentPool(e) {
   const poolId = state.selectedPoolId;
   const generate = e.submitter?.value === 'generate';
   const displayName = draft.displayName.trim();
-  if (!commitCapabilityChips(draft.capabilities)) {
+  const provisioned = poolId ? state.poolDetail?.pool?.provisioningRevision != null : draft.mode === 'on-demand';
+  if (!commitCapabilityChips(draft.capabilities) && !provisioned) {
     draft.schedulingOpen = true;
     renderApp();
     document.getElementById('pool-capabilities')?.focus();
@@ -2709,7 +2741,9 @@ function saveAgentPool(e) {
     return;
   }
   const headroom = Number(draft.splitAheadWorkers);
-  const request = { displayName, capabilities: draft.capabilities.chips, splitAheadWorkers: headroom };
+  // An on-demand pool's capabilities change only with its provisioning settings.
+  const capabilities = provisioned ? state.poolDetail.pool.capabilities : draft.capabilities.chips;
+  const request = { displayName, capabilities, splitAheadWorkers: headroom };
   if (state.poolDetail?.pool?.provisioningRevision == null) request.maxSlotsPerWorker = draft.maxSlotsPerWorker;
   runPoolMutation('save worker pool', async isCurrent => {
     if (!poolId) {
@@ -2872,7 +2906,8 @@ async function beginProvisioning(draft) {
     if (state.poolDraft !== draft) return;
     if (!catalogue.length) throw new Error('No worker providers are installed.');
     state.providerCatalogue = catalogue;
-    state.provisioning ||= {binding:draftBinding(catalogue[0])};
+    if (state.provisioning) state.provisioning.binding.capabilities = { ...draft.capabilities.chips };
+    else state.provisioning = {binding:draftBinding(catalogue[0], {}, draft.capabilities.chips)};
     draft.configure = true;
   } catch (error) { state.poolMutationError = error.message; }
   renderApp();
@@ -2903,6 +2938,14 @@ function provisioningCard() {
     renderApp();
     try {
       const binding = current.binding;
+      if (current.capabilityEditor) {
+        if (!commitCapabilityChips(current.capabilityEditor)) {
+          current.errors = {capabilities: capabilityHint};
+          current.feedback = 'Check the highlighted settings.';
+          return;
+        }
+        binding.capabilities = current.capabilityEditor.chips;
+      }
       const path = poolId ? poolPath(poolId) + '/provisioning/validate' : '/api/v1/provisioning/validate';
       const report = await apiPost(path + '?details=true', binding);
       if (state.provisioning !== current) return;
@@ -2921,18 +2964,26 @@ function provisioningCard() {
       } else {
         const draft = state.poolDraft;
         const visit = poolViewSeq;
-        await apiPost(AGENT_POOLS_API, {displayName:draft.displayName.trim(), capabilities:draft.capabilities.chips,
+        await apiPost(AGENT_POOLS_API, {displayName:draft.displayName.trim(), capabilities:binding.capabilities,
           splitAheadWorkers:Number(draft.splitAheadWorkers), provisioning:binding});
         if (!isCurrentPoolVisit(visit) || state.poolDraft !== draft || state.provisioning !== current) return;
         state.poolDraft = null;
         state.provisioning = null;
         await loadPools();
       }
-    } catch (e) { current.feedback = e.message; }
+    } catch (e) {
+      const key = fieldError(e.reason);
+      if (key) current.errors = {[key]: e.reason};
+      current.feedback = key ? 'Check the highlighted settings.' : e.reason || e.message;
+    }
     finally { current.busy = false; if (state.view === 'pools') renderApp(); }
   }
   return provisioningEditor(current, state.providerCatalogue, renderApp, () => submit(false), () => submit(true),
-    poolId ? null : () => { state.poolDraft.configure = false; renderApp(); },
+    poolId ? null : () => {
+      state.poolDraft.capabilities.chips = { ...current.binding.capabilities };
+      state.poolDraft.configure = false;
+      renderApp();
+    },
     () => {
       if (poolId) {
         const provider = state.providerCatalogue.find(p => p.id === current.saved.configuration.providerId);
@@ -2941,7 +2992,7 @@ function provisioningCard() {
       } else {
         cancelPoolCreation();
       }
-    });
+    }, provisioningCapabilities(current));
 }
 
 function cancelPoolCreation() {
@@ -2958,10 +3009,10 @@ function renderAgentPoolForm() {
   if (!pool && draft.configure) return provisioningCard();
   const independent = pool ? pool.provisioningRevision == null : draft.mode !== 'on-demand';
   const scheduling = html`<div class="pool-grid">
-        ${renderCapabilityEditor({
+        ${independent ? renderCapabilityEditor({
           label: 'Mandatory capabilities', id: 'pool-capabilities', editor: draft.capabilities, touched: draft.touched, disabled: busy,
           onInput: () => { draft.edited = true; }, onChange: () => { draft.edited = true; }
-        })}
+        }) : pool ? renderReadOnlyCapabilities(pool.capabilities) : null}
         <label class="dashboard-label">Split-ahead headroom
           <input class="search-input" data-focus-id="pool-split-ahead" type="number" name="splitAheadWorkers"
             min="0" max="100" step="1" value=${draft.splitAheadWorkers} disabled=${busy}
