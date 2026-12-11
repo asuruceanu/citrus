@@ -62,6 +62,13 @@ final class HostedSandbox {
     /** User of test executors and of the janitor that opens their directories. */
     static final String EXECUTOR_UID = "10002";
     static final String EXECUTOR_USER = EXECUTOR_UID + ":" + EXECUTOR_UID;
+    /** Limits of the janitor container: it runs only {@code find} and its {@code chmod} and {@code rm} children. */
+    static final int JANITOR_PIDS_LIMIT = 64;
+    static final String JANITOR_MEMORY = "128m";
+    /** {@code docker run} exits with 125 when Docker fails, and with 126 or 127 when the command cannot run. */
+    private static final int DOCKER_RUN_FAILURE = 125;
+    /** Pause before the health check's second try; a single stalled {@code docker exec} is not a lost test Docker. */
+    private static final Duration HEALTH_RETRY_PAUSE = Duration.ofSeconds(1);
 
     private static final System.Logger LOG = System.getLogger(HostedSandbox.class.getName());
     private static final Pattern DOCKER_NAME = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_.-]*");
@@ -121,6 +128,8 @@ final class HostedSandbox {
     private final Docker docker;
     private final LongSupplier nanoTime;
     private final Duration pollInterval;
+    /** Pause before the health check's second try; none for a sandbox that polls without pausing. */
+    private final Duration healthRetryPause;
     private final Duration startDeadline;
 
     HostedSandbox(String reservationId, String image, TestSandbox settings, Path exchange, Docker docker) {
@@ -143,6 +152,7 @@ final class HostedSandbox {
         this.nanoTime = nanoTime;
         this.pollInterval = pollInterval;
         this.startDeadline = startDeadline;
+        this.healthRetryPause = pollInterval.isZero() ? Duration.ZERO : HEALTH_RETRY_PAUSE;
     }
 
     TestSandbox settings() {
@@ -248,10 +258,10 @@ final class HostedSandbox {
 
     /**
      * Removes a directory that {@link #createPartitionWorkDir(String)} created. Its contents may belong to the rootless
-     * test Docker's users, which only its own user namespace can delete, so {@code rootlesskit} removes them there. What
-     * that leaves belongs to the executor's user; then a janitor container with the executor's safety floor opens those
-     * directories, and the removal runs once more. The supervisor removes the emptied directory itself, without following
-     * links. A failure is logged and never thrown.
+     * test Docker's users, which only its own user namespace can delete, so {@code rootlesskit} empties the directory
+     * there. What that leaves belongs to the executor's user; then a janitor container with the executor's safety floor
+     * opens those directories, and the directory is emptied once more. The supervisor removes the emptied directory
+     * itself, without following links. Only data left at the end is logged; nothing is thrown.
      *
      * @throws IllegalArgumentException if {@code directory} is not a partition directory directly below the work root
      */
@@ -261,18 +271,23 @@ final class HostedSandbox {
                 || directory.toString().indexOf(',') >= 0) {
             throw new IllegalArgumentException("Not a partition work directory: " + directory);
         }
-        if (removedInTestDocker(directory)) {
+        Result emptied = emptyInTestDocker(directory);
+        if (deleted(directory)) {
             return;
         }
+        // Find reports entries it could not change with status 1; only data left at the end is a problem.
         String janitor = "ctd-janitor-" + name;
         Result opened = callQuietly(janitorCommand(janitor, image, directory), CLEAN_TIMEOUT);
-        if (opened.exitCode() != 0) {
-            LOG.log(System.Logger.Level.WARNING, "Could not open the executor's directories in " + directory + ": "
-                    + opened.output().strip());
+        if (opened.exitCode() < 0 || opened.exitCode() >= DOCKER_RUN_FAILURE) {
+            // Docker did not run the janitor to its end, so its container may still exist.
             removeQuietly(List.of("docker", "rm", "-f", janitor));
         }
-        if (!removedInTestDocker(directory)) {
-            LOG.log(System.Logger.Level.WARNING, "Partition work directory " + directory + " still holds data");
+        Result emptiedAgain = emptyInTestDocker(directory);
+        if (!deleted(directory)) {
+            LOG.log(System.Logger.Level.WARNING, "Partition work directory " + directory + " still holds data; "
+                    + "test Docker removal (exit " + emptied.exitCode() + ", then " + emptiedAgain.exitCode() + "): "
+                    + emptiedAgain.output().strip() + "; janitor (exit " + opened.exitCode() + "): "
+                    + opened.output().strip());
         }
     }
 
@@ -284,16 +299,26 @@ final class HostedSandbox {
         String shared = WORK_ROOT + "/" + directory.getFileName();
         return List.of("docker", "run", "--rm", "--name", name, "--pull=never", "--network=none",
                 "--user=" + EXECUTOR_USER, "--cap-drop=ALL", "--security-opt=no-new-privileges", "--read-only",
-                "--log-driver=none", "--mount", "type=bind,src=" + directory + ",dst=" + shared, "--entrypoint=find",
+                "--pids-limit=" + JANITOR_PIDS_LIMIT, "--memory=" + JANITOR_MEMORY, "--log-driver=none", "--mount", "type=bind,src=" + directory + ",dst=" + shared, "--entrypoint=find",
                 image, "-P", shared, "-user", EXECUTOR_UID, "(", "-type", "d", "-exec", "chmod", "0777", "{}", ";",
                 "-o", "-type", "f", "-exec", "rm", "-f", "--", "{}", "+", ")");
     }
 
-    /** Removes the directory's contents in the test Docker's user namespace, then the directory; whether it is gone. */
-    private boolean removedInTestDocker(Path directory) {
+    /**
+     * Deletes the directory's contents, never the directory itself, in the test Docker's user namespace: its owner, the
+     * supervisor, is not mapped there. Does not follow links. Status 1 means some entries are left.
+     */
+    private Result emptyInTestDocker(Path directory) {
         String shared = WORK_ROOT + "/" + directory.getFileName();
-        warnOnFailure(List.of("docker", "exec", testDockerName(), "rootlesskit", "rm", "-rf", shared),
-                "remove " + shared + " through");
+        return callQuietly(List.of("docker", "exec", testDockerName(), "rootlesskit", "find", "-P", shared,
+                "-mindepth", "1", "-delete"), CLEAN_TIMEOUT);
+    }
+
+    /**
+     * Deletes the emptied directory as the supervisor. False only when entries are left; any other failure is logged,
+     * since emptying the directory again would not help.
+     */
+    private static boolean deleted(Path directory) {
         try {
             // Deletes a link itself, never its target, and refuses a directory that is not empty.
             Files.deleteIfExists(directory);
@@ -354,6 +379,19 @@ final class HostedSandbox {
         return settings.dockerEnabled() ? 1 : requested;
     }
 
+    /**
+     * The {@code slots} command: the slots a hosted worker of {@code bootstrap} may run when {@code requested} ("1" or
+     * "2") were asked for.
+     *
+     * @throws IllegalArgumentException for another request or an unreadable bootstrap
+     */
+    static int slots(Path bootstrap, String requested) {
+        if (!"1".equals(requested) && !"2".equals(requested)) {
+            throw new IllegalArgumentException("Slots per worker must be 1 or 2");
+        }
+        return effectiveSlots(readBootstrap(bootstrap).testSandbox(), Integer.parseInt(requested));
+    }
+
     private static void setPermissions(Path path, Set<PosixFilePermission> permissions) throws IOException {
         Files.getFileAttributeView(path, PosixFileAttributeView.class, LinkOption.NOFOLLOW_LINKS).setPermissions(permissions);
     }
@@ -363,6 +401,23 @@ final class HostedSandbox {
      * thread is interrupted, which callers must not take as a lost test Docker.
      */
     boolean testDockerHealthy() {
+        if (answers()) {
+            return true;
+        }
+        if (Thread.currentThread().isInterrupted()) {
+            return false;
+        }
+        LOG.log(System.Logger.Level.WARNING, "Test Docker " + testDockerName() + " did not answer; checking once more");
+        try {
+            Thread.sleep(healthRetryPause);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+        return answers();
+    }
+
+    private boolean answers() {
         String name = testDockerName();
         return succeeds(socketVersion(name), CHECK_TIMEOUT) && succeeds(tcpVersion(name), CHECK_TIMEOUT);
     }
@@ -561,15 +616,14 @@ final class HostedSandbox {
     /** {@code start} or {@code remove} the sandbox of the bootstrap in {@code CITRUS_DIST_HOSTED_BOOTSTRAP}. */
     public static void main(String[] args) {
         String bootstrap = System.getenv("CITRUS_DIST_HOSTED_BOOTSTRAP");
-        boolean slots = args.length == 2 && args[0].equals("slots") && List.of("1", "2").contains(args[1]);
+        boolean slots = args.length == 2 && args[0].equals("slots");
         if (!slots && (args.length != 1 || !List.of("start", "remove").contains(args[0])) || bootstrap == null) {
             System.err.println("Usage: CITRUS_DIST_HOSTED_BOOTSTRAP=<file> HostedSandbox start|remove|slots <1|2>");
             System.exit(2);
         }
         if (slots) {
             try {
-                System.out.println(effectiveSlots(readBootstrap(Path.of(bootstrap)).testSandbox(),
-                        Integer.parseInt(args[1])));
+                System.out.println(slots(Path.of(bootstrap), args[1]));
                 System.exit(0);
             } catch (IllegalArgumentException invalid) {
                 System.err.println(invalid.getMessage());

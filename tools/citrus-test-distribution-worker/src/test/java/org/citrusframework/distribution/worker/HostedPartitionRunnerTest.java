@@ -18,10 +18,13 @@ package org.citrusframework.distribution.worker;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
@@ -499,8 +502,8 @@ class HostedPartitionRunnerTest {
             });
             for (Path folder : started) {
                 String name = folder.getFileName().toString();
-                assertThat(indexOf(docker, List.of("docker", "exec", TEST_DOCKER, "rootlesskit", "rm", "-rf",
-                        "/ctd-work/" + name)))
+                assertThat(indexOf(docker, List.of("docker", "exec", TEST_DOCKER, "rootlesskit", "find", "-P",
+                        "/ctd-work/" + name, "-mindepth", "1", "-delete")))
                         .isGreaterThan(docker.commands.indexOf(List.of("start-executor", name)));
             }
             try (var left = Files.list(work.resolve("test-work"))) {
@@ -518,20 +521,44 @@ class HostedPartitionRunnerTest {
     }
 
     @Test
-    void forkedTempDirectoryLeavesRoomForUnixSocketNames() {
-        // The longest temp directory a forked JVM gets below a partition directory (see WorkerWorkspaceRegistry).
-        String longest = HostedSandbox.WORK_ROOT + "/" + HostedPartitionRunner.workFolderName("p".repeat(200))
-                + "/tmp/cdtmp-" + "0".repeat(13);
-        assertThat(longest).hasSizeLessThanOrEqualTo(HostedPartitionRunner.MAX_FORK_TEMP_PATH);
-        // sun_path holds 108 bytes including the terminating NUL; a socket keeps a 42-byte name.
-        assertThat(HostedPartitionRunner.MAX_FORK_TEMP_PATH + "/".length() + 42 + 1).isLessThanOrEqualTo(108);
+    void forkedTempDirectoryLeavesRoomForUnixSocketNames() throws Exception {
+        // The longest partition directory the name generator makes, as the executor sees it.
+        String longest = HostedSandbox.WORK_ROOT + "/" + HostedPartitionRunner.workFolderName("p".repeat(200));
+        Path shared = Files.createDirectories(work.resolve("shared").resolve("tmp"));
+        var config = HostedPartitionRunner.executorConfig(work.resolve("cache"), shared.toString());
+        try (var cache = HostedPartitionRunner.openExecutorCache(config);
+             var workspace = cache.createWorkspace(true)) {
+            // The registry's temp directory for a forked JVM, moved from this test's folder to the executor's.
+            Path forkTemp = workspace.childTmpDir();
+            assertThat(forkTemp.getParent()).isEqualTo(shared.toRealPath());
+            String inExecutor = longest + "/tmp/" + forkTemp.getFileName();
+            assertThat(inExecutor).hasSizeLessThanOrEqualTo(HostedPartitionRunner.MAX_FORK_TEMP_PATH);
+            // sun_path holds 108 bytes including the terminating NUL; a socket there keeps a 42-byte name.
+            String socket = inExecutor + "/" + "s".repeat(42);
+            assertThat(socket.getBytes(StandardCharsets.UTF_8).length + 1).isLessThanOrEqualTo(108);
+        }
     }
 
     @Test
-    void executorForksUseTheDirectorySharedWithTheTestDocker() {
-        assertThat(HostedPartitionRunner.executorConfig("/ctd-work/n/tmp").forkTempDir()).isEqualTo(Path.of("/ctd-work/n/tmp"));
-        assertThat(HostedPartitionRunner.executorConfig(null).forkTempDir()).isNull();
-        assertThat(HostedPartitionRunner.executorConfig(" ").forkTempDir()).isNull();
+    void executorForksUseTheDirectorySharedWithTheTestDocker() throws Exception {
+        Path shared = Files.createDirectories(work.resolve("ctd-work").resolve("n").resolve("tmp"));
+        var config = HostedPartitionRunner.executorConfig(work.resolve("cache"), shared.toString());
+        assertThat(config.forkTempDir()).isEqualTo(shared);
+        try (var cache = HostedPartitionRunner.openExecutorCache(config);
+             var workspace = cache.createWorkspace(true)) {
+            assertThat(workspace.childTmpDir()).startsWith(shared.toRealPath());
+            assertThat(workspace.childTmpDir()).isDirectory();
+        }
+
+        // Docker off sets no TMPDIR, and forks keep today's short temp directory.
+        for (String unset : Arrays.asList(null, " ")) {
+            var off = HostedPartitionRunner.executorConfig(work.resolve("cache-off"), unset);
+            assertThat(off.forkTempDir()).isNull();
+            try (var cache = HostedPartitionRunner.openExecutorCache(off);
+                 var workspace = cache.createWorkspace(true)) {
+                assertThat(workspace.childTmpDir().getParent()).isEqualTo(Path.of("/tmp"));
+            }
+        }
     }
 
     @Test
@@ -654,8 +681,10 @@ class HostedPartitionRunnerTest {
     private static final PartitionAssignPayload ASSIGNMENT = new PartitionAssignPayload("partition", "session", 1,
             List.of(), Map.of(), List.of());
 
+    /** A sandbox that never pauses, also not before the health check's second try. */
     private HostedSandbox sandbox(TestSandbox settings, HostedSandboxTest.RecordingDocker docker) {
-        return new HostedSandbox("r-1", IMAGE, settings, work, docker);
+        return new HostedSandbox("r-1", IMAGE, settings, work, docker, docker.clock::get, Duration.ZERO,
+                Duration.ofSeconds(150));
     }
 
     /** A Docker-on sandbox whose work root exists, as after {@link HostedSandbox#start()}. */
@@ -674,8 +703,9 @@ class HostedPartitionRunnerTest {
     private HostedSandboxTest.RecordingDocker emptyingDocker() {
         var docker = new HostedSandboxTest.RecordingDocker();
         docker.answer = command -> {
-            if (command.contains("rm") && command.contains("-rf")) {
-                Path folder = work.resolve("test-work").resolve(Path.of(command.getLast()).getFileName());
+            if (command.contains("rootlesskit")) {
+                Path folder = work.resolve("test-work").resolve(Path.of(command.get(command.indexOf("-P") + 1))
+                        .getFileName());
                 try (var paths = Files.walk(folder)) {
                     for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) {
                         if (!path.equals(folder)) Files.delete(path);
@@ -725,7 +755,7 @@ class HostedPartitionRunnerTest {
             var command = docker.commands.get(i);
             if (command.getFirst().equals("remove-executor")) removed = i;
             if (command.contains("docker rm -f $(docker ps -aq); docker network prune -f; docker volume prune -af")) cleaned = i;
-            if (command.contains("rm") && command.contains("-rf")) deleted = i;
+            if (command.contains("rootlesskit")) deleted = i;
         }
         assertThat(removed).isNotNegative();
         assertThat(cleaned).isGreaterThan(removed);

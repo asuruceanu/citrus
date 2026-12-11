@@ -81,8 +81,16 @@ sandbox=(java "${sandbox_opts[@]}" -cp '/opt/citrus/worker/citrus-test-distribut
 
 # The test Docker is cleaned after every partition, which would remove what a
 # second slot's partition is using. Docker for tests therefore runs one slot.
+# Its answer is read from stdout, so this JVM gets none of the worker's Java
+# options: an agent could print there too.
 if [[ "$slots" == 2 ]]; then
-    allowed=$("${sandbox[@]}" slots "$slots") || exit 2
+    allowed=$(env -u JAVA_TOOL_OPTIONS -u JDK_JAVA_OPTIONS -u _JAVA_OPTIONS java \
+        -cp '/opt/citrus/worker/citrus-test-distribution-worker.jar:/opt/citrus/worker/lib/*' \
+        org.citrusframework.distribution.worker.HostedSandbox slots "$slots") || exit 2
+    case "$allowed" in
+        1|2) ;;
+        *) echo 'Could not read the slots allowed by the hosted worker bootstrap' >&2; exit 2 ;;
+    esac
     if [[ "$allowed" != "$slots" ]]; then
         echo "Docker for tests runs one partition per worker; starting 1 slot instead of CITRUS_DIST_WORKER_MAX_SLOTS=$slots" >&2
         slots=$allowed

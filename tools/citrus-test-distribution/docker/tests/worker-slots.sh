@@ -25,6 +25,8 @@ export CTD_TEST_JAVA_LOG="$root/java.log"
 export CTD_TEST_SANDBOX_START_EXIT=0
 export CTD_TEST_SANDBOX_START_BLOCK=false
 export CTD_TEST_PRIMARY_EXIT=0
+export CTD_TEST_SLOTS_LOG="$root/slots.log"
+export CTD_TEST_SLOTS_REPLY=2
 
 # Stand in for the sandbox helper and the slot JVMs. Each slot writes a report in
 # its own working directory and must finish its in-flight work before the launcher returns.
@@ -33,8 +35,10 @@ cat > "$root/bin/java" <<'JAVA'
 set -eu
 [[ -r "$CITRUS_DIST_HOSTED_BOOTSTRAP" ]]
 if [[ ${*: -3:2} = 'org.citrusframework.distribution.worker.HostedSandbox slots' ]]; then
-    # Docker for tests runs one slot, whatever was requested.
-    if grep -q '"docker":"isolated"' "$CITRUS_DIST_HOSTED_BOOTSTRAP"; then echo 1; else echo "${!#}"; fi
+    # Records how the launcher asked; the answer comes from the test. The real
+    # rule is covered by HostedSandboxTest.slotsCommandPrintsOnlyTheAllowedSlots.
+    echo "HostedSandbox $* JAVA_TOOL_OPTIONS=${JAVA_TOOL_OPTIONS:-}" >> "$CTD_TEST_SLOTS_LOG"
+    printf '%s\n' "$CTD_TEST_SLOTS_REPLY"
     exit 0
 fi
 if [[ ${*: -2:1} = org.citrusframework.distribution.worker.HostedSandbox ]]; then
@@ -205,13 +209,35 @@ bash "$entrypoint" || status=$?
 [[ $(cat report) = primary && $(cat overflow-slot/report) = overflow ]]
 check_log 2
 
+# Two requested slots are checked against the bootstrap by a JVM that gets none
+# of the worker's Java options, so nothing else can answer on its stdout.
+[[ $(wc -l < "$CTD_TEST_SLOTS_LOG") -gt 0 ]]
+if grep -v -x 'HostedSandbox -cp /opt/citrus/worker/citrus-test-distribution-worker.jar:/opt/citrus/worker/lib/\* org.citrusframework.distribution.worker.HostedSandbox slots 2 JAVA_TOOL_OPTIONS=' "$CTD_TEST_SLOTS_LOG"; then
+    echo 'The slots helper got Java options' >&2; exit 1
+fi
+rm "$CTD_TEST_SLOTS_LOG"
+
 # Docker for tests runs one slot even when two are requested, and says why.
 rm -r report ready overflow-slot
 export CTD_TEST_PRIMARY_EXIT=0
 unset CITRUS_DIST_WORKER_JAVA_OPTS
-echo '{"testSandbox":{"docker":"isolated"}}' > ../bootstrap.json
+export JAVA_TOOL_OPTIONS=-javaagent:probe.jar
+export CTD_TEST_SLOTS_REPLY=1
 check_slots 1 2> slots.err
 grep -q 'Docker for tests runs one partition per worker; starting 1 slot instead of CITRUS_DIST_WORKER_MAX_SLOTS=2' slots.err
-rm slots.err
+grep -q 'JAVA_TOOL_OPTIONS=$' "$CTD_TEST_SLOTS_LOG"
+rm slots.err "$CTD_TEST_SLOTS_LOG"
+unset JAVA_TOOL_OPTIONS
+
+# Anything but 1 or 2 from the helper stops the launcher before any slot starts.
+for reply in '' 3 'agent banner' $'1\n2'; do
+    export CTD_TEST_SLOTS_REPLY="$reply"
+    status=0
+    bash "$entrypoint" 2> slots.err || status=$?
+    [[ $status = 2 ]]
+    grep -q 'Could not read the slots allowed by the hosted worker bootstrap' slots.err
+    [[ ! -e "$CTD_TEST_JAVA_LOG" && ! -e ready ]]
+    rm slots.err
+done
 echo 'worker-slots: all cases passed'
 

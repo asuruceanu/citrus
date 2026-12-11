@@ -25,13 +25,21 @@ import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 
+import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.model.TestSandbox;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -73,6 +81,46 @@ class HostedSandboxTest {
             }
             clock.addAndGet(duration.toNanos());
             return answer.apply(command);
+        }
+    }
+
+    /** Empties the partition directory in the test Docker without following links. */
+    private static final List<String> EMPTY_P1 = List.of("docker", "exec", "ctd-test-docker-" + ID, "rootlesskit",
+            "find", "-P", "/ctd-work/p-1", "-mindepth", "1", "-delete");
+
+    /** Stands in for the test Docker emptying a partition folder that holds {@code tmp/data}. */
+    private static void emptyFolder(Path work) {
+        try {
+            Files.deleteIfExists(work.resolve("tmp").resolve("data"));
+            Files.deleteIfExists(work.resolve("tmp"));
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    /** Collects the warnings {@link HostedSandbox} logs while open. */
+    private static final class Warnings extends Handler implements AutoCloseable {
+        private final Logger logger = Logger.getLogger(HostedSandbox.class.getName());
+        final List<String> messages = new CopyOnWriteArrayList<>();
+
+        Warnings() {
+            logger.addHandler(this);
+        }
+
+        @Override
+        public void publish(LogRecord record) {
+            if (record.getLevel().intValue() >= Level.WARNING.intValue()) {
+                messages.add(record.getMessage());
+            }
+        }
+
+        @Override
+        public void flush() {
+        }
+
+        @Override
+        public void close() {
+            logger.removeHandler(this);
         }
     }
 
@@ -210,12 +258,7 @@ class HostedSandboxTest {
         // The test Docker empties the folder; it cannot remove the folder from the supervisor's work root.
         docker.answer = command -> {
             if (command.contains("rootlesskit")) {
-                try {
-                    Files.delete(work.resolve("tmp").resolve("data"));
-                    Files.delete(work.resolve("tmp"));
-                } catch (IOException e) {
-                    throw new UncheckedIOException(e);
-                }
+                emptyFolder(work);
             }
             return new HostedSandbox.Result(0, "");
         };
@@ -224,9 +267,67 @@ class HostedSandboxTest {
         sandbox.removePartitionWorkDir(work);
 
         // As an argument list without a shell; no janitor, since nothing was left.
-        assertThat(docker.commands).containsExactly(List.of("docker", "exec", "ctd-test-docker-" + ID, "rootlesskit",
-                "rm", "-rf", "/ctd-work/p-1"));
+        assertThat(docker.commands).containsExactly(EMPTY_P1);
         assertThat(Files.exists(work, LinkOption.NOFOLLOW_LINKS)).isFalse();
+    }
+
+    @Test
+    void emptiesOnlyTheContentsInTheTestDockerAndWarnsOnlyWhenDataIsLeft() throws Exception {
+        var docker = new RecordingDocker();
+        var sandbox = sandbox(ISOLATED, docker);
+        sandbox.start();
+        Path work = sandbox.createPartitionWorkDir("p-1");
+        Files.writeString(work.resolve("tmp").resolve("data"), "x");
+        // In its user namespace the test Docker cannot unlink the folder itself, so find reports status 1.
+        docker.answer = command -> {
+            if (command.contains("rootlesskit")) {
+                emptyFolder(work);
+                return new HostedSandbox.Result(1, "find: cannot delete '/ctd-work/p-1': Permission denied");
+            }
+            return new HostedSandbox.Result(0, "");
+        };
+        docker.commands.clear();
+
+        try (var warnings = new Warnings()) {
+            sandbox.removePartitionWorkDir(work);
+            assertThat(warnings.messages).isEmpty();
+        }
+        assertThat(docker.commands).containsExactly(EMPTY_P1);
+        assertThat(Files.exists(work, LinkOption.NOFOLLOW_LINKS)).isFalse();
+    }
+
+    @Test
+    void warnsWhenDataIsLeftAfterTheJanitor() throws Exception {
+        var docker = new RecordingDocker();
+        var sandbox = sandbox(ISOLATED, docker);
+        sandbox.start();
+        Path work = sandbox.createPartitionWorkDir("p-1");
+        Files.writeString(work.resolve("tmp").resolve("data"), "x");
+        docker.answer = command -> new HostedSandbox.Result(1, "Permission denied");
+        docker.commands.clear();
+
+        try (var warnings = new Warnings()) {
+            sandbox.removePartitionWorkDir(work);
+            assertThat(warnings.messages).singleElement().asString().contains("still holds data", "janitor (exit 1)");
+        }
+        // Find's status 1 ends the janitor normally, so there is no container to remove.
+        assertThat(docker.commands).hasSize(3).doesNotContain(List.of("docker", "rm", "-f", "ctd-janitor-p-1"));
+    }
+
+    @Test
+    void removesAJanitorThatDockerDidNotFinish() throws Exception {
+        var docker = new RecordingDocker();
+        var sandbox = sandbox(ISOLATED, docker);
+        sandbox.start();
+        Path work = sandbox.createPartitionWorkDir("p-1");
+        Files.writeString(work.resolve("tmp").resolve("data"), "x");
+        docker.answer = command -> command.get(1).equals("run")
+                ? new HostedSandbox.Result(125, "docker: Error response from daemon") : new HostedSandbox.Result(1, "");
+        docker.commands.clear();
+
+        sandbox.removePartitionWorkDir(work);
+
+        assertThat(docker.commands).contains(List.of("docker", "rm", "-f", "ctd-janitor-p-1"));
     }
 
     @Test
@@ -240,29 +341,28 @@ class HostedSandboxTest {
         // The executor's directories block the first removal; the janitor opens them for the second.
         docker.answer = command -> {
             if (command.contains("rootlesskit") && removals.incrementAndGet() == 2) {
-                try {
-                    Files.delete(work.resolve("tmp").resolve("data"));
-                    Files.delete(work.resolve("tmp"));
-                } catch (IOException e) {
-                    throw new UncheckedIOException(e);
-                }
+                emptyFolder(work);
             }
-            return new HostedSandbox.Result(0, "");
+            // Find exits with 1 whenever it leaves something, also in the janitor.
+            return new HostedSandbox.Result(command.contains("rootlesskit") || command.get(1).equals("run") ? 1 : 0, "");
         };
         docker.commands.clear();
 
-        sandbox.removePartitionWorkDir(work);
+        try (var warnings = new Warnings()) {
+            sandbox.removePartitionWorkDir(work);
+            assertThat(warnings.messages).as("data is gone at the end").isEmpty();
+        }
 
-        var remove = List.of("docker", "exec", "ctd-test-docker-" + ID, "rootlesskit", "rm", "-rf", "/ctd-work/p-1");
         assertThat(docker.commands).hasSize(3);
-        assertThat(docker.commands.get(0)).isEqualTo(remove);
+        assertThat(docker.commands.get(0)).isEqualTo(EMPTY_P1);
         assertThat(docker.commands.get(1)).isEqualTo(List.of("docker", "run", "--rm", "--name", "ctd-janitor-p-1",
                 "--pull=never", "--network=none", "--user=10002:10002", "--cap-drop=ALL",
-                "--security-opt=no-new-privileges", "--read-only", "--log-driver=none", "--mount",
+                "--security-opt=no-new-privileges", "--read-only", "--pids-limit=64", "--memory=128m",
+                "--log-driver=none", "--mount",
                 "type=bind,src=" + work + ",dst=/ctd-work/p-1", "--entrypoint=find", IMAGE, "-P", "/ctd-work/p-1",
                 "-user", "10002", "(", "-type", "d", "-exec", "chmod", "0777", "{}", ";", "-o", "-type", "f", "-exec",
                 "rm", "-f", "--", "{}", "+", ")"));
-        assertThat(docker.commands.get(2)).isEqualTo(remove);
+        assertThat(docker.commands.get(2)).isEqualTo(EMPTY_P1);
         assertThat(Files.exists(work, LinkOption.NOFOLLOW_LINKS)).isFalse();
     }
 
@@ -270,7 +370,8 @@ class HostedSandboxTest {
     void janitorKeepsTheExecutorsSafetyFloor() {
         var command = HostedSandbox.janitorCommand("ctd-janitor-p", IMAGE, Path.of("/x/test-work/p"));
         var flags = Set.of("--rm", "--pull=never", "--network=none", "--user=10002:10002", "--cap-drop=ALL",
-                "--security-opt=no-new-privileges", "--read-only", "--log-driver=none", "--entrypoint=find");
+                "--security-opt=no-new-privileges", "--read-only", "--log-driver=none", "--entrypoint=find",
+                "--pids-limit=" + HostedSandbox.JANITOR_PIDS_LIMIT, "--memory=" + HostedSandbox.JANITOR_MEMORY);
         var options = command.subList(2, command.indexOf(IMAGE));
         var mounts = new ArrayList<String>();
         for (int i = 0; i < options.size(); i++) {
@@ -335,6 +436,66 @@ class HostedSandboxTest {
             Thread.interrupted();
         }
         assertThat(sandbox.testDockerHealthy()).isTrue();
+    }
+
+    @Test
+    void healthCheckTriesOnceMoreBeforeDeclaringTheTestDockerLost() {
+        var docker = new RecordingDocker();
+        var sandbox = sandbox(ISOLATED, docker);
+        var calls = new AtomicInteger();
+        // One stalled exec is not a lost test Docker.
+        docker.answer = command -> calls.getAndIncrement() == 0
+                ? new HostedSandbox.Result(-1, "timed out after 10 s") : new HostedSandbox.Result(0, "");
+        assertThat(sandbox.testDockerHealthy()).isTrue();
+        assertThat(docker.commands).hasSize(3);
+
+        docker.commands.clear();
+        docker.answer = command -> new HostedSandbox.Result(1, "Cannot connect to the Docker daemon");
+        assertThat(sandbox.testDockerHealthy()).isFalse();
+        assertThat(docker.commands).as("two tries, each stopping at its first failure").hasSize(2);
+        assertThat(docker.timeouts).allMatch(timeout -> timeout.compareTo(Duration.ofSeconds(10)) <= 0);
+    }
+
+    @Test
+    void interruptedHealthCheckIsNotRetried() {
+        var docker = new RecordingDocker();
+        var sandbox = sandbox(ISOLATED, docker);
+        docker.answer = command -> {
+            Thread.currentThread().interrupt();
+            return new HostedSandbox.Result(-1, "interrupted");
+        };
+        try {
+            assertThat(sandbox.testDockerHealthy()).isFalse();
+            assertThat(docker.commands).hasSize(1);
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    void slotsCommandPrintsOnlyTheAllowedSlots() throws Exception {
+        Path isolated = bootstrap("isolated.json", ISOLATED);
+        Path off = bootstrap("off.json", TestSandbox.DEFAULT);
+        assertThat(HostedSandbox.slots(isolated, "2")).isEqualTo(1);
+        assertThat(HostedSandbox.slots(isolated, "1")).isEqualTo(1);
+        assertThat(HostedSandbox.slots(off, "2")).isEqualTo(2);
+        assertThat(HostedSandbox.slots(off, "1")).isEqualTo(1);
+        for (String requested : Arrays.asList("0", "3", "", " 2", null)) {
+            assertThatThrownBy(() -> HostedSandbox.slots(off, requested)).as(String.valueOf(requested))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessage("Slots per worker must be 1 or 2");
+        }
+        Path broken = Files.writeString(exchange.resolve("broken.json"), "{\"registrationCredential\":\"secret-value\"");
+        assertThatThrownBy(() -> HostedSandbox.slots(broken, "2")).isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Cannot read hosted worker bootstrap");
+        assertThatThrownBy(() -> HostedSandbox.slots(exchange.resolve("missing.json"), "2"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessage("Cannot read hosted worker bootstrap");
+    }
+
+    private Path bootstrap(String name, TestSandbox settings) throws IOException {
+        var hosted = new DistributionWorkerConfig.Hosted(ID, "session", "credential", "reconnect", "pool", "key",
+                "pool-secret", IMAGE, exchange, settings, Map.of());
+        return Files.writeString(exchange.resolve(name), DistributionJson.toJson(hosted));
     }
 
     @Test

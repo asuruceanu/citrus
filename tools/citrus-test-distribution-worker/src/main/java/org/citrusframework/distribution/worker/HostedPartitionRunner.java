@@ -60,6 +60,8 @@ class HostedPartitionRunner implements PartitionRunner {
      * its own name.
      */
     static final int MAX_FORK_TEMP_PATH = 64;
+    /** The executor's cache, on its private {@code /tmp}. */
+    private static final Path EXECUTOR_CACHE = Path.of("/tmp/ctd-cache");
     private static final Pattern NOT_IN_DOCKER_NAME = Pattern.compile("[^A-Za-z0-9_.-]");
     /** Keeps {@code /ctd-work/<prefix>-<16 hex>/tmp/cdtmp-<13 hex>} within {@link #MAX_FORK_TEMP_PATH}. */
     private static final int MAX_WORK_FOLDER_PREFIX = 12;
@@ -412,12 +414,17 @@ class HostedPartitionRunner implements PartitionRunner {
      * The executor's worker settings. With Docker on, {@code TMPDIR} is the partition directory's {@code tmp}, shared
      * with the test Docker; forked test JVMs then keep their temp files there, so bind mounts of them resolve.
      */
-    static DistributionWorkerConfig executorConfig(String tmpdir) {
-        var builder = DistributionWorkerConfig.builder().cacheDir(Path.of("/tmp/ctd-cache"));
+    static DistributionWorkerConfig executorConfig(Path cacheDir, String tmpdir) {
+        var builder = DistributionWorkerConfig.builder().cacheDir(cacheDir);
         if (tmpdir != null && !tmpdir.isBlank()) {
             builder.forkTempDir(Path.of(tmpdir));
         }
         return builder.build();
+    }
+
+    /** The executor's cache, whose forked partitions get their temp directories in the configured place. */
+    static WorkerFileCache openExecutorCache(DistributionWorkerConfig config) {
+        return WorkerFileCache.open(config.cacheDir(), false, 0, config.forkTempDir());
     }
 
     /** Inside the disposable workload container. Its cache and forked JVM are private to this attempt. */
@@ -435,8 +442,8 @@ class HostedPartitionRunner implements PartitionRunner {
             }
         }
         var assignment = DistributionJson.fromJson(Files.readString(input.resolve("assignment.json")), PartitionAssignPayload.class);
-        var config = executorConfig(System.getenv("TMPDIR"));
-        try (var cache = WorkerFileCache.open(config.cacheDir(), false, 0, config.forkTempDir());
+        var config = executorConfig(EXECUTOR_CACHE, System.getenv("TMPDIR"));
+        try (var cache = openExecutorCache(config);
              var events = Files.newBufferedWriter(output.resolve("events.jsonl"))) {
             PartitionBlobs files = new PartitionBlobs() {
                 public Path ensureCached(ArtifactRef artifact, WorkerInputMetrics metrics) throws IOException {
