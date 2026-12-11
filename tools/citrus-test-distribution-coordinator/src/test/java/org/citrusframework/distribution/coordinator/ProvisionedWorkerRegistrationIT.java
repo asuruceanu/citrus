@@ -114,6 +114,20 @@ class ProvisionedWorkerRegistrationIT {
     }
 
     @Test
+    void receiptCarriesSandboxAndLabels() throws Exception {
+        var sandbox = new org.citrusframework.distribution.model.TestSandbox("isolated", null, null, null, null, null);
+        registerOnNewRevision(Map.of("os", "linux", "docker", "true", "team", "payments"), sandbox, null,
+                Map.of("os", "linux"), registered -> {
+            var receipt = DistributionJson.mapper().readTree(registered.receipt());
+            assertThat(receipt.path("testSandbox").path("docker").asString()).isEqualTo("isolated");
+            assertThat(receipt.path("testSandbox").path("network").asString()).isEqualTo("outbound");
+            assertThat(DistributionJson.mapper().convertValue(receipt.path("labels"), Map.class))
+                    .isEqualTo(Map.of("team", "payments"));
+            assertThat(receipt.path("maxSlotsPerWorker").asString()).isEqualTo("1");
+        });
+    }
+
+    @Test
     void registrationRecordsBuiltInCapabilities() throws Exception {
         registerOnNewRevision(Map.of("os", "linux"), null,
                 Map.of("os", "linux", "jdk", "21", "citrus.workspace.v1", "true"), registered -> {
@@ -165,7 +179,7 @@ class ProvisionedWorkerRegistrationIT {
 
     private record Registered(DistributionCoordinatorServer server, String session, String bystander,
                               String reservationId, String operationId, WorkerWsMessage reply, String jdbcUrl,
-                              String jdbcUser, String jdbcPassword) {
+                              String jdbcUser, String jdbcPassword, String receipt) {
         boolean suspended() throws Exception {
             try (var conn = java.sql.DriverManager.getConnection(jdbcUrl, jdbcUser == null ? "SA" : jdbcUser,
                     jdbcPassword == null ? "" : jdbcPassword);
@@ -184,6 +198,12 @@ class ProvisionedWorkerRegistrationIT {
     /** Registers one worker that advertises the given capabilities on a new on-demand pool revision. */
     private void registerOnNewRevision(Map<String, String> declared, Map<String, String> required,
                                        Map<String, String> advertised, RegisteredCheck check) throws Exception {
+        registerOnNewRevision(declared, null, required, advertised, check);
+    }
+
+    private void registerOnNewRevision(Map<String, String> declared, org.citrusframework.distribution.model.TestSandbox sandbox,
+                                       Map<String, String> required, Map<String, String> advertised,
+                                       RegisteredCheck check) throws Exception {
         var services = Files.createDirectories(root.resolve("META-INF/services"));
         Files.writeString(services.resolve("org.citrusframework.distribution.provisioning.WorkerProvisioner"), FakeWorkerProvisioner.class.getName());
         var config = AuthenticatedTestCluster.configuration().port(0).clock(() -> 1000L).cacheDir(root.resolve("blobs"))
@@ -194,7 +214,7 @@ class ProvisionedWorkerRegistrationIT {
             db.initialize();
             db.insertAgentPool(new AgentPoolRecord("pool", "Managed", Map.of(), 1, 1, 1), key.stored(),
                     new JdbcWorkerReservationStore.Configuration("fake", declared,
-                            Map.of("registrationKeyId", key.stored().metadata().keyId()), 1, 600_000, null));
+                            Map.of("registrationKeyId", key.stored().metadata().keyId()), 1, 600_000, sandbox));
         }
         ClassLoader parent = Thread.currentThread().getContextClassLoader();
         try (var providers = new URLClassLoader(new java.net.URL[]{root.toUri().toURL()}, parent)) {
@@ -223,7 +243,7 @@ class ProvisionedWorkerRegistrationIT {
                         "local", id, session, credential, RegistrationKeyCrypto.generateSecret().sha256Hex());
                 var reply = frame(server, key, WorkerWsMessage.WORKER_REGISTER, registration);
                 check.verify(new Registered(server, session, bystander, id, slot.operationId(), reply, config.jdbcUrl(),
-                        config.jdbcUsername(), config.jdbcPassword()));
+                        config.jdbcUsername(), config.jdbcPassword(), receipt.body()));
             }
         } finally {
             Thread.currentThread().setContextClassLoader(parent);

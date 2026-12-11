@@ -55,6 +55,7 @@ public final class DistributionCoordinatorConfig {
     private final boolean allowInsecureHttp;
     private final long keyRevocationGraceMs;
     private final long poolDriftGraceMs;
+    private final long testDockerRegistrationWindowMs;
     private final long usageSampleIntervalMs;
     private final long usageRetentionMs;
     private final LongSupplier clock;
@@ -103,6 +104,7 @@ public final class DistributionCoordinatorConfig {
         this.allowInsecureHttp = builder.allowInsecureHttp;
         this.keyRevocationGraceMs = builder.keyRevocationGraceMs;
         this.poolDriftGraceMs = builder.poolDriftGraceMs;
+        this.testDockerRegistrationWindowMs = builder.testDockerRegistrationWindowMs;
         this.usageSampleIntervalMs = builder.usageSampleIntervalMs;
         this.usageRetentionMs = builder.usageRetentionMs;
         this.clock = builder.clock;
@@ -208,6 +210,11 @@ public final class DistributionCoordinatorConfig {
         return poolDriftGraceMs;
     }
 
+    /** Registration window for hosted workers whose revision enables Docker for tests. */
+    public long testDockerRegistrationWindowMs() {
+        return testDockerRegistrationWindowMs;
+    }
+
     public long usageSampleIntervalMs() {
         return usageSampleIntervalMs;
     }
@@ -271,6 +278,10 @@ public final class DistributionCoordinatorConfig {
         private boolean allowInsecureHttp = DistributionSettings.isAllowInsecureHttp();
         private long keyRevocationGraceMs = 3_600_000L;
         private long poolDriftGraceMs = 14_400_000L;
+        private long testDockerRegistrationWindowMs = DistributionSettings.getLong(
+                DistributionSettings.COORDINATOR_TEST_DOCKER_REGISTRATION_WINDOW_MS_PROPERTY,
+                DistributionSettings.COORDINATOR_TEST_DOCKER_REGISTRATION_WINDOW_MS_ENV,
+                DistributionSettings.DEFAULT_COORDINATOR_TEST_DOCKER_REGISTRATION_WINDOW_MS);
         private long usageSampleIntervalMs = 15_000L;
         private long usageRetentionMs = 604_800_000L;
         private LongSupplier clock = System::currentTimeMillis;
@@ -376,6 +387,14 @@ public final class DistributionCoordinatorConfig {
                 throw new IllegalArgumentException("Invalid poolDriftGraceMs");
             }
             this.poolDriftGraceMs = poolDriftGraceMs;
+            return this;
+        }
+
+        public Builder testDockerRegistrationWindowMs(long testDockerRegistrationWindowMs) {
+            if (testDockerRegistrationWindowMs <= 0) {
+                throw new IllegalArgumentException("Invalid testDockerRegistrationWindowMs");
+            }
+            this.testDockerRegistrationWindowMs = testDockerRegistrationWindowMs;
             return this;
         }
 

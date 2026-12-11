@@ -3663,6 +3663,68 @@ class SessionCoordinatorTest {
         verifySiblingPlacement();
     }
 
+    /** Reports the sign-in token expiry the test sets, so the window cap can be exercised. */
+    public static final class ExpiringIdentityProvisioner extends FakeWorkerProvisioner {
+        static final AtomicLong TOKEN_EXPIRES_AT = new AtomicLong();
+
+        @Override
+        public java.util.Optional<Identity> verifyIdentity(WorkerReservation.Lookup lookup, String assertion) {
+            return super.verifyIdentity(lookup, assertion).map(identity -> new Identity(identity.handle(),
+                    identity.attempt(), Instant.ofEpochMilli(TOKEN_EXPIRES_AT.get())));
+        }
+    }
+
+    @Test
+    void registrationWindowFollowsTheSandbox() throws Exception {
+        long now = fixtureClock.get();
+        var isolated = new org.citrusframework.distribution.model.TestSandbox("isolated", null, null, null, null, null);
+        var off = new org.citrusframework.distribution.model.TestSandbox("off", null, null, null, null, null);
+        assertThat(registrationExpiry(isolated, now + 600_000)).isEqualTo(now + 180_000);
+        assertThat(registrationExpiry(off, now + 600_000)).isEqualTo(now + 60_000);
+        assertThat(registrationExpiry(isolated, now + 90_000)).isEqualTo(now + 90_000);
+    }
+
+    private long registrationExpiry(org.citrusframework.distribution.model.TestSandbox sandbox, long tokenExpiresAt)
+            throws Exception {
+        String url = newDatabaseUrl();
+        var local = new JdbcDistributionStore(url, username(), password());
+        local.initialize();
+        var key = AgentPoolRegistry.issueKey("pool", "", 1);
+        local.insertAgentPool(new AgentPoolRecord("pool", "Hosted", Map.of(), 1, 1, 1), key.stored(),
+                new JdbcWorkerReservationStore.Configuration("fake", Map.of("os", "linux"),
+                        Map.of("registrationKeyId", key.stored().metadata().keyId()), 1, 600_000, sandbox));
+        var services = java.nio.file.Files.createDirectories(tempDir.resolve("window-" + UUID.randomUUID()).resolve("META-INF/services"));
+        java.nio.file.Files.writeString(services.resolve("org.citrusframework.distribution.provisioning.WorkerProvisioner"),
+                ExpiringIdentityProvisioner.class.getName());
+        ExpiringIdentityProvisioner.TOKEN_EXPIRES_AT.set(tokenExpiresAt);
+        try (var loader = new java.net.URLClassLoader(new java.net.URL[]{services.getParent().getParent().toUri().toURL()},
+                getClass().getClassLoader())) {
+            var config = DistributionCoordinatorConfig.builder().clock(fixtureClock::get)
+                    .poolUseGrants(Map.of("pool", Set.of("launcher"))).build();
+            var windowed = new SessionCoordinator(config, local, new CoordinatorEventStreamHub(local),
+                    WorkerProvisionerRegistry.load(loader));
+            createdCoordinators.add(windowed);
+            createdStores.add(local);
+            String session = windowed.createSession(new CreateSessionRequest("citrus", "main", "abc", List.of(), 1, 1)).sessionId();
+            long now = fixtureClock.get();
+            var ledger = local.workerReservations();
+            ledger.bindSession(session, "pool", 1, "launcher", "verifier", now + 60_000, now);
+            local.provisioningAudit().open("operation", "pool", session, "launcher", "DEMAND", now);
+            assertThat(ledger.reserve("r", session, "operation", "ACCEPTED", Map.of(), now)).isTrue();
+            assertThat(ledger.claimDispatch("r", now)).isTrue();
+            ledger.observe("r", "queued", new WorkerReservation.Result(WorkerReservation.State.QUEUED, "job", "",
+                    Instant.ofEpochMilli(now)));
+            windowed.exchangeWorkerIdentity(new SessionCoordinator.WorkerBinding("pool", key.stored().metadata().keyId()),
+                    "r", "test-identity-job");
+            try (var conn = java.sql.DriverManager.getConnection(url, username(), password());
+                 var stmt = conn.prepareStatement("SELECT registration_expires_at FROM dist_worker_reservations WHERE reservation_id='r'");
+                 var rows = stmt.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                return rows.getLong(1);
+            }
+        }
+    }
+
     private SessionCoordinator.WorkerBinding configureShardPools(int slots) throws Exception {
         var key = AgentPoolRegistry.issueKey("pool", "", 1);
         var configuration = new JdbcWorkerReservationStore.Configuration("fake", Map.of(), Map.of("maxSlotsPerWorker", Integer.toString(slots)), 1, 600_000, null);
