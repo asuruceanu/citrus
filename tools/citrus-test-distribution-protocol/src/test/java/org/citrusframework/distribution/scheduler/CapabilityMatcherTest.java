@@ -161,4 +161,26 @@ class CapabilityMatcherTest {
         assertThat(CapabilityMatcher.matchesPool(null, Map.of())).isTrue();
         assertThat(CapabilityMatcher.matchesPool(Map.of(), null)).isTrue();
     }
+
+    @Test
+    void managedMatchingSkipsBuiltInsUntilAWorkerReportedThem() {
+        var declared = Map.of("os", "linux", "docker", "true");
+        assertThat(CapabilityMatcher.matchesManaged(Map.of("jdk", "25", "docker", "true"), declared, null)).isTrue();
+        assertThat(CapabilityMatcher.matchesManaged(Map.of("jdk", "25"), declared, Map.of("jdk", "21"))).isFalse();
+        assertThat(CapabilityMatcher.matchesManaged(Map.of("gpu", "true"), declared, Map.of("jdk", "21"))).isFalse();
+        // revisions saved before the upgrade declare jdk themselves
+        assertThat(CapabilityMatcher.matchesManaged(Map.of("jdk", "21"), Map.of("jdk", "21"), null)).isTrue();
+    }
+
+    @Test
+    void labelsExcludeMeasuredAndBuiltInKeys() {
+        assertThat(CapabilityMatcher.labels(Map.of("os", "linux", "docker", "true", "jdk", "21",
+                "citrus.workspace.v1", "true", "team", "payments"))).isEqualTo(Map.of("team", "payments"));
+    }
+
+    @Test
+    void builtInsKeepOnlyWorkerReportedEntries() {
+        assertThat(CapabilityMatcher.builtIns(Map.of("os", "linux", "jdk", "21", "team", "x")))
+                .isEqualTo(Map.of("jdk", "21"));
+    }
 }

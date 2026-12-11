@@ -50,6 +50,10 @@ public final class DistributionSettings {
     public static final String ENABLED_PROPERTY = "citrus.test.distribution.enabled";
     public static final String ENABLED_ENV = "CITRUS_DIST_ENABLED";
 
+    /** Comma-separated capabilities a module's tests need from their worker; a bare key means {@code true}. */
+    public static final String REQUIRES_PROPERTY = "citrus.test.distribution.requires";
+    public static final String REQUIRES_ENV = "CITRUS_DIST_REQUIRES";
+
     public static final String ROLE_PROPERTY = "citrus.test.distribution.role";
     public static final String ROLE_WORKER = "worker";
     public static final String ROLE_COORDINATOR = "coordinator";
@@ -911,5 +915,17 @@ public final class DistributionSettings {
             parsed.put(key, value);
         }
         return parsed;
+    }
+
+    /**
+     * Parses a module's capability requirements; blank or {@code none} means no requirements.
+     *
+     * @throws IllegalArgumentException if any entry has an invalid key or value
+     */
+    public static Map<String, String> parseRequires(String raw) {
+        if (raw == null || raw.isBlank() || "none".equals(raw.trim())) {
+            return Map.of();
+        }
+        return parseStrictCapabilitiesCsv(raw);
     }
 }

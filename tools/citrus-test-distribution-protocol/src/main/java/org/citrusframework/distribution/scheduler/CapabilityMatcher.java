@@ -116,11 +116,69 @@ public final class CapabilityMatcher {
     }
 
     /** Capabilities every worker reports about its own runtime, rather than ones a pool owner vouches for. */
-    static boolean isWorkerReported(String key) {
+    public static boolean isWorkerReported(String key) {
         return key != null && ("jdk".equals(key) || key.startsWith(WORKSPACE_CAPABILITY_PREFIX));
     }
 
     private static final String WORKSPACE_CAPABILITY_PREFIX = "citrus.workspace.";
+
+    /** Capabilities a worker measures on its host; they are never declared as pool labels. */
+    public static final Set<String> MEASURED_KEYS = Set.of("os", "arch", "cpuCores", "memoryMb", "docker");
+
+    /** The declared entries that are neither measured nor reported by the worker: the pool's own labels. */
+    public static Map<String, String> labels(Map<String, String> declared) {
+        Map<String, String> labels = new LinkedHashMap<>();
+        if (declared != null) {
+            declared.forEach((key, value) -> {
+                if (!MEASURED_KEYS.contains(key) && !isWorkerReported(key)) {
+                    labels.put(key, value);
+                }
+            });
+        }
+        return labels;
+    }
+
+    /** The worker-reported entries of the given capabilities. */
+    public static Map<String, String> builtIns(Map<String, String> capabilities) {
+        Map<String, String> builtIns = new LinkedHashMap<>();
+        if (capabilities != null) {
+            capabilities.forEach((key, value) -> {
+                if (isWorkerReported(key)) {
+                    builtIns.put(key, value);
+                }
+            });
+        }
+        return builtIns;
+    }
+
+    /**
+     * Whether a managed pool may run work with these requirements. Declared keys are compared with the declaration;
+     * built-in keys that are not declared are skipped while no worker has reported them yet
+     * ({@code observedBuiltIns == null}) and compared with the observed values afterwards; anything else is unmet.
+     */
+    public static boolean matchesManaged(Map<String, String> required, Map<String, String> declared,
+                                         Map<String, String> observedBuiltIns) {
+        if (required == null || required.isEmpty()) {
+            return true;
+        }
+        for (Map.Entry<String, String> entry : required.entrySet()) {
+            String key = entry.getKey();
+            String declaredValue = declared == null ? null : declared.get(key);
+            if (declaredValue != null) {
+                if (!matchesRequirement(key, entry.getValue(), declaredValue)) {
+                    return false;
+                }
+            } else if (isWorkerReported(key)) {
+                if (observedBuiltIns != null
+                        && !matchesRequirement(key, entry.getValue(), observedBuiltIns.get(key))) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
 
     public static boolean matches(Map<String, String> requiredCapabilities, Map<String, String> workerCapabilities) {
         if (requiredCapabilities == null || requiredCapabilities.isEmpty()) {
