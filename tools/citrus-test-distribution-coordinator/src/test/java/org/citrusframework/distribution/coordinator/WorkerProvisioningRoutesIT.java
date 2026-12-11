@@ -203,6 +203,27 @@ class WorkerProvisioningRoutesIT extends AccountHttpFixture {
     }
 
     @Test
+    void draftCheckValidatesAnEmptyCapabilitySetAgainstTheSandbox() throws Exception {
+        withFakeProvider(() -> {
+            try (var server = new DistributionCoordinatorServer(config())) {
+                server.start();
+                var admin = adminHeaders(server);
+                String body = """
+                        {"providerId":"fake","testSandbox":{"docker":"isolated"},"settings":{},"maxConcurrentWorkers":1}
+                        """;
+                var draft = browser("POST", "/api/v1/provisioning/validate", admin[0], body, json(admin));
+                assertThat(draft.statusCode()).as(draft.body()).isEqualTo(400);
+                assertThat(draft.body()).contains("Declare docker when Docker for tests is on");
+                var unknown = browser("POST", "/api/v1/agent-pools/missing-pool/provisioning/validate", admin[0],
+                        body, json(admin));
+                assertThat(unknown.statusCode()).as(unknown.body()).isEqualTo(400);
+                assertThat(unknown.body()).contains("Unknown worker pool: missing-pool");
+            }
+            return null;
+        });
+    }
+
+    @Test
     void rejectsInconsistentDockerSettings() throws Exception {
         withFakeProvider(() -> {
             try (var server = new DistributionCoordinatorServer(config())) {

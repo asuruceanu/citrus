@@ -21,7 +21,6 @@ import java.util.Map;
 
 import io.vertx.ext.web.Router;
 import io.vertx.ext.web.RoutingContext;
-import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.model.BuildSessionResponse;
 import org.citrusframework.distribution.model.SessionStatus;
 import org.citrusframework.distribution.model.TestSandbox;
@@ -56,7 +55,7 @@ record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoo
         router.get(sessions + "/placement").handler(ctx -> http.respond(ctx, 200,
                 () -> coordinator.provisioning.receipt(ctx.pathParam("sessionId"))));
         router.post(sessions + "/resume").handler(ctx -> http.respond(ctx, 200, () -> {
-            var request = DistributionJson.fromJson(ctx.body().asString(), Resume.class);
+            var request = RequestJson.parse(ctx.body().asString(), Resume.class);
             String session = ctx.pathParam("sessionId");
             synchronized (coordinator) {
                 var ledger = coordinator.store().workerReservations();
@@ -91,7 +90,7 @@ record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoo
             synchronized (coordinator) {
                 http.verifyOwner(ctx);
                 coordinator.provisioning.notice(ctx.pathParam("sessionId"), ctx.pathParam("submissionId"),
-                        DistributionJson.fromJson(ctx.body().asString(), WorkerDemandRequest.class));
+                        RequestJson.parse(ctx.body().asString(), WorkerDemandRequest.class));
                 return Map.of("received", true);
             }
         }));
@@ -126,7 +125,7 @@ record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoo
         router.post(pool + "/validate").handler(ctx -> http.respond(ctx, 200, () -> validate(ctx)));
         router.post("/api/v1/provisioning/validate").handler(ctx -> http.respond(ctx, 200, () -> validate(ctx)));
         router.put(pool).handler(ctx -> http.respond(ctx, 200, () -> {
-            var binding = DistributionJson.fromJson(ctx.body().asString(), Binding.class);
+            var binding = RequestJson.parse(ctx.body().asString(), Binding.class);
             Configuration validated = configuration(coordinator.providers, binding,
                     declaredCapabilities(ctx, binding));
             return coordinator.configurePool(ctx.pathParam("poolId"), binding.expectedRevision(), validated);
@@ -135,11 +134,11 @@ record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoo
 
     private Object validate(RoutingContext ctx) {
         if (http.identity(ctx).machine()) throw new JdbcBrowserSessionStore.Forbidden();
-        var binding = DistributionJson.fromJson(ctx.body().asString(), Binding.class);
+        var binding = RequestJson.parse(ctx.body().asString(), Binding.class);
         binding.slotLimit();
         var provider = coordinator.providers.require(binding.providerId());
         var declared = declaredCapabilities(ctx, binding);
-        if (declared != null) validatePoolCapabilities(declared, binding.testSandbox());
+        validatePoolCapabilities(declared, binding.testSandbox());
         var audit = coordinator.store().provisioningAudit();
         String operation = audit.beginValidation(ctx.pathParam("poolId"), http.identity(ctx).owner(), now());
         var report = provider.checkConfiguration(binding.settings());
@@ -147,11 +146,15 @@ record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoo
         return "true".equals(ctx.request().getParam("details")) ? report : report.errors();
     }
 
-    /** The capabilities a save would store: the binding's own, else the pool's current ones (none for a draft). */
+    /**
+     * The capabilities a save would store: the binding's own, else the pool's current ones (none for a draft).
+     * An unknown pool is rejected here the way the save rejects it.
+     */
     private Map<String, String> declaredCapabilities(RoutingContext ctx, Binding binding) {
-        if (binding.capabilities() != null) return binding.capabilities();
         String poolId = ctx.pathParam("poolId");
-        return poolId == null ? null : coordinator.poolCapabilities(poolId);
+        var current = poolId == null ? Map.<String, String>of() : coordinator.poolCapabilities(poolId);
+        if (current == null) throw new IllegalArgumentException("Unknown worker pool: " + poolId);
+        return binding.capabilities() != null ? binding.capabilities() : current;
     }
 
     static void validatePoolCapabilities(Map<String, String> declared, TestSandbox sandbox) {
