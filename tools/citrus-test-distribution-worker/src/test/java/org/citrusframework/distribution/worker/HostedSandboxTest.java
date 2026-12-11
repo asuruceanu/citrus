@@ -46,19 +46,29 @@ class HostedSandboxTest {
     @TempDir
     Path exchange;
 
-    /** Records every command and answers with the scripted result, or success with no output. */
+    /**
+     * Records every command and answers with the scripted result, or success with no output. Each command advances
+     * the clock by the time it takes, 1 s unless scripted; one that takes at least its timeout advances the clock by
+     * the timeout and fails like a timed-out Docker CLI.
+     */
     static final class RecordingDocker implements HostedSandbox.Docker {
+        static final Duration FOREVER = Duration.ofDays(1);
         final List<List<String>> commands = Collections.synchronizedList(new ArrayList<>());
+        final List<Duration> timeouts = Collections.synchronizedList(new ArrayList<>());
         final AtomicLong clock = new AtomicLong();
         Function<List<String>, HostedSandbox.Result> answer = command -> new HostedSandbox.Result(0, "");
-
-        final List<Duration> timeouts = Collections.synchronizedList(new ArrayList<>());
+        Function<List<String>, Duration> takes = command -> Duration.ofSeconds(1);
 
         @Override
         public HostedSandbox.Result output(List<String> command, Duration timeout) {
             commands.add(List.copyOf(command));
             timeouts.add(timeout);
-            clock.addAndGet(Duration.ofSeconds(1).toNanos());
+            Duration duration = takes.apply(command);
+            if (duration.compareTo(timeout) >= 0) {
+                clock.addAndGet(timeout.toNanos());
+                return new HostedSandbox.Result(-1, "timed out after " + timeout.toSeconds() + " s");
+            }
+            clock.addAndGet(duration.toNanos());
             return answer.apply(command);
         }
     }
@@ -105,8 +115,15 @@ class HostedSandboxTest {
 
         assertThat(docker.commands.get(0)).isEqualTo(List.of("docker", "network", "create", "ctd-" + ID));
         List<String> run = docker.commands.get(1);
-        assertThat(run.subList(0, 9)).containsExactly("docker", "run", "-d", "--name", "ctd-test-docker-" + ID,
-                "--network", "ctd-" + ID, "--network-alias", "test-docker");
+        assertThat(run).containsExactly("docker", "run", "-d", "--name", "ctd-test-docker-" + ID,
+                "--network", "ctd-" + ID, "--network-alias", "test-docker", "--pull=never", "--user=10003:10003",
+                "--security-opt=seccomp=unconfined", "--security-opt=apparmor=unconfined",
+                "--security-opt=systempaths=unconfined", "--device=/dev/fuse", "--device=/dev/net/tun",
+                "--memory=2048m",
+                "--mount", "type=volume,src=ctd-test-docker-" + ID + "-data,dst=/home/rootless/.local/share/docker",
+                "--mount", "type=bind,src=" + exchange.resolve("test-work") + ",dst=/ctd-work",
+                "--entrypoint=/usr/local/bin/ctd-test-docker", IMAGE);
+        // The exact command above is the contract; these name what it must never contain.
         assertThat(run).containsAll(HostedSandbox.ENGINE_FLAGS)
                 .contains("--memory=2048m", "--user=10003:10003")
                 .containsSubsequence("--mount", "type=bind,src=" + exchange.resolve("test-work") + ",dst=/ctd-work")
@@ -251,8 +268,8 @@ class HostedSandboxTest {
                 .hasMessageContaining("within 150 s")
                 .hasMessageContaining("running exit=0")
                 .hasMessageContaining("daemon still starting");
-        assertThat(docker.clock.get()).isGreaterThanOrEqualTo(Duration.ofSeconds(150).toNanos())
-                .isLessThan(Duration.ofSeconds(160).toNanos());
+        assertThat(docker.clock.get()).isGreaterThanOrEqualTo(Duration.ofSeconds(140).toNanos())
+                .isLessThanOrEqualTo(Duration.ofSeconds(150).toNanos());
         assertThat(docker.timeouts).allMatch(timeout -> timeout.compareTo(Duration.ofSeconds(60)) <= 0);
         assertThat(docker.commands.stream().filter(HostedSandboxTest::isHealthCheck).count()).isGreaterThan(1);
     }
@@ -274,18 +291,68 @@ class HostedSandboxTest {
     }
 
     @Test
-    void deadlineBoundsTheWholeStart() {
+    void startEndsWithinTheDeadlineWhenEveryCheckHangs() {
         var docker = new RecordingDocker();
-        docker.answer = command -> {
-            if (command.get(1).equals("network")) docker.clock.addAndGet(Duration.ofSeconds(140).toNanos());
-            return new HostedSandbox.Result(isHealthCheck(command) ? 1 : 0, "");
-        };
+        docker.takes = command -> command.get(1).equals("network") || command.get(1).equals("run")
+                ? Duration.ofSeconds(1) : RecordingDocker.FOREVER;
+
+        assertThatThrownBy(() -> sandbox(ISOLATED, docker).start()).isInstanceOf(HostedSandbox.Unavailable.class)
+                .hasMessageContaining("failed its health check within 150 s");
+
+        assertThat(docker.clock.get()).isLessThanOrEqualTo(Duration.ofSeconds(150).toNanos());
+        // The checks near the end get only the time left, not their full timeout.
+        assertThat(docker.timeouts).anyMatch(timeout -> timeout.compareTo(Duration.ZERO) > 0
+                && timeout.compareTo(Duration.ofSeconds(10)) < 0);
+        // The evidence reuses the last inspect: inspect, then logs, with no second inspect.
+        List<List<String>> last = docker.commands.subList(docker.commands.size() - 3, docker.commands.size());
+        assertThat(last).extracting(command -> command.get(1)).containsExactly("exec", "inspect", "logs");
+    }
+
+    @Test
+    void startEndsWithinTheDeadlineWhenOnlyTheTcpCheckHangs() {
+        var docker = new RecordingDocker();
+        docker.takes = command -> String.join(" ", command).contains("tcp://localhost:2375")
+                || command.get(1).equals("inspect") || command.get(1).equals("logs")
+                ? RecordingDocker.FOREVER : Duration.ofSeconds(1);
 
         assertThatThrownBy(() -> sandbox(ISOLATED, docker).start()).isInstanceOf(HostedSandbox.Unavailable.class)
                 .hasMessageContaining("within 150 s");
-        // The run after the slow network create gets only the time that is left.
-        assertThat(docker.timeouts.get(1)).isEqualTo(Duration.ofSeconds(9));
-        assertThat(docker.clock.get()).isLessThan(Duration.ofSeconds(160).toNanos());
+
+        assertThat(docker.clock.get()).isLessThanOrEqualTo(Duration.ofSeconds(150).toNanos());
+    }
+
+    @Test
+    void startEndsWithinTheDeadlineWhenTheEvidenceNeedsAFreshInspect() {
+        var docker = new RecordingDocker();
+        // Slow setup leaves 1 s for the first check, so the deadline passes before any inspect: the evidence
+        // inspects once, within its own allowance.
+        docker.takes = command -> switch (command.get(1)) {
+            case "network", "run" -> Duration.ofSeconds(59);
+            case "start" -> Duration.ofSeconds(21);
+            default -> RecordingDocker.FOREVER;
+        };
+        docker.answer = command -> command.get(1).equals("run") ? new HostedSandbox.Result(125,
+                "Conflict. The container name \"/ctd-test-docker-" + ID + "\" is already in use by container \"abc\".")
+                : new HostedSandbox.Result(0, "");
+
+        assertThatThrownBy(() -> sandbox(ISOLATED, docker).start()).isInstanceOf(HostedSandbox.Unavailable.class)
+                .hasMessageContaining("within 150 s");
+
+        assertThat(docker.commands).extracting(command -> command.get(1))
+                .containsExactly("network", "run", "start", "exec", "inspect", "logs");
+        assertThat(docker.timeouts.subList(3, 6)).containsExactly(Duration.ofSeconds(1), Duration.ofSeconds(5),
+                Duration.ofSeconds(5));
+        assertThat(docker.clock.get()).isEqualTo(Duration.ofSeconds(150).toNanos());
+    }
+
+    @Test
+    void hangingNetworkCreateFailsWithDockerOutput() {
+        var docker = new RecordingDocker();
+        docker.takes = command -> RecordingDocker.FOREVER;
+
+        assertThatThrownBy(() -> sandbox(OUTBOUND, docker).start()).isInstanceOf(HostedSandbox.Unavailable.class)
+                .hasMessageContaining("Could not create network ctd-" + ID).hasMessageContaining("timed out");
+        assertThat(docker.clock.get()).isEqualTo(Duration.ofSeconds(60).toNanos());
     }
 
     @Test

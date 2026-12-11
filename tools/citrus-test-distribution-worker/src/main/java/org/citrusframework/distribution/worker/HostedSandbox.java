@@ -62,6 +62,9 @@ final class HostedSandbox {
     private static final Duration POLL_INTERVAL = Duration.ofMillis(500);
     private static final Duration START_DEADLINE = Duration.ofSeconds(150);
     private static final Duration CHECK_TIMEOUT = Duration.ofSeconds(10);
+    /** Part of the start deadline kept for failure evidence: one inspect and one logs call of EVIDENCE_STEP each. */
+    private static final Duration EVIDENCE_STEP = Duration.ofSeconds(5);
+    private static final Duration EVIDENCE_ALLOWANCE = EVIDENCE_STEP.multipliedBy(2);
     private static final Duration COMMAND_TIMEOUT = Duration.ofSeconds(60);
     private static final Duration CLEAN_TIMEOUT = Duration.ofMinutes(2);
     private static final String DAEMON = "unix://" + DAEMON_SOCKET;
@@ -69,6 +72,7 @@ final class HostedSandbox {
     /** Only the supervisor creates entries in the work root, so test code cannot plant links there. */
     private static final Set<PosixFilePermission> SUPERVISOR_ONLY = PosixFilePermissions.fromString("rwxr-xr-x");
     private static final Set<PosixFilePermission> SHARED = PosixFilePermissions.fromString("rwxrwxrwx");
+    private static final Set<PosixFilePermission> PRIVATE = PosixFilePermissions.fromString("rwx------");
 
     /** Runs a Docker CLI command on the runner's engine. */
     interface Docker {
@@ -167,8 +171,10 @@ final class HostedSandbox {
     }
 
     /**
-     * Creates the network and starts the test Docker, reusing both when they already exist. Every command is bounded
-     * by the time left before the start deadline.
+     * Creates the network and starts the test Docker, reusing both when they already exist. Returns or throws within
+     * the start deadline (150 s), apart from the moment it takes to stop a timed-out Docker CLI: every command runs
+     * within the first 140 s and gets only the time left until then, and the last 10 s are reserved for the
+     * failure evidence (one {@code inspect} and one {@code logs}, 5 s each).
      */
     void start() throws IOException {
         String network = network();
@@ -176,30 +182,34 @@ final class HostedSandbox {
             return;
         }
         long begun = nanoTime.getAsLong();
-        Result created = call(List.of("docker", "network", "create", network), budget(begun, COMMAND_TIMEOUT, null));
-        if (created.exitCode() != 0 && !created.failedWith("network with name " + network + " already exists")) {
-            throw new Unavailable("Could not create network " + network + ": " + created.output().strip());
+        try {
+            Result created = call(List.of("docker", "network", "create", network), budget(begun, COMMAND_TIMEOUT));
+            if (created.exitCode() != 0 && !created.failedWith("network with name " + network + " already exists")) {
+                throw new Unavailable("Could not create network " + network + ": " + created.output().strip());
+            }
+            if (!settings.dockerEnabled()) {
+                return;
+            }
+            prepareWorkRoot();
+            String name = testDockerName();
+            Result started = call(testDockerCommand(name, network, image, workRoot(), settings),
+                    budget(begun, COMMAND_TIMEOUT));
+            if (started.failedWith("container name \"/" + name + "\" is already in use")) {
+                started = call(List.of("docker", "start", name), budget(begun, COMMAND_TIMEOUT));
+            }
+            if (started.exitCode() != 0) {
+                throw new Unavailable("Could not start test Docker " + name + ": " + started.output().strip());
+            }
+        } catch (DeadlineExceeded e) {
+            throw new Unavailable("Test sandbox did not start within " + startDeadline.toSeconds() + " s");
         }
-        if (!settings.dockerEnabled()) {
-            return;
-        }
-        prepareWorkRoot();
-        String name = testDockerName();
-        Result started = call(testDockerCommand(name, network, image, workRoot(), settings),
-                budget(begun, COMMAND_TIMEOUT, null));
-        if (started.failedWith("container name \"/" + name + "\" is already in use")) {
-            started = call(List.of("docker", "start", name), budget(begun, COMMAND_TIMEOUT, null));
-        }
-        if (started.exitCode() != 0) {
-            throw new Unavailable("Could not start test Docker " + name + ": " + started.output().strip());
-        }
-        awaitHealthy(name, begun);
+        awaitHealthy(testDockerName(), begun);
     }
 
     private void prepareWorkRoot() throws IOException {
         Path root = workRoot();
         if (!Files.exists(root, LinkOption.NOFOLLOW_LINKS)) {
-            Files.createDirectory(root);
+            Files.createDirectory(root, PosixFilePermissions.asFileAttribute(SUPERVISOR_ONLY));
         }
         if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) {
             throw new Unavailable("Test work root " + root + " is not a directory");
@@ -210,7 +220,8 @@ final class HostedSandbox {
     /**
      * Creates the working directory of one partition below {@link #workRoot()}, with a {@code tmp} directory inside.
      * Fails when any entry of that name exists, so a planted link is never followed. Only these two directories are
-     * writable by the test containers and the test Docker.
+     * writable by the test containers and the test Docker. Both start private and {@code tmp} is opened first, so
+     * {@code <name>} is never shared while {@code tmp} is not yet set.
      */
     Path createPartitionWorkDir(String name) throws IOException {
         if (name == null || !DOCKER_NAME.matcher(name).matches()) {
@@ -220,10 +231,10 @@ final class HostedSandbox {
         if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) {
             throw new IOException("Test work root " + root + " is not a directory");
         }
-        Path directory = Files.createDirectory(root.resolve(name));
-        Path tmp = Files.createDirectory(directory.resolve("tmp"));
-        setPermissions(directory, SHARED);
+        Path directory = Files.createDirectory(root.resolve(name), PosixFilePermissions.asFileAttribute(PRIVATE));
+        Path tmp = Files.createDirectory(directory.resolve("tmp"), PosixFilePermissions.asFileAttribute(PRIVATE));
         setPermissions(tmp, SHARED);
+        setPermissions(directory, SHARED);
         return directory;
     }
 
@@ -233,73 +244,90 @@ final class HostedSandbox {
 
     /** Whether the test Docker answers on its socket and on the TCP port that test containers use. */
     boolean testDockerHealthy() {
-        return healthy(CHECK_TIMEOUT, CHECK_TIMEOUT);
+        String name = testDockerName();
+        return succeeds(socketVersion(name), CHECK_TIMEOUT) && succeeds(tcpVersion(name), CHECK_TIMEOUT);
     }
 
-    private boolean healthy(Duration socketTimeout, Duration tcpTimeout) {
-        String name = testDockerName();
-        return succeeds(List.of("docker", "exec", name, "docker", "-H", DAEMON, "version"), socketTimeout)
-                && succeeds(List.of("docker", "exec", name, "docker", "-H", "tcp://localhost:" + TEST_DOCKER_PORT,
-                "version"), tcpTimeout);
+    private static List<String> socketVersion(String name) {
+        return List.of("docker", "exec", name, "docker", "-H", DAEMON, "version");
+    }
+
+    private static List<String> tcpVersion(String name) {
+        return List.of("docker", "exec", name, "docker", "-H", "tcp://localhost:" + TEST_DOCKER_PORT, "version");
     }
 
     private void awaitHealthy(String name, long begun) {
         boolean imported = false;
-        while (true) {
-            if (healthy(budget(begun, CHECK_TIMEOUT, name), budget(begun, CHECK_TIMEOUT, name))) {
-                // The engine answers. Proves it can also create and run a container without pulling.
-                imported = imported || succeeds(List.of("docker", "exec", name, "sh", "-c",
-                        "tar -C /usr/local/bin -c docker-init | docker -H " + DAEMON + " import - " + HEALTH_IMAGE),
-                        budget(begun, COMMAND_TIMEOUT, name));
-                if (imported && succeeds(List.of("docker", "exec", name, "docker", "-H", DAEMON, "run", "--rm",
-                        "--pull=never", "--network=none", HEALTH_IMAGE, "/docker-init", "--version"),
-                        budget(begun, COMMAND_TIMEOUT, name))) {
-                    return;
+        String state = null;
+        try {
+            while (true) {
+                // Each budget is taken right before its command, so no command runs past the work deadline.
+                if (succeeds(socketVersion(name), budget(begun, CHECK_TIMEOUT))
+                        && succeeds(tcpVersion(name), budget(begun, CHECK_TIMEOUT))) {
+                    // The engine answers. Proves it can also create and run a container without pulling.
+                    imported = imported || succeeds(List.of("docker", "exec", name, "sh", "-c",
+                            "tar -C /usr/local/bin -c docker-init | docker -H " + DAEMON + " import - " + HEALTH_IMAGE),
+                            budget(begun, COMMAND_TIMEOUT));
+                    if (imported && succeeds(List.of("docker", "exec", name, "docker", "-H", DAEMON, "run", "--rm",
+                            "--pull=never", "--network=none", HEALTH_IMAGE, "/docker-init", "--version"),
+                            budget(begun, COMMAND_TIMEOUT))) {
+                        return;
+                    }
                 }
+                // Without a restart policy a stopped test Docker never recovers. A failed inspect keeps the
+                // last known state as evidence.
+                Result inspected = inspect(name, budget(begun, CHECK_TIMEOUT));
+                if (inspected.exitCode() == 0 || state == null) {
+                    state = inspected.output().strip();
+                }
+                if (inspected.exitCode() == 0 && (state.startsWith("exited") || state.startsWith("dead"))) {
+                    throw unhealthy(name, "stopped", state);
+                }
+                pause(budget(begun, pollInterval));
             }
-            // Without a restart policy a stopped test Docker never recovers.
-            String state = state(name);
-            if (state.startsWith("exited") || state.startsWith("dead")) {
-                throw unhealthy(name, "stopped", state);
-            }
-            budget(begun, COMMAND_TIMEOUT, name);
-            pause();
+        } catch (DeadlineExceeded e) {
+            // The last known state is reused; the evidence fits in the reserved allowance.
+            throw unhealthy(name, "failed its health check within " + startDeadline.toSeconds() + " s",
+                    state != null ? state : inspect(name, EVIDENCE_STEP).output().strip());
+        }
+    }
+
+    /** Signals that the work part of the start deadline is used up. */
+    private static final class DeadlineExceeded extends RuntimeException {
+        DeadlineExceeded() {
+            super(null, null, false, false);
         }
     }
 
     /**
-     * Time left for the next command, at most {@code limit}. Throws when the start deadline has passed, so start
-     * overruns it by no more than one command.
+     * Time left for the next command until the work deadline (the start deadline minus the evidence allowance), at
+     * most {@code limit}. Throws {@link DeadlineExceeded} when none is left.
      */
-    private Duration budget(long begun, Duration limit, String testDocker) {
-        Duration left = startDeadline.minusNanos(nanoTime.getAsLong() - begun);
+    private Duration budget(long begun, Duration limit) {
+        Duration left = startDeadline.minus(EVIDENCE_ALLOWANCE).minusNanos(nanoTime.getAsLong() - begun);
         if (left.isZero() || left.isNegative()) {
-            if (testDocker == null) {
-                throw new Unavailable("Test sandbox did not start within " + startDeadline.toSeconds() + " s");
-            }
-            throw unhealthy(testDocker, "failed its health check within " + startDeadline.toSeconds() + " s",
-                    state(testDocker));
+            throw new DeadlineExceeded();
         }
         return left.compareTo(limit) < 0 ? left : limit;
     }
 
-    private String state(String name) {
+    private Result inspect(String name, Duration timeout) {
         return callQuietly(List.of("docker", "inspect", "-f", "{{.State.Status}} exit={{.State.ExitCode}}", name),
-                CHECK_TIMEOUT).output().strip();
+                timeout);
     }
 
     private Unavailable unhealthy(String name, String problem, String state) {
-        Result logs = callQuietly(List.of("docker", "logs", "--tail", "40", name), CHECK_TIMEOUT);
+        Result logs = callQuietly(List.of("docker", "logs", "--tail", "40", name), EVIDENCE_STEP);
         return new Unavailable("Test Docker " + name + " " + problem + "; state: " + state + "; logs:\n"
                 + logs.output().strip());
     }
 
-    private void pause() {
-        if (pollInterval.isZero()) {
+    private void pause(Duration duration) {
+        if (duration.isZero()) {
             return;
         }
         try {
-            Thread.sleep(pollInterval);
+            Thread.sleep(duration);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new Unavailable("Interrupted while waiting for test Docker " + testDockerName());
