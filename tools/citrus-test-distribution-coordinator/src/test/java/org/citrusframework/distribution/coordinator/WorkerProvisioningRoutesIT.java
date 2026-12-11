@@ -16,6 +16,10 @@
 
 package org.citrusframework.distribution.coordinator;
 
+import java.net.URLClassLoader;
+import java.nio.file.Files;
+
+import org.citrusframework.distribution.config.DistributionJson;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -57,7 +61,7 @@ class WorkerProvisioningRoutesIT extends AccountHttpFixture {
             assertThat(invalidLimit.statusCode()).isEqualTo(400);
             assertThat(invalidLimit.body()).contains("maxSlotsPerWorker");
             var response = browser("POST", "/api/v1/provisioning/validate?details=true", admin[0], """
-                    {"providerId":"github-actions","runnerProfile":"linux-jdk21","settings":{"credentialRef":"missing-fixture",
+                    {"providerId":"github-actions","settings":{"credentialRef":"missing-fixture",
                     "repository":"fixture/repo","workflow":"worker.yml","ref":"main"},"maxConcurrentWorkers":1}
                     """, "Content-Type", "application/json", "X-CSRF-Token", admin[1]);
             assertThat(response.statusCode()).isEqualTo(200);
@@ -78,11 +82,137 @@ class WorkerProvisioningRoutesIT extends AccountHttpFixture {
             server.start();
             var admin = adminHeaders(server);
             var response = browser("POST", "/api/v1/agent-pools", admin[0], """
-                    {"displayName":"Unusable","provisioning":{"providerId":"missing","runnerProfile":"small",
+                    {"displayName":"Unusable","provisioning":{"providerId":"missing",
                       "settings":{},"maxConcurrentWorkers":1}}
                     """, "Content-Type", "application/json", "X-CSRF-Token", admin[1]);
             assertThat(response.statusCode()).isGreaterThanOrEqualTo(400);
             assertThat(browser("GET", "/api/v1/agent-pools", admin[0], "").body()).doesNotContain("Unusable");
+        }
+    }
+
+    private String[] json(String[] admin) {
+        return new String[]{"Content-Type", "application/json", "X-CSRF-Token", admin[1]};
+    }
+
+    private <T> T withFakeProvider(java.util.concurrent.Callable<T> body) throws Exception {
+        var services = Files.createDirectories(directory.resolve("providers/META-INF/services"));
+        Files.writeString(services.resolve("org.citrusframework.distribution.provisioning.WorkerProvisioner"),
+                FakeWorkerProvisioner.class.getName());
+        ClassLoader parent = Thread.currentThread().getContextClassLoader();
+        try (var loader = new URLClassLoader(new java.net.URL[]{directory.resolve("providers").toUri().toURL()}, parent)) {
+            Thread.currentThread().setContextClassLoader(loader);
+            return body.call();
+        } finally {
+            Thread.currentThread().setContextClassLoader(parent);
+        }
+    }
+
+    private String createPool(String[] admin, String capabilities, String sandbox) throws Exception {
+        var created = browser("POST", "/api/v1/agent-pools", admin[0], """
+                {"displayName":"Hosted","provisioning":{"providerId":"fake","capabilities":%s,"testSandbox":%s,
+                  "settings":{},"maxConcurrentWorkers":1}}
+                """.formatted(capabilities, sandbox), json(admin));
+        assertThat(created.statusCode()).as(created.body()).isEqualTo(201);
+        return DistributionJson.mapper().readTree(created.body()).path("pool").path("poolId").asString();
+    }
+
+    private long revision(String[] admin, String poolId) throws Exception {
+        return DistributionJson.mapper().readTree(browser("GET", "/api/v1/agent-pools/" + poolId + "/provisioning",
+                admin[0], "").body()).path("revision").asLong();
+    }
+
+    private String binding(String capabilities, String sandbox, long expected) {
+        return """
+                {"providerId":"fake","capabilities":%s,"testSandbox":%s,"settings":{},"maxConcurrentWorkers":1,
+                 "expectedRevision":%d}
+                """.formatted(capabilities, sandbox, expected);
+    }
+
+    @Test
+    void savesCapabilitiesAndSandboxAsANewRevision() throws Exception {
+        withFakeProvider(() -> {
+            try (var server = new DistributionCoordinatorServer(config())) {
+                server.start();
+                var admin = adminHeaders(server);
+                String poolId = createPool(admin, "{\"os\":\"linux\"}", "{}");
+                long previous = revision(admin, poolId);
+                var saved = browser("PUT", "/api/v1/agent-pools/" + poolId + "/provisioning", admin[0],
+                        binding("{\"os\":\"linux\",\"docker\":\"true\"}", "{\"docker\":\"isolated\"}", previous), json(admin));
+                assertThat(saved.statusCode()).as(saved.body()).isEqualTo(200);
+                var view = DistributionJson.mapper().readTree(browser("GET",
+                        "/api/v1/agent-pools/" + poolId + "/provisioning", admin[0], "").body());
+                assertThat(view.path("revision").asLong()).isEqualTo(previous + 1);
+                var configuration = view.path("configuration");
+                assertThat(configuration.path("capabilities").path("os").asString()).isEqualTo("linux");
+                assertThat(configuration.path("capabilities").path("docker").asString()).isEqualTo("true");
+                assertThat(configuration.path("testSandbox").path("network").asString()).isEqualTo("outbound");
+                var summary = DistributionJson.mapper().readTree(browser("GET", "/api/v1/agent-pools/" + poolId,
+                        admin[0], "").body()).path("pool").path("capabilities");
+                assertThat(summary.size()).isEqualTo(2);
+                assertThat(summary.path("os").asString()).isEqualTo("linux");
+                assertThat(summary.path("docker").asString()).isEqualTo("true");
+            }
+            return null;
+        });
+    }
+
+    @Test
+    void rejectsInconsistentDockerSettings() throws Exception {
+        withFakeProvider(() -> {
+            try (var server = new DistributionCoordinatorServer(config())) {
+                server.start();
+                var admin = adminHeaders(server);
+                String poolId = createPool(admin, "{\"os\":\"linux\"}", "{}");
+                long revision = revision(admin, poolId);
+                String path = "/api/v1/agent-pools/" + poolId + "/provisioning";
+                var offWithDocker = browser("PUT", path, admin[0],
+                        binding("{\"docker\":\"true\"}", "{\"docker\":\"off\"}", revision), json(admin));
+                assertThat(offWithDocker.statusCode()).isEqualTo(400);
+                assertThat(offWithDocker.body()).contains("Turn on Docker for tests to declare docker");
+                var onWithout = browser("PUT", path, admin[0],
+                        binding("{\"os\":\"linux\"}", "{\"docker\":\"isolated\"}", revision), json(admin));
+                assertThat(onWithout.statusCode()).isEqualTo(400);
+                assertThat(onWithout.body()).contains("Declare docker when Docker for tests is on");
+                var jdk = browser("PUT", path, admin[0], binding("{\"jdk\":\"21\"}", "{}", revision), json(admin));
+                assertThat(jdk.statusCode()).isEqualTo(400);
+                assertThat(jdk.body()).contains("reported by the worker image");
+                var memory = browser("PUT", path, admin[0],
+                        binding("{\"memoryMb\":\"8192\"}", "{\"memoryMb\":4096}", revision), json(admin));
+                assertThat(memory.statusCode()).isEqualTo(400);
+                assertThat(memory.body()).contains("exceeds the test sandbox memory");
+            }
+            return null;
+        });
+    }
+
+    @Test
+    void refusesCapabilityChangeOutsideProvisioning() throws Exception {
+        withFakeProvider(() -> {
+            try (var server = new DistributionCoordinatorServer(config())) {
+                server.start();
+                var admin = adminHeaders(server);
+                String poolId = createPool(admin, "{\"os\":\"linux\"}", "{}");
+                String path = "/api/v1/agent-pools/" + poolId;
+                var changed = browser("PUT", path, admin[0],
+                        "{\"displayName\":\"Hosted\",\"capabilities\":{\"os\":\"linux\",\"gpu\":\"yes\"}}", json(admin));
+                assertThat(changed.statusCode()).isEqualTo(400);
+                assertThat(changed.body()).contains("Edit an on-demand pool's capabilities in its provisioning settings");
+                var renamed = browser("PUT", path, admin[0],
+                        "{\"displayName\":\"Renamed\",\"capabilities\":{\"os\":\"linux\"}}", json(admin));
+                assertThat(renamed.statusCode()).as(renamed.body()).isEqualTo(200);
+            }
+            return null;
+        });
+    }
+
+    @Test
+    void providerCatalogueHasNoRunnerProfiles() throws Exception {
+        try (var server = new DistributionCoordinatorServer(config())) {
+            server.start();
+            var admin = adminHeaders(server);
+            var catalogue = browser("GET", "/api/v1/provisioning/providers", admin[0], "");
+            assertThat(catalogue.statusCode()).isEqualTo(200);
+            assertThat(catalogue.body()).doesNotContain("profiles");
         }
     }
 }

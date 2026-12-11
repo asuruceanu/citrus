@@ -225,7 +225,7 @@ class JdbcDistributionStoreTest {
                 "pool", "On demand", Map.of(), 1, 1, 1));
         var settings = Map.of("credential", "test-alias");
         long revision = reservations.configure("pool", 0, new JdbcWorkerReservationStore.Configuration(
-                "fixture", "linux", 1, Map.of("os", "linux"), settings, 1, 600_000));
+                "fixture", Map.of("os", "linux"), settings, 1, 600_000, null));
         assertThat(revision).isEqualTo(1);
         assertThat(store.listAgentPools()).singleElement().extracting(AgentPoolRecord::providerId).isEqualTo("fixture");
         for (String id : List.of("a", "b")) {
@@ -266,7 +266,7 @@ class JdbcDistributionStoreTest {
 
         // Expansion admits the other session on its original configuration revision.
         reservations.configure("pool", revision, new JdbcWorkerReservationStore.Configuration(
-                "fixture", "large", 2, Map.of("os", "linux"), Map.of("credential", "rotated"), 12, 600_000));
+                "fixture", Map.of("os", "linux"), Map.of("credential", "rotated"), 12, 600_000, null));
         String other = session.equals("a") ? "b" : "a";
         assertThatThrownBy(() -> reservations.reserve("rolled-back", other, "missing-operation", "ACCEPTED", Map.of(), 6))
                 .isInstanceOf(IllegalStateException.class);
@@ -912,7 +912,7 @@ class JdbcDistributionStoreTest {
             store.initialize();
             store.upsertAgentPool(new AgentPoolRecord("pool", "Hosted", Map.of(), 1, 1, 1));
             store.workerReservations().configure("pool", 0, new JdbcWorkerReservationStore.Configuration(
-                    "github-actions", "small", 1, Map.of(), Map.of(), 1, 600_000));
+                    "github-actions", Map.of(), Map.of(), 1, 600_000, null));
             store.upsertWorker(new WorkerRecord("hosted", "host", "1", "pool", "Hosted", Map.of(),
                     WorkerState.OFFLINE, null, null, 1, 1, 1, null, List.of(), 0, null, "github-actions"));
             try (var conn = store.connection(); var stmt = conn.createStatement()) {

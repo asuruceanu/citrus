@@ -24,6 +24,8 @@ import io.vertx.ext.web.RoutingContext;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.model.BuildSessionResponse;
 import org.citrusframework.distribution.model.SessionStatus;
+import org.citrusframework.distribution.model.TestSandbox;
+import org.citrusframework.distribution.scheduler.CapabilityMatcher;
 import org.citrusframework.distribution.model.WorkerDemandRequest;
 import org.citrusframework.distribution.store.JdbcAccountStore;
 import org.citrusframework.distribution.store.JdbcBrowserSessionStore;
@@ -31,10 +33,13 @@ import org.citrusframework.distribution.store.JdbcWorkerReservationStore.Configu
 
 record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoordinator coordinator,
                                 DistributionCoordinatorConfig config) {
-    record Binding(String providerId, String runnerProfile, Map<String, String> settings, int maxConcurrentWorkers,
+    record Binding(String providerId, Map<String, String> capabilities, TestSandbox testSandbox,
+                   Map<String, String> settings, int maxConcurrentWorkers,
                    Long registrationTimeoutMs, long expectedRevision, Integer maxSlotsPerWorker) {
         Binding {
             settings = settings == null ? Map.of() : Map.copyOf(settings);
+            capabilities = capabilities == null ? null : Map.copyOf(capabilities);
+            testSandbox = testSandbox == null ? TestSandbox.DEFAULT : testSandbox;
         }
 
         int slotLimit() {
@@ -115,13 +120,16 @@ record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoo
             }
             return Map.of("mode", "on-demand", "providerId", binding.providerId(), "maxConcurrentWorkers",
                     binding.maxConcurrentWorkers(), "maxSlotsPerWorker", binding.maxSlotsPerWorker(),
-                    "registrationTimeoutMs", binding.registrationTimeoutMs());
+                    "registrationTimeoutMs", binding.registrationTimeoutMs(),
+                    "capabilities", binding.capabilities(), "testSandbox", binding.testSandbox());
         }));
         router.post(pool + "/validate").handler(ctx -> http.respond(ctx, 200, () -> validate(ctx)));
         router.post("/api/v1/provisioning/validate").handler(ctx -> http.respond(ctx, 200, () -> validate(ctx)));
         router.put(pool).handler(ctx -> http.respond(ctx, 200, () -> {
             var binding = DistributionJson.fromJson(ctx.body().asString(), Binding.class);
-            Configuration validated = configuration(coordinator.providers, binding);
+            var current = coordinator.poolCapabilities(ctx.pathParam("poolId"));
+            Configuration validated = configuration(coordinator.providers, binding,
+                    binding.capabilities() == null ? current : binding.capabilities());
             return coordinator.configurePool(ctx.pathParam("poolId"), binding.expectedRevision(), validated);
         }));
     }
@@ -138,18 +146,49 @@ record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoo
         return "true".equals(ctx.request().getParam("details")) ? report : report.errors();
     }
 
-    static Configuration configuration(WorkerProvisionerRegistry providers, Binding binding) {
+    static void validatePoolCapabilities(Map<String, String> declared, TestSandbox sandbox) {
+        for (String key : declared.keySet()) {
+            if (CapabilityMatcher.isWorkerReported(key)) {
+                throw new IllegalArgumentException("jdk and citrus.workspace.* are reported by the worker image; remove " + key);
+            }
+        }
+        String docker = declared.get("docker");
+        if (docker != null && !sandbox.dockerEnabled()) {
+            throw new IllegalArgumentException("Turn on Docker for tests to declare docker");
+        }
+        if (docker == null && sandbox.dockerEnabled()) {
+            throw new IllegalArgumentException("Declare docker when Docker for tests is on");
+        }
+        if (docker != null && !"true".equals(docker)) {
+            throw new IllegalArgumentException("docker must be true");
+        }
+        String memory = declared.get("memoryMb");
+        if (memory != null) {
+            try {
+                if (Long.parseLong(memory) > sandbox.memoryMb()) {
+                    throw new IllegalArgumentException("memoryMb=" + memory + " exceeds the test sandbox memory ("
+                            + sandbox.memoryMb() + " MB)");
+                }
+            } catch (NumberFormatException notNumeric) {
+                throw new IllegalArgumentException("memoryMb must be a whole number of megabytes");
+            }
+        }
+        CapabilityMatcher.validateCapabilities(declared);
+    }
+
+    static Configuration configuration(WorkerProvisionerRegistry providers, Binding binding,
+                                       Map<String, String> capabilities) {
         int slots = binding.slotLimit();
         var provider = providers.require(binding.providerId());
         var descriptor = provider.descriptor();
-        var profile = descriptor.profiles().get(binding.runnerProfile());
-        if (profile == null) throw new IllegalArgumentException("Unknown runner profile");
+        var declared = capabilities == null ? Map.<String, String>of() : capabilities;
+        validatePoolCapabilities(declared, binding.testSandbox());
         var errors = provider.validate(binding.settings());
         if (!errors.isEmpty()) throw new IllegalArgumentException("Invalid provider settings: " + errors);
         var settings = new HashMap<>(provider.snapshot(binding.settings()));
         settings.put("maxSlotsPerWorker", Integer.toString(slots));
-        return new Configuration(descriptor.id(), binding.runnerProfile(), profile.version(), profile.capabilities(),
-                settings, binding.maxConcurrentWorkers(), binding.registrationTimeoutMs() == null ? 600_000 : binding.registrationTimeoutMs());
+        return new Configuration(descriptor.id(), declared, settings, binding.maxConcurrentWorkers(),
+                binding.registrationTimeoutMs() == null ? 600_000 : binding.registrationTimeoutMs(), binding.testSandbox());
     }
 
     private long now() {

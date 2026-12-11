@@ -61,8 +61,8 @@ class ProvisionedWorkerRegistrationIT {
         try (var db = new JdbcDistributionStore(config.jdbcUrl(), config.jdbcUsername(), config.jdbcPassword())) {
             db.initialize();
             db.insertAgentPool(new AgentPoolRecord("pool", "Managed", Map.of(), 1, 1, 1), key.stored(),
-                    new JdbcWorkerReservationStore.Configuration("fake", "small", 1, Map.of("os","linux"),
-                            Map.of("registrationKeyId", keyId), 1, 600_000));
+                    new JdbcWorkerReservationStore.Configuration("fake", Map.of("os","linux"),
+                            Map.of("registrationKeyId", keyId), 1, 600_000, null));
             db.insertAgentPool(new AgentPoolRecord("other", "Independent", Map.of(), 2, 1, 1), other.stored());
         }
         ClassLoader parent = Thread.currentThread().getContextClassLoader();
@@ -135,8 +135,8 @@ class ProvisionedWorkerRegistrationIT {
             try (var db = new JdbcDistributionStore(config.jdbcUrl(), config.jdbcUsername(), config.jdbcPassword())) {
                 db.initialize();
                 db.insertAgentPool(new AgentPoolRecord("pool", "Packaged", Map.of(), 1, 1, 1), key.stored(),
-                        new JdbcWorkerReservationStore.Configuration("github-actions", "small", 1, Map.of("os", "linux"),
-                                Map.of("registrationKeyId", keyId), 1, 600_000));
+                        new JdbcWorkerReservationStore.Configuration("github-actions", Map.of("os", "linux"),
+                                Map.of("registrationKeyId", keyId), 1, 600_000, null));
                 try (var server = new DistributionCoordinatorServer(config)) {
                     server.start();
                     var request = new CreateSessionRequest("packaged", "main", "abc", List.of(), 1, 1, List.of(), "packaged", null, "pool", true, "local");
@@ -189,7 +189,7 @@ class ProvisionedWorkerRegistrationIT {
         public ProviderDescriptor descriptor() {
             var fake = super.descriptor();
             return new ProviderDescriptor("github-actions", "Test GitHub Actions", fake.version(), null,
-                    List.of(), fake.profiles());
+                    List.of());
         }
     }
 

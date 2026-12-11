@@ -1309,6 +1309,11 @@ public final class SessionCoordinator {
         return new CreatedAgentPool(summarize(pools.get(pool.poolId())), null);
     }
 
+    synchronized Map<String, String> poolCapabilities(String id) {
+        var pool = pools.get(id);
+        return pool == null ? null : pool.capabilities();
+    }
+
     synchronized long configurePool(String id, long expectedRevision, org.citrusframework.distribution.store.JdbcWorkerReservationStore.Configuration binding) {
         var pool = pools.get(id);
         if (pool == null) throw new IllegalArgumentException("Unknown worker pool: " + id);
@@ -1317,6 +1322,9 @@ public final class SessionCoordinator {
         }
         long revision = store.workerReservations().configure(id, expectedRevision, binding);
         pools.reload();
+        var stored = pools.get(id);
+        pools.update(stored, stored.displayName(), binding.capabilities(), stored.splitAheadWorkers(),
+                stored.maxSlotsPerWorker(), now());
         poolUpdated(id);
         return revision;
     }
@@ -1370,6 +1378,10 @@ public final class SessionCoordinator {
             return Optional.empty();
         }
         long now = now();
+        if (previous.provisioningRevision() != null && capabilities != null
+                && !capabilities.equals(previous.capabilities())) {
+            throw new IllegalArgumentException("Edit an on-demand pool's capabilities in its provisioning settings");
+        }
         if (previous.provisioningRevision() != null && maxSlotsPerWorker != null) {
             throw new IllegalArgumentException("Set managed worker slots in the provisioning configuration");
         }

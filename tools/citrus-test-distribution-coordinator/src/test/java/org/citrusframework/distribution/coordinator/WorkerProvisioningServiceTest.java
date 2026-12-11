@@ -95,12 +95,12 @@ class WorkerProvisioningServiceTest {
             var service = service(database);
             var incompatible = new WorkerDemandRequest(List.of(new WorkerDemandRequest.Group(Map.of("os", "windows"), 1)));
             assertThatThrownBy(() -> submit(database, "a", "invalid", incompatible))
-                    .hasMessage("UNSATISFIABLE_POOL_CAPABILITIES: runner profile small (revision 1) cannot satisfy "
+                    .hasMessage("UNSATISFIABLE_POOL_CAPABILITIES: the pool cannot satisfy "
                             + "os=windows (advertises linux)");
             var quarkus = new WorkerDemandRequest(List.of(new WorkerDemandRequest.Group(
                     Map.of("os", "linux", "citrus.workspace.quarkus.v1", "true"), 1)));
             assertThatThrownBy(() -> submit(database, "a", "quarkus", quarkus))
-                    .hasMessage("UNSATISFIABLE_POOL_CAPABILITIES: runner profile small (revision 1) cannot satisfy "
+                    .hasMessage("UNSATISFIABLE_POOL_CAPABILITIES: the pool cannot satisfy "
                             + "citrus.workspace.quarkus.v1=true (missing)");
             assertThat(service.receipt("a").startupState()).isEqualTo(WorkerStartupState.NOT_STARTED);
             provider.now = 100;
@@ -540,8 +540,8 @@ class WorkerProvisioningServiceTest {
         database.initialize();
         database.upsertAgentPool(new AgentPoolRecord("pool", "Workers", Map.of(), 1, 1, 1));
         var ledger = database.workerReservations();
-        ledger.configure("pool", 0, new JdbcWorkerReservationStore.Configuration(providerId, "small", 1,
-                Map.of("os", "linux"), settings, runnerLimit, 600_000));
+        ledger.configure("pool", 0, new JdbcWorkerReservationStore.Configuration(providerId,
+                Map.of("os", "linux"), settings, runnerLimit, 600_000, null));
         for (String session : List.of("a", "b")) {
             database.saveSession(new BuildSessionRecord(session, session, "main", "abc", SessionStatus.RUNNING,
                     1, 0, 0, 0, 0, 0, 0, 0, 0, 0));

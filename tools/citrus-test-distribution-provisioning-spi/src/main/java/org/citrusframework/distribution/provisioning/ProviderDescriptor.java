@@ -22,10 +22,10 @@ import java.util.Map;
 
 /**
  * Versioned provider catalogue entry. The optional icon asset identifies a trusted packaged
- * asset. Each profile ID maps to the capabilities guaranteed by that profile revision.
+ * asset.
  */
 public record ProviderDescriptor(String id, String displayName, int version, String iconAsset,
-                                 List<Field> fields, Map<String, RunnerProfile> profiles) {
+                                 List<Field> fields) {
 
     public static final int CURRENT_VERSION = 1;
 
@@ -33,14 +33,12 @@ public record ProviderDescriptor(String id, String displayName, int version, Str
         requireText(id, "provider ID");
         requireText(displayName, "display name");
         fields = List.copyOf(fields);
-        profiles = Map.copyOf(profiles);
         var keys = new HashSet<String>();
         for (Field field : fields) {
             if (!keys.add(field.key())) {
                 throw new IllegalArgumentException("Duplicate configuration field: " + field.key());
             }
         }
-        profiles.keySet().forEach(key -> requireText(key, "runner profile ID"));
     }
 
     /**
@@ -58,15 +56,6 @@ public record ProviderDescriptor(String id, String displayName, int version, Str
             requireText(control, "field control");
             choices = List.copyOf(choices);
             constraints = Map.copyOf(constraints);
-        }
-    }
-
-    public record RunnerProfile(int version, Map<String, String> capabilities) {
-        public RunnerProfile {
-            if (version < 1) {
-                throw new IllegalArgumentException("Runner profile version must be positive");
-            }
-            capabilities = Map.copyOf(capabilities);
         }
     }
 

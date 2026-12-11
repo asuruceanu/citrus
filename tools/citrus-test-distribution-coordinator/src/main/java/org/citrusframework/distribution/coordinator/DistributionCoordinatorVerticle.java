@@ -449,8 +449,10 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                     if (request.slotLimit() != null) {
                         throw new IllegalArgumentException("Set managed worker slots in the provisioning configuration");
                     }
-                    var binding = WorkerProvisioningRoutes.configuration(coordinator.providers, request.provisioning());
-                    return coordinator.createManagedPool(request.displayName(), request.capabilities(),
+                    var declared = request.provisioning().capabilities() != null
+                            ? request.provisioning().capabilities() : request.capabilities();
+                    var binding = WorkerProvisioningRoutes.configuration(coordinator.providers, request.provisioning(), declared);
+                    return coordinator.createManagedPool(request.displayName(), binding.capabilities(),
                             request.splitAheadWorkers() == null ? 0 : request.splitAheadWorkers(), binding);
                 }
                 if ("PROVISIONER".equals(caller.kind())) {

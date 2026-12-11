@@ -33,6 +33,7 @@ import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.model.CoordinatorEvent;
 import org.citrusframework.distribution.model.ManagedSessionReceipt;
 import org.citrusframework.distribution.model.PartitionRecord;
+import org.citrusframework.distribution.model.TestSandbox;
 import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.model.WorkerDemandRequest;
 import org.citrusframework.distribution.model.WorkerStartupState;
@@ -46,16 +47,15 @@ import static org.citrusframework.distribution.store.JdbcBrowserSessionStore.val
 /** Durable worker slots. All admissions and limit changes serialize on the pool row. */
 public final class JdbcWorkerReservationStore {
 
-    public record Configuration(String providerId, String runnerProfile, int profileVersion,
-                                Map<String, String> capabilities, Map<String, String> settings,
-                                int maxConcurrentWorkers, long registrationTimeoutMs) {
+    public record Configuration(String providerId, Map<String, String> capabilities, Map<String, String> settings,
+                                int maxConcurrentWorkers, long registrationTimeoutMs, TestSandbox testSandbox) {
         public Configuration {
-            if (providerId == null || providerId.isBlank() || runnerProfile == null || runnerProfile.isBlank()
-                    || profileVersion < 1 || maxConcurrentWorkers < 1 || registrationTimeoutMs < 1) {
-                throw new IllegalArgumentException("Supply a provider, versioned profile, positive limit and timeout");
+            if (providerId == null || providerId.isBlank() || maxConcurrentWorkers < 1 || registrationTimeoutMs < 1) {
+                throw new IllegalArgumentException("Supply a provider, positive limit and timeout");
             }
             capabilities = Map.copyOf(capabilities);
             settings = Map.copyOf(settings);
+            testSandbox = testSandbox == null ? TestSandbox.DEFAULT : testSandbox;
         }
 
         public void requireCapabilities(Collection<Map<String, String>> groups) {
@@ -72,8 +72,7 @@ public final class JdbcWorkerReservationStore {
                 });
             }
             if (!unmet.isEmpty()) {
-                throw new IllegalArgumentException("UNSATISFIABLE_POOL_CAPABILITIES: runner profile " + runnerProfile
-                        + " (revision " + profileVersion + ") cannot satisfy " + String.join(", ", unmet));
+                throw new IllegalArgumentException("UNSATISFIABLE_POOL_CAPABILITIES: the pool cannot satisfy " + String.join(", ", unmet));
             }
         }
 

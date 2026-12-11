@@ -63,7 +63,6 @@ public class WorkerProvisionerRegistryTest {
         var registry = discover(Fixture.class.getName());
         var provider = registry.require("fixture");
         assertEquals(List.of(provider.descriptor()), registry.descriptors());
-        assertEquals(Map.of("os", "linux"), provider.descriptor().profiles().get("small").capabilities());
         assertEquals(List.of(new ValidationError("region", "Choose a region")), provider.validate(Map.of()));
         assertTrue(provider.validate(Map.of("region", "west")).isEmpty());
         assertEquals(State.ABSENT, provider.lookup(new Lookup(reservation(), null)).state());
@@ -163,8 +162,7 @@ public class WorkerProvisionerRegistryTest {
         static ProviderDescriptor descriptor(String id, int version) {
             var region = new ProviderDescriptor.Field("region", "Region", "choice", true,
                     List.of("west", "east"), Map.of(), "west", "Location of the worker");
-            var profile = new ProviderDescriptor.RunnerProfile(1, Map.of("os", "linux"));
-            return new ProviderDescriptor(id, "Test provider", version, null, List.of(region), Map.of("small", profile));
+            return new ProviderDescriptor(id, "Test provider", version, null, List.of(region));
         }
 
         @Override

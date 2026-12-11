@@ -36,8 +36,7 @@ public class FakeWorkerProvisioner implements WorkerProvisioner {
 
     @Override
     public ProviderDescriptor descriptor() {
-        return new ProviderDescriptor("fake", "Fake", 1, null, List.of(),
-                Map.of("small", new ProviderDescriptor.RunnerProfile(1, Map.of("os", "linux"))));
+        return new ProviderDescriptor("fake", "Fake", 1, null, List.of());
     }
 
     @Override

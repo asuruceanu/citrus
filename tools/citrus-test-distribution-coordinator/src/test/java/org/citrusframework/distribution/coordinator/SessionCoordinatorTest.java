@@ -3585,10 +3585,20 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void readsRevisionStoredBeforeTheUpgrade() {
+        var stored = DistributionJson.fromJson("""
+                {"providerId":"github-actions","runnerProfile":"linux-jdk21","profileVersion":2,"capabilities":{"os":"linux","jdk":"21","citrus.workspace.v1":"true"},"settings":{"maxSlotsPerWorker":"2"},"maxConcurrentWorkers":3,"registrationTimeoutMs":600000}
+                """, JdbcWorkerReservationStore.Configuration.class);
+        assertThat(stored.testSandbox()).isEqualTo(org.citrusframework.distribution.model.TestSandbox.DEFAULT);
+        assertThat(stored.maxSlotsPerWorker()).isEqualTo(2);
+        assertThat(stored.capabilities()).containsEntry("jdk", "21");
+    }
+
+    @Test
     void managedLptPlansTwoSlotsPerRunnerAndKeepsIsolatedGroupsAtRunnerWidth() {
         store.insertAgentPool(new AgentPoolRecord("pool", "Managed", Map.of(), 1, 1, 1), null,
-                new JdbcWorkerReservationStore.Configuration("example-provider", "small", 1, Map.of(),
-                        Map.of("maxSlotsPerWorker", "2"), 1, 600_000));
+                new JdbcWorkerReservationStore.Configuration("example-provider", Map.of(),
+                        Map.of("maxSlotsPerWorker", "2"), 1, 600_000, null));
         String session = coordinator.createSession(new CreateSessionRequest("project", "main", "abc", List.of(), 0, 1)).sessionId();
         long now = fixtureClock.get();
         store.workerReservations().bindSession(session, "pool", 1, "launcher", "verifier", now + 60_000, now);
@@ -3655,7 +3665,7 @@ class SessionCoordinatorTest {
 
     private SessionCoordinator.WorkerBinding configureShardPools(int slots) throws Exception {
         var key = AgentPoolRegistry.issueKey("pool", "", 1);
-        var configuration = new JdbcWorkerReservationStore.Configuration("fake", "small", 1, Map.of(), Map.of("maxSlotsPerWorker", Integer.toString(slots)), 1, 600_000);
+        var configuration = new JdbcWorkerReservationStore.Configuration("fake", Map.of(), Map.of("maxSlotsPerWorker", Integer.toString(slots)), 1, 600_000, null);
         store.insertAgentPool(new AgentPoolRecord("pool", "Workers", Map.of(), 1, 1, 1), key.stored(), configuration);
         store.insertAgentPool(new AgentPoolRecord("second", "Other workers", Map.of(), 1, 1, 1), null, configuration);
         startShardCoordinator();
@@ -3712,7 +3722,7 @@ class SessionCoordinatorTest {
         assertThat(worker.assignments()).isEmpty();
         assertThatThrownBy(() -> demand(camel, "incompatible", Map.of("gpu", "required")))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessage("UNSATISFIABLE_POOL_CAPABILITIES: runner profile small (revision 1) cannot satisfy gpu=required (missing)");
+                .hasMessage("UNSATISFIABLE_POOL_CAPABILITIES: the pool cannot satisfy gpu=required (missing)");
         assertThat(worker.assignments()).isEmpty();
         for (String history : List.of(endpoints, camel)) {
             var legacy = new CoordinatorEvent(0, "partition.assigned", history, "legacy-" + history, "runner", now,
@@ -3806,8 +3816,8 @@ class SessionCoordinatorTest {
     private SessionCoordinator.WorkerBinding reserveTwoSlotWorker(String session) {
         var key = AgentPoolRegistry.issueKey("pool", "", 1);
         store.insertAgentPool(new AgentPoolRecord("pool", "Managed", Map.of(), 1, 1, 1), key.stored(),
-                new JdbcWorkerReservationStore.Configuration("example-provider", "small", 1, Map.of(),
-                        Map.of("maxSlotsPerWorker", "2"), 1, 600_000));
+                new JdbcWorkerReservationStore.Configuration("example-provider", Map.of(),
+                        Map.of("maxSlotsPerWorker", "2"), 1, 600_000, null));
         long now = fixtureClock.get();
         var ledger = store.workerReservations();
         ledger.bindSession(session, "pool", 1, "launcher", "verifier", now + 60_000, now);
@@ -4075,7 +4085,7 @@ class SessionCoordinatorTest {
         try (var gated = useGatedStore()) {
             var key = AgentPoolRegistry.issueKey("pool", "", 1);
             gated.insertAgentPool(new AgentPoolRecord("pool", "Hosted", Map.of(), 1, 1, 1), key.stored(),
-                    new JdbcWorkerReservationStore.Configuration("github-actions", "small", 1, Map.of(), Map.of(), 1, 600_000));
+                    new JdbcWorkerReservationStore.Configuration("github-actions", Map.of(), Map.of(), 1, 600_000, null));
             var clock = useControlledClock(false);
             long start = clock.get();
             String session = newSession(1);
