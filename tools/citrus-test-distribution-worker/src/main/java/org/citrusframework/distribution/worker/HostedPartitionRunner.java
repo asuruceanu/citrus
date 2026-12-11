@@ -17,20 +17,22 @@
 package org.citrusframework.distribution.worker;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
+import java.security.SecureRandom;
 import java.util.Comparator;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
+import java.util.OptionalLong;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
-import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
@@ -52,23 +54,34 @@ class HostedPartitionRunner implements PartitionRunner {
     private static final System.Logger LOG = System.getLogger(HostedPartitionRunner.class.getName());
     private static final String TEST_DOCKER_HOST = "tcp://" + HostedSandbox.TEST_DOCKER_ALIAS + ":"
             + HostedSandbox.TEST_DOCKER_PORT;
+    /**
+     * Longest temp directory of a forked test JVM below a partition directory, {@code /ctd-work/<n>/tmp/cdtmp-<id>}. A
+     * Unix socket path is limited to 108 bytes with its terminating NUL, so a socket created there keeps 42 bytes for
+     * its own name.
+     */
+    static final int MAX_FORK_TEMP_PATH = 64;
     private static final Pattern NOT_IN_DOCKER_NAME = Pattern.compile("[^A-Za-z0-9_.-]");
-    private static final int MAX_WORK_FOLDER_PREFIX = 64;
+    /** Keeps {@code /ctd-work/<prefix>-<16 hex>/tmp/cdtmp-<13 hex>} within {@link #MAX_FORK_TEMP_PATH}. */
+    private static final int MAX_WORK_FOLDER_PREFIX = 12;
+    private static final SecureRandom RANDOM = new SecureRandom();
 
     private final Path exchange;
     private final String image;
     private final PartitionBlobs blobs;
     private final WorkerFileCache cache;
     private final HostedSandbox sandbox;
-    private final LongSupplier usableDiskBytes;
+    private final Supplier<OptionalLong> freeDiskBytes;
 
     HostedPartitionRunner(Path exchange, String image, WorkerFileCache cache, PartitionBlobs blobs, HostedSandbox sandbox) {
         this(exchange, image, cache, blobs, sandbox, null);
     }
 
-    /** {@code usableDiskBytes} measures the free space for test images; {@code null} reads the exchange's file store. */
+    /**
+     * {@code freeDiskBytes} measures the free space for test images, empty when unknown; {@code null} asks the test
+     * Docker ({@link HostedSandbox#freeDiskBytes()}).
+     */
     HostedPartitionRunner(Path exchange, String image, WorkerFileCache cache, PartitionBlobs blobs, HostedSandbox sandbox,
-                          LongSupplier usableDiskBytes) {
+                          Supplier<OptionalLong> freeDiskBytes) {
         if (image == null || !image.matches("ghcr\\.io/[a-z0-9_-]+/ctd-worker@sha256:[0-9a-f]{64}")) {
             throw new IllegalArgumentException("Hosted partition execution requires a pinned worker image");
         }
@@ -77,15 +90,7 @@ class HostedPartitionRunner implements PartitionRunner {
         this.blobs = blobs;
         this.cache = cache;
         this.sandbox = Objects.requireNonNull(sandbox, "sandbox");
-        this.usableDiskBytes = usableDiskBytes != null ? usableDiskBytes : this::fileStoreUsableBytes;
-    }
-
-    private long fileStoreUsableBytes() {
-        try {
-            return Files.getFileStore(exchange).getUsableSpace();
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
+        this.freeDiskBytes = freeDiskBytes != null ? freeDiskBytes : this.sandbox::freeDiskBytes;
     }
 
     /**
@@ -141,14 +146,17 @@ class HostedPartitionRunner implements PartitionRunner {
         return source;
     }
 
-    /** A fresh, unpredictable directory name for one attempt: the partition ID in Docker name characters, then a UUID. */
+    /**
+     * A fresh, unpredictable directory name for one attempt: the start of the partition ID in Docker name characters,
+     * then 64 random bits. Short, so socket paths in the forked JVM's temp directory stay within their limit.
+     */
     static String workFolderName(String partitionId) {
         String prefix = NOT_IN_DOCKER_NAME.matcher(partitionId == null ? "" : partitionId).replaceAll("-")
                 .replaceFirst("^[^A-Za-z0-9]+", "");
         if (prefix.length() > MAX_WORK_FOLDER_PREFIX) {
             prefix = prefix.substring(0, MAX_WORK_FOLDER_PREFIX);
         }
-        return (prefix.isEmpty() ? "partition" : prefix) + "-" + UUID.randomUUID();
+        return (prefix.isEmpty() ? "partition" : prefix) + "-" + HexFormat.of().toHexDigits(RANDOM.nextLong());
     }
 
     Process startExecutor(String name, Path input, Path output, Path work) throws IOException {
@@ -157,7 +165,8 @@ class HostedPartitionRunner implements PartitionRunner {
     }
 
     /**
-     * Runs the partition. With Docker on, a failed partition also checks the test Docker.
+     * Runs the partition. With Docker on, every attempt ends with a health check of the test Docker, after its cleanup:
+     * test failures, and even a completed run, may be caused by a test Docker that stopped.
      *
      * @throws HostedSandbox.Unavailable if the test Docker no longer passes its health check; no result is reported, so
      *                                   the coordinator retries the partition on another worker
@@ -167,11 +176,15 @@ class HostedPartitionRunner implements PartitionRunner {
                                             Consumer<WorkerTestEventPayload> sink, WorkerAttemptTiming timing) {
         boolean docker = sandbox.settings().dockerEnabled();
         PartitionExecutionResult result = attempt(assignment, cancel, sink, timing, docker);
-        // An interrupted worker is shutting down, which says nothing about the test Docker.
-        if (docker && !result.success() && !Thread.currentThread().isInterrupted() && !sandbox.testDockerHealthy()) {
+        if (docker && !shuttingDown() && !sandbox.testDockerHealthy() && !shuttingDown()) {
             throw new HostedSandbox.Unavailable("Test Docker unavailable");
         }
         return result;
+    }
+
+    /** An interrupted worker is shutting down, which says nothing about the test Docker, also during the check. */
+    private static boolean shuttingDown() {
+        return Thread.currentThread().isInterrupted();
     }
 
     private PartitionExecutionResult attempt(PartitionAssignPayload assignment, CancellationToken cancel,
@@ -287,22 +300,23 @@ class HostedPartitionRunner implements PartitionRunner {
     }
 
     /**
-     * Keeps the test Docker's images within the runner's disk: below {@link #MIN_FREE_DISK_MB} they are removed.
+     * Keeps the test Docker's images within the runner's disk: below {@link #MIN_FREE_DISK_MB} they are removed. Unknown
+     * free space neither prunes nor refuses the partition.
      *
      * @return the failure of this partition when the disk stays below the limit, otherwise {@code null}
      */
     private PartitionExecutionResult reserveDiskForTestImages() {
-        long freeMb = usableDiskBytes.getAsLong() >> 20;
-        if (freeMb >= MIN_FREE_DISK_MB) {
+        OptionalLong free = freeDiskBytes.get();
+        if (free.isEmpty() || free.getAsLong() >> 20 >= MIN_FREE_DISK_MB) {
             return null;
         }
         sandbox.pruneImages();
-        freeMb = usableDiskBytes.getAsLong() >> 20;
-        if (freeMb >= MIN_FREE_DISK_MB) {
+        free = freeDiskBytes.get();
+        if (free.isEmpty() || free.getAsLong() >> 20 >= MIN_FREE_DISK_MB) {
             return null;
         }
-        return new PartitionExecutionResult(false, "Runner disk nearly full (" + freeMb + " MB free after removing "
-                + "test images); the runner cannot hold this partition's test images");
+        return new PartitionExecutionResult(false, "Runner disk nearly full (" + (free.getAsLong() >> 20) + " MB free "
+                + "after removing test images); the runner cannot hold this partition's test images");
     }
 
     /** Runs a cleanup step even when the thread is interrupted, then restores the interrupt. Failures are logged. */
@@ -394,6 +408,18 @@ class HostedPartitionRunner implements PartitionRunner {
         return data;
     }
 
+    /**
+     * The executor's worker settings. With Docker on, {@code TMPDIR} is the partition directory's {@code tmp}, shared
+     * with the test Docker; forked test JVMs then keep their temp files there, so bind mounts of them resolve.
+     */
+    static DistributionWorkerConfig executorConfig(String tmpdir) {
+        var builder = DistributionWorkerConfig.builder().cacheDir(Path.of("/tmp/ctd-cache"));
+        if (tmpdir != null && !tmpdir.isBlank()) {
+            builder.forkTempDir(Path.of(tmpdir));
+        }
+        return builder.build();
+    }
+
     /** Inside the disposable workload container. Its cache and forked JVM are private to this attempt. */
     public static void main(String[] args) throws Exception {
         Path input = Path.of("/inputs");
@@ -409,8 +435,8 @@ class HostedPartitionRunner implements PartitionRunner {
             }
         }
         var assignment = DistributionJson.fromJson(Files.readString(input.resolve("assignment.json")), PartitionAssignPayload.class);
-        var config = DistributionWorkerConfig.builder().cacheDir(Path.of("/tmp/ctd-cache")).build();
-        try (var cache = WorkerFileCache.open(config.cacheDir(), false, 0);
+        var config = executorConfig(System.getenv("TMPDIR"));
+        try (var cache = WorkerFileCache.open(config.cacheDir(), false, 0, config.forkTempDir());
              var events = Files.newBufferedWriter(output.resolve("events.jsonl"))) {
             PartitionBlobs files = new PartitionBlobs() {
                 public Path ensureCached(ArtifactRef artifact, WorkerInputMetrics metrics) throws IOException {

@@ -120,6 +120,14 @@ class ForkedPartitionRunnerTest {
         }
     }
 
+    /** Reports the forked JVM's temp directory as its failure message. */
+    public static class TempDirFixture {
+        @Test
+        void reportTempDir() {
+            throw new AssertionError("tmpdir=" + System.getProperty("java.io.tmpdir"));
+        }
+    }
+
     /** Gives an independently started helper a chance to claim its ticket before this fork finishes. */
     public static class WorkspaceLeaseFixture {
         @Test
@@ -520,6 +528,36 @@ class ForkedPartitionRunnerTest {
                 WorkerWorkspaceLeaseTest.deleteTestTree(Path.of(paths.get(1)).getParent());
             }
         }
+    }
+
+    @Test
+    void forkedJvmKeepsItsTempFilesInTheConfiguredDirectory() throws Exception {
+        try (StubCoordinator coordinator = new StubCoordinator(201)) {
+            Path shared = Files.createDirectories(tempDir.resolve("ctd-work").resolve("n").resolve("tmp"));
+            DistributionWorkerConfig base = workerConfig(tempDir.resolve("worker-cache"), coordinator.url());
+            DistributionWorkerConfig config = DistributionWorkerConfig.builder().workerId(base.workerId())
+                    .cacheDir(base.cacheDir()).coordinatorUrl(base.coordinatorUrl()).forkJvmArgs(base.forkJvmArgs())
+                    .forkTempDir(shared).build();
+
+            assertThat(tempDirOfFork(config)).startsWith(shared.toRealPath().resolve("cdtmp-").toString());
+            try (var left = Files.list(shared)) {
+                assertThat(left).as("fork temp directories are removed").isEmpty();
+            }
+            // Without the setting, forks keep today's short temp directory.
+            assertThat(tempDirOfFork(base)).startsWith(Path.of("/tmp").resolve("cdtmp-").toString());
+        }
+    }
+
+    private String tempDirOfFork(DistributionWorkerConfig config) throws Exception {
+        PartitionAssignPayload assignment = assignment(new BlobCacheDirectory(config.cacheDir()), Map.of(), List.of(),
+                List.of(), unit(TempDirFixture.class, "reportTempDir"));
+        List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
+        var result = new ForkedPartitionRunner(config).execute(assignment, CancellationToken.create(), events::add);
+        assertThat(finished(events)).as(result.errorMessage()).singleElement()
+                .extracting(WorkerTestEventPayload::status).isEqualTo(TestOutcomeStatus.FAILED);
+        String message = finished(events).getFirst().errorMessage();
+        assertThat(message).contains("tmpdir=");
+        return message.substring(message.indexOf("tmpdir=") + "tmpdir=".length()).strip();
     }
 
     @Test

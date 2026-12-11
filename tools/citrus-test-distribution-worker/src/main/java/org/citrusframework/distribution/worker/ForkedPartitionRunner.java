@@ -225,7 +225,8 @@ final class ForkedPartitionRunner implements PartitionRunner {
         }
         WorkerFileCache cache;
         try {
-            cache = WorkerFileCache.open(config.cacheDir(), config.cacheCleanup(), config.cacheFreeSpaceBufferBytes());
+            cache = WorkerFileCache.open(config.cacheDir(), config.cacheCleanup(), config.cacheFreeSpaceBufferBytes(),
+                    config.forkTempDir());
         } catch (RuntimeException e) {
             LOG.warn("Forked partition {} failed: cannot open the worker cache", assignment.partitionId(), e);
             return new IsolatedPartitionRunner.PartitionExecutionResult(false,

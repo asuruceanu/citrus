@@ -27,12 +27,14 @@ import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 import io.vertx.core.Vertx;
 import io.vertx.core.http.ServerWebSocket;
+import org.citrusframework.distribution.model.TestSandbox;
 import org.citrusframework.testsupport.PostgresTestDatabase;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
@@ -438,10 +440,10 @@ class DistributionWorkerMainTest {
         withFakeCoordinator((socket, type) -> { }, port -> {
             var hosted = new DistributionWorkerConfig.Hosted("r-1", "session", "registration", "reconnect", "pool1",
                     "key1", "test-secret", "ghcr.io/fixture/ctd-worker@sha256:" + "0".repeat(64),
-                    tempDir.resolve("exchange"), new org.citrusframework.distribution.model.TestSandbox("isolated",
+                    tempDir.resolve("exchange"), new TestSandbox("isolated",
                     null, null, null, null, null), null);
             Path bootstrap = Files.writeString(tempDir.resolve("bootstrap.json"), DistributionJson.toJson(hosted));
-            var config = new DistributionWorkerConfig.Builder(new java.util.Properties(), Map.of(
+            var config = new DistributionWorkerConfig.Builder(new Properties(), Map.of(
                     "CITRUS_DIST_HOSTED_BOOTSTRAP", bootstrap.toString())).coordinatorUrl("https://127.0.0.1:" + port)
                     .cacheDir(tempDir.resolve("hosted-worker")).build();
             var docker = new HostedSandboxTest.RecordingDocker();

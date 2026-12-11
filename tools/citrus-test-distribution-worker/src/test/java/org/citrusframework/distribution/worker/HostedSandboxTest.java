@@ -16,6 +16,8 @@
 
 package org.citrusframework.distribution.worker;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -26,6 +28,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 
@@ -206,12 +209,12 @@ class HostedSandboxTest {
         Files.writeString(work.resolve("tmp").resolve("data"), "x");
         // The test Docker empties the folder; it cannot remove the folder from the supervisor's work root.
         docker.answer = command -> {
-            if (command.contains("rm")) {
+            if (command.contains("rootlesskit")) {
                 try {
                     Files.delete(work.resolve("tmp").resolve("data"));
                     Files.delete(work.resolve("tmp"));
-                } catch (java.io.IOException e) {
-                    throw new java.io.UncheckedIOException(e);
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
                 }
             }
             return new HostedSandbox.Result(0, "");
@@ -220,9 +223,126 @@ class HostedSandboxTest {
 
         sandbox.removePartitionWorkDir(work);
 
-        assertThat(docker.commands).containsExactly(List.of("docker", "exec", "--env",
-                "DOCKER_HOST=unix:///home/rootless/run/docker.sock", "ctd-test-docker-" + ID, "rm", "-rf", "/ctd-work/p-1"));
+        // As an argument list without a shell; no janitor, since nothing was left.
+        assertThat(docker.commands).containsExactly(List.of("docker", "exec", "ctd-test-docker-" + ID, "rootlesskit",
+                "rm", "-rf", "/ctd-work/p-1"));
         assertThat(Files.exists(work, LinkOption.NOFOLLOW_LINKS)).isFalse();
+    }
+
+    @Test
+    void janitorOpensTheExecutorsDirectoriesWhenDataIsLeft() throws Exception {
+        var docker = new RecordingDocker();
+        var sandbox = sandbox(ISOLATED, docker);
+        sandbox.start();
+        Path work = sandbox.createPartitionWorkDir("p-1");
+        Files.writeString(work.resolve("tmp").resolve("data"), "x");
+        var removals = new AtomicInteger();
+        // The executor's directories block the first removal; the janitor opens them for the second.
+        docker.answer = command -> {
+            if (command.contains("rootlesskit") && removals.incrementAndGet() == 2) {
+                try {
+                    Files.delete(work.resolve("tmp").resolve("data"));
+                    Files.delete(work.resolve("tmp"));
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            }
+            return new HostedSandbox.Result(0, "");
+        };
+        docker.commands.clear();
+
+        sandbox.removePartitionWorkDir(work);
+
+        var remove = List.of("docker", "exec", "ctd-test-docker-" + ID, "rootlesskit", "rm", "-rf", "/ctd-work/p-1");
+        assertThat(docker.commands).hasSize(3);
+        assertThat(docker.commands.get(0)).isEqualTo(remove);
+        assertThat(docker.commands.get(1)).isEqualTo(List.of("docker", "run", "--rm", "--name", "ctd-janitor-p-1",
+                "--pull=never", "--network=none", "--user=10002:10002", "--cap-drop=ALL",
+                "--security-opt=no-new-privileges", "--read-only", "--log-driver=none", "--mount",
+                "type=bind,src=" + work + ",dst=/ctd-work/p-1", "--entrypoint=find", IMAGE, "-P", "/ctd-work/p-1",
+                "-user", "10002", "(", "-type", "d", "-exec", "chmod", "0777", "{}", ";", "-o", "-type", "f", "-exec",
+                "rm", "-f", "--", "{}", "+", ")"));
+        assertThat(docker.commands.get(2)).isEqualTo(remove);
+        assertThat(Files.exists(work, LinkOption.NOFOLLOW_LINKS)).isFalse();
+    }
+
+    @Test
+    void janitorKeepsTheExecutorsSafetyFloor() {
+        var command = HostedSandbox.janitorCommand("ctd-janitor-p", IMAGE, Path.of("/x/test-work/p"));
+        var flags = Set.of("--rm", "--pull=never", "--network=none", "--user=10002:10002", "--cap-drop=ALL",
+                "--security-opt=no-new-privileges", "--read-only", "--log-driver=none", "--entrypoint=find");
+        var options = command.subList(2, command.indexOf(IMAGE));
+        var mounts = new ArrayList<String>();
+        for (int i = 0; i < options.size(); i++) {
+            switch (options.get(i)) {
+                case "--name" -> assertThat(options.get(++i)).isEqualTo("ctd-janitor-p");
+                case "--mount" -> mounts.add(options.get(++i));
+                default -> assertThat(flags).as("unexpected janitor option " + options.get(i)).contains(options.get(i));
+            }
+        }
+        assertThat(options).containsAll(flags);
+        assertThat(mounts).containsExactly("type=bind,src=/x/test-work/p,dst=/ctd-work/p");
+        // Never follows links, and touches only what the executor's user owns.
+        assertThat(command.subList(command.indexOf(IMAGE) + 1, command.size()))
+                .startsWith("-P", "/ctd-work/p", "-user", "10002")
+                .doesNotContain("-L", "-H", "-follow");
+    }
+
+    @Test
+    void readsTheSmallestFreeSpaceOfTheDataAndWorkRoots() {
+        var docker = new RecordingDocker();
+        var sandbox = sandbox(ISOLATED, docker);
+        docker.answer = command -> new HostedSandbox.Result(0, """
+                Filesystem     1024-blocks     Used Available Capacity Mounted on
+                /dev/root         30297152 20000000   9000000      69% /home/rootless/.local/share/docker
+                /dev/sdb1         71000000  1000000  70000000       2% /ctd-work
+                """);
+
+        assertThat(sandbox.freeDiskBytes()).hasValue(9000000L * 1024);
+        assertThat(docker.commands).containsExactly(List.of("docker", "exec", "ctd-test-docker-" + ID, "df", "-Pk",
+                "/home/rootless/.local/share/docker", "/ctd-work"));
+    }
+
+    @Test
+    void unreadableFreeSpaceIsUnknown() {
+        var docker = new RecordingDocker();
+        var sandbox = sandbox(ISOLATED, docker);
+        docker.answer = command -> new HostedSandbox.Result(1, "df: /ctd-work: No such file or directory");
+        assertThat(sandbox.freeDiskBytes()).isEmpty();
+
+        String header = "Filesystem 1024-blocks Used Available Capacity Mounted on\n";
+        String row = "overlay 100 50 50 50% /\n";
+        for (String output : List.of("", header, header + row, header + row + row + row, "garbage\n" + row + row,
+                header + row + "overlay 100 50 - 50% /\n", header + row + "overlay 100 50 99999999999999999999 50% /\n")) {
+            assertThat(HostedSandbox.availableKilobytes(output, 2)).as(output).isEmpty();
+        }
+        assertThat(HostedSandbox.availableKilobytes(header + row + "my disk 100 60 40 60% /mnt/my disk\n", 2)).hasValue(40);
+    }
+
+    @Test
+    void interruptedHealthCheckIsNotALostTestDocker() {
+        var docker = new RecordingDocker();
+        var sandbox = sandbox(ISOLATED, docker);
+        HostedSandbox.Docker interrupted = (command, timeout) -> {
+            throw new InterruptedException();
+        };
+        var shutdown = new HostedSandbox(ID, IMAGE, ISOLATED, exchange, interrupted, docker.clock::get,
+                Duration.ZERO, Duration.ofSeconds(150));
+        try {
+            assertThat(shutdown.testDockerHealthy()).isFalse();
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        } finally {
+            Thread.interrupted();
+        }
+        assertThat(sandbox.testDockerHealthy()).isTrue();
+    }
+
+    @Test
+    void dockerForTestsRunsOneSlot() {
+        assertThat(HostedSandbox.effectiveSlots(ISOLATED, 2)).isEqualTo(1);
+        assertThat(HostedSandbox.effectiveSlots(ISOLATED, 1)).isEqualTo(1);
+        assertThat(HostedSandbox.effectiveSlots(TestSandbox.DEFAULT, 2)).isEqualTo(2);
+        assertThat(HostedSandbox.effectiveSlots(TestSandbox.DEFAULT, 1)).isEqualTo(1);
     }
 
     @Test

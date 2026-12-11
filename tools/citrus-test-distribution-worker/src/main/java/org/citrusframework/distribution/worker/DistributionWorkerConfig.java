@@ -84,6 +84,7 @@ public final class DistributionWorkerConfig {
     private final Duration drainTimeout;
     private final List<String> forkJvmArgs;
     private final WorkerCwdCheckMode cwdCheckMode;
+    private final Path forkTempDir;
 
     private DistributionWorkerConfig(Builder builder) {
         this.hosted = builder.hosted;
@@ -120,6 +121,7 @@ public final class DistributionWorkerConfig {
                 : DistributionSettings.getWorkerDrainTimeout();
         this.forkJvmArgs = List.copyOf(builder.forkJvmArgs);
         this.cwdCheckMode = builder.cwdCheckMode;
+        this.forkTempDir = builder.forkTempDir;
     }
 
     /**
@@ -289,6 +291,14 @@ public final class DistributionWorkerConfig {
         return cwdCheckMode;
     }
 
+    /**
+     * Directory in which forked partition JVMs get their {@code java.io.tmpdir}, or {@code null} for the short system
+     * temp directory. A hosted executor with Docker for tests uses the directory it shares with the test Docker.
+     */
+    Path forkTempDir() {
+        return forkTempDir;
+    }
+
     public static final class Builder {
         private Hosted hosted;
         private String workerId;
@@ -314,6 +324,7 @@ public final class DistributionWorkerConfig {
                 DistributionSettings.WORKER_FORK_MODE_PROPERTY, DistributionSettings.WORKER_FORK_MODE_ENV, null));
         private List<String> forkJvmArgs = DistributionSettings.parseForkJvmArgs(DistributionSettings.getString(
                 DistributionSettings.WORKER_FORK_JVM_ARGS_PROPERTY, DistributionSettings.WORKER_FORK_JVM_ARGS_ENV, null));
+        private Path forkTempDir;
         private WorkerCwdCheckMode cwdCheckMode = DistributionSettings.parseWorkerCwdCheckMode(DistributionSettings.getString(
                 DistributionSettings.WORKER_CWD_CHECK_PROPERTY, DistributionSettings.WORKER_CWD_CHECK_ENV, null));
 
@@ -499,6 +510,11 @@ public final class DistributionWorkerConfig {
             if (forkJvmArgs != null) {
                 this.forkJvmArgs = List.copyOf(forkJvmArgs);
             }
+            return this;
+        }
+
+        Builder forkTempDir(Path forkTempDir) {
+            this.forkTempDir = forkTempDir;
             return this;
         }
 

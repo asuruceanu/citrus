@@ -69,6 +69,8 @@ final class WorkerWorkspaceRegistry {
     private final Path journal;
     private final Path tempBase;
     private final Path shortTempBase;
+    /** {@link #shortTempBase} as the child JVM sees it; the system temp directory keeps its short, unresolved name. */
+    private final Path childTempBase;
     private final String tempKey;
     private final String shortTempKey;
     private final String processScope;
@@ -76,6 +78,14 @@ final class WorkerWorkspaceRegistry {
     private final LinuxWorkspaceReferences.StartTicks linuxWorkerStart;
 
     WorkerWorkspaceRegistry(Path cacheRoot) throws IOException {
+        this(cacheRoot, null);
+    }
+
+    /**
+     * @param forkTempDir directory for the temp directories of forked JVMs, or {@code null} for the short system temp
+     *                    directory
+     */
+    WorkerWorkspaceRegistry(Path cacheRoot, Path forkTempDir) throws IOException {
         journal = cacheRoot.toRealPath().resolve(".workspaces");
         try {
             Files.createDirectory(journal, privatePermissions("rwx------"));
@@ -88,7 +98,8 @@ final class WorkerWorkspaceRegistry {
         }
         tempBase = Path.of(System.getProperty("java.io.tmpdir")).toRealPath();
         tempKey = digest(tempBase.toString());
-        shortTempBase = shortTempBase();
+        shortTempBase = forkTempDir == null ? shortTempBase() : forkTempDir.toRealPath();
+        childTempBase = forkTempDir == null ? SHORT_TEMP : shortTempBase;
         shortTempKey = shortTempBase == null ? "" : digest(shortTempBase.toString());
         processScope = processScope();
         worker = ProcessIdentity.of(ProcessHandle.current());
@@ -493,7 +504,7 @@ final class WorkerWorkspaceRegistry {
             if (!forked) {
                 throw new IllegalStateException("This workspace has no child JVM");
             }
-            return record.shortTempKey().isEmpty() ? root().resolve("t") : SHORT_TEMP.resolve("cdtmp-" + id);
+            return record.shortTempKey().isEmpty() ? root().resolve("t") : childTempBase.resolve("cdtmp-" + id);
         }
 
         synchronized void markLaunching() throws IOException {

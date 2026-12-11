@@ -155,7 +155,7 @@ public final class DistributionWorkerClient implements AutoCloseable {
             running.set(false);
             throw e;
         }
-        connectInternal();
+        connect();
         scheduler.scheduleAtFixedRate(
                 this::sendHeartbeatSafe,
                 config.heartbeatIntervalMs(),
@@ -264,6 +264,10 @@ public final class DistributionWorkerClient implements AutoCloseable {
         }
         if (sandbox.testDockerHealthy()) {
             return true;
+        }
+        if (Thread.currentThread().isInterrupted()) {
+            // The worker is shutting down; that says nothing about the test Docker.
+            return false;
         }
         LOG.warn("Test Docker of worker {} failed its health check; the worker does not register", config.workerId());
         markSandboxLost();
@@ -385,7 +389,21 @@ public final class DistributionWorkerClient implements AutoCloseable {
         }
     }
 
-    private synchronized void connectInternal() {
+    /**
+     * Checks the test Docker, outside this client's monitor since the check may take seconds, then connects. A failed
+     * check marks the sandbox lost and the worker does not connect.
+     */
+    private void connect() {
+        if (!running.get() || draining.get() || closed.get() || rejectionReason != null || sandboxLost.get()) {
+            return;
+        }
+        boolean testDocker = testDockerReady();
+        if (!sandboxLost.get()) {
+            connectInternal(testDocker);
+        }
+    }
+
+    private synchronized void connectInternal(boolean testDocker) {
         if (!running.get() || draining.get() || closed.get() || rejectionReason != null || connection != null
                 || sandboxLost.get()) {
             return;
@@ -399,7 +417,7 @@ public final class DistributionWorkerClient implements AutoCloseable {
         builder.header("X-CTD-Registration-Key-Id", config.registrationKeyId());
         builder.header("Authorization", "Bearer " + config.registrationKey());
 
-        WorkerWsListener listener = new WorkerWsListener();
+        WorkerWsListener listener = new WorkerWsListener(testDocker);
         connection = listener;
         builder.buildAsync(buildWsUri(), listener).whenComplete((ws, err) -> {
             if (err != null) {
@@ -500,7 +518,7 @@ public final class DistributionWorkerClient implements AutoCloseable {
         if (!running.get() || draining.get() || closed.get() || rejectionReason != null || sandboxLost.get()) {
             return;
         }
-        scheduler.schedule(this::connectInternal, config.reconnectDelayMs(), TimeUnit.MILLISECONDS);
+        scheduler.schedule(this::connect, config.reconnectDelayMs(), TimeUnit.MILLISECONDS);
     }
 
     /**
@@ -561,7 +579,10 @@ public final class DistributionWorkerClient implements AutoCloseable {
                 LOG.warn("Post-partition cache eviction failed on worker {}", config.workerId(), e);
             }
         }
-        sendHeartbeatSafe();
+        if (!sandboxLost.get()) {
+            // A heartbeat without a partition would show the lost worker as idle.
+            sendHeartbeatSafe();
+        }
     }
 
     private synchronized void sendMessageSafe(String type, Map<String, Object> payload) {
@@ -701,6 +722,10 @@ public final class DistributionWorkerClient implements AutoCloseable {
                         sendMessageSafe(durableCompletion.type(), durableCompletion.payload());
                     } catch (HostedSandbox.Unavailable lost) {
                         LOG.warn("Test Docker unavailable; leaving so the coordinator retries the partition elsewhere");
+                        // Announced at once, so the coordinator assigns no partition that this worker would drop.
+                        if (draining.compareAndSet(false, true)) {
+                            sendMessageSafe(WorkerWsMessage.WORKER_DRAINING, Map.of("workerId", config.workerId()));
+                        }
                         markSandboxLost();
                     } finally {
                         if (!finished) {
@@ -812,14 +837,15 @@ public final class DistributionWorkerClient implements AutoCloseable {
 
     private final class WorkerWsListener implements WebSocket.Listener {
         private final StringBuilder buffer = new StringBuilder();
+        /** Whether this connection advertises Docker; the test Docker passed its check right before connecting. */
+        private final boolean testDocker;
+
+        WorkerWsListener(boolean testDocker) {
+            this.testDocker = testDocker;
+        }
 
         @Override
         public void onOpen(WebSocket webSocket) {
-            boolean testDocker = testDockerReady();
-            if (sandboxLost.get()) {
-                webSocket.abort();
-                return;
-            }
             register(this, webSocket, testDocker);
         }
 

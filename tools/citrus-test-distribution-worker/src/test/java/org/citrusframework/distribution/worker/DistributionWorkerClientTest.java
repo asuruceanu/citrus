@@ -37,6 +37,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
@@ -44,6 +46,7 @@ import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpServer;
 import io.vertx.core.http.ServerWebSocket;
+import org.citrusframework.distribution.model.TestSandbox;
 import org.citrusframework.testsupport.PostgresTestDatabase;
 import org.citrusframework.distribution.coordinator.DistributionCoordinatorConfig;
 import org.citrusframework.distribution.coordinator.DistributionCoordinatorServer;
@@ -140,7 +143,7 @@ class DistributionWorkerClientTest {
 
     @Test
     void plainHttpRefusedByTheCoordinatorIsRetriedNotRejected() throws Exception {
-        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        var attempts = new AtomicInteger();
         var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/ws/v1/worker", exchange -> {
             attempts.incrementAndGet();
@@ -487,12 +490,12 @@ class DistributionWorkerClientTest {
     }
 
     private static final String HOSTED_IMAGE = "ghcr.io/fixture/ctd-worker@sha256:" + "0".repeat(64);
-    private static final org.citrusframework.distribution.model.TestSandbox ISOLATED_DOCKER =
-            new org.citrusframework.distribution.model.TestSandbox("isolated", null, null, null, null, null);
+    private static final TestSandbox ISOLATED_DOCKER =
+            new TestSandbox("isolated", null, null, null, null, null);
 
     /** A hosted worker of reservation {@code r-1} in pool {@code pool1}, read from its bootstrap like in production. */
     private DistributionWorkerConfig hostedConfig(WorkerPeer peer, Path directory,
-                                                  org.citrusframework.distribution.model.TestSandbox sandbox) throws Exception {
+                                                  TestSandbox sandbox) throws Exception {
         Files.createDirectories(directory);
         var hosted = new DistributionWorkerConfig.Hosted("r-1", "session", "registration", "reconnect", "pool1",
                 "key1", "test-key", HOSTED_IMAGE, directory.resolve("exchange"), sandbox, null);
@@ -517,10 +520,17 @@ class DistributionWorkerClientTest {
         try (var peer = new WorkerPeer()) {
             var healthy = new HostedSandboxTest.RecordingDocker();
             var config = hostedConfig(peer, tempDir.resolve("healthy"), ISOLATED_DOCKER);
+            var checkedBeforeConnecting = new AtomicBoolean();
+            healthy.answer = command -> {
+                // Checked before the connection opens, so never on the HTTP client's listener thread.
+                checkedBeforeConnecting.set(peer.sockets.isEmpty());
+                return new HostedSandbox.Result(0, "");
+            };
             try (var worker = new DistributionWorkerClient(config, sandbox(config, healthy), HostedPartitionRunner::new)) {
                 worker.start();
                 peer.nextSocket();
                 var register = peer.nextMessage(WorkerWsMessage.WORKER_REGISTER);
+                assertThat(checkedBeforeConnecting).isTrue();
                 assertThat((Map<String, Object>) register.payload().get("capabilities")).containsEntry("docker", "true");
                 assertThat(healthy.commands).anyMatch(DistributionWorkerClientTest::isHealthCheck);
                 assertThat(worker.sandboxLost()).isFalse();
@@ -530,7 +540,7 @@ class DistributionWorkerClientTest {
 
             var dockerOff = new HostedSandboxTest.RecordingDocker();
             var offConfig = hostedConfig(peer, tempDir.resolve("off"),
-                    org.citrusframework.distribution.model.TestSandbox.DEFAULT);
+                    TestSandbox.DEFAULT);
             try (var worker = new DistributionWorkerClient(offConfig, sandbox(offConfig, dockerOff), HostedPartitionRunner::new)) {
                 worker.start();
                 peer.nextSocket();
@@ -543,12 +553,12 @@ class DistributionWorkerClientTest {
             var unhealthy = new HostedSandboxTest.RecordingDocker();
             unhealthy.answer = command -> new HostedSandbox.Result(1, "Cannot connect to the Docker daemon");
             var lostConfig = hostedConfig(peer, tempDir.resolve("unhealthy"), ISOLATED_DOCKER);
-            var lost = new java.util.concurrent.atomic.AtomicInteger();
+            var lost = new AtomicInteger();
             try (var worker = new DistributionWorkerClient(lostConfig, sandbox(lostConfig, unhealthy), HostedPartitionRunner::new)) {
                 worker.onSandboxLost(lost::incrementAndGet);
                 worker.start();
-                peer.nextSocket();
-                assertThat(peer.messages.poll(500, TimeUnit.MILLISECONDS)).as("no registration").isNull();
+                assertThat(peer.sockets.poll(500, TimeUnit.MILLISECONDS)).as("no connection").isNull();
+                assertThat(peer.messages.poll(100, TimeUnit.MILLISECONDS)).as("no registration").isNull();
                 assertThat(worker.sandboxLost()).isTrue();
                 assertThat(lost).hasValue(1);
                 assertThat(peer.sockets.poll(300, TimeUnit.MILLISECONDS)).as("no reconnect").isNull();
@@ -560,13 +570,13 @@ class DistributionWorkerClientTest {
     void lostTestDockerSendsNoResultAndStops() throws Exception {
         try (var peer = new WorkerPeer()) {
             var config = hostedConfig(peer, tempDir.resolve("lost"), ISOLATED_DOCKER);
-            var executions = new java.util.concurrent.atomic.AtomicInteger();
+            var executions = new AtomicInteger();
             DistributionWorkerClient.HostedRunnerFactory losing = (exchange, image, cache, blobs, sandbox) ->
                     (assignment, cancel, sink, timing) -> {
                         executions.incrementAndGet();
                         throw new HostedSandbox.Unavailable("Test Docker unavailable");
                     };
-            var lost = new java.util.concurrent.atomic.AtomicInteger();
+            var lost = new AtomicInteger();
             try (var worker = new DistributionWorkerClient(config, sandbox(config, new HostedSandboxTest.RecordingDocker()),
                     losing)) {
                 worker.onSandboxLost(lost::incrementAndGet);
@@ -581,6 +591,10 @@ class DistributionWorkerClientTest {
                         List.of(), Map.of(), List.of()), Map.class);
                 peer.write(socket, WorkerWsMessage.PARTITION_ASSIGN, assign);
                 peer.nextMessage(WorkerWsMessage.PARTITION_STARTED);
+                // Leaving is announced at once, so the coordinator assigns this worker nothing more.
+                var announced = peer.messages.poll(5, TimeUnit.SECONDS);
+                assertThat(announced).isNotNull().extracting(WorkerWsMessage::type)
+                        .isEqualTo(WorkerWsMessage.WORKER_DRAINING);
                 long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
                 while (lost.get() == 0 && System.nanoTime() < deadline) {
                     Thread.sleep(10);
@@ -596,8 +610,9 @@ class DistributionWorkerClientTest {
                     var message = peer.messages.poll(50, TimeUnit.MILLISECONDS);
                     if (message != null) later.add(message);
                 }
-                assertThat(later).extracting(WorkerWsMessage::type)
-                        .doesNotContain(WorkerWsMessage.PARTITION_COMPLETED, WorkerWsMessage.PARTITION_STARTED);
+                // No heartbeat either: it would show the leaving worker as idle.
+                assertThat(later).extracting(WorkerWsMessage::type).doesNotContain(WorkerWsMessage.PARTITION_COMPLETED,
+                        WorkerWsMessage.PARTITION_STARTED, WorkerWsMessage.WORKER_HEARTBEAT);
                 assertThat(executions).hasValue(1);
                 assertThat(lost).hasValue(1);
                 try (var files = Files.walk(tempDir.resolve("lost").resolve("cache").resolve("result-outbox"))) {
