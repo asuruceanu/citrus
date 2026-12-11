@@ -32,6 +32,7 @@ import java.util.UUID;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.ForkedJvmOptions;
 import org.citrusframework.distribution.config.QuarkusWorkspace;
+import org.citrusframework.distribution.model.TestSandbox;
 import org.citrusframework.distribution.config.DistributionSettings.WorkerCwdCheckMode;
 import org.citrusframework.distribution.config.DistributionSettings.WorkerForkMode;
 
@@ -41,10 +42,14 @@ import org.citrusframework.distribution.config.DistributionSettings.WorkerForkMo
 public final class DistributionWorkerConfig {
 
     private static final String DEFAULT_VERSION = resolveVersion();
+    private static final String DOCKER_CAPABILITY = "docker";
 
     record Hosted(String reservationId, String sessionId, String registrationCredential, String reconnectSecret,
-                  String poolId, String keyId, String poolSecret, String image, Path exchange) {
+                  String poolId, String keyId, String poolSecret, String image, Path exchange,
+                  TestSandbox testSandbox, Map<String, String> labels) {
         Hosted {
+            testSandbox = testSandbox == null ? TestSandbox.DEFAULT : testSandbox;
+            labels = labels == null ? Map.of() : Map.copyOf(labels);
             if (java.util.stream.Stream.of(reservationId, sessionId, registrationCredential, reconnectSecret, poolId,
                     keyId, poolSecret, image).anyMatch(v -> v == null || v.isBlank()) || exchange == null || !exchange.isAbsolute()) {
                 throw new IllegalArgumentException("Incomplete hosted worker bootstrap");
@@ -103,10 +108,7 @@ public final class DistributionWorkerConfig {
         caps.putIfAbsent(QuarkusWorkspace.CAPABILITY, "true");
         caps.putIfAbsent(ForkedJvmOptions.CAPABILITY, "true");
         caps.putIfAbsent(ForkedJvmOptions.LAYOUT_CAPABILITY, "true");
-        this.capabilities = hosted == null ? Collections.unmodifiableMap(caps) : Map.of("os", "linux", "jdk",
-                Integer.toString(Runtime.version().feature()), DistributionSettings.WORKSPACE_CAPABILITY_KEY, "true",
-                QuarkusWorkspace.CAPABILITY, "true", ForkedJvmOptions.CAPABILITY, "true",
-                ForkedJvmOptions.LAYOUT_CAPABILITY, "true");
+        this.capabilities = hosted == null ? Collections.unmodifiableMap(caps) : hostedCapabilities(hosted);
         this.heartbeatIntervalMs = builder.heartbeatIntervalMs;
         this.reconnectDelayMs = builder.reconnectDelayMs;
         this.blobReadIdleTimeout = builder.blobReadIdleTimeout;
@@ -115,6 +117,24 @@ public final class DistributionWorkerConfig {
                 : DistributionSettings.getWorkerDrainTimeout();
         this.forkJvmArgs = List.copyOf(builder.forkJvmArgs);
         this.cwdCheckMode = builder.cwdCheckMode;
+    }
+
+    /**
+     * Capabilities of a hosted worker: the measured host values with the sandbox memory limit, the workspace
+     * capabilities and the pool labels. {@code docker} is never advertised here; it is added only once the test Docker
+     * has passed its health check.
+     */
+    static Map<String, String> hostedCapabilities(Hosted hosted) {
+        Map<String, String> caps = new LinkedHashMap<>(DistributionSettings.detectHostCapabilities(""));
+        caps.put("memoryMb", String.valueOf(hosted.testSandbox().memoryMb()));
+        caps.put("jdk", Integer.toString(Runtime.version().feature()));
+        caps.put(DistributionSettings.WORKSPACE_CAPABILITY_KEY, "true");
+        caps.put(QuarkusWorkspace.CAPABILITY, "true");
+        caps.put(ForkedJvmOptions.CAPABILITY, "true");
+        caps.put(ForkedJvmOptions.LAYOUT_CAPABILITY, "true");
+        caps.putAll(hosted.labels());
+        caps.remove(DOCKER_CAPABILITY);
+        return Collections.unmodifiableMap(caps);
     }
 
     private static String resolveVersion() {

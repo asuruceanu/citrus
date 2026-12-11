@@ -25,6 +25,7 @@ import java.util.Properties;
 
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
+import org.citrusframework.distribution.model.TestSandbox;
 import org.citrusframework.distribution.config.QuarkusWorkspace;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -114,13 +115,40 @@ class DistributionWorkerConfigTest {
     @Test
     void hostedWorkerAdvertisesQuarkusWithoutSupervisorCapabilities(@TempDir Path directory) throws Exception {
         var hosted = new DistributionWorkerConfig.Hosted("reservation", "session", "registration", "reconnect",
-                "pool", "key", "secret", "image", directory);
+                "pool", "key", "secret", "image", directory, null, null);
         var bootstrap = Files.writeString(directory.resolve("bootstrap.json"), DistributionJson.toJson(hosted));
         var config = new DistributionWorkerConfig.Builder(new Properties(), Map.of(
                 "CITRUS_DIST_HOSTED_BOOTSTRAP", bootstrap.toString(),
                 "TEST_DISTRIBUTION_AGENT_CAPABILITIES", "docker")).build();
         assertThat(config.capabilities()).containsEntry(QuarkusWorkspace.CAPABILITY, "true")
                 .doesNotContainKey("docker");
+    }
+
+    @Test
+    void bootstrapWithoutSandboxUsesTodaysLimits(@TempDir Path directory) throws Exception {
+        var bootstrap = Files.writeString(directory.resolve("bootstrap.json"), bootstrapJson(directory, ""));
+        var config = new DistributionWorkerConfig.Builder(new Properties(), Map.of(
+                "CITRUS_DIST_HOSTED_BOOTSTRAP", bootstrap.toString())).build();
+        assertThat(config.hosted().testSandbox()).isEqualTo(TestSandbox.DEFAULT);
+        assertThat(config.hosted().labels()).isEmpty();
+    }
+
+    @Test
+    void hostedWorkerAdvertisesMeasuredValuesAndLabels(@TempDir Path directory) throws Exception {
+        var bootstrap = Files.writeString(directory.resolve("bootstrap.json"), bootstrapJson(directory,
+                ",\"testSandbox\":{\"memoryMb\":6144},\"labels\":{\"team\":\"payments\",\"docker\":\"true\"}"));
+        var config = new DistributionWorkerConfig.Builder(new Properties(), Map.of(
+                "CITRUS_DIST_HOSTED_BOOTSTRAP", bootstrap.toString())).build();
+        assertThat(config.capabilities()).containsKeys("os", "arch", "jdk")
+                .containsEntry("cpuCores", String.valueOf(Runtime.getRuntime().availableProcessors()))
+                .containsEntry("memoryMb", "6144").containsEntry("team", "payments")
+                .doesNotContainKey("docker");
+    }
+
+    private static String bootstrapJson(Path exchange, String extra) {
+        return "{\"reservationId\":\"reservation\",\"sessionId\":\"session\",\"registrationCredential\":\"registration\","
+                + "\"reconnectSecret\":\"reconnect\",\"poolId\":\"pool\",\"keyId\":\"key\",\"poolSecret\":\"secret\","
+                + "\"image\":\"image\",\"exchange\":\"" + exchange + "\",\"unknownField\":1" + extra + "}";
     }
 
     @Test
