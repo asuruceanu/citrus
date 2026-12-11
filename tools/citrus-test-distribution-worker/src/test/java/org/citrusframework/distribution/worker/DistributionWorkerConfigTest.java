@@ -25,8 +25,8 @@ import java.util.Properties;
 
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
-import org.citrusframework.distribution.model.TestSandbox;
 import org.citrusframework.distribution.config.QuarkusWorkspace;
+import org.citrusframework.distribution.model.TestSandbox;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -136,13 +136,27 @@ class DistributionWorkerConfigTest {
     @Test
     void hostedWorkerAdvertisesMeasuredValuesAndLabels(@TempDir Path directory) throws Exception {
         var bootstrap = Files.writeString(directory.resolve("bootstrap.json"), bootstrapJson(directory,
-                ",\"testSandbox\":{\"memoryMb\":6144},\"labels\":{\"team\":\"payments\",\"docker\":\"true\"}"));
+                ",\"testSandbox\":{\"memoryMb\":6144},\"labels\":{\"team\":\"payments\"}"));
         var config = new DistributionWorkerConfig.Builder(new Properties(), Map.of(
                 "CITRUS_DIST_HOSTED_BOOTSTRAP", bootstrap.toString())).build();
         assertThat(config.capabilities()).containsKeys("os", "arch", "jdk")
                 .containsEntry("cpuCores", String.valueOf(Runtime.getRuntime().availableProcessors()))
                 .containsEntry("memoryMb", "6144").containsEntry("team", "payments")
                 .doesNotContainKey("docker");
+    }
+
+    @Test
+    void labelsNeverOverrideMeasuredOrWorkerReportedCapabilities(@TempDir Path directory) throws Exception {
+        var bootstrap = Files.writeString(directory.resolve("bootstrap.json"), bootstrapJson(directory,
+                ",\"labels\":{\"os\":\"windows\",\"jdk\":\"17\",\"citrus.workspace.v1\":\"false\","
+                        + "\"docker\":\"true\",\"team\":\"payments\"}"));
+        var config = new DistributionWorkerConfig.Builder(new Properties(), Map.of(
+                "CITRUS_DIST_HOSTED_BOOTSTRAP", bootstrap.toString())).build();
+        assertThat(config.capabilities())
+                .containsEntry("os", DistributionSettings.detectHostCapabilities("").get("os"))
+                .containsEntry("jdk", String.valueOf(Runtime.version().feature()))
+                .containsEntry(DistributionSettings.WORKSPACE_CAPABILITY_KEY, "true")
+                .containsEntry("team", "payments").doesNotContainKey("docker");
     }
 
     private static String bootstrapJson(Path exchange, String extra) {

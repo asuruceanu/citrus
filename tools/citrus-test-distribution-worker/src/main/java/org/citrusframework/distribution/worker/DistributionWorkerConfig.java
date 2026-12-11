@@ -32,9 +32,12 @@ import java.util.UUID;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.ForkedJvmOptions;
 import org.citrusframework.distribution.config.QuarkusWorkspace;
-import org.citrusframework.distribution.model.TestSandbox;
 import org.citrusframework.distribution.config.DistributionSettings.WorkerCwdCheckMode;
 import org.citrusframework.distribution.config.DistributionSettings.WorkerForkMode;
+import org.citrusframework.distribution.model.TestSandbox;
+import org.citrusframework.distribution.scheduler.CapabilityMatcher;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Configuration for a Citrus Test Distribution worker node.
@@ -42,7 +45,7 @@ import org.citrusframework.distribution.config.DistributionSettings.WorkerForkMo
 public final class DistributionWorkerConfig {
 
     private static final String DEFAULT_VERSION = resolveVersion();
-    private static final String DOCKER_CAPABILITY = "docker";
+    private static final Logger LOG = LoggerFactory.getLogger(DistributionWorkerConfig.class);
 
     record Hosted(String reservationId, String sessionId, String registrationCredential, String reconnectSecret,
                   String poolId, String keyId, String poolSecret, String image, Path exchange,
@@ -127,13 +130,22 @@ public final class DistributionWorkerConfig {
     static Map<String, String> hostedCapabilities(Hosted hosted) {
         Map<String, String> caps = new LinkedHashMap<>(DistributionSettings.detectHostCapabilities(""));
         caps.put("memoryMb", String.valueOf(hosted.testSandbox().memoryMb()));
-        caps.put("jdk", Integer.toString(Runtime.version().feature()));
         caps.put(DistributionSettings.WORKSPACE_CAPABILITY_KEY, "true");
         caps.put(QuarkusWorkspace.CAPABILITY, "true");
         caps.put(ForkedJvmOptions.CAPABILITY, "true");
         caps.put(ForkedJvmOptions.LAYOUT_CAPABILITY, "true");
-        caps.putAll(hosted.labels());
-        caps.remove(DOCKER_CAPABILITY);
+        Map<String, String> ignored = new LinkedHashMap<>();
+        hosted.labels().forEach((key, value) -> {
+            if (CapabilityMatcher.MEASURED_KEYS.contains(key) || CapabilityMatcher.isWorkerReported(key)) {
+                ignored.put(key, value);
+            } else {
+                caps.put(key, value);
+            }
+        });
+        if (!ignored.isEmpty()) {
+            LOG.warn("Ignoring pool labels that collide with measured or worker-reported capabilities: {}",
+                    ignored.keySet());
+        }
         return Collections.unmodifiableMap(caps);
     }
 
