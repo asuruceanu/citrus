@@ -21,6 +21,7 @@ import java.sql.DriverManager;
 import java.sql.Statement;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -125,7 +126,7 @@ class JdbcDistributionStoreTest {
             org.flywaydb.core.Flyway.configure().dataSource(store.dataSource()).target("17")
                     .table("dist_schema_history").locations("classpath:org/citrusframework/distribution/migration")
                     .placeholders(Map.of("longTextType", JdbcDistributionStore.resolveLongTextType(url),
-                            "failureOutputType", JdbcDistributionStore.resolveBinaryType(url), "postgresOnly", postgres ? "" : "-- "))
+                            "failureOutputType", JdbcDistributionStore.resolveBinaryType(url), "postgresOnly", postgres ? "" : "-- ", "hsqldbOnly", postgres ? "-- " : ""))
                     .load().migrate();
             String prefix = "legacy name ".repeat(60);
             String standalone = prefix + "standalone";
@@ -175,7 +176,7 @@ class JdbcDistributionStoreTest {
             org.flywaydb.core.Flyway.configure().dataSource(store.dataSource()).target("7")
                     .table("dist_schema_history").locations("classpath:org/citrusframework/distribution/migration")
                     .placeholders(Map.of("longTextType", JdbcDistributionStore.resolveLongTextType(url),
-                            "failureOutputType", JdbcDistributionStore.resolveBinaryType(url), "postgresOnly", pg ? "" : "-- "))
+                            "failureOutputType", JdbcDistributionStore.resolveBinaryType(url), "postgresOnly", pg ? "" : "-- ", "hsqldbOnly", pg ? "-- " : ""))
                     .load().migrate();
             try (var conn = store.connection()) {
                 JdbcAccountStore.update(conn, "INSERT INTO dist_sessions(session_id,status) VALUES ('legacy','PASSED')");
@@ -342,7 +343,8 @@ class JdbcDistributionStoreTest {
                     .table("dist_schema_history").locations("classpath:org/citrusframework/distribution/migration")
                     .placeholders(Map.of("longTextType", JdbcDistributionStore.resolveLongTextType(url),
                             "failureOutputType", JdbcDistributionStore.resolveBinaryType(url),
-                            "postgresOnly", url.startsWith("jdbc:postgresql:") ? "" : "-- "))
+                            "postgresOnly", url.startsWith("jdbc:postgresql:") ? "" : "-- ",
+                            "hsqldbOnly", url.startsWith("jdbc:postgresql:") ? "-- " : ""))
                     .load().migrate();
             String configuration = DistributionJson.toJson(new JdbcWorkerReservationStore.Configuration("fixture",
                     Map.of("os", "linux", "jdk", "21", "citrus.workspace.v1", "true", "team", "payments"),
@@ -361,10 +363,24 @@ class JdbcDistributionStoreTest {
                         INSERT INTO dist_agent_pools(pool_id,display_name,capabilities_json,priority_order,created_at,updated_at)
                         VALUES ('independent','Independent','{"gpu":"true"}',2,1,1)
                         """);
+                // Built-ins written last, so removing them leaves a comma before the closing brace.
+                var builtInsLast = new LinkedHashMap<String, String>();
+                builtInsLast.put("os", "linux");
+                builtInsLast.put("jdk", "21");
+                builtInsLast.put("citrus.workspace.quarkus.v1", "true");
+                onDemandPool(conn, "built-ins-last", 3, new JdbcWorkerReservationStore.Configuration("fixture",
+                        builtInsLast, Map.of(), 1, 600_000, null));
+                onDemandPool(conn, "only-built-ins", 4, new JdbcWorkerReservationStore.Configuration("fixture",
+                        Map.of("jdk", "21"), Map.of(), 1, 600_000, null));
+                onDemandPool(conn, "no-capabilities", 5, new JdbcWorkerReservationStore.Configuration("fixture",
+                        Map.of(), Map.of(), 1, 600_000, null));
             }
             store.initialize();
             assertThat(store.findAgentPool("on-demand").orElseThrow().capabilities())
                     .containsExactlyInAnyOrderEntriesOf(Map.of("os", "linux", "team", "payments"));
+            assertThat(store.findAgentPool("built-ins-last").orElseThrow().capabilities()).isEqualTo(Map.of("os", "linux"));
+            assertThat(store.findAgentPool("only-built-ins").orElseThrow().capabilities()).isEmpty();
+            assertThat(store.findAgentPool("no-capabilities").orElseThrow().capabilities()).isEmpty();
             assertThat(store.findAgentPool("independent").orElseThrow().capabilities()).isEqualTo(Map.of("gpu", "true"));
             try (Connection conn = store.connection()) {
                 assertThat(JdbcBrowserSessionStore.value(conn,
@@ -381,6 +397,19 @@ class JdbcDistributionStoreTest {
             store.initialize();
             verifyObservedCapabilities(store);
         }
+    }
+
+    private static void onDemandPool(Connection conn, String poolId, int priority,
+            JdbcWorkerReservationStore.Configuration configuration) throws Exception {
+        JdbcAccountStore.update(conn, """
+                INSERT INTO dist_agent_pools(pool_id,display_name,capabilities_json,priority_order,created_at,updated_at,
+                    max_concurrent_workers) VALUES (?,?,'{}',?,1,1,1)
+                """, poolId, poolId, priority);
+        JdbcAccountStore.update(conn, """
+                INSERT INTO dist_worker_pool_revisions(pool_id,revision,provider_id,configuration_json)
+                VALUES (?,1,'fixture',?)
+                """, poolId, DistributionJson.toJson(configuration));
+        JdbcAccountStore.update(conn, "UPDATE dist_agent_pools SET provisioning_revision=1 WHERE pool_id=?", poolId);
     }
 
     static void verifyObservedCapabilities(JdbcDistributionStore store) throws Exception {
@@ -1569,7 +1598,8 @@ class JdbcDistributionStoreTest {
                     .table("dist_schema_history").locations("classpath:org/citrusframework/distribution/migration")
                     .placeholders(Map.of("longTextType", JdbcDistributionStore.resolveLongTextType(url),
                             "failureOutputType", JdbcDistributionStore.resolveBinaryType(url),
-                            "postgresOnly", url.startsWith("jdbc:postgresql:") ? "" : "-- "))
+                            "postgresOnly", url.startsWith("jdbc:postgresql:") ? "" : "-- ",
+                            "hsqldbOnly", url.startsWith("jdbc:postgresql:") ? "-- " : ""))
                     .load().migrate();
             try (Connection conn = store.connection()) {
                 JdbcAccountStore.update(conn, """
