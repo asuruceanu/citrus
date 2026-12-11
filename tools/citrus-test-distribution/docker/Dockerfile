@@ -44,15 +44,36 @@ ENTRYPOINT ["java", "-jar", "/opt/citrus/coordinator/citrus-test-distribution-co
 
 FROM docker:29.9.2-cli AS docker-cli
 
+# Engine binaries of the rootless test Docker. This image has no dockerd-rootless.sh,
+# so the worker image ships its own launcher, ctd-test-docker.
+FROM docker:29.9.2-dind-rootless AS docker-rootless
+USER root
+RUN mkdir /out \
+    && for binary in dockerd rootlesskit runc containerd-shim-runc-v2 docker-init docker-proxy; do \
+         path="$(command -v "$binary")" || { echo "Missing engine binary $binary" >&2; exit 1; }; \
+         cp -L "$path" /out/; \
+       done
+
 FROM runtime AS worker
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker-cli /usr/local/libexec/docker/cli-plugins/ /usr/local/libexec/docker/cli-plugins/
+COPY --from=docker-rootless /out/ /usr/local/bin/
+COPY --chmod=755 tools/citrus-test-distribution/docker/ctd-test-docker.sh /usr/local/bin/ctd-test-docker
 USER root
 ADD --checksum=sha256:1388fcc2258e2bdcd277c68a5aad5a9d7c1dc8b57ef06165a45da02c2ed9775b https://github.com/jbangdev/jbang/releases/download/v0.143.0/jbang-0.143.0.tar /tmp/jbang.tar
+# The test Docker runs as the rootless user with its own subordinate ID range.
 RUN apt-get update && apt-get install -y --no-install-recommends git libatomic1 \
+      uidmap iptables fuse-overlayfs slirp4netns \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /opt/jbang && tar -xf /tmp/jbang.tar --strip-components=1 -C /opt/jbang \
-    && rm /tmp/jbang.tar
+    && rm /tmp/jbang.tar \
+    && groupadd --gid 10003 rootless \
+    && useradd --uid 10003 --gid 10003 --create-home --shell /usr/sbin/nologin rootless \
+    && echo 'rootless:200000:65536' > /etc/subuid \
+    && echo 'rootless:200000:65536' > /etc/subgid \
+    && install -d -o rootless -g rootless -m 700 /home/rootless/run \
+    && install -d -o rootless -g rootless /home/rootless/.local /home/rootless/.local/share \
+         /home/rootless/.local/share/docker
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers
 RUN --mount=type=bind,from=playwright-cli,source=/opt/playwright-cli,target=/tmp/playwright-cli \
     java -cp '/tmp/playwright-cli/*' com.microsoft.playwright.CLI install --with-deps chromium \

@@ -20,13 +20,42 @@ export CITRUS_DIST_HOSTED_BOOTSTRAP="$root/bootstrap.json"
 touch "$CITRUS_DIST_HOSTED_BOOTSTRAP"
 unset CITRUS_DIST_WORKER_ID CITRUS_DIST_WORKER_MAX_SLOTS CITRUS_DIST_COMPOSE_WORKER CITRUS_DIST_WORKER_JAVA_OPTS
 export PATH="$root/bin:$PATH"
+# Every JVM appends its main class, or -jar for a slot, to this log.
+export CTD_TEST_JAVA_LOG="$root/java.log"
+export CTD_TEST_SANDBOX_START_EXIT=0
 
-# Stand in for the slot JVM. Each child writes a report in its own working
-# directory and must finish its in-flight work before the launcher returns.
+# Stand in for the sandbox helper and the slot JVMs. Each slot writes a report in
+# its own working directory and must finish its in-flight work before the launcher returns.
 cat > "$root/bin/java" <<'JAVA'
 #!/bin/bash
 set -eu
 [[ -r "$CITRUS_DIST_HOSTED_BOOTSTRAP" ]]
+if [[ ${*: -2:1} = org.citrusframework.distribution.worker.HostedSandbox ]]; then
+    classpath=false
+    previous=
+    for arg in "$@"; do
+        [[ $arg != -agentlib:jdwp* ]]
+        if [[ $previous = -cp && $arg = '/opt/citrus/worker/citrus-test-distribution-worker.jar:/opt/citrus/worker/lib/*' ]]; then
+            classpath=true
+        fi
+        previous=$arg
+    done
+    [[ $classpath = true ]]
+    if [[ ${!#} = start ]]; then
+        echo "HostedSandbox start" >> "$CTD_TEST_JAVA_LOG"
+        exit "$CTD_TEST_SANDBOX_START_EXIT"
+    fi
+    # The launcher ignores a failed removal, so a slot that is still running is logged.
+    for dir in . overflow-slot; do
+        if [[ -f $dir/ready && ! -f $dir/report ]]; then
+            echo "HostedSandbox remove while a slot runs" >> "$CTD_TEST_JAVA_LOG"
+            exit 1
+        fi
+    done
+    echo "HostedSandbox remove" >> "$CTD_TEST_JAVA_LOG"
+    exit 0
+fi
+echo -jar >> "$CTD_TEST_JAVA_LOG"
 slot=primary
 for arg in "$@"; do
     if [[ $arg = -Dcitrus.test.distribution.worker.overflowSlot=true ]]; then slot=overflow; fi
@@ -75,6 +104,15 @@ check_slots() {
     [[ $(cat report) = primary ]]
     if [[ $expected = 2 ]]; then [[ $(cat overflow-slot/report) = overflow ]]; fi
     rm ready report
+    check_log "$expected"
+}
+# The sandbox starts before every slot JVM and is removed after all of them exit.
+check_log() {
+    local slots=$1 expected=("HostedSandbox start")
+    for ((i=0; i<slots; i++)); do expected+=(-jar); done
+    expected+=("HostedSandbox remove")
+    [[ $(cat "$CTD_TEST_JAVA_LOG") = "$(printf '%s\n' "${expected[@]}")" ]]
+    rm "$CTD_TEST_JAVA_LOG"
 }
 check_slots 1
 export CITRUS_DIST_HOSTED_BOOTSTRAP=../bootstrap.json
@@ -102,3 +140,15 @@ touch overflow-slot/finish
 wait "$supervisor"
 unset supervisor
 [[ $(cat overflow-slot/report) = overflow ]]
+check_log 2
+
+# A sandbox that cannot start keeps every slot from starting and is cleaned up.
+rm finish report overflow-slot/finish overflow-slot/report overflow-slot/ready ready
+export CTD_TEST_SANDBOX_START_EXIT=3
+status=0
+bash "$entrypoint" || status=$?
+[[ $status = 3 ]]
+[[ $(cat "$CTD_TEST_JAVA_LOG") = "$(printf '%s\n' "HostedSandbox start" "HostedSandbox remove")" ]]
+[[ ! -e ready && ! -e overflow-slot/ready ]]
+echo 'worker-slots: all cases passed'
+
