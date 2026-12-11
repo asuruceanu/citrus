@@ -628,8 +628,9 @@ function formatDuration(ms) {
   if (ms < 1000) return `${ms}ms`;
   const sec = ms / 1000;
   if (sec < 60) return `${sec.toFixed(1)}s`;
-  const m = Math.floor(sec / 60);
-  const rem = (sec % 60).toFixed(0);
+  const roundedSeconds = Math.round(sec);
+  const m = Math.floor(roundedSeconds / 60);
+  const rem = roundedSeconds % 60;
   return `${m}m ${rem}s`;
 }
 
@@ -1437,9 +1438,6 @@ function renderModuleLegend(modules, filters, hasWait) {
   `;
 }
 
-function secondsLabel(ms) {
-  return ms < 1000 ? formatDuration(ms) : (ms / 1000).toFixed(1) + 's';
-}
 
 function renderWaterfallSvg(session, partitions, modules, selectedModule, timing) {
   const minStart = timing.opened;
@@ -1547,7 +1545,7 @@ function renderWaterfallSvg(session, partitions, modules, selectedModule, timing
           })}
           ${ticks.map((t, tIdx) => {
             const x = labelWidth + Math.round(t * chartWidth);
-            const label = secondsLabel(Math.round(t * totalSpan));
+            const label = formatDuration(Math.round(t * totalSpan));
             const anchor = tIdx === ticks.length - 1 ? 'end' : 'middle';
             return html`
               <g>
@@ -1932,8 +1930,8 @@ function renderSessionDetail() {
   ).size;
   const cachePct = session.totalBlobs > 0 ? Math.round((session.cachedBlobs / session.totalBlobs) * 100) : 0;
   const timing = sessionTiming(session, partitions, state.sessionDetail.firstSubmittedAt);
-  const displayTime = (value, live) => value === null ? '—' : (live ? 'Live · ' : '') + secondsLabel(value);
-  const wallValue = timing.total === null ? '—' : (session.status === 'RUNNING' ? 'Live · ' : '') + formatDuration(timing.total);
+  const displayTime = (value, live) => value === null ? '—' : (live ? 'Live · ' : '') + formatDuration(value);
+  const wallValue = displayTime(timing.total, session.status === 'RUNNING');
 
   const executionCounts = countTestExecutions(tests);
   const localCount = executionCounts.local;
