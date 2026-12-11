@@ -582,7 +582,7 @@ final class HostedSandbox {
     - `--env JAVA_TOOL_OPTIONS=-Djava.io.tmpdir=/ctd-work/n/tmp`.
   - **`reportsExecutorFailureWhenTestDockerIsHealthy`.** A stub executor exits 1 and the sandbox's `testDockerHealthy()` returns true. `execute` returns `success=false` with `"Isolated executor exited with status 1"` mapped as today, and doesn't throw.
   - **`lostTestDockerThrowsUnavailable`.** The same stub, with `testDockerHealthy()` false, makes `execute` throw `HostedSandbox.Unavailable` with message `Test Docker unavailable`.
-  - **`cleansTestDockerBetweenPartitions`.** After `execute` returns on a Docker-on sandbox, the fake `Docker` received `docker exec <test-docker> sh -c 'docker rm -f $(docker ps -aq); docker network prune -f; docker volume prune -f'`. It did not receive an image prune, which keeps the image cache.
+  - **`cleansTestDockerBetweenPartitions`.** After `execute` returns on a Docker-on sandbox, the runner called `HostedSandbox.cleanBetweenPartitions()`: the fake `Docker` received its `docker exec` with `--env DOCKER_HOST=unix:///home/rootless/run/docker.sock` that runs `docker rm -f $(docker ps -aq); docker network prune -f; docker volume prune -af`. It did not receive an image prune, which keeps the image cache.
   - **`prunesImagesWhenRunnerDiskIsLow`.** This is the storage cap. Before a Docker-on partition, the usable space of `exchange`'s file store is below `HostedPartitionRunner.MIN_FREE_DISK_MB = 2048`, so the fake `Docker` receives `docker exec <test-docker> docker image prune -af`. The partition then runs once space is above the limit.
   - **`failsClearlyWhenRunnerDiskStaysFull`.** Space is still below the limit after the prune. `execute` returns `success=false` with `Runner disk nearly full (<n> MB free after removing test images); the runner cannot hold this partition's test images` and doesn't start the executor.
 
@@ -606,9 +606,9 @@ final class HostedSandbox {
   - **Registration.** Registration capabilities are `config.capabilities()` plus `docker=true` when `sandbox.settings().dockerEnabled() && sandbox.testDockerHealthy()`. When Docker is on and unhealthy, mark the sandbox as lost and don't register.
   - **`execute`:**
     - When Docker is on, check `Files.getFileStore(exchange).getUsableSpace()` against `MIN_FREE_DISK_MB` before preparing inputs. Prune and fail as the two disk tests describe, reading the usable space through an injectable `LongSupplier`.
-    - Create `<workRoot>/<name>/tmp` (mode `rwxrwxrwx`) when Docker is on.
+    - When Docker is on, create the partition's work folder only through `HostedSandbox.createPartitionWorkDir(name)` (Task 8). It refuses an existing entry or link, so test code cannot point it elsewhere. Use an unpredictable folder name (the partition name plus a random suffix). Never create, resolve or delete paths under `test-work` any other way.
     - On any failure path, check `testDockerHealthy()` when Docker is on, and throw `Unavailable` if it fails.
-    - In `finally`, clean the test Docker as in the test, and delete the work folder.
+    - In `finally`, remove the executor container first, then clean the test Docker as in the test. Then delete the work folder. Files there may belong to inner-container UIDs (10003 or 200000+) that the supervisor cannot delete, so delete through the test Docker (`docker exec <test-docker> rm -rf /ctd-work/<n>`). Log a failed delete; it never fails the partition.
   - **Client execution lambda.** Catch `HostedSandbox.Unavailable`: log `Test Docker unavailable; leaving so the coordinator retries the partition elsewhere`, skip the result and outbox, and complete the sandbox-lost callback.
   - **`DistributionWorkerMain`.** Wire `client.onSandboxLost(stop)` and return exit status 3 when `client.sandboxLost()`.
 
