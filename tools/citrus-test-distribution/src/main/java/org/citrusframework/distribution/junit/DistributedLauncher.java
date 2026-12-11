@@ -146,11 +146,17 @@ public class DistributedLauncher implements Launcher {
 
         JacksonClasspathCheck.conflicts(Thread.currentThread().getContextClassLoader())
                 .forEach(conflict -> LOG.log(System.Logger.Level.WARNING, "Citrus Test Distribution: {0}", conflict));
-        DiscoveredWorkExtractor.ExtractedWork discovered = DiscoveredWorkExtractor.extract(
+        DiscoveredWorkExtractor.ExtractedWork extractedWork = DiscoveredWorkExtractor.extract(
                 testPlan, DistributionSettings.getDefaultTestDurationMs(),
                 DiscoveredWorkExtractor.partiallySelectedClasses(delegate, testPlan),
                 configuredSelectors(REMOTE_LOCAL_ONLY_CLASSES_PROPERTY),
                 configuredSelectors(REMOTE_LOCAL_ONLY_METHODS_PROPERTY));
+        Map<String, String> moduleRequirements = DistributionSettings.parseRequires(
+                WorkspaceSettings.setting(DistributionSettings.REQUIRES_PROPERTY, DistributionSettings.REQUIRES_ENV));
+        DiscoveredWorkExtractor.ExtractedWork discovered = moduleRequirements.isEmpty() ? extractedWork
+                : new DiscoveredWorkExtractor.ExtractedWork(extractedWork.localUnits(),
+                        extractedWork.remoteUnits().stream().map(unit -> requireCapabilities(unit, moduleRequirements)).toList(),
+                        extractedWork.hasRemoteOnlyUnits(), extractedWork.durationEligibleKeys());
 
         if (discovered.remoteUnits().isEmpty() && discovered.localUnits().isEmpty()) {
             executeDelegateLocally(testPlan, callListeners);
@@ -484,7 +490,7 @@ public class DistributedLauncher implements Launcher {
                     workspace::launcherCache, inputs);
             inputs.addAll(quarkus.inputs());
             properties.put(QuarkusWorkspace.PROPERTY, DistributionJson.toJson(quarkus.layout()));
-            remoteUnits = remoteUnits.stream().map(unit -> requireCapability(unit, QuarkusWorkspace.CAPABILITY)).toList();
+            remoteUnits = remoteUnits.stream().map(unit -> requireCapabilities(unit, Map.of(QuarkusWorkspace.CAPABILITY, "true"))).toList();
         }
         for (WorkspaceFileSet input : inputs) {
             uploadable.putIfAbsent(input.artifact().sha256(), new ClasspathPackager.PackagedArtifact(
@@ -879,9 +885,10 @@ public class DistributedLauncher implements Launcher {
         return result;
     }
 
-    private static WorkUnitSpec requireCapability(WorkUnitSpec unit, String capability) {
+    /** Adds requirements the unit does not already declare, so a test's own {@code @AgentRequirement} wins. */
+    private static WorkUnitSpec requireCapabilities(WorkUnitSpec unit, Map<String, String> required) {
         Map<String, String> capabilities = new LinkedHashMap<>(unit.requiredCapabilities());
-        capabilities.put(capability, "true");
+        required.forEach(capabilities::putIfAbsent);
         return new WorkUnitSpec(unit.key(), unit.className(), unit.methodName(), unit.dynamicSourceName(), capabilities,
                 unit.estimatedDurationMs(), unit.enclosingClassNames(), unit.isolated());
     }

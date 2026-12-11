@@ -126,11 +126,11 @@ class DistributedLauncherHostedIT {
             created = AuthenticatedTestCluster.pool(setup, Map.of());
             pool = created.pool().poolId();
             setup.store().workerReservations().configure(pool, 0,
-                    new org.citrusframework.distribution.store.JdbcWorkerReservationStore.Configuration("fake", "small", 1,
+                    new org.citrusframework.distribution.store.JdbcWorkerReservationStore.Configuration("fake",
                             Map.of("jdk", "21", "citrus.workspace.v1", "true", "citrus.workspace.jvm-layout.v1", "true"),
                             slotCount == 1 ? Map.of("registrationKeyId", created.generatedKey().metadata().keyId())
                                     : Map.of("registrationKeyId", created.generatedKey().metadata().keyId(), "maxSlotsPerWorker", "2"),
-                            1, 60_000));
+                            1, 60_000, null));
         }
         ClassLoader parent = Thread.currentThread().getContextClassLoader();
         var services = Files.createDirectories(tempDir.resolve("META-INF/services"));

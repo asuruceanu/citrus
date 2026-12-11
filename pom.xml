@@ -178,6 +178,7 @@
     <citrus.test.distribution.inputs/>
     <citrus.test.distribution.outputs/>
     <citrus.test.distribution.fork/>
+    <citrus.test.distribution.requires/>
     <citrus.test.distribution.partitionPolicy/>
 
     <maven.version>3.9.16</maven.version>
@@ -1727,6 +1728,7 @@
               <citrus.test.distribution.inputs>${citrus.test.distribution.inputs}</citrus.test.distribution.inputs>
               <citrus.test.distribution.outputs>${citrus.test.distribution.outputs}</citrus.test.distribution.outputs>
               <citrus.test.distribution.fork>${citrus.test.distribution.fork}</citrus.test.distribution.fork>
+              <citrus.test.distribution.requires>${citrus.test.distribution.requires}</citrus.test.distribution.requires>
               <citrus.test.distribution.partitionPolicy>${citrus.test.distribution.partitionPolicy}</citrus.test.distribution.partitionPolicy>
             </systemPropertyVariables>
           </configuration>
@@ -1750,6 +1752,7 @@
               <citrus.test.distribution.inputs>${citrus.test.distribution.inputs}</citrus.test.distribution.inputs>
               <citrus.test.distribution.outputs>${citrus.test.distribution.outputs}</citrus.test.distribution.outputs>
               <citrus.test.distribution.fork>${citrus.test.distribution.fork}</citrus.test.distribution.fork>
+              <citrus.test.distribution.requires>${citrus.test.distribution.requires}</citrus.test.distribution.requires>
               <citrus.test.distribution.partitionPolicy>${citrus.test.distribution.partitionPolicy}</citrus.test.distribution.partitionPolicy>
             </systemPropertyVariables>
           </configuration>

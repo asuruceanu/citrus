@@ -21,6 +21,7 @@ POOL_CAPABILITIES = {
     "citrus.workspace.jvm-options.v1": "true",
     "citrus.workspace.quarkus.v1": "true",
     "citrus-worker": "true",
+    "docker": "true",
 }
 CREDENTIALS = Path("/registration/credentials")
 
@@ -59,8 +60,13 @@ def provision():
         raise SystemExit("Multiple pools are named Local Docker. Give each pool a unique name.")
     if matches:
         pool_id = matches[0]["poolId"]
-        if not matches[0]["capabilities"]:
+        existing = matches[0]["capabilities"]
+        if not existing:
             api("/" + pool_id, {"displayName": POOL_NAME, "capabilities": POOL_CAPABILITIES}, method="PUT")
+        elif "docker" not in existing:
+            # Pools created before Docker tests existed: keep their capabilities and add docker.
+            api("/" + pool_id, {"displayName": POOL_NAME, "capabilities": {**existing, "docker": POOL_CAPABILITIES["docker"]}},
+                method="PUT")
     else:
         pool_id = api(body={"displayName": POOL_NAME, "capabilities": POOL_CAPABILITIES,
                             "generateRegistrationKey": False})["pool"]["poolId"]

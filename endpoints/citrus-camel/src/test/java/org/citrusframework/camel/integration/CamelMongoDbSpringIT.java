@@ -22,6 +22,7 @@ import org.apache.camel.component.mongodb.MongoDbConstants;
 import org.citrusframework.TestCaseRunner;
 import org.citrusframework.annotations.CitrusResource;
 import org.citrusframework.annotations.CitrusTest;
+import org.citrusframework.distribution.annotations.AgentRequirement;
 import org.citrusframework.junit.jupiter.spring.CitrusSpringSupport;
 import org.citrusframework.spring.config.CitrusSpringConfig;
 import org.junit.jupiter.api.Test;
@@ -37,6 +38,7 @@ import static org.citrusframework.camel.dsl.CamelSupport.camel;
 import static org.citrusframework.dsl.MessageSupport.MessageBodySupport.fromBody;
 import static org.citrusframework.json.dsl.JsonPathSupport.jsonPath;
 
+@AgentRequirement(key = "docker")
 @CitrusSpringSupport
 @ContextConfiguration(classes = { CitrusSpringConfig.class, CamelMongoDbSpringIT.MongoDbSpringConfig.class })
 @Isolated("Uses shared Testcontainers MongoDB instance")
