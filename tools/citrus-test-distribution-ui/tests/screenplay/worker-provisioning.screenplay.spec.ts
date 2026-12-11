@@ -152,12 +152,18 @@ it('creates a pool on demand, preserves the draft across Back and checks both in
   await page.getByRole('spinbutton',{name:'Maximum concurrent workers',exact:true}).fill('3');
   await page.getByRole('button',{name:'Check configuration'}).click();
   await it.expect(page.getByText('Configuration verified.')).toBeVisible();
+  const capabilities = page.getByRole('textbox',{name:'Worker capabilities',exact:true});
+  await capabilities.fill('docker');
+  await capabilities.press('Enter');
+  await page.getByRole('button',{name:'Check configuration'}).click();
+  await it.expect(page.locator('#provisioning-capabilities-error')).toHaveText('Turn on Docker for tests to declare docker');
+  await it.expect(capabilities).toHaveAttribute('aria-invalid','true');
+  await page.getByRole('button',{name:'Remove docker=true'}).click();
   await page.getByRole('combobox',{name:'Docker for tests',exact:true}).selectOption('isolated');
   const network = page.getByRole('combobox',{name:'Test network',exact:true});
   await it.expect(network).toHaveValue('outbound');
   await it.expect(network).toBeDisabled();
   await it.expect(page.locator('#provisioning-testSandbox-network-help')).toContainText('Tests with Docker always have network access');
-  const capabilities = page.getByRole('textbox',{name:'Worker capabilities',exact:true});
   await capabilities.fill('jdk=21');
   await capabilities.press('Enter');
   await page.getByRole('button',{name:'Create pool',exact:true}).click();
@@ -171,6 +177,14 @@ it('creates a pool on demand, preserves the draft across Back and checks both in
   await row.getByRole('button',{name:'Manage'}).click();
   await it.expect(page.getByRole('list',{name:'Mandatory capabilities'}).getByText('docker=true')).toBeVisible();
   await it.expect(page.getByText("Edit in the pool's provisioning settings.")).toBeVisible();
+  await page.getByLabel('Display name').fill('Integration workers renamed');
+  const renamed = page.waitForResponse(response => response.request().method() === 'PUT'
+    && /\/api\/v1\/agent-pools\/[^/]+$/.test(new URL(response.url()).pathname));
+  await page.getByRole('button',{name:'Save',exact:true}).click();
+  it.expect((await renamed).status()).toBe(200);
+  await page.reload();
+  await it.expect(page.getByLabel('Display name')).toHaveValue('Integration workers renamed');
+  await it.expect(page.getByRole('list',{name:'Mandatory capabilities'}).getByRole('listitem')).toHaveText(['docker=true']);
   await page.getByRole('button',{name:'Configure provisioning'}).click();
   await it.expect(page.getByRole('combobox',{name:'Docker for tests',exact:true})).toHaveValue('isolated');
   await it.expect(page.getByRole('spinbutton',{name:'Maximum concurrent workers',exact:true})).toHaveValue('3');
