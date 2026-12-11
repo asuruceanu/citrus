@@ -76,10 +76,8 @@ for opt in "${java_opts[@]}"; do
         *) sandbox_opts+=("$opt") ;;
     esac
 done
-sandbox() {
-    java "${sandbox_opts[@]}" -cp '/opt/citrus/worker/citrus-test-distribution-worker.jar:/opt/citrus/worker/lib/*' \
-        org.citrusframework.distribution.worker.HostedSandbox "$1"
-}
+sandbox=(java "${sandbox_opts[@]}" -cp '/opt/citrus/worker/citrus-test-distribution-worker.jar:/opt/citrus/worker/lib/*'
+    org.citrusframework.distribution.worker.HostedSandbox)
 
 # Each slot has its own JVM, working directory, cache lock and durable result journal.
 # Hosted supervisors derive the shared worker ID from the reservation in the bootstrap.
@@ -90,9 +88,16 @@ stop_slots() {
     kill -TERM "${children[@]}" 2>/dev/null || true
     wait || true
 }
-trap 'stop_slots; sandbox remove || true; exit 0' TERM INT
-if ! sandbox start; then
-    sandbox remove || true
+trap 'stop_slots; "${sandbox[@]}" remove || true; exit 0' TERM INT
+# Bash runs a trap only after a foreground command returns. The helper JVM runs as
+# a child, so TERM or INT stops it at once and the trap still removes the sandbox.
+"${sandbox[@]}" start &
+children+=("$!")
+started=0
+wait "${children[0]}" || started=$?
+children=()
+if [[ "$started" != 0 ]]; then
+    "${sandbox[@]}" remove || true
     exit 3
 fi
 # Bash ignores SIGINT in background jobs. Reset it so their test JVMs can handle it.
@@ -126,5 +131,5 @@ if [[ "$status" == 0 ]]; then
 else
     stop_slots
 fi
-sandbox remove || true
+"${sandbox[@]}" remove || true
 exit "$status"

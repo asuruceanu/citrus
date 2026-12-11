@@ -16,8 +16,11 @@
 
 package org.citrusframework.distribution.worker;
 
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -49,14 +52,12 @@ class HostedSandboxTest {
         final AtomicLong clock = new AtomicLong();
         Function<List<String>, HostedSandbox.Result> answer = command -> new HostedSandbox.Result(0, "");
 
-        @Override
-        public int run(List<String> command, Duration timeout) {
-            return output(command, timeout).exitCode();
-        }
+        final List<Duration> timeouts = Collections.synchronizedList(new ArrayList<>());
 
         @Override
         public HostedSandbox.Result output(List<String> command, Duration timeout) {
             commands.add(List.copyOf(command));
+            timeouts.add(timeout);
             clock.addAndGet(Duration.ofSeconds(1).toNanos());
             return answer.apply(command);
         }
@@ -109,9 +110,17 @@ class HostedSandboxTest {
         assertThat(run).containsAll(HostedSandbox.ENGINE_FLAGS)
                 .contains("--memory=2048m", "--user=10003:10003")
                 .containsSubsequence("--mount", "type=bind,src=" + exchange.resolve("test-work") + ",dst=/ctd-work")
-                .doesNotContain("--privileged", "-p", "--publish")
+                .containsSubsequence("--mount", "type=volume,src=ctd-test-docker-" + ID + "-data,dst="
+                        + HostedSandbox.DATA_ROOT)
+                .doesNotContain("--privileged", "-p", "--publish", "-P", "--publish-all", "-v", "--volume", "-e",
+                        "--env", "--network=host", "--net=host", "--pid=host", "--ipc=host", "--userns=host")
                 .noneMatch(arg -> arg.startsWith("--cap-add") || arg.startsWith("--publish") || arg.startsWith("-p=")
-                        || arg.contains("/var/run/docker.sock"));
+                        || arg.startsWith("--volume") || arg.startsWith("-v=") || arg.startsWith("--env")
+                        || arg.startsWith("--device-cgroup-rule") || arg.contains("/var/run/docker.sock")
+                        || arg.contains("bootstrap.json"));
+        assertThat(run.stream().filter("--mount"::equals)).hasSize(2);
+        assertThat(run.stream().filter(arg -> arg.startsWith("--security-opt") || arg.startsWith("--device")
+                || arg.startsWith("--privileged") || arg.startsWith("--cap-"))).containsExactlyElementsOf(HostedSandbox.ENGINE_FLAGS);
         assertThat(run.get(run.size() - 1)).isEqualTo(IMAGE);
         assertThat(HostedSandbox.testDockerCommand("ctd-test-docker-" + ID, "ctd-" + ID, IMAGE,
                 exchange.resolve("test-work"), ISOLATED)).isEqualTo(run);
@@ -124,6 +133,51 @@ class HostedSandboxTest {
                 .contains("run --rm --pull=never --network=none ctd-health /docker-init --version");
         assertThat(health).anySatisfy(command -> assertThat(String.join(" ", command)).contains("import - ctd-health"));
         assertThat(Files.isDirectory(exchange.resolve("test-work"))).isTrue();
+        assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(exchange.resolve("test-work"))))
+                .isEqualTo("rwxr-xr-x");
+    }
+
+    @Test
+    void startRefusesAWorkRootThatIsALink() throws Exception {
+        Files.createSymbolicLink(exchange.resolve("test-work"), exchange);
+        var docker = new RecordingDocker();
+
+        assertThatThrownBy(() -> sandbox(ISOLATED, docker).start()).isInstanceOf(HostedSandbox.Unavailable.class)
+                .hasMessageContaining("not a directory");
+        assertThat(docker.commands).noneMatch(command -> command.get(1).equals("run"));
+    }
+
+    @Test
+    void partitionWorkDirsAreTheOnlySharedDirectories() throws Exception {
+        var sandbox = sandbox(ISOLATED, new RecordingDocker());
+        sandbox.start();
+
+        Path work = sandbox.createPartitionWorkDir("p-1");
+
+        assertThat(work).isEqualTo(exchange.resolve("test-work").resolve("p-1"));
+        assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(work))).isEqualTo("rwxrwxrwx");
+        assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(work.resolve("tmp")))).isEqualTo("rwxrwxrwx");
+        assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(exchange.resolve("test-work"))))
+                .isEqualTo("rwxr-xr-x");
+    }
+
+    @Test
+    void partitionWorkDirNeverReusesOrFollowsAnExistingEntry() throws Exception {
+        var sandbox = sandbox(ISOLATED, new RecordingDocker());
+        sandbox.start();
+        String exchangeMode = PosixFilePermissions.toString(Files.getPosixFilePermissions(exchange));
+        Files.createDirectory(exchange.resolve("test-work").resolve("existing"));
+        Files.createSymbolicLink(exchange.resolve("test-work").resolve("planted"), Path.of(".."));
+        Files.createSymbolicLink(exchange.resolve("test-work").resolve("dangling"), exchange.resolve("missing"));
+
+        assertThatThrownBy(() -> sandbox.createPartitionWorkDir("existing")).isInstanceOf(FileAlreadyExistsException.class);
+        assertThatThrownBy(() -> sandbox.createPartitionWorkDir("planted")).isInstanceOf(FileAlreadyExistsException.class);
+        assertThatThrownBy(() -> sandbox.createPartitionWorkDir("dangling")).isInstanceOf(FileAlreadyExistsException.class);
+        assertThat(Files.exists(exchange.resolve("missing"), LinkOption.NOFOLLOW_LINKS)).isFalse();
+        assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(exchange))).isEqualTo(exchangeMode);
+        for (String name : List.of("..", ".", "a/b", "", "../x", ".hidden")) {
+            assertThatThrownBy(() -> sandbox.createPartitionWorkDir(name)).isInstanceOf(IllegalArgumentException.class);
+        }
     }
 
     @Test
@@ -144,8 +198,32 @@ class HostedSandboxTest {
 
         sandbox.start();
 
+        assertThat(docker.commands).contains(List.of("docker", "start", "ctd-test-docker-" + ID));
         assertThat(docker.commands).anyMatch(HostedSandboxTest::isHealthCheck);
         assertThat(String.join(" ", docker.commands.get(docker.commands.size() - 1))).contains("ctd-health /docker-init --version");
+    }
+
+    @Test
+    void otherConflictsOfTheTestDockerRunAreNotReuse() {
+        var docker = new RecordingDocker();
+        docker.answer = command -> command.get(1).equals("run") ? new HostedSandbox.Result(125,
+                "docker: Error response from daemon: Bind for 0.0.0.0:2375 failed: port is already in use")
+                : new HostedSandbox.Result(0, "");
+
+        assertThatThrownBy(() -> sandbox(ISOLATED, docker).start()).isInstanceOf(HostedSandbox.Unavailable.class)
+                .hasMessageContaining("port is already in use");
+        assertThat(docker.commands).noneMatch(command -> command.get(1).equals("start"));
+    }
+
+    @Test
+    void otherNetworkErrorsAreNotReuse() {
+        var docker = new RecordingDocker();
+        docker.answer = command -> command.get(1).equals("network") ? new HostedSandbox.Result(1,
+                "Error response from daemon: network with name ctd-other already exists")
+                : new HostedSandbox.Result(0, "");
+
+        assertThatThrownBy(() -> sandbox(OUTBOUND, docker).start()).isInstanceOf(HostedSandbox.Unavailable.class)
+                .hasMessageContaining("ctd-other");
     }
 
     @Test
@@ -162,18 +240,52 @@ class HostedSandboxTest {
     void failedHealthCheckThrowsUnavailable() {
         var docker = new RecordingDocker();
         docker.answer = command -> {
-            if (command.get(1).equals("inspect")) return new HostedSandbox.Result(0, "exited exit=1");
-            if (command.get(1).equals("logs")) return new HostedSandbox.Result(0, "newuidmap: write to uid_map failed");
+            if (command.get(1).equals("inspect")) return new HostedSandbox.Result(0, "running exit=0");
+            if (command.get(1).equals("logs")) return new HostedSandbox.Result(0, "daemon still starting");
             return new HostedSandbox.Result(isHealthCheck(command) ? 1 : 0, "");
         };
         var sandbox = sandbox(ISOLATED, docker);
 
         assertThatThrownBy(sandbox::start).isInstanceOf(HostedSandbox.Unavailable.class)
                 .hasMessageContaining("ctd-test-docker-" + ID)
+                .hasMessageContaining("within 150 s")
+                .hasMessageContaining("running exit=0")
+                .hasMessageContaining("daemon still starting");
+        assertThat(docker.clock.get()).isGreaterThanOrEqualTo(Duration.ofSeconds(150).toNanos())
+                .isLessThan(Duration.ofSeconds(160).toNanos());
+        assertThat(docker.timeouts).allMatch(timeout -> timeout.compareTo(Duration.ofSeconds(60)) <= 0);
+        assertThat(docker.commands.stream().filter(HostedSandboxTest::isHealthCheck).count()).isGreaterThan(1);
+    }
+
+    @Test
+    void stoppedTestDockerFailsAtOnce() {
+        var docker = new RecordingDocker();
+        docker.answer = command -> {
+            if (command.get(1).equals("inspect")) return new HostedSandbox.Result(0, "exited exit=1");
+            if (command.get(1).equals("logs")) return new HostedSandbox.Result(0, "newuidmap: write to uid_map failed");
+            return new HostedSandbox.Result(isHealthCheck(command) ? 1 : 0, "");
+        };
+
+        assertThatThrownBy(() -> sandbox(ISOLATED, docker).start()).isInstanceOf(HostedSandbox.Unavailable.class)
+                .hasMessageContaining("ctd-test-docker-" + ID + " stopped")
                 .hasMessageContaining("exited exit=1")
                 .hasMessageContaining("newuidmap: write to uid_map failed");
-        assertThat(docker.clock.get()).isGreaterThanOrEqualTo(Duration.ofSeconds(150).toNanos());
-        assertThat(docker.commands.stream().filter(HostedSandboxTest::isHealthCheck).count()).isGreaterThan(1);
+        assertThat(docker.clock.get()).isLessThan(Duration.ofSeconds(10).toNanos());
+    }
+
+    @Test
+    void deadlineBoundsTheWholeStart() {
+        var docker = new RecordingDocker();
+        docker.answer = command -> {
+            if (command.get(1).equals("network")) docker.clock.addAndGet(Duration.ofSeconds(140).toNanos());
+            return new HostedSandbox.Result(isHealthCheck(command) ? 1 : 0, "");
+        };
+
+        assertThatThrownBy(() -> sandbox(ISOLATED, docker).start()).isInstanceOf(HostedSandbox.Unavailable.class)
+                .hasMessageContaining("within 150 s");
+        // The run after the slow network create gets only the time that is left.
+        assertThat(docker.timeouts.get(1)).isEqualTo(Duration.ofSeconds(9));
+        assertThat(docker.clock.get()).isLessThan(Duration.ofSeconds(160).toNanos());
     }
 
     @Test
@@ -194,6 +306,21 @@ class HostedSandboxTest {
         assertThat(docker.commands).containsExactly(
                 List.of("docker", "rm", "-f", "ctd-test-docker-" + ID),
                 List.of("docker", "volume", "rm", "-f", "ctd-test-docker-" + ID + "-data"),
+                List.of("docker", "ps", "-aq", "--filter", "network=ctd-" + ID),
+                List.of("docker", "network", "rm", "ctd-" + ID));
+    }
+
+    @Test
+    void removeForceRemovesContainersStillOnTheNetworkFirst() {
+        var docker = new RecordingDocker();
+        docker.answer = command -> command.get(1).equals("ps") ? new HostedSandbox.Result(0, "abc\ndef\n")
+                : new HostedSandbox.Result(0, "");
+
+        sandbox(OUTBOUND, docker).remove();
+
+        assertThat(docker.commands).containsExactly(
+                List.of("docker", "ps", "-aq", "--filter", "network=ctd-" + ID),
+                List.of("docker", "rm", "-f", "abc", "def"),
                 List.of("docker", "network", "rm", "ctd-" + ID));
     }
 

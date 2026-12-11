@@ -23,6 +23,8 @@ export PATH="$root/bin:$PATH"
 # Every JVM appends its main class, or -jar for a slot, to this log.
 export CTD_TEST_JAVA_LOG="$root/java.log"
 export CTD_TEST_SANDBOX_START_EXIT=0
+export CTD_TEST_SANDBOX_START_BLOCK=false
+export CTD_TEST_PRIMARY_EXIT=0
 
 # Stand in for the sandbox helper and the slot JVMs. Each slot writes a report in
 # its own working directory and must finish its in-flight work before the launcher returns.
@@ -34,15 +36,26 @@ if [[ ${*: -2:1} = org.citrusframework.distribution.worker.HostedSandbox ]]; the
     classpath=false
     previous=
     for arg in "$@"; do
-        [[ $arg != -agentlib:jdwp* ]]
+        case "$arg" in
+            -agentlib:jdwp*|-Xrunjdwp*)
+                echo "HostedSandbox got a debugger" >> "$CTD_TEST_JAVA_LOG"
+                exit 1 ;;
+        esac
         if [[ $previous = -cp && $arg = '/opt/citrus/worker/citrus-test-distribution-worker.jar:/opt/citrus/worker/lib/*' ]]; then
             classpath=true
         fi
         previous=$arg
     done
-    [[ $classpath = true ]]
+    if [[ $classpath != true ]]; then
+        echo "HostedSandbox without the worker classpath" >> "$CTD_TEST_JAVA_LOG"
+        exit 1
+    fi
     if [[ ${!#} = start ]]; then
         echo "HostedSandbox start" >> "$CTD_TEST_JAVA_LOG"
+        if [[ $CTD_TEST_SANDBOX_START_BLOCK = true ]]; then
+            echo $$ > sandbox-starting
+            while :; do sleep 0.05; done
+        fi
         exit "$CTD_TEST_SANDBOX_START_EXIT"
     fi
     # The launcher ignores a failed removal, so a slot that is still running is logged.
@@ -70,7 +83,7 @@ if [[ -n ${CITRUS_DIST_WORKER_JAVA_OPTS:-} ]]; then
                 jar=${arg#-javaagent:}
                 [[ -f ${jar%%=*} && ${jar#*=} = 'tag=x=y' ]]
                 agent=true ;;
-            -agentlib:jdwp=*) debugger=true ;;
+            -agentlib:jdwp=*|-Xrunjdwp:*) debugger=true ;;
         esac
     done
     [[ $agent = true ]]
@@ -78,6 +91,11 @@ if [[ -n ${CITRUS_DIST_WORKER_JAVA_OPTS:-} ]]; then
 fi
 trap 'echo "$slot" > report; exit 0' TERM
 echo "$slot" > ready
+if [[ $slot = primary && $CTD_TEST_PRIMARY_EXIT != 0 ]]; then
+    while [[ ! -f overflow-slot/ready ]]; do sleep 0.05; done
+    echo "$slot" > report
+    exit "$CTD_TEST_PRIMARY_EXIT"
+fi
 while [[ ! -f finish ]]; do sleep 0.05; done
 echo "$slot" > report
 JAVA
@@ -150,5 +168,36 @@ bash "$entrypoint" || status=$?
 [[ $status = 3 ]]
 [[ $(cat "$CTD_TEST_JAVA_LOG") = "$(printf '%s\n' "HostedSandbox start" "HostedSandbox remove")" ]]
 [[ ! -e ready && ! -e overflow-slot/ready ]]
+rm "$CTD_TEST_JAVA_LOG"
+export CTD_TEST_SANDBOX_START_EXIT=0
+
+# TERM while the sandbox starts stops the helper at once and still cleans up.
+export CTD_TEST_SANDBOX_START_BLOCK=true
+bash "$entrypoint" &
+supervisor=$!
+for ((i=0; i<100; i++)); do [[ ! -f sandbox-starting ]] || break; sleep 0.05; done
+helper=$(cat sandbox-starting)
+kill -TERM "$supervisor"
+for ((i=0; i<40; i++)); do kill -0 "$supervisor" 2>/dev/null || break; sleep 0.05; done
+if kill -0 "$supervisor" 2>/dev/null; then echo 'TERM was deferred while the sandbox started' >&2; exit 1; fi
+status=0
+wait "$supervisor" || status=$?
+unset supervisor
+[[ $status = 0 ]]
+if kill -0 "$helper" 2>/dev/null; then echo 'The sandbox helper outlived the launcher' >&2; exit 1; fi
+[[ $(cat "$CTD_TEST_JAVA_LOG") = "$(printf '%s\n' "HostedSandbox start" "HostedSandbox remove")" ]]
+[[ ! -e ready && ! -e overflow-slot/ready ]]
+rm "$CTD_TEST_JAVA_LOG" sandbox-starting
+export CTD_TEST_SANDBOX_START_BLOCK=false
+
+# A slot that fails keeps its exit status, stops its sibling and the sandbox is still removed.
+# -Xrunjdwp is the older debugger form; the helper and the overflow slot must not get it either.
+export CTD_TEST_PRIMARY_EXIT=7
+export CITRUS_DIST_WORKER_JAVA_OPTS="-javaagent:probe.jar=tag=x=y -Xrunjdwp:transport=dt_socket,server=y,address=5005"
+status=0
+bash "$entrypoint" || status=$?
+[[ $status = 7 ]]
+[[ $(cat report) = primary && $(cat overflow-slot/report) = overflow ]]
+check_log 2
 echo 'worker-slots: all cases passed'
 

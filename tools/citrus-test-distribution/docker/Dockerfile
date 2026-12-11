@@ -45,7 +45,8 @@ ENTRYPOINT ["java", "-jar", "/opt/citrus/coordinator/citrus-test-distribution-co
 FROM docker:29.9.2-cli AS docker-cli
 
 # Engine binaries of the rootless test Docker. This image has no dockerd-rootless.sh,
-# so the worker image ships its own launcher, ctd-test-docker.
+# so the worker image ships its own launcher, ctd-test-docker. It has no containerd
+# binary either: dockerd starts its embedded containerd when none is on PATH.
 FROM docker:29.9.2-dind-rootless AS docker-rootless
 USER root
 RUN mkdir /out \
