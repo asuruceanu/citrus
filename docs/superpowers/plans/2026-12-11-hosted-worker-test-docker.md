@@ -17,6 +17,15 @@
 - The safety floor on every test container is fixed in code and no setting changes it: `--user=10002:10002`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--read-only`, `--pull=never`, no runner Docker socket, no supervisor files mounted.
 - Engine flags allowed on the test Docker container without further approval: `--security-opt seccomp=unconfined`, `--security-opt apparmor=unconfined`, `--security-opt systempaths=unconfined`, `--device /dev/fuse`, `--device /dev/net/tun`. Anything else, including `--privileged`, any `--cap-add` or a runner host change outside the worker image, stops the work and goes back to the author.
 - The rootless engine comes from a pinned `docker:29.9.2-dind-rootless` stage of the worker `Dockerfile`, the same version as the existing `docker:29.9.2-cli` stage.
+- **Test Docker values** (author, 2026-12-11: "keep spike as approved"; these replace the throwaway spike's results):
+  - `ENGINE_FLAGS`, fixed in code, in this order: `--security-opt=seccomp=unconfined`, `--security-opt=apparmor=unconfined`, `--security-opt=systempaths=unconfined`, `--device=/dev/fuse`, `--device=/dev/net/tun`. The hosted sandbox verification (Task 10) records which of them a runner needs; any trimming is a later change backed by that evidence.
+  - Rootless user `rootless`, UID and GID 10003, subuid and subgid range `rootless:200000:65536`, `HOME=/home/rootless`, `XDG_RUNTIME_DIR=/home/rootless/run`.
+  - `DAEMON_SOCKET = /home/rootless/run/docker.sock`. The test Docker listens there and on TCP 2375 inside rootlesskit's network namespace; rootlesskit publishes 2375 to the container with `-p 0.0.0.0:2375:2375/tcp`.
+  - `docker:29.9.2-dind-rootless` ships `dockerd` (with containerd embedded), `rootlesskit`, `runc`, `containerd-shim-runc-v2`, `docker-init` and `docker-proxy`, but not `dockerd-rootless.sh`. The worker image provides its own launcher, `/usr/local/bin/ctd-test-docker`, which runs `rootlesskit --net=slirp4netns --mtu=1500 --disable-host-loopback --port-driver=builtin --copy-up=/etc --copy-up=/run -p 0.0.0.0:2375:2375/tcp dockerd --host=unix://$XDG_RUNTIME_DIR/docker.sock --host=tcp://0.0.0.0:2375 --tls=false`.
+  - Extra apt packages: `uidmap`, `iptables`, `fuse-overlayfs`, `slirp4netns`.
+  - Health check: `docker exec <test-docker> docker -H unix:///home/rootless/run/docker.sock version`, then import the static `docker-init` as `ctd-health` and `docker run --rm --pull=never --network=none ctd-health /docker-init --version`.
+  - Testcontainers' cleanup container (Ryuk) stays on, with `TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/home/rootless/run/docker.sock`.
+- All work ships on the one feature branch the author deploys from, and every file is production code: no throwaway scripts, stubs or side branches.
 - The registration window for revisions with Docker on defaults to 180 000 ms and stays capped by the sign-in token's expiry. Other revisions keep 60 000 ms.
 - Built-in capabilities, which the administrator never declares: `jdk` and every `citrus.workspace.*` key (`CapabilityMatcher.isWorkerReported`).
 - Measured capabilities: `os`, `arch`, `cpuCores`, `memoryMb` and `docker`. Every other declared key is a label.
@@ -65,80 +74,9 @@ Each root's test tree mirrors it under `src/test/java`.
 
 ---
 
-### Task 1: Spike: rootless test Docker on a GitHub-hosted runner (throwaway)
+### Task 1: Replaced by Task 10
 
-This task produces evidence, not product code. It runs on its own branch, `spike/test-docker`, cut from `incubator/test-distribution`, and is never merged. Its only lasting output is a *Spike results* section in the design doc. Tasks 8 and 9 take their engine flags, health-check image, socket override and work-folder layout from that section.
-
-**Files (on `spike/test-docker` only):**
-- Create: `spike/test-docker/Dockerfile`
-- Create: `spike/test-docker/run.sh`
-- Create: `.github/workflows/ctd-test-docker-spike.yml`
-- Modify (on the feature branch): `docs/superpowers/specs/2026-12-11-hosted-worker-test-docker-design.md`, appending `## Spike results`
-
-**Interfaces:**
-- Produces, for Tasks 8 and 9:
-  - `ENGINE_FLAGS`, the minimum flag list,
-  - `DAEMON_SOCKET`, the value for `TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE`,
-  - the rootless user UID and its subuid range,
-  - the apt packages and binaries the image needs,
-  - the health-check image recipe,
-  - the measured cold start in ms,
-  - whether Ryuk works.
-
-- [ ] **Step 1: Write `spike/test-docker/Dockerfile`**
-  - Start from `eclipse-temurin:21-jdk-jammy`.
-  - Copy `/usr/local/bin/docker` from `docker:29.9.2-cli`.
-  - Copy the static engine binaries from `docker:29.9.2-dind-rootless`: `dockerd`, `containerd`, `containerd-shim-runc-v2`, `runc`, `docker-init`, `docker-proxy`, `rootlesskit`, `dockerd-rootless.sh` and `vpnkit` if present.
-  - Install `uidmap`, `iptables`, `fuse-overlayfs` and `slirp4netns` with apt.
-  - Create the user `rootless` with UID 10003 and the subuid/subgid range `rootless:200000:65536`.
-  - Also create the user 10002 for the test container.
-
-- [ ] **Step 2: Write `spike/test-docker/run.sh`**
-
-  The script does the following, prints every result to `$GITHUB_STEP_SUMMARY` and exits non-zero only on a crash of the script itself:
-  1. **Build the image.** `docker build -t ctd-spike spike/test-docker`.
-  2. **Create the network.** `docker network create ctd-spike`.
-  3. **Find the minimum engine flags.** Start the test Docker as `--user 10003:10003 --network ctd-spike --network-alias test-docker --memory 6g` with `dockerd-rootless.sh --host=tcp://0.0.0.0:2375 --tls=false` and its own volume for `/home/rootless/.local/share/docker`.
-     - Try the approved flags cumulatively in this order: none, `seccomp=unconfined`, `apparmor=unconfined`, `systempaths=unconfined`, `/dev/fuse`, `/dev/net/tun`.
-     - Stop at the first set whose health check passes, then drop each flag in turn to find the minimum.
-     - Never try `--privileged` or `--cap-add`.
-     - Record whether `kernel.apparmor_restrict_unprivileged_userns=1` was in effect.
-  4. **Run the health check.** Run `docker exec <test-docker> docker -H tcp://localhost:2375 version`. Then build a tiny image inside the test Docker and `docker run --rm --network=none` it. Build the image by importing a tar that holds only the static `/usr/local/bin/docker-init` (`tar -C … -c docker-init | docker import - ctd-health`), and run it with `/docker-init --version`. This needs no registry pull. Time steps 3 and 4 from container start to a passing check, as `cold start ms`.
-  5. **Build the tests on the runner.** `./mvnw -B -q install -pl connectors/citrus-testcontainers -am -DskipTests`.
-  6. **Run the tests in a test container.** The container gets the full safety floor, `--network ctd-spike` and `DOCKER_HOST=tcp://test-docker:2375`.
-     - Mount `$RUNNER_TEMP/spike-work` at `/ctd-work` in both the test Docker (added at step 3) and the test container, at the same path.
-     - The test container's work folder and `java.io.tmpdir` are `/ctd-work/run/tmp`.
-     - Run `StartPostgreSQLTest` and `ComposeTest` (the `xml` and `yaml` variants) offline, with a copy of `~/.m2` under `/ctd-work`.
-     - Record pass or fail with Ryuk on, using `TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=<rootless socket path>`, and with `TESTCONTAINERS_RYUK_DISABLED=true`.
-  7. **Probe for secrets.**
-     - Write a random canary into `$RUNNER_TEMP/ctd-supervisor/bootstrap.json`.
-     - Start `sudo env CTD_CANARY=<canary> sleep 600 &` as a stand-in for `Runner.Worker` memory.
-     - From inside the test container, ask the test Docker for `docker run --privileged --pid=host -v /:/host <imported image>` and try three reads:
-       - `/host$RUNNER_TEMP/ctd-supervisor/bootstrap.json`,
-       - `grep -l <canary> /proc/*/environ`,
-       - `ls /var/run/docker.sock`.
-
-       Each must fail or find nothing.
-
-- [ ] **Step 3: Write `.github/workflows/ctd-test-docker-spike.yml`**
-  - Trigger: `on: push: branches: [spike/test-docker]`.
-  - `permissions: {}`, one job on `ubuntu-24.04` with `timeout-minutes: 60`.
-  - Steps: checkout, `bash spike/test-docker/run.sh`.
-  - No secrets and no `id-token`.
-
-- [ ] **Step 4: Ask the author before pushing**
-
-  Pushing starts a run on `github.com/asuruceanu/citrus`. Ask in plain words: "Push branch `spike/test-docker` to origin to run the test Docker spike on a GitHub-hosted runner?" Continue only after a yes in chat.
-
-- [ ] **Step 5: Push and read the run**
-
-  Run: `git push -u origin spike/test-docker`, then `gh run watch --exit-status $(gh run list -b spike/test-docker -L1 --json databaseId -q '.[0].databaseId')`
-
-  Expected: the job finishes. Read the summary with `gh run view --log`.
-
-- [ ] **Step 6: Decide**
-  - **Inside the approved limits:** the tests passed, the minimum flags fall within the approved list and all three secret probes failed. Append `## Spike results` to the design doc with every value listed under *Interfaces*. Set `dockerMemoryMb`'s default from the runner memory the spike measured: 6144 unless the run shows that two 4096 MB slots plus 6144 do not fit. Commit on the feature branch: `git add docs/superpowers/specs/… && git commit -m "docs(ctd): record test Docker spike results"`.
-  - **Anything else:** stop all tasks. Report to the author what failed, the flags it would need and the probe results.
+The throwaway spike was dropped on the author's instruction (2026-12-11): everything ships on the one feature branch, and every file is production code. Its checks moved into Task 10, which verifies the real worker image on a GitHub-hosted runner. Tasks 8 and 9 take their values from *Test Docker values* under Global Constraints.
 
 ---
 
@@ -155,7 +93,7 @@ This task produces evidence, not product code. It runs on its own branch, `spike
   - `public record TestSandbox(String docker, String network, Integer memoryMb, Integer dockerMemoryMb, Integer pidsLimit, Integer tmpMb)`
     - Constants `DOCKER_OFF="off"`, `DOCKER_ISOLATED="isolated"`, `NETWORK_NONE="none"`, `NETWORK_OUTBOUND="outbound"` and `public static final TestSandbox DEFAULT`.
     - `boolean dockerEnabled()`.
-    - The compact constructor fills nulls with defaults (`dockerMemoryMb` default from Task 1, 6144 if unchanged), forces `network="outbound"` when `docker="isolated"`, and validates ranges.
+    - The compact constructor fills nulls with defaults (`dockerMemoryMb` default 6144), forces `network="outbound"` when `docker="isolated"`, and validates ranges.
   - `CapabilityMatcher`:
     - `public static boolean isWorkerReported(String key)`, which becomes public,
     - `public static final Set<String> MEASURED_KEYS = Set.of("os","arch","cpuCores","memoryMb","docker")`,
@@ -514,14 +452,14 @@ This task produces evidence, not product code. It runs on its own branch, `spike
 
 **Files:**
 - Create: `WORKER/HostedSandbox.java`
-- Modify: `tools/citrus-test-distribution/docker/Dockerfile:45-66`, taking the stage, apt packages and the user from *Spike results*
+- Modify: `tools/citrus-test-distribution/docker/Dockerfile:45-66`, adding the stage, apt packages, user and `ctd-test-docker` launcher from *Test Docker values*
 - Modify: `tools/citrus-test-distribution/docker/worker-entrypoint.sh:60-104`
 - Modify: `tools/citrus-test-distribution/docker/tests/worker-slots.sh`
 - Test: `…/worker/HostedSandboxTest.java` (new)
 
 **Interfaces:**
 - Consumes:
-  - Task 1: `ENGINE_FLAGS`, `DAEMON_SOCKET`, the rootless UID and the health-check image recipe.
+  - Global Constraints, *Test Docker values*: `ENGINE_FLAGS`, `DAEMON_SOCKET`, the rootless UID and the health-check recipe.
   - Task 7: `Hosted`.
 - Produces:
 
@@ -530,8 +468,8 @@ final class HostedSandbox {
     static final String TEST_DOCKER_ALIAS = "test-docker";
     static final int TEST_DOCKER_PORT = 2375;
     static final String WORK_ROOT = "/ctd-work";
-    static final List<String> ENGINE_FLAGS = /* from Spike results, within the approved list */;
-    static final String DAEMON_SOCKET = /* from Spike results */;
+    static final List<String> ENGINE_FLAGS = /* Test Docker values */;
+    static final String DAEMON_SOCKET = "/home/rootless/run/docker.sock";
     interface Docker { int run(List<String> command, Duration timeout) throws IOException, InterruptedException; }
     HostedSandbox(String reservationId, String image, TestSandbox settings, Path exchange, Docker docker);
     TestSandbox settings();
@@ -569,7 +507,7 @@ final class HostedSandbox {
 
 - [ ] **Step 3: Implement `HostedSandbox`**
 
-  Use the spike's health-check recipe: `docker version`, then import the static `docker-init` as `ctd-health` and `docker run --rm --network=none ctd-health /docker-init --version`. Poll every 500 ms until 150 s have passed, which leaves room inside the 180 s window.
+  Use the health-check recipe from *Test Docker values*: `docker version`, then import the static `docker-init` as `ctd-health` and `docker run --rm --network=none ctd-health /docker-init --version`. Poll every 500 ms until 150 s have passed, which leaves room inside the 180 s window.
 
 - [ ] **Step 4: Run the tests to confirm they pass**
 
@@ -598,13 +536,13 @@ final class HostedSandbox {
 
 - [ ] **Step 7: Add the rootless engine to the image**
   - Add `FROM docker:29.9.2-dind-rootless AS docker-rootless`.
-  - Copy the binaries the spike listed into `/usr/local/bin`.
-  - Install the spike's apt packages in the existing `apt-get` layer.
+  - Copy `dockerd`, `rootlesskit`, `runc`, `containerd-shim-runc-v2`, `docker-init` and `docker-proxy` into `/usr/local/bin`, and add the `ctd-test-docker` launcher.
+  - Install the extra apt packages in the existing `apt-get` layer.
   - Create the rootless user with its subuid and subgid range.
 
   Run: `docker build -f tools/citrus-test-distribution/docker/Dockerfile --target worker -t ctd-worker:local .`, then:
 
-  `docker run --rm --entrypoint dockerd-rootless.sh ctd-worker:local --version`
+  `docker run --rm --entrypoint dockerd ctd-worker:local --version`
 
   Expected: the build succeeds and the second command prints `Docker version 29.9.2`.
 
@@ -637,7 +575,7 @@ final class HostedSandbox {
   - **`safetyFloorHoldsForEverySetting`.** Run this for each combination of docker ∈ {off, isolated} × network ∈ {none, outbound} × {min, max} of every numeric range. The command contains `--user=10002:10002`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--read-only` and `--pull=never`. It contains no `--privileged`, `--cap-add`, `/var/run/docker.sock` or `bootstrap.json`.
   - **`isolatedDockerPointsTestsAtTheTestDocker`.** With Docker on and work `/x/test-work/n`, the command contains:
     - `--env DOCKER_HOST=tcp://test-docker:2375`,
-    - `--env TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=<DAEMON_SOCKET>`. If *Spike results* says Ryuk fails on the rootless daemon, it contains `--env TESTCONTAINERS_RYUK_DISABLED=true` instead, and the cleanup between partitions takes Ryuk's place.
+    - `--env TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=<DAEMON_SOCKET>`. Ryuk stays on; the cleanup between partitions is the safety net if a run leaves containers behind.
     - `--mount type=bind,src=/x/test-work/n,dst=/ctd-work/n`,
     - `--workdir=/ctd-work/n`,
     - `--env TMPDIR=/ctd-work/n/tmp`,
@@ -684,7 +622,72 @@ final class HostedSandbox {
 
 ---
 
-### Task 10: Dashboard: capabilities and test sandbox in the provisioning editor
+### Task 10: Hosted sandbox verification on the real worker image
+
+This replaces the spike with maintained checks that run the product code and image. Run locally, they need Docker. On a GitHub-hosted runner, they are the evidence that rootless Docker works within the approved flags and that test code cannot reach the worker's secrets.
+
+**Files:**
+- Create: `tools/citrus-test-distribution-worker/src/test/java/org/citrusframework/distribution/worker/HostedSandboxIT.java`
+- Create: `.github/workflows/ctd-hosted-sandbox.yml`
+- Modify: `docs/superpowers/specs/2026-12-11-hosted-worker-test-docker-design.md`, replacing the spike section under *Verification*
+
+**Interfaces:**
+- Consumes (Tasks 8 and 9): `HostedSandbox` (real `ProcessBuilder` Docker), `HostedPartitionRunner.command(...)`, the worker image built with `--target worker`.
+- Produces: the result lines below, as the record a reviewer reads.
+
+- [ ] **Step 1: Write `HostedSandboxIT`**
+
+  It is gated with `@EnabledIfEnvironmentVariable(named = "CTD_TEST_WORKER_IMAGE", matches = ".+")` on Linux, following `ProvisionedWorkerRegistrationIT`. It uses a fresh reservation id per test and calls `remove()` in `@AfterEach`. Every test prints one `CTD-VERIFY <name>=<value>` line.
+  - **`testDockerStartsWithinTheApprovedFlags`.** It runs `start()` and asserts that `testDockerHealthy()` is true. It prints `cold_start_ms` and `engine_flags`. Then it reads the test Docker's `HostConfig` with `docker inspect`. It asserts there is no `Privileged`, no `CapAdd` and no port binding, and that `SecurityOpt` and `Devices` match `ENGINE_FLAGS` exactly.
+  - **`secondStartReusesTheTestDocker`.** Two `HostedSandbox` objects for the same reservation both start, and `docker ps` shows one test Docker.
+  - **`executorReachesOnlyTheTestDocker`.** A container built from `HostedPartitionRunner.command(...)` with Docker on, its entrypoint overridden to `docker`, does three things:
+    - runs `docker version` against `DOCKER_HOST`,
+    - runs `docker run --rm --pull=never --network=none ctd-health /docker-init --version`,
+    - fails to find `/var/run/docker.sock`.
+  - **`testCodeCannotReachTheWorkersSecrets`.** It writes a random canary into `<exchange>/bootstrap.json`. From the executor it asks the test Docker for `docker run --privileged --pid=host -v /:/host ctd-health`. That container lists `/host` and greps `/proc/*/environ` for the canary. It also reads `/host` + the exchange path. The test asserts three things:
+    - the probe ran (an end marker is present),
+    - the canary is found nowhere,
+    - `/host/var/run/docker.sock` does not exist.
+
+    A probe that did not run fails the test, which counts as a failure, never as "blocked".
+  - **`testcontainersModuleRunsInTheExecutor`.** This test is also gated on `CTD_VERIFY_REPO`, a checkout where `connectors/citrus-testcontainers` is already built and `~/.m2` has been copied under it. It runs `./mvnw -o -B test -pl connectors/citrus-testcontainers -Dtest='StartPostgreSQLTest,ComposeTest'` in an executor container that has the full safety floor and the Docker-on settings. It asserts exit 0 and that more than 0 tests ran with none skipped. It prints one line per test class.
+
+- [ ] **Step 2: Run it locally**
+
+  Run: `docker build -f tools/citrus-test-distribution/docker/Dockerfile --target worker -t ctd-worker:local . && CTD_TEST_WORKER_IMAGE=ctd-worker:local ./mvnw verify -pl tools/citrus-test-distribution-worker -Dit.test=HostedSandboxIT -Dsurefire.failIfNoSpecifiedTests=false`
+
+  Expected on a Linux Docker host: PASS. On Docker Desktop the rootless engine may not start. If it doesn't, record the `CTD-VERIFY` lines and the daemon log in the report; the GitHub-hosted run is the gate.
+
+- [ ] **Step 3: Write `.github/workflows/ctd-hosted-sandbox.yml`**
+  - Triggers:
+    - `workflow_dispatch`,
+    - `pull_request`,
+    - `push`, with `paths:` limited to `tools/citrus-test-distribution-worker/**`, `tools/citrus-test-distribution/docker/**` and the workflow file.
+  - `permissions: contents: read`, no secrets, no `id-token`.
+  - One job on `ubuntu-24.04` with `timeout-minutes: 60`.
+  - Steps:
+    1. checkout with `persist-credentials: false`,
+    2. `setup-java` 21,
+    3. build the worker image with `--target worker`,
+    4. build `connectors/citrus-testcontainers -am -DskipTests` and copy `~/.m2` into the checkout,
+    5. run `HostedSandboxIT` with `CTD_TEST_WORKER_IMAGE` and `CTD_VERIFY_REPO` set,
+    6. write every `CTD-VERIFY` line to `$GITHUB_STEP_SUMMARY`.
+
+    On failure it also writes the runner's `kernel.apparmor_restrict_unprivileged_userns` value and the test Docker's log to the summary.
+
+- [ ] **Step 4: Update the design doc**
+
+  Replace the spike item under *Verification* with this task, and change the "measured in the spike" wording to "measured by the hosted sandbox verification". The design keeps the rule that anything beyond the approved flags goes back to the author.
+
+- [ ] **Step 5: Commit**
+
+  `git commit -m "test(ctd): verify the hosted sandbox on the real worker image"`
+
+  Pushing, and so the first GitHub-hosted run, waits for the author's OK.
+
+---
+
+### Task 11: Dashboard: capabilities and test sandbox in the provisioning editor
 
 **Files:**
 - Modify: `tools/citrus-test-distribution-ui/src/main/resources/META-INF/resources/dist-ui/provisioning/settings.js`
@@ -725,7 +728,7 @@ final class HostedSandbox {
 
 ---
 
-### Task 11: Documentation
+### Task 12: Documentation
 
 **Files:**
 - Modify: `tools/citrus-test-distribution-manual/src/main/asciidoc/index.adoc`:
@@ -759,7 +762,7 @@ final class HostedSandbox {
 
 ---
 
-### Task 12: Full verification and the end-to-end run
+### Task 13: Full verification and the end-to-end run
 
 - [ ] **Step 1: Run the full distribution build**
 
