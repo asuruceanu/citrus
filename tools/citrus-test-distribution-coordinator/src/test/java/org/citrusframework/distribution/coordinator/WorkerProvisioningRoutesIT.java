@@ -157,6 +157,52 @@ class WorkerProvisioningRoutesIT extends AccountHttpFixture {
     }
 
     @Test
+    void rejectsOutOfRangeSandboxValuesWithTheirOwnMessage() throws Exception {
+        withFakeProvider(() -> {
+            try (var server = new DistributionCoordinatorServer(config())) {
+                server.start();
+                var admin = adminHeaders(server);
+                String poolId = createPool(admin, "{\"os\":\"linux\"}", "{}");
+                long revision = revision(admin, poolId);
+                String path = "/api/v1/agent-pools/" + poolId + "/provisioning";
+                var memory = browser("PUT", path, admin[0],
+                        binding("{\"os\":\"linux\"}", "{\"memoryMb\":100}", revision), json(admin));
+                assertThat(memory.statusCode()).as(memory.body()).isEqualTo(400);
+                assertThat(memory.body()).contains("testSandbox.memoryMb must be between 512 and 65536")
+                        .doesNotContain("Cannot construct", "at org.");
+                var docker = browser("PUT", path, admin[0],
+                        binding("{\"os\":\"linux\"}", "{\"docker\":\"host\"}", revision), json(admin));
+                assertThat(docker.statusCode()).as(docker.body()).isEqualTo(400);
+                assertThat(docker.body()).contains("testSandbox.docker must be one of off, isolated")
+                        .doesNotContain("Cannot construct", "at org.");
+            }
+            return null;
+        });
+    }
+
+    @Test
+    void checkRunsTheSameCapabilityAndSandboxValidationAsSave() throws Exception {
+        withFakeProvider(() -> {
+            try (var server = new DistributionCoordinatorServer(config())) {
+                server.start();
+                var admin = adminHeaders(server);
+                String poolId = createPool(admin, "{\"os\":\"linux\"}", "{}");
+                long revision = revision(admin, poolId);
+                String path = "/api/v1/agent-pools/" + poolId + "/provisioning/validate";
+                var check = browser("POST", path, admin[0],
+                        binding("{\"docker\":\"true\"}", "{\"docker\":\"off\"}", revision), json(admin));
+                assertThat(check.statusCode()).as(check.body()).isEqualTo(400);
+                assertThat(check.body()).contains("Turn on Docker for tests to declare docker");
+                var memory = browser("POST", path, admin[0],
+                        binding("{\"os\":\"linux\"}", "{\"memoryMb\":100}", revision), json(admin));
+                assertThat(memory.statusCode()).as(memory.body()).isEqualTo(400);
+                assertThat(memory.body()).contains("testSandbox.memoryMb must be between 512 and 65536");
+            }
+            return null;
+        });
+    }
+
+    @Test
     void rejectsInconsistentDockerSettings() throws Exception {
         withFakeProvider(() -> {
             try (var server = new DistributionCoordinatorServer(config())) {

@@ -16,6 +16,7 @@
 
 package org.citrusframework.distribution.config;
 
+import tools.jackson.core.JacksonException;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.ObjectMapper;
@@ -41,12 +42,34 @@ public final class DistributionJson {
         return MAPPER.writeValueAsString(value);
     }
 
+    /**
+     * Parses {@code json}. A validating record constructor that rejects its input surfaces as the
+     * {@link IllegalArgumentException} it threw, not as Jackson's "Cannot construct instance" wrapper,
+     * so callers can report the record's own message.
+     */
     public static <T> T fromJson(String json, Class<T> type) {
-        return MAPPER.readValue(json, type);
+        try {
+            return MAPPER.readValue(json, type);
+        } catch (JacksonException e) {
+            throw unwrapValidation(e);
+        }
     }
 
     public static <T> T fromJson(String json, TypeReference<T> typeRef) {
-        return MAPPER.readValue(json, typeRef);
+        try {
+            return MAPPER.readValue(json, typeRef);
+        } catch (JacksonException e) {
+            throw unwrapValidation(e);
+        }
+    }
+
+    private static JacksonException unwrapValidation(JacksonException error) {
+        for (Throwable cause = error.getCause(); cause != null && cause != cause.getCause(); cause = cause.getCause()) {
+            if (cause instanceof IllegalArgumentException invalid) {
+                throw invalid;
+            }
+        }
+        return error;
     }
 
     public static <T> T convert(Object value, Class<T> type) {

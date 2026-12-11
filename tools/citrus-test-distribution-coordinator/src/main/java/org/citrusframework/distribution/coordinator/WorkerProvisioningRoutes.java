@@ -127,9 +127,8 @@ record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoo
         router.post("/api/v1/provisioning/validate").handler(ctx -> http.respond(ctx, 200, () -> validate(ctx)));
         router.put(pool).handler(ctx -> http.respond(ctx, 200, () -> {
             var binding = DistributionJson.fromJson(ctx.body().asString(), Binding.class);
-            var current = coordinator.poolCapabilities(ctx.pathParam("poolId"));
             Configuration validated = configuration(coordinator.providers, binding,
-                    binding.capabilities() == null ? current : binding.capabilities());
+                    declaredCapabilities(ctx, binding));
             return coordinator.configurePool(ctx.pathParam("poolId"), binding.expectedRevision(), validated);
         }));
     }
@@ -139,11 +138,20 @@ record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoo
         var binding = DistributionJson.fromJson(ctx.body().asString(), Binding.class);
         binding.slotLimit();
         var provider = coordinator.providers.require(binding.providerId());
+        var declared = declaredCapabilities(ctx, binding);
+        if (declared != null) validatePoolCapabilities(declared, binding.testSandbox());
         var audit = coordinator.store().provisioningAudit();
         String operation = audit.beginValidation(ctx.pathParam("poolId"), http.identity(ctx).owner(), now());
         var report = provider.checkConfiguration(binding.settings());
         audit.validation(operation, report, now());
         return "true".equals(ctx.request().getParam("details")) ? report : report.errors();
+    }
+
+    /** The capabilities a save would store: the binding's own, else the pool's current ones (none for a draft). */
+    private Map<String, String> declaredCapabilities(RoutingContext ctx, Binding binding) {
+        if (binding.capabilities() != null) return binding.capabilities();
+        String poolId = ctx.pathParam("poolId");
+        return poolId == null ? null : coordinator.poolCapabilities(poolId);
     }
 
     static void validatePoolCapabilities(Map<String, String> declared, TestSandbox sandbox) {
