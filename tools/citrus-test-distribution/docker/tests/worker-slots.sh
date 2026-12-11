@@ -32,6 +32,11 @@ cat > "$root/bin/java" <<'JAVA'
 #!/bin/bash
 set -eu
 [[ -r "$CITRUS_DIST_HOSTED_BOOTSTRAP" ]]
+if [[ ${*: -3:2} = 'org.citrusframework.distribution.worker.HostedSandbox slots' ]]; then
+    # Docker for tests runs one slot, whatever was requested.
+    if grep -q '"docker":"isolated"' "$CITRUS_DIST_HOSTED_BOOTSTRAP"; then echo 1; else echo "${!#}"; fi
+    exit 0
+fi
 if [[ ${*: -2:1} = org.citrusframework.distribution.worker.HostedSandbox ]]; then
     classpath=false
     previous=
@@ -199,5 +204,14 @@ bash "$entrypoint" || status=$?
 [[ $status = 7 ]]
 [[ $(cat report) = primary && $(cat overflow-slot/report) = overflow ]]
 check_log 2
+
+# Docker for tests runs one slot even when two are requested, and says why.
+rm -r report ready overflow-slot
+export CTD_TEST_PRIMARY_EXIT=0
+unset CITRUS_DIST_WORKER_JAVA_OPTS
+echo '{"testSandbox":{"docker":"isolated"}}' > ../bootstrap.json
+check_slots 1 2> slots.err
+grep -q 'Docker for tests runs one partition per worker; starting 1 slot instead of CITRUS_DIST_WORKER_MAX_SLOTS=2' slots.err
+rm slots.err
 echo 'worker-slots: all cases passed'
 

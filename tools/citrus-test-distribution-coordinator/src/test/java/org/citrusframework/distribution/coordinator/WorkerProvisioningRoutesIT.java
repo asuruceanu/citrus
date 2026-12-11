@@ -18,6 +18,7 @@ package org.citrusframework.distribution.coordinator;
 
 import java.net.URLClassLoader;
 import java.nio.file.Files;
+import java.util.List;
 
 import org.citrusframework.distribution.config.DistributionJson;
 import org.junit.jupiter.api.Test;
@@ -218,6 +219,37 @@ class WorkerProvisioningRoutesIT extends AccountHttpFixture {
                         body, json(admin));
                 assertThat(unknown.statusCode()).as(unknown.body()).isEqualTo(400);
                 assertThat(unknown.body()).contains("Unknown worker pool: missing-pool");
+            }
+            return null;
+        });
+    }
+
+    @Test
+    void dockerForTestsRunsOnePartitionPerWorker() throws Exception {
+        withFakeProvider(() -> {
+            try (var server = new DistributionCoordinatorServer(config())) {
+                server.start();
+                var admin = adminHeaders(server);
+                String poolId = createPool(admin, "{\"os\":\"linux\"}", "{}");
+                long revision = revision(admin, poolId);
+                String body = """
+                        {"providerId":"fake","capabilities":{"docker":"true"},"testSandbox":{"docker":"isolated"},
+                         "settings":{},"maxConcurrentWorkers":1,"maxSlotsPerWorker":2,"expectedRevision":%d}
+                        """.formatted(revision);
+                String path = "/api/v1/agent-pools/" + poolId + "/provisioning";
+                for (String target : List.of(path + "/validate", "/api/v1/provisioning/validate")) {
+                    var check = browser("POST", target, admin[0], body, json(admin));
+                    assertThat(check.statusCode()).as(target + ": " + check.body()).isEqualTo(400);
+                    assertThat(check.body())
+                            .contains("Docker for tests runs one partition per worker; set slots per worker to 1");
+                }
+                var save = browser("PUT", path, admin[0], body, json(admin));
+                assertThat(save.statusCode()).as(save.body()).isEqualTo(400);
+                assertThat(save.body()).contains("Docker for tests runs one partition per worker; set slots per worker to 1");
+                assertThat(revision(admin, poolId)).isEqualTo(revision);
+                var oneSlot = browser("PUT", path, admin[0], body.replace("\"maxSlotsPerWorker\":2",
+                        "\"maxSlotsPerWorker\":1"), json(admin));
+                assertThat(oneSlot.statusCode()).as(oneSlot.body()).isEqualTo(200);
             }
             return null;
         });

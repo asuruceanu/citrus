@@ -41,11 +41,20 @@ record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoo
             testSandbox = testSandbox == null ? TestSandbox.DEFAULT : testSandbox;
         }
 
+        /**
+         * Partitions one worker may run at once. Docker for tests allows one: the worker cleans its test Docker after
+         * every partition, which would remove what a concurrent partition is using.
+         */
         int slotLimit() {
             if (maxSlotsPerWorker != null && maxSlotsPerWorker != 1 && maxSlotsPerWorker != 2) {
                 throw new IllegalArgumentException("maxSlotsPerWorker must be 1 or 2");
             }
-            return maxSlotsPerWorker == null ? 1 : maxSlotsPerWorker;
+            int slots = maxSlotsPerWorker == null ? 1 : maxSlotsPerWorker;
+            if (slots > 1 && testSandbox.dockerEnabled()) {
+                throw new IllegalArgumentException(
+                        "Docker for tests runs one partition per worker; set slots per worker to 1");
+            }
+            return slots;
         }
     }
     record Resume(String projectName, String gitCommit, String poolId) {}

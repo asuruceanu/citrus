@@ -46,6 +46,7 @@ const capabilityRejections = [/reported by the worker image/, /declare docker/i,
 
 // The field a coordinator rejection of a provisioning save belongs to, or null when it concerns the whole configuration.
 export function fieldError(message = '') {
+  if (/slots per worker|^maxSlotsPerWorker must be/.test(message)) return 'maxSlotsPerWorker';
   const sandbox = /testSandbox\.(docker|network|memoryMb|dockerMemoryMb|pidsLimit|tmpMb)\b/.exec(message);
   if (sandbox) return 'testSandbox.' + sandbox[1];
   return capabilityRejections.some(pattern => pattern.test(message)) ? 'capabilities' : null;

@@ -110,6 +110,17 @@ test('associates server rejections with the capability and test sandbox fields',
   expect(root.querySelector('#' + pids.getAttribute('aria-describedby')).textContent).toContain('between 64 and 32768');
 });
 
+test('associates the one-partition rule of Docker for tests with the slots per worker field', () => {
+  const message = 'Docker for tests runs one partition per worker; set slots per worker to 1';
+  expect(fieldError(message)).toBe('maxSlotsPerWorker');
+  expect(fieldError('maxSlotsPerWorker must be 1 or 2')).toBe('maxSlotsPerWorker');
+  const binding = draftBinding(provider);
+  const root = render({binding, errors:{maxSlotsPerWorker:message}})();
+  const slots = root.querySelector('select[name="maxSlotsPerWorker"]');
+  expect(slots.getAttribute('aria-invalid')).toBe('true');
+  expect(root.querySelector('#' + slots.getAttribute('aria-describedby')).textContent).toContain('one partition per worker');
+});
+
 test('reports the origins recorded with the observation', () => {
   expect(originLabel([null])).toBe('Unknown');
   expect(originLabel(['github-actions','local'])).toBe('Mixed origins');

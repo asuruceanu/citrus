@@ -25,6 +25,7 @@ import java.net.http.HttpResponse;
 import java.net.http.WebSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Enumeration;
 import java.util.List;
 import java.util.Map;
@@ -115,7 +116,7 @@ class ProvisionedWorkerRegistrationIT {
 
     @Test
     void receiptCarriesSandboxAndLabels() throws Exception {
-        var sandbox = new org.citrusframework.distribution.model.TestSandbox("isolated", null, null, null, null, null);
+        var sandbox = new TestSandbox("isolated", null, null, null, null, null);
         registerOnNewRevision(Map.of("os", "linux", "docker", "true", "team", "payments"), sandbox, null,
                 Map.of("os", "linux"), registered -> {
             var receipt = DistributionJson.mapper().readTree(registered.receipt());
@@ -201,7 +202,7 @@ class ProvisionedWorkerRegistrationIT {
         registerOnNewRevision(declared, null, required, advertised, check);
     }
 
-    private void registerOnNewRevision(Map<String, String> declared, org.citrusframework.distribution.model.TestSandbox sandbox,
+    private void registerOnNewRevision(Map<String, String> declared, TestSandbox sandbox,
                                        Map<String, String> required, Map<String, String> advertised,
                                        RegisteredCheck check) throws Exception {
         onNewRevision(declared, sandbox, required, provisioned -> {
@@ -242,7 +243,7 @@ class ProvisionedWorkerRegistrationIT {
             throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         while (true) {
-            var events = new java.util.ArrayList<CoordinatorEvent>();
+            var events = new ArrayList<CoordinatorEvent>();
             server.store().replayEvents(session, 0, 0, events::add);
             var match = events.stream().filter(event -> event.type().equals(type)).findFirst();
             if (match.isPresent()) return match.get();
@@ -314,7 +315,7 @@ class ProvisionedWorkerRegistrationIT {
     }
 
     /** Creates a session on a new on-demand pool revision and exchanges the identity of its first reserved worker. */
-    private void onNewRevision(Map<String, String> declared, org.citrusframework.distribution.model.TestSandbox sandbox,
+    private void onNewRevision(Map<String, String> declared, TestSandbox sandbox,
                                Map<String, String> required, ProvisionedCheck check) throws Exception {
         var services = Files.createDirectories(root.resolve("META-INF/services"));
         Files.writeString(services.resolve("org.citrusframework.distribution.provisioning.WorkerProvisioner"), FakeWorkerProvisioner.class.getName());
@@ -399,7 +400,7 @@ class ProvisionedWorkerRegistrationIT {
                             "poolId", "pool", "keyId", keyId, "poolSecret", key.generated().secretKey(),
                             "reconnectSecret", RegistrationKeyCrypto.generateSecret().secretKey(), "exchange", "/tmp/exchange", "image", image)));
                     String name = "ctd-supervisor-test-" + id;
-                    var args = new java.util.ArrayList<>(List.of("docker", "run", "--rm", "--pull=never", "--name", name));
+                    var args = new ArrayList<>(List.of("docker", "run", "--rm", "--pull=never", "--name", name));
                     if (System.getProperty("os.name").equals("Linux")) args.addAll(List.of("--add-host", "host.docker.internal:host-gateway"));
                     args.addAll(List.of("-v", config.tlsCertificate() + ":/tmp/ca.pem:ro", "-v", bootstrap + ":/tmp/bootstrap.json:ro",
                             "-e", "CITRUS_DIST_CA_FILE=/tmp/ca.pem", "-e", "CITRUS_DIST_HOSTED_BOOTSTRAP=/tmp/bootstrap.json",

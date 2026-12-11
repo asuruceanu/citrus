@@ -79,6 +79,16 @@ done
 sandbox=(java "${sandbox_opts[@]}" -cp '/opt/citrus/worker/citrus-test-distribution-worker.jar:/opt/citrus/worker/lib/*'
     org.citrusframework.distribution.worker.HostedSandbox)
 
+# The test Docker is cleaned after every partition, which would remove what a
+# second slot's partition is using. Docker for tests therefore runs one slot.
+if [[ "$slots" == 2 ]]; then
+    allowed=$("${sandbox[@]}" slots "$slots") || exit 2
+    if [[ "$allowed" != "$slots" ]]; then
+        echo "Docker for tests runs one partition per worker; starting 1 slot instead of CITRUS_DIST_WORKER_MAX_SLOTS=$slots" >&2
+        slots=$allowed
+    fi
+fi
+
 # Each slot has its own JVM, working directory, cache lock and durable result journal.
 # Hosted supervisors derive the shared worker ID from the reservation in the bootstrap.
 overflow_dir="$PWD/overflow-slot"
