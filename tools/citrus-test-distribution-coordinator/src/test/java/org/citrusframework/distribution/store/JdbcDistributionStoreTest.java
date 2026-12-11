@@ -36,6 +36,8 @@ import org.citrusframework.distribution.model.PartitionState;
 import org.citrusframework.distribution.model.RegistrationKeyRecord;
 import org.citrusframework.distribution.model.SessionStatus;
 import org.citrusframework.distribution.model.SessionSummary;
+import org.citrusframework.distribution.model.SubmitWorkRequest;
+import org.citrusframework.distribution.model.SubmitWorkResponse;
 import org.citrusframework.distribution.model.TestExecutionRecord;
 import org.citrusframework.distribution.model.TestHistorySummary;
 import org.citrusframework.distribution.model.TestLogRecord;
@@ -327,6 +329,119 @@ class JdbcDistributionStoreTest {
     private static void assertOperationOutcome(JdbcProvisioningAuditStore audit, String operation, String expected) {
         assertThat(audit.operations(null, null, null, operation, null, expected, 0, 20))
                 .singleElement().extracting(JdbcProvisioningAuditStore.Operation::operationOutcome).isEqualTo(expected);
+    }
+
+    @Test
+    void copiesOnDemandRevisionCapabilitiesToPoolsOnHsql() throws Exception {
+        verifyRevisionCapabilitiesCopied("jdbc:hsqldb:mem:revision_caps_" + UUID.randomUUID(), "SA", "");
+    }
+
+    static void verifyRevisionCapabilitiesCopied(String url, String username, String password) throws Exception {
+        try (var store = new JdbcDistributionStore(url, username, password)) {
+            org.flywaydb.core.Flyway.configure().dataSource(store.dataSource()).target("19")
+                    .table("dist_schema_history").locations("classpath:org/citrusframework/distribution/migration")
+                    .placeholders(Map.of("longTextType", JdbcDistributionStore.resolveLongTextType(url),
+                            "failureOutputType", JdbcDistributionStore.resolveBinaryType(url),
+                            "postgresOnly", url.startsWith("jdbc:postgresql:") ? "" : "-- "))
+                    .load().migrate();
+            String configuration = DistributionJson.toJson(new JdbcWorkerReservationStore.Configuration("fixture",
+                    Map.of("os", "linux", "jdk", "21", "citrus.workspace.v1", "true", "team", "payments"),
+                    Map.of(), 1, 600_000, null));
+            try (Connection conn = store.connection()) {
+                JdbcAccountStore.update(conn, """
+                        INSERT INTO dist_agent_pools(pool_id,display_name,capabilities_json,priority_order,created_at,updated_at,
+                            max_concurrent_workers) VALUES ('on-demand','On demand','{}',1,1,1,1)
+                        """);
+                JdbcAccountStore.update(conn, """
+                        INSERT INTO dist_worker_pool_revisions(pool_id,revision,provider_id,configuration_json)
+                        VALUES ('on-demand',1,'fixture',?)
+                        """, configuration);
+                JdbcAccountStore.update(conn, "UPDATE dist_agent_pools SET provisioning_revision=1 WHERE pool_id='on-demand'");
+                JdbcAccountStore.update(conn, """
+                        INSERT INTO dist_agent_pools(pool_id,display_name,capabilities_json,priority_order,created_at,updated_at)
+                        VALUES ('independent','Independent','{"gpu":"true"}',2,1,1)
+                        """);
+            }
+            store.initialize();
+            assertThat(store.findAgentPool("on-demand").orElseThrow().capabilities())
+                    .containsExactlyInAnyOrderEntriesOf(Map.of("os", "linux", "team", "payments"));
+            assertThat(store.findAgentPool("independent").orElseThrow().capabilities()).isEqualTo(Map.of("gpu", "true"));
+            try (Connection conn = store.connection()) {
+                assertThat(JdbcBrowserSessionStore.value(conn,
+                        "SELECT observed_capabilities_json FROM dist_worker_pool_revisions WHERE pool_id='on-demand'")).isNull();
+                assertThat(JdbcBrowserSessionStore.value(conn,
+                        "SELECT configuration_json FROM dist_worker_pool_revisions WHERE pool_id='on-demand'")).isEqualTo(configuration);
+            }
+        }
+    }
+
+    @Test
+    void recordsObservedCapabilitiesOnHsql() throws Exception {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:observed_" + UUID.randomUUID(), "SA", "")) {
+            store.initialize();
+            verifyObservedCapabilities(store);
+        }
+    }
+
+    static void verifyObservedCapabilities(JdbcDistributionStore store) throws Exception {
+        var reservations = store.workerReservations();
+        store.upsertAgentPool(new AgentPoolRecord("pool", "On demand", Map.of(), 1, 1, 1));
+        long revision = reservations.configure("pool", 0, new JdbcWorkerReservationStore.Configuration(
+                "fixture", Map.of("os", "linux"), Map.of(), 2, 600_000, null));
+        for (String id : List.of("first", "second")) {
+            store.saveSession(new BuildSessionRecord(id, id, "main", "abc", SessionStatus.RUNNING,
+                    1, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+            reservations.bindSession(id, "pool", revision, "launcher", "verifier", 1_000_000, 1);
+        }
+        // Accepted before any worker reported its JDK, so the built-in requirement is not checked yet.
+        var partition = new PartitionRecord("needs-25", "second", null, PartitionState.PENDING, 0, 100, 0, 0,
+                Map.of("os", "linux", "jdk", "25"), List.of());
+        store.saveWorkSubmission(new DistributionStore.RecoverableWork("second",
+                        new SubmitWorkRequest("tests", "module", List.of(), Map.of(), List.of(), 0, 0),
+                        new SubmitWorkResponse("tests", 1, List.of("needs-25"), 0, 0), 0), List.of(partition),
+                new CoordinatorEvent(0, "work.submitted", "second", null, null, 2, Map.of()));
+        var builtIns = Map.of("jdk", "21", "citrus.workspace.v1", "true");
+        var advertised = new java.util.HashMap<>(builtIns);
+        advertised.put("os", "linux");
+
+        assertThat(registerObserved(store, "first", advertised, 3)).isNotNull();
+        assertThat(reservations.placement("first").observedCapabilities()).isEqualTo(builtIns);
+        assertThat(reservations.placement("second").observedCapabilities()).isEqualTo(builtIns);
+
+        assertThat(registerObserved(store, "second", advertised, 4)).isNull();
+        var failed = reservations.placement("second");
+        assertThat(failed.closed()).isTrue();
+        assertThat(failed.receipt().startupState()).isEqualTo(org.citrusframework.distribution.model.WorkerStartupState.FAILED);
+        assertThat(failed.receipt().failureReason()).isEqualTo("UNSATISFIABLE_POOL_CAPABILITIES");
+        assertThat(reservations.placement("first").closed()).isFalse();
+        assertThat(reservations.outstanding()).filteredOn(slot -> slot.reservation().sessionId().equals("second"))
+                .singleElement().satisfies(slot -> {
+                    assertThat(slot.releaseRequested()).isTrue();
+                    assertThat(slot.registeredAt()).isNull();
+                });
+        assertThat(store.provisioningAudit().events("second", 0, 20)).extracting(e -> e.step().name())
+                .contains("REGISTRATION_REJECTED").doesNotContain("REGISTERED");
+        try (Connection conn = store.connection()) {
+            assertThat(JdbcBrowserSessionStore.value(conn,
+                    "SELECT pool_id FROM dist_worker_pool_revisions WHERE pool_id='pool' AND revision=? AND NOT suspended",
+                    revision)).isEqualTo("pool");
+        }
+    }
+
+    private static JdbcWorkerReservationStore.Admission registerObserved(JdbcDistributionStore store, String session,
+                                                                         Map<String, String> capabilities, long now) {
+        var reservations = store.workerReservations();
+        String reservation = "r-" + session;
+        store.provisioningAudit().open(session, "pool", session, "launcher", "DEMAND", now);
+        assertThat(reservations.reserve(reservation, session, session, "ACCEPTED", Map.of(), now)).isTrue();
+        assertThat(reservations.claimDispatch(reservation, now)).isTrue();
+        reservations.observe(reservation, "queued-" + session, new WorkerReservation.Result(WorkerReservation.State.QUEUED,
+                "job-" + session, "", Instant.ofEpochMilli(now)));
+        assertThat(reservations.authorizeRegistration(reservation, "pool", "job-" + session, "1",
+                org.citrusframework.distribution.auth.SessionService.digest("credential"), now + 60_000, now)).isTrue();
+        return reservations.register("pool", new org.citrusframework.distribution.model.WorkerRegisterPayload(
+                "worker-" + session, "host", "1", "pool", null, capabilities, null, false, null, reservation, session,
+                "credential", "a".repeat(64)), now);
     }
 
     @Test

@@ -495,7 +495,7 @@ public final class SessionCoordinator {
         if (selectedPool != null) {
             var placement = store.workerReservations().placement(sessionId);
             config.poolUsePolicy().require(placement.receipt().poolId(), placement.launcherId());
-            placement.config().requireCapabilities(units.stream().map(WorkUnitSpec::requiredCapabilities).distinct().toList());
+            placement.requireCapabilities(units.stream().map(WorkUnitSpec::requiredCapabilities).distinct().toList());
             int runnerLimit = selectedPool.maxConcurrentWorkers();
             long slotLimit = (long) runnerLimit * placement.config().maxSlotsPerWorker();
             Set<Map<String, String>> isolatedGroups = new HashSet<>();

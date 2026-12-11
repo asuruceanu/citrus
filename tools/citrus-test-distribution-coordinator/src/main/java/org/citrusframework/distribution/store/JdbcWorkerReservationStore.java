@@ -58,24 +58,6 @@ public final class JdbcWorkerReservationStore {
             testSandbox = testSandbox == null ? TestSandbox.DEFAULT : testSandbox;
         }
 
-        public void requireCapabilities(Collection<Map<String, String>> groups) {
-            var unmet = new TreeSet<String>();
-            for (var group : groups) {
-                if (group == null) {
-                    continue;
-                }
-                group.forEach((key, required) -> {
-                    String actual = capabilities.get(key);
-                    if (!CapabilityMatcher.matchesRequirement(key, required, actual)) {
-                        unmet.add(key + "=" + required + (actual == null ? " (missing)" : " (advertises " + actual + ")"));
-                    }
-                });
-            }
-            if (!unmet.isEmpty()) {
-                throw new IllegalArgumentException("UNSATISFIABLE_POOL_CAPABILITIES: the pool cannot satisfy " + String.join(", ", unmet));
-            }
-        }
-
         public int maxSlotsPerWorker() {
             return WorkerReservation.maxSlotsPerWorker(settings);
         }
@@ -119,8 +101,47 @@ public final class JdbcWorkerReservationStore {
         }
     }
 
+    /**
+     * A session's pool placement. {@code observedCapabilities} holds the built-in capabilities ({@code jdk},
+     * {@code citrus.workspace.*}) the revision's most recently registered worker reported; it is empty until a worker
+     * registers, and built-in requirements are skipped until then.
+     */
     public record Placement(String sessionId, String launcherId, long leaseUntil, boolean closed,
-                            Configuration config, ManagedSessionReceipt receipt) {
+                            Configuration config, ManagedSessionReceipt receipt, Map<String, String> observedCapabilities) {
+        public Placement {
+            observedCapabilities = observedCapabilities == null ? Map.of() : Map.copyOf(observedCapabilities);
+        }
+
+        /** Whether this revision can run work with these requirements, as far as is known before a worker starts. */
+        public boolean satisfies(Map<String, String> requirements) {
+            return CapabilityMatcher.matchesManaged(requirements, config.capabilities(), observedBuiltIns());
+        }
+
+        public void requireCapabilities(Collection<Map<String, String>> groups) {
+            var unmet = new TreeSet<String>();
+            for (var group : groups) {
+                if (group == null) {
+                    continue;
+                }
+                group.forEach((key, required) -> {
+                    if (!satisfies(java.util.Collections.singletonMap(key, required))) {
+                        String actual = config.capabilities().get(key);
+                        if (actual == null && CapabilityMatcher.isWorkerReported(key)) {
+                            actual = observedCapabilities.get(key);
+                        }
+                        unmet.add(key + "=" + required + (actual == null ? " (missing)" : " (advertises " + actual + ")"));
+                    }
+                });
+            }
+            if (!unmet.isEmpty()) {
+                throw new IllegalArgumentException("UNSATISFIABLE_POOL_CAPABILITIES: pool revision "
+                        + receipt.configurationRevision() + " cannot satisfy " + String.join(", ", unmet));
+            }
+        }
+
+        private Map<String, String> observedBuiltIns() {
+            return observedCapabilities.isEmpty() ? null : observedCapabilities;
+        }
     }
 
     public Placement placement(String sessionId) {
@@ -129,7 +150,7 @@ public final class JdbcWorkerReservationStore {
 
     private static Placement placement(Connection conn, String sessionId) throws SQLException {
         try (var stmt = conn.prepareStatement("""
-                SELECT p.*,c.configuration_json,
+                SELECT p.*,c.configuration_json,c.observed_capabilities_json,
                     (SELECT COALESCE(MAX(sequence_id),0) FROM dist_events e WHERE e.session_id=p.session_id) AS high_water
                 FROM dist_session_placement p JOIN dist_worker_pool_revisions c
                 ON c.pool_id=p.pool_id AND c.revision=p.configuration_revision WHERE p.session_id=?
@@ -144,9 +165,10 @@ public final class JdbcWorkerReservationStore {
                         rows.getString("prewarm_reservation_id"), WorkerStartupState.valueOf(
                         rows.getString("startup_state")), rows.getLong("startup_changed_at"),
                         (Long) rows.getObject("registration_deadline"), rows.getString("failure_reason"), rows.getLong("high_water"));
+                String observed = rows.getString("observed_capabilities_json");
                 return new Placement(sessionId, rows.getString("launcher_id"), rows.getLong("lease_until"),
                         rows.getBoolean("admission_closed"), DistributionJson.fromJson(rows.getString("configuration_json"),
-                        Configuration.class), receipt);
+                        Configuration.class), receipt, observed == null ? Map.of() : DistributionJson.fromJson(observed, REQUIREMENTS));
             }
         }
     }
@@ -363,7 +385,7 @@ public final class JdbcWorkerReservationStore {
         for (var partition : partitions) {
             groups.merge(partition.requiredCapabilities(), 1, Integer::sum);
         }
-        p.config().requireCapabilities(groups.keySet());
+        p.requireCapabilities(groups.keySet());
         var demand = new WorkerDemandRequest(groups.entrySet().stream()
                 .map(e -> new WorkerDemandRequest.Group(e.getKey(), e.getValue())).toList());
         if (demandState(conn, session, submission) == null) {
@@ -555,7 +577,7 @@ public final class JdbcWorkerReservationStore {
                             groups = counts.entrySet().stream().map(e -> new WorkerDemandRequest.Group(e.getKey(), e.getValue())).toList();
                         }
                         for (var g : groups) {
-                            if (CapabilityMatcher.matches(g.requirements(), placement.config().capabilities())) {
+                            if (placement.satisfies(g.requirements())) {
                                 demands.add(new Demand(session, operationId(session, "DEMAND", submission), rows.getString("state"),
                                         g.parallelBatches(), rows.getLong("created_at"), g.requirements(), isolatedCounts.getOrDefault(g.requirements(), 0)));
                             }
@@ -738,6 +760,23 @@ public final class JdbcWorkerReservationStore {
                 }
                 return null;
             }
+            update(conn, "UPDATE dist_worker_pool_revisions SET observed_capabilities_json=? WHERE pool_id=? AND revision=?",
+                    DistributionJson.toJson(CapabilityMatcher.builtIns(worker.capabilities())), pool,
+                    p.receipt().configurationRevision());
+            if (!acceptedDemandSatisfied(conn, placement(conn, worker.sessionId()))) {
+                // The image cannot run this build. Other builds on the revision may still fit it, so only this one fails.
+                evidenceOnce(conn, operation, worker.reservationId(), JdbcProvisioningAuditStore.Step.REGISTRATION_REJECTED, true, now);
+                update(conn, """
+                        UPDATE dist_worker_reservations SET cancel_requested_at=?,reconnect_verifier=NULL,registered_at=NULL
+                        WHERE reservation_id=?
+                        """, now, worker.reservationId());
+                update(conn, """
+                        UPDATE dist_session_placement SET admission_closed=TRUE,startup_state='FAILED',startup_changed_at=?,
+                        failure_reason='UNSATISFIABLE_POOL_CAPABILITIES' WHERE session_id=?
+                        """, now, worker.sessionId());
+                startupEvent(conn, events, worker.sessionId(), WorkerStartupState.FAILED, now);
+                return null;
+            }
             if (p.receipt().startupState() == WorkerStartupState.WAITING) {
                 update(conn, "UPDATE dist_session_placement SET startup_state='READY',startup_changed_at=? WHERE session_id=?",
                         now, worker.sessionId());
@@ -746,6 +785,24 @@ public final class JdbcWorkerReservationStore {
             evidenceOnce(conn, operation, worker.reservationId(), JdbcProvisioningAuditStore.Step.REGISTERED, false, now);
             return admission(conn, p.config().providerId(), worker.reservationId(), generation, false);
         });
+    }
+
+    private static boolean acceptedDemandSatisfied(Connection conn, Placement placement) throws SQLException {
+        try (var stmt = conn.prepareStatement("""
+                SELECT groups_json FROM dist_worker_demand WHERE session_id=? AND state='ACCEPTED'
+                """)) {
+            stmt.setString(1, placement.sessionId());
+            try (var rows = stmt.executeQuery()) {
+                while (rows.next()) {
+                    for (var group : DistributionJson.fromJson(rows.getString(1), WorkerDemandRequest.class).groups()) {
+                        if (!placement.satisfies(group.requirements())) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        return true;
     }
 
     public Admission reconnect(String pool, org.citrusframework.distribution.model.WorkerRegisterPayload worker,

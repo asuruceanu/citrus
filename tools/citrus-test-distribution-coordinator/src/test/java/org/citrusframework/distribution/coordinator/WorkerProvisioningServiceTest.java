@@ -95,13 +95,12 @@ class WorkerProvisioningServiceTest {
             var service = service(database);
             var incompatible = new WorkerDemandRequest(List.of(new WorkerDemandRequest.Group(Map.of("os", "windows"), 1)));
             assertThatThrownBy(() -> submit(database, "a", "invalid", incompatible))
-                    .hasMessage("UNSATISFIABLE_POOL_CAPABILITIES: the pool cannot satisfy "
+                    .hasMessage("UNSATISFIABLE_POOL_CAPABILITIES: pool revision 1 cannot satisfy "
                             + "os=windows (advertises linux)");
-            var quarkus = new WorkerDemandRequest(List.of(new WorkerDemandRequest.Group(
-                    Map.of("os", "linux", "citrus.workspace.quarkus.v1", "true"), 1)));
-            assertThatThrownBy(() -> submit(database, "a", "quarkus", quarkus))
-                    .hasMessage("UNSATISFIABLE_POOL_CAPABILITIES: the pool cannot satisfy "
-                            + "citrus.workspace.quarkus.v1=true (missing)");
+            var gpu = new WorkerDemandRequest(List.of(new WorkerDemandRequest.Group(
+                    Map.of("os", "linux", "gpu", "required"), 1)));
+            assertThatThrownBy(() -> submit(database, "a", "gpu", gpu))
+                    .hasMessage("UNSATISFIABLE_POOL_CAPABILITIES: pool revision 1 cannot satisfy gpu=required (missing)");
             assertThat(service.receipt("a").startupState()).isEqualTo(WorkerStartupState.NOT_STARTED);
             provider.now = 100;
             submit(database, "a", "first", demand());
@@ -117,6 +116,43 @@ class WorkerProvisioningServiceTest {
         }
     }
 
+
+    @Test
+    void skipsBuiltInRequirementsUntilAWorkerRegistered() {
+        try (var db = database()) {
+            var ledger = db.workerReservations();
+            long revision = ledger.configure("pool", 1, new JdbcWorkerReservationStore.Configuration("fake",
+                    Map.of("docker", "true"), Map.of(), 1, 600_000, null));
+            db.saveSession(new BuildSessionRecord("c", "c", "main", "abc", SessionStatus.RUNNING,
+                    1, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+            ledger.bindSession("c", "pool", revision, "launcher", "verifier", 1_000_000, 1);
+            var placement = ledger.placement("c");
+            assertThat(placement.observedCapabilities()).isEmpty();
+            var groups = List.<Map<String, String>>of(Map.of("docker", "true", "jdk", "21"));
+            placement.requireCapabilities(groups);
+            assertThat(placement.satisfies(groups.getFirst())).isTrue();
+            assertThat(placement.satisfies(Map.of("docker", "true", "gpu", "required"))).isFalse();
+
+            var service = service(db);
+            submit(db, "c", "tests", new WorkerDemandRequest(List.of(new WorkerDemandRequest.Group(groups.getFirst(), 1))));
+            service.reconcile();
+            var slot = ledger.outstanding().getFirst();
+            String id = slot.reservation().reservationId();
+            assertThat(ledger.authorizeRegistration(id, "pool", slot.handle(), "1", SessionService.digest("secret"),
+                    provider.now + 1000, provider.now)).isTrue();
+            var worker = new WorkerRegisterPayload("w", "host", "v", "pool", null,
+                    Map.of("docker", "true", "jdk", "21", "os", "linux"), null, false, null, id, "c", "secret", "a".repeat(64));
+            assertThat(ledger.register("pool", worker, provider.now)).isNotNull();
+
+            var observed = ledger.placement("c");
+            assertThat(observed.observedCapabilities()).isEqualTo(Map.of("jdk", "21"));
+            observed.requireCapabilities(groups);
+            assertThatThrownBy(() -> observed.requireCapabilities(List.of(Map.of("jdk", "25"))))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageStartingWith("UNSATISFIABLE_POOL_CAPABILITIES: pool revision")
+                    .hasMessage("UNSATISFIABLE_POOL_CAPABILITIES: pool revision 2 cannot satisfy jdk=25 (advertises 21)");
+        }
+    }
 
     @Test
     void withdrawalTombstonePreventsLateAcceptanceAndReleasesTheSlot() {

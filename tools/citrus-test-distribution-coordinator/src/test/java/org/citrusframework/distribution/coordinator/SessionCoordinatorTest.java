@@ -3722,7 +3722,7 @@ class SessionCoordinatorTest {
         assertThat(worker.assignments()).isEmpty();
         assertThatThrownBy(() -> demand(camel, "incompatible", Map.of("gpu", "required")))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessage("UNSATISFIABLE_POOL_CAPABILITIES: the pool cannot satisfy gpu=required (missing)");
+                .hasMessage("UNSATISFIABLE_POOL_CAPABILITIES: pool revision 1 cannot satisfy gpu=required (missing)");
         assertThat(worker.assignments()).isEmpty();
         for (String history : List.of(endpoints, camel)) {
             var legacy = new CoordinatorEvent(0, "partition.assigned", history, "legacy-" + history, "runner", now,
