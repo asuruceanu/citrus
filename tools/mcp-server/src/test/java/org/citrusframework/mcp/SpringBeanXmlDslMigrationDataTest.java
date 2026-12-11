@@ -79,10 +79,25 @@ class SpringBeanXmlDslMigrationDataTest {
     }
 
     @Test
-    void shouldMarkJavaStepsAsRequired() {
+    void shouldDescribeNamespaceMigrationMode() {
         SpringBeanXmlDslMigrationData.MigrationGuide guide = data.getGuide();
 
-        assertThat(guide.javaSteps()).allMatch(s -> !s.optional());
+        assertThat(guide.javaSteps()).filteredOn(s -> s.title().contains("Namespace migration"))
+                .singleElement()
+                .satisfies(s -> {
+                    assertThat(s.description()).contains("citrus-spring-xml");
+                    assertThat(s.optional()).isTrue();
+                });
+        assertThat(guide.dependencies()).anyMatch(d -> "citrus-spring-xml".equals(d.artifactId()));
+    }
+
+    @Test
+    void shouldMarkFullMigrationStepsAsRequired() {
+        SpringBeanXmlDslMigrationData.MigrationGuide guide = data.getGuide();
+
+        assertThat(guide.javaSteps())
+                .filteredOn(step -> !step.title().contains("Namespace migration"))
+                .allMatch(step -> !step.optional());
     }
 
     @Test
