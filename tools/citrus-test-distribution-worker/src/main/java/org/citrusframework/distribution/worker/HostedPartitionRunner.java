@@ -17,16 +17,21 @@
 package org.citrusframework.distribution.worker;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 import org.citrusframework.distribution.cache.ClasspathPackager;
@@ -35,14 +40,35 @@ import org.citrusframework.distribution.model.*;
 import org.citrusframework.distribution.worker.IsolatedPartitionRunner.PartitionExecutionResult;
 import org.junit.platform.engine.CancellationToken;
 
-/** Trusted supervisor side of a file exchange with one credential-free, network-isolated test container. */
+/**
+ * Trusted supervisor side of a file exchange with one credential-free test container, limited by the pool's
+ * {@link TestSandbox}. With Docker on, the container reaches the worker's test Docker through the private network and
+ * shares one fresh working directory with it; the test Docker is cleaned after every partition.
+ */
 class HostedPartitionRunner implements PartitionRunner {
+    /** Free space below which the test Docker's images are removed before a Docker-on partition starts. */
+    static final long MIN_FREE_DISK_MB = 2048;
+
+    private static final System.Logger LOG = System.getLogger(HostedPartitionRunner.class.getName());
+    private static final String TEST_DOCKER_HOST = "tcp://" + HostedSandbox.TEST_DOCKER_ALIAS + ":"
+            + HostedSandbox.TEST_DOCKER_PORT;
+    private static final Pattern NOT_IN_DOCKER_NAME = Pattern.compile("[^A-Za-z0-9_.-]");
+    private static final int MAX_WORK_FOLDER_PREFIX = 64;
+
     private final Path exchange;
     private final String image;
     private final PartitionBlobs blobs;
     private final WorkerFileCache cache;
+    private final HostedSandbox sandbox;
+    private final LongSupplier usableDiskBytes;
 
-    HostedPartitionRunner(Path exchange, String image, WorkerFileCache cache, PartitionBlobs blobs) {
+    HostedPartitionRunner(Path exchange, String image, WorkerFileCache cache, PartitionBlobs blobs, HostedSandbox sandbox) {
+        this(exchange, image, cache, blobs, sandbox, null);
+    }
+
+    /** {@code usableDiskBytes} measures the free space for test images; {@code null} reads the exchange's file store. */
+    HostedPartitionRunner(Path exchange, String image, WorkerFileCache cache, PartitionBlobs blobs, HostedSandbox sandbox,
+                          LongSupplier usableDiskBytes) {
         if (image == null || !image.matches("ghcr\\.io/[a-z0-9_-]+/ctd-worker@sha256:[0-9a-f]{64}")) {
             throw new IllegalArgumentException("Hosted partition execution requires a pinned worker image");
         }
@@ -50,32 +76,119 @@ class HostedPartitionRunner implements PartitionRunner {
         this.image = image;
         this.blobs = blobs;
         this.cache = cache;
+        this.sandbox = Objects.requireNonNull(sandbox, "sandbox");
+        this.usableDiskBytes = usableDiskBytes != null ? usableDiskBytes : this::fileStoreUsableBytes;
     }
 
-    static List<String> command(String name, String image, Path input, Path output) {
-        return List.of("docker", "run", "--rm", "--pull=never", "--name", name, "--network=none",
+    private long fileStoreUsableBytes() {
+        try {
+            return Files.getFileStore(exchange).getUsableSpace();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    /**
+     * The executor command. {@code network} is the worker's private network, {@code null} when tests get no network.
+     * {@code work} is the partition's directory below the test Docker's work root, {@code null} unless Docker is on.
+     * Whatever the settings, the executor runs as an unprivileged user without capabilities on a read-only root and
+     * never sees the runner's Docker socket or the worker bootstrap.
+     */
+    static List<String> command(String name, String image, Path input, Path output, TestSandbox settings,
+                                String network, Path work) {
+        if (TestSandbox.NETWORK_NONE.equals(settings.network()) != (network == null)) {
+            throw new IllegalArgumentException("The executor network must match the test sandbox network");
+        }
+        if (settings.dockerEnabled() != (work != null)) {
+            throw new IllegalArgumentException("A partition work directory is required exactly when Docker is on");
+        }
+        String shared = work == null ? null : HostedSandbox.WORK_ROOT + "/" + work.getFileName();
+        List<String> command = new ArrayList<>(List.of("docker", "run", "--rm", "--pull=never", "--name", name,
+                "--network=" + (network == null ? "none" : network),
                 "--user=10002:10002", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-                "--read-only", "--pids-limit=512", "--memory=4g", "--log-driver=none",
-                "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=3g,mode=1777", "--workdir=/tmp",
-                "--env", "HOME=/tmp", "--mount", "type=bind,src=" + input + ",dst=/inputs,readonly",
-                "--mount", "type=bind,src=" + output + ",dst=/outputs", "--entrypoint=java", image, "-cp",
+                "--read-only", "--pids-limit=" + settings.pidsLimit(), "--memory=" + size(settings.memoryMb()),
+                "--log-driver=none", "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=" + size(settings.tmpMb()) + ",mode=1777",
+                "--workdir=" + (shared == null ? "/tmp" : shared), "--env", "HOME=/tmp"));
+        if (shared != null) {
+            // Testcontainers bind mounts below the shared directory resolve alike in the test Docker.
+            command.addAll(List.of("--env", "DOCKER_HOST=" + TEST_DOCKER_HOST,
+                    "--env", "TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=" + HostedSandbox.DAEMON_SOCKET,
+                    "--env", "TMPDIR=" + shared + "/tmp",
+                    "--env", "JAVA_TOOL_OPTIONS=-Djava.io.tmpdir=" + shared + "/tmp"));
+        }
+        command.addAll(List.of("--mount", "type=bind,src=" + mountSource(input) + ",dst=/inputs,readonly",
+                "--mount", "type=bind,src=" + mountSource(output) + ",dst=/outputs"));
+        if (shared != null) {
+            command.addAll(List.of("--mount", "type=bind,src=" + mountSource(work) + ",dst=" + shared));
+        }
+        command.addAll(List.of("--entrypoint=java", image, "-cp",
                 "/opt/citrus/worker/citrus-test-distribution-worker.jar:/opt/citrus/worker/lib/*",
-                HostedPartitionRunner.class.getName());
+                HostedPartitionRunner.class.getName()));
+        return List.copyOf(command);
     }
 
-    Process startExecutor(String name, Path input, Path output) throws IOException {
-        return new ProcessBuilder(command(name, image, input, output))
+    /** Megabytes as a Docker size; whole gibibytes keep the {@code g} unit, so default limits read as before. */
+    private static String size(int megabytes) {
+        return megabytes % 1024 == 0 ? megabytes / 1024 + "g" : megabytes + "m";
+    }
+
+    /** A comma would end the mount source and start another mount option. */
+    private static String mountSource(Path path) {
+        String source = path.toString();
+        if (source.indexOf(',') >= 0) {
+            throw new IllegalArgumentException("Mount source must not contain a comma: " + source);
+        }
+        return source;
+    }
+
+    /** A fresh, unpredictable directory name for one attempt: the partition ID in Docker name characters, then a UUID. */
+    static String workFolderName(String partitionId) {
+        String prefix = NOT_IN_DOCKER_NAME.matcher(partitionId == null ? "" : partitionId).replaceAll("-")
+                .replaceFirst("^[^A-Za-z0-9]+", "");
+        if (prefix.length() > MAX_WORK_FOLDER_PREFIX) {
+            prefix = prefix.substring(0, MAX_WORK_FOLDER_PREFIX);
+        }
+        return (prefix.isEmpty() ? "partition" : prefix) + "-" + UUID.randomUUID();
+    }
+
+    Process startExecutor(String name, Path input, Path output, Path work) throws IOException {
+        return new ProcessBuilder(command(name, image, input, output, sandbox.settings(), sandbox.network(), work))
                 .redirectOutput(ProcessBuilder.Redirect.DISCARD).redirectError(ProcessBuilder.Redirect.DISCARD).start();
     }
 
+    /**
+     * Runs the partition. With Docker on, a failed partition also checks the test Docker.
+     *
+     * @throws HostedSandbox.Unavailable if the test Docker no longer passes its health check; no result is reported, so
+     *                                   the coordinator retries the partition on another worker
+     */
     @Override
     public PartitionExecutionResult execute(PartitionAssignPayload assignment, CancellationToken cancel,
                                             Consumer<WorkerTestEventPayload> sink, WorkerAttemptTiming timing) {
+        boolean docker = sandbox.settings().dockerEnabled();
+        PartitionExecutionResult result = attempt(assignment, cancel, sink, timing, docker);
+        // An interrupted worker is shutting down, which says nothing about the test Docker.
+        if (docker && !result.success() && !Thread.currentThread().isInterrupted() && !sandbox.testDockerHealthy()) {
+            throw new HostedSandbox.Unavailable("Test Docker unavailable");
+        }
+        return result;
+    }
+
+    private PartitionExecutionResult attempt(PartitionAssignPayload assignment, CancellationToken cancel,
+                                             Consumer<WorkerTestEventPayload> sink, WorkerAttemptTiming timing,
+                                             boolean docker) {
         String name = "ctd-partition-" + UUID.randomUUID();
         Path root = null;
+        Path work = null;
         Process process = null;
         try {
             timing.inputs.beginPreparation();
+            if (docker) {
+                PartitionExecutionResult full = reserveDiskForTestImages();
+                if (full != null) {
+                    return full;
+                }
+            }
             root = Files.createTempDirectory(exchange, "partition-");
             Path input = Files.createDirectory(root.resolve("inputs"));
             Path output = Files.createDirectory(root.resolve("outputs"));
@@ -95,11 +208,14 @@ class HostedPartitionRunner implements PartitionRunner {
             Files.setPosixFilePermissions(Files.writeString(input.resolve("assignment.json"), DistributionJson.toJson(assignment)),
                     PosixFilePermissions.fromString("r--r--r--"));
             Files.createFile(input.resolve("measure-startup"));
+            if (docker) {
+                work = sandbox.createPartitionWorkDir(workFolderName(assignment.partitionId()));
+            }
             try (var events = new HostedEventStream(output.resolve("events.jsonl"), assignment, sink)) {
                 timing.inputs.finishPreparation();
                 timing.hostedFinished(null);
                 long launchStart = System.nanoTime();
-                process = startExecutor(name, input, output);
+                process = startExecutor(name, input, output, work);
                 boolean startupAcknowledged = false;
                 while (process.isAlive()) {
                     if (cancel.isCancellationRequested()) throw new IOException("Partition cancelled");
@@ -135,7 +251,7 @@ class HostedPartitionRunner implements PartitionRunner {
                     var logs = blobs.uploadTestLog(assignment.sessionId(), log);
                     return result.withTestOutput(logs, result.outputCapture());
                 } catch (IOException uploadFailure) {
-                    System.getLogger(HostedPartitionRunner.class.getName()).log(System.Logger.Level.WARNING,
+                    LOG.log(System.Logger.Level.WARNING,
                             "Could not upload test log for partition " + assignment.partitionId());
                     return result.withTestOutput(null, result.outputCapture());
                 }
@@ -145,24 +261,64 @@ class HostedPartitionRunner implements PartitionRunner {
             Thread.currentThread().interrupt();
             return new PartitionExecutionResult(false, "Hosted partition interrupted");
         } catch (Exception e) {
+            LOG.log(System.Logger.Level.WARNING, "Hosted partition " + assignment.partitionId() + " failed: " + e.getMessage());
             return new PartitionExecutionResult(false, "Hosted partition failed: " + e.getClass().getSimpleName());
         } finally {
             if (process != null && (process.isAlive() || process.exitValue() != 0)) {
                 process.destroyForcibly().onExit().join();
-                removeContainer(name);
+                removeExecutor(name);
+            }
+            if (docker) {
+                // Only after the executor is gone: nothing may start new test containers or write the directory.
+                quietly("clean the test Docker", sandbox::cleanBetweenPartitions);
+                Path created = work;
+                if (created != null) {
+                    quietly("remove " + created, () -> sandbox.removePartitionWorkDir(created));
+                }
             }
             if (root != null) {
                 try (var paths = Files.walk(root)) {
                     for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(path);
                 } catch (IOException e) {
-                    System.getLogger(HostedPartitionRunner.class.getName()).log(System.Logger.Level.WARNING, "Could not remove partition exchange");
+                    LOG.log(System.Logger.Level.WARNING, "Could not remove partition exchange");
                 }
             }
         }
     }
 
-    // Keep the slot occupied until the engine acknowledges removal (also succeeds for an absent container).
-    private static void removeContainer(String name) {
+    /**
+     * Keeps the test Docker's images within the runner's disk: below {@link #MIN_FREE_DISK_MB} they are removed.
+     *
+     * @return the failure of this partition when the disk stays below the limit, otherwise {@code null}
+     */
+    private PartitionExecutionResult reserveDiskForTestImages() {
+        long freeMb = usableDiskBytes.getAsLong() >> 20;
+        if (freeMb >= MIN_FREE_DISK_MB) {
+            return null;
+        }
+        sandbox.pruneImages();
+        freeMb = usableDiskBytes.getAsLong() >> 20;
+        if (freeMb >= MIN_FREE_DISK_MB) {
+            return null;
+        }
+        return new PartitionExecutionResult(false, "Runner disk nearly full (" + freeMb + " MB free after removing "
+                + "test images); the runner cannot hold this partition's test images");
+    }
+
+    /** Runs a cleanup step even when the thread is interrupted, then restores the interrupt. Failures are logged. */
+    private static void quietly(String action, Runnable step) {
+        boolean interrupted = Thread.interrupted();
+        try {
+            step.run();
+        } catch (RuntimeException e) {
+            LOG.log(System.Logger.Level.WARNING, "Could not " + action + ": " + e.getMessage());
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt();
+        }
+    }
+
+    /** Keeps the slot occupied until the engine acknowledges removal (also succeeds for an absent container). */
+    void removeExecutor(String name) {
         boolean interrupted = Thread.interrupted();
         try {
             while (true) {
@@ -179,7 +335,7 @@ class HostedPartitionRunner implements PartitionRunner {
                 } finally {
                     if (removal != null && removal.isAlive()) removal.destroyForcibly().onExit().join();
                 }
-                System.getLogger(HostedPartitionRunner.class.getName()).log(System.Logger.Level.WARNING,
+                LOG.log(System.Logger.Level.WARNING,
                         "Could not confirm removal of " + name + ", retrying");
                 try {
                     TimeUnit.SECONDS.sleep(5);

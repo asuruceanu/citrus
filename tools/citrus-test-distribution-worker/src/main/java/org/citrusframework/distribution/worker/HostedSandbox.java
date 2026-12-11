@@ -238,6 +238,29 @@ final class HostedSandbox {
         return directory;
     }
 
+    /**
+     * Removes a directory that {@link #createPartitionWorkDir(String)} created. Its contents may belong to the users of
+     * test containers, which the supervisor cannot delete, so the test Docker removes them. The supervisor then removes
+     * the emptied directory itself without following links. A failure is logged and never thrown.
+     *
+     * @throws IllegalArgumentException if {@code directory} is not a partition directory directly below the work root
+     */
+    void removePartitionWorkDir(Path directory) {
+        Path name = directory == null ? null : directory.getFileName();
+        if (name == null || !workRoot().equals(directory.getParent()) || !DOCKER_NAME.matcher(name.toString()).matches()) {
+            throw new IllegalArgumentException("Not a partition work directory: " + directory);
+        }
+        String shared = WORK_ROOT + "/" + name;
+        warnOnFailure(List.of("docker", "exec", "--env", "DOCKER_HOST=" + DAEMON, testDockerName(), "rm", "-rf", shared),
+                "remove " + shared + " through");
+        try {
+            // Deletes a link itself, never its target, and refuses a directory that is not empty.
+            Files.deleteIfExists(directory);
+        } catch (IOException e) {
+            LOG.log(System.Logger.Level.WARNING, "Could not remove partition work directory " + directory + ": " + e);
+        }
+    }
+
     private static void setPermissions(Path path, Set<PosixFilePermission> permissions) throws IOException {
         Files.getFileAttributeView(path, PosixFileAttributeView.class, LinkOption.NOFOLLOW_LINKS).setPermissions(permissions);
     }
@@ -421,6 +444,11 @@ final class HostedSandbox {
             // The bootstrap carries credentials. Parser messages may quote it, so they are not passed on.
             throw new IllegalArgumentException("Cannot read hosted worker bootstrap");
         }
+        return of(hosted);
+    }
+
+    /** The sandbox of a hosted worker whose bootstrap was already read, managed through the runner's Docker CLI. */
+    static HostedSandbox of(DistributionWorkerConfig.Hosted hosted) {
         return new HostedSandbox(hosted.reservationId(), hosted.image(), hosted.testSandbox(), hosted.exchange(),
                 new ProcessDocker());
     }

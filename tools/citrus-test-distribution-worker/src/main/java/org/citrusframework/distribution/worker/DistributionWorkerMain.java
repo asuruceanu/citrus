@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
 import org.citrusframework.distribution.config.CommandLineOptions;
 import org.citrusframework.distribution.config.DistributionSettings;
@@ -41,6 +42,9 @@ public final class DistributionWorkerMain {
 
     static final String OVERFLOW_SLOT = "citrus.test.distribution.worker.overflowSlot";
     static final String PARENT_PIPE = "citrus.test.distribution.worker.parentPipe";
+
+    /** Exit status of a hosted worker whose test Docker was lost. */
+    static final int SANDBOX_LOST = 3;
 
     private static final CommandLineOptions OPTIONS = CommandLineOptions
             .builder("Usage: java -jar citrus-test-distribution-worker.jar [options]")
@@ -126,6 +130,15 @@ public final class DistributionWorkerMain {
     }
 
     static int runWorker(DistributionWorkerConfig config, int durationSeconds, PrintStream out) {
+        return runWorker(config, durationSeconds, out, DistributionWorkerClient::new);
+    }
+
+    /**
+     * Runs the worker until it is stopped. Returns 0 after a regular stop, 1 on a failure or a rejected registration
+     * and {@value #SANDBOX_LOST} when a hosted worker lost its test Docker.
+     */
+    static int runWorker(DistributionWorkerConfig config, int durationSeconds, PrintStream out,
+                         Function<DistributionWorkerConfig, DistributionWorkerClient> clients) {
         var stopped = new CompletableFuture<Void>();
         Runnable stop = () -> stopped.complete(null);
         CountDownLatch closedLatch = new CountDownLatch(1);
@@ -148,9 +161,10 @@ public final class DistributionWorkerMain {
         }
         Process overflow = null;
 
-        try (DistributionWorkerClient client = new DistributionWorkerClient(config)) {
+        try (DistributionWorkerClient client = clients.apply(config)) {
             client.onRejection(stop);
             client.onDrainRequested(stop);
+            client.onSandboxLost(stop);
             client.start();
             out.println("Citrus Test Distribution Worker " + config.workerId() + " connected to " + config.coordinatorUrl());
             if (durationSeconds > 0) {
@@ -167,6 +181,12 @@ public final class DistributionWorkerMain {
             stopped.get();
             if (overflow != null) {
                 overflow.getOutputStream().close();
+            }
+            if (client.sandboxLost()) {
+                // Closing the client ends the connection, so the coordinator retries the partition elsewhere.
+                out.println("Test Docker unavailable; worker " + config.workerId() + " stops so that its partition "
+                        + "is retried elsewhere");
+                return SANDBOX_LOST;
             }
             var rejection = client.rejectionReason();
             if (rejection.isPresent()) {

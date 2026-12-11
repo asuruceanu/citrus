@@ -204,6 +204,118 @@ class ProvisionedWorkerRegistrationIT {
     private void registerOnNewRevision(Map<String, String> declared, org.citrusframework.distribution.model.TestSandbox sandbox,
                                        Map<String, String> required, Map<String, String> advertised,
                                        RegisteredCheck check) throws Exception {
+        onNewRevision(declared, sandbox, required, provisioned -> {
+            var registration = provisioned.registration(advertised);
+            var reply = frame(provisioned.server(), provisioned.key(), WorkerWsMessage.WORKER_REGISTER, registration);
+            check.verify(new Registered(provisioned.server(), provisioned.session(), provisioned.bystander(),
+                    provisioned.reservationId(), provisioned.operationId(), reply, provisioned.jdbcUrl(),
+                    provisioned.jdbcUser(), provisioned.jdbcPassword(), provisioned.receipt()));
+        });
+    }
+
+    @Test
+    void partitionOfAWorkerThatLeavesIsRequeued() throws Exception {
+        onNewRevision(Map.of("os", "linux"), null, null, provisioned -> {
+            var server = provisioned.server();
+            server.coordinator().submitWork(provisioned.session(), new SubmitWorkRequest("tests", "module", List.of(),
+                    Map.of(), List.of(new WorkUnitSpec("pkg.Test", "pkg.Test", null, null, Map.of(), 100L)), 0, 0));
+            try (var worker = new WorkerSocket(server, provisioned.key())) {
+                worker.send(WorkerWsMessage.WORKER_REGISTER, provisioned.registration(Map.of("os", "linux")));
+                assertThat(worker.next(WorkerWsMessage.WORKER_REGISTERED)).isNotNull();
+                var assignment = DistributionJson.convert(worker.next(WorkerWsMessage.PARTITION_ASSIGN).payload(),
+                        PartitionAssignPayload.class);
+                worker.send(WorkerWsMessage.PARTITION_STARTED, Map.of("partitionId", assignment.partitionId(),
+                        "sessionId", assignment.sessionId(), "attempt", assignment.attempt()));
+                // A worker that loses its test sandbox drains and closes its connection without a result.
+                worker.send(WorkerWsMessage.WORKER_DRAINING, Map.of("workerId", "w"));
+                worker.leave();
+
+                var requeued = awaitEvent(server, provisioned.session(), "partition.requeued");
+                assertThat(requeued.partitionId()).isEqualTo(assignment.partitionId());
+                assertThat(requeued.data()).containsEntry("reason", "Worker disconnected during execution")
+                        .containsEntry("retriesUsed", 1).containsEntry("attempt", assignment.attempt());
+            }
+        });
+    }
+
+    private static CoordinatorEvent awaitEvent(DistributionCoordinatorServer server, String session, String type)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (true) {
+            var events = new java.util.ArrayList<CoordinatorEvent>();
+            server.store().replayEvents(session, 0, 0, events::add);
+            var match = events.stream().filter(event -> event.type().equals(type)).findFirst();
+            if (match.isPresent()) return match.get();
+            assertThat(System.nanoTime()).as("waiting for " + type + " in " + events.stream()
+                    .map(CoordinatorEvent::type).toList()).isLessThan(deadline);
+            Thread.sleep(20);
+        }
+    }
+
+    /** A worker connection that stays open until the test closes it. */
+    private static final class WorkerSocket implements AutoCloseable {
+        private final LinkedBlockingQueue<String> received = new LinkedBlockingQueue<>();
+        private final WebSocket ws;
+
+        WorkerSocket(DistributionCoordinatorServer server, AgentPoolRegistry.IssuedKey key) throws Exception {
+            var meta = key.stored().metadata();
+            ws = AuthenticatedTestCluster.http.newWebSocketBuilder().header("X-CTD-Pool-Id", meta.poolId())
+                    .header("X-CTD-Registration-Key-Id", meta.keyId())
+                    .header("Authorization", "Bearer " + key.generated().secretKey())
+                    .buildAsync(URI.create(server.baseUrl().replace("https:", "wss:") + "/ws/v1/worker"),
+                            new WebSocket.Listener() {
+                                @Override
+                                public CompletionStage<?> onText(WebSocket socket, CharSequence data, boolean last) {
+                                    received.add(data.toString());
+                                    socket.request(1);
+                                    return null;
+                                }
+                            }).get(5, TimeUnit.SECONDS);
+        }
+
+        void send(String type, Object payload) {
+            ws.sendText(DistributionJson.toJson(Map.of("type", type, "payload", payload)), true).join();
+        }
+
+        /** The next message of {@code type}, skipping others such as acknowledgements. */
+        WorkerWsMessage next(String type) throws InterruptedException {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (System.nanoTime() < deadline) {
+                String json = received.poll(50, TimeUnit.MILLISECONDS);
+                if (json != null) {
+                    var message = DistributionJson.fromJson(json, WorkerWsMessage.class);
+                    if (message.type().equals(type)) return message;
+                }
+            }
+            throw new AssertionError("No " + type + " received");
+        }
+
+        void leave() {
+            ws.sendClose(WebSocket.NORMAL_CLOSURE, "leaving").join();
+        }
+
+        @Override
+        public void close() {
+            ws.abort();
+        }
+    }
+
+    private record Provisioned(DistributionCoordinatorServer server, AgentPoolRegistry.IssuedKey key, String session,
+                               String bystander, String reservationId, String operationId, String credential,
+                               String jdbcUrl, String jdbcUser, String jdbcPassword, String receipt) {
+        WorkerRegisterPayload registration(Map<String, String> advertised) {
+            return new WorkerRegisterPayload("w", "host", "1", "pool", null, advertised, null, false,
+                    "local", reservationId, session, credential, RegistrationKeyCrypto.generateSecret().sha256Hex());
+        }
+    }
+
+    private interface ProvisionedCheck {
+        void verify(Provisioned provisioned) throws Exception;
+    }
+
+    /** Creates a session on a new on-demand pool revision and exchanges the identity of its first reserved worker. */
+    private void onNewRevision(Map<String, String> declared, org.citrusframework.distribution.model.TestSandbox sandbox,
+                               Map<String, String> required, ProvisionedCheck check) throws Exception {
         var services = Files.createDirectories(root.resolve("META-INF/services"));
         Files.writeString(services.resolve("org.citrusframework.distribution.provisioning.WorkerProvisioner"), FakeWorkerProvisioner.class.getName());
         var config = AuthenticatedTestCluster.configuration().port(0).clock(() -> 1000L).cacheDir(root.resolve("blobs"))
@@ -239,11 +351,8 @@ class ProvisionedWorkerRegistrationIT {
                 var receipt = exchange(server, id, key, "test-identity-" + slot.handle());
                 assertThat(receipt.statusCode()).isEqualTo(200);
                 var credential = DistributionJson.mapper().readTree(receipt.body()).path("registrationCredential").asString();
-                var registration = new WorkerRegisterPayload("w", "host", "1", "pool", null, advertised, null, false,
-                        "local", id, session, credential, RegistrationKeyCrypto.generateSecret().sha256Hex());
-                var reply = frame(server, key, WorkerWsMessage.WORKER_REGISTER, registration);
-                check.verify(new Registered(server, session, bystander, id, slot.operationId(), reply, config.jdbcUrl(),
-                        config.jdbcUsername(), config.jdbcPassword(), receipt.body()));
+                check.verify(new Provisioned(server, key, session, bystander, id, slot.operationId(), credential,
+                        config.jdbcUrl(), config.jdbcUsername(), config.jdbcPassword(), receipt.body()));
             }
         } finally {
             Thread.currentThread().setContextClassLoader(parent);

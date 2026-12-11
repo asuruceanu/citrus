@@ -26,8 +26,10 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 
 import org.citrusframework.distribution.cache.BlobCacheDirectory;
 import org.citrusframework.distribution.cache.WorkspacePackager;
@@ -35,6 +37,7 @@ import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.model.ArtifactRef;
 import org.citrusframework.distribution.model.PartitionAssignPayload;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
+import org.citrusframework.distribution.model.TestSandbox;
 import org.citrusframework.distribution.model.WorkerWsMessage;
 import org.citrusframework.distribution.model.WorkerTestEventPayload;
 import org.junit.jupiter.api.Test;
@@ -46,6 +49,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class HostedPartitionRunnerTest {
+    private static final String IMAGE = "ghcr.io/fixture/ctd-worker@sha256:" + "0".repeat(64);
+    private static final TestSandbox ISOLATED = new TestSandbox(TestSandbox.DOCKER_ISOLATED, null, null, null, null, null);
+    private static final String TEST_DOCKER = "ctd-test-docker-r-1";
+
     @TempDir Path work;
 
     public static class Workload {
@@ -82,7 +89,8 @@ class HostedPartitionRunnerTest {
 
     @Test
     void executorHasTwoScopedMountsAndAnUnprivilegedIdentity() {
-        var command = HostedPartitionRunner.command("fixture","image",work.resolve("in"),work.resolve("out"));
+        var command = HostedPartitionRunner.command("fixture", "image", work.resolve("in"), work.resolve("out"),
+                TestSandbox.DEFAULT, null, null);
         assertThat(command).contains("--network=none","--read-only","--cap-drop=ALL","--user=10002:10002");
         assertThat(command.stream().filter("--mount"::equals)).hasSize(2);
         assertThat(command.toString()).doesNotContain("docker.sock", "ctd-supervisor", "GITHUB_", "--privileged");
@@ -98,10 +106,10 @@ class HostedPartitionRunnerTest {
         var child = new AtomicReference<Process>();
         var acknowledged = work.resolve("first-received");
         try (var cache = WorkerFileCache.open(work.resolve("cache"), false, 0)) {
-            var runner = new HostedPartitionRunner(work, "ghcr.io/fixture/ctd-worker@sha256:" + "0".repeat(64),
-                    cache, cachedBlobs(cache)) {
+            var runner = new HostedPartitionRunner(work, IMAGE, cache, cachedBlobs(cache),
+                    sandbox(TestSandbox.DEFAULT, new HostedSandboxTest.RecordingDocker())) {
                 @Override
-                Process startExecutor(String name, Path input, Path output) throws IOException {
+                Process startExecutor(String name, Path input, Path output, Path testWork) throws IOException {
                     // An older image can produce events without participating in the startup handshake.
                     var command = new ProcessBuilder("sh", "-c", """
                             printf '%s' "$1" > events.jsonl
@@ -232,7 +240,8 @@ class HostedPartitionRunnerTest {
             var assignment = ForkedPartitionRunnerTest.assignment(seeded, Map.of(), List.of(), outputs,
                     ForkedPartitionRunnerTest.unit(Workload.class, "writesReport"));
             try (var cache = WorkerFileCache.open(work.resolve("cache"), false, 0)) {
-                var runner = new HostedPartitionRunner(work, System.getenv("CTD_TEST_WORKER_IMAGE"), cache, cachedBlobs(cache));
+                var runner = new HostedPartitionRunner(work, System.getenv("CTD_TEST_WORKER_IMAGE"), cache,
+                        cachedBlobs(cache), packagedSandbox());
                 var events = new ArrayList<WorkerTestEventPayload>();
                 var timing = new WorkerAttemptTiming();
                 var result = runner.execute(assignment, CancellationToken.disabled(), events::add, timing);
@@ -271,7 +280,8 @@ class HostedPartitionRunnerTest {
         var assignment = ForkedPartitionRunnerTest.assignment(seeded, Map.of("report.marker", marker),
                 List.of(), List.of("target/report"), ForkedPartitionRunnerTest.unit(Workload.class, "writesReport"));
         try (var cache = WorkerFileCache.open(cacheDir, false, 0)) {
-            var runner = new HostedPartitionRunner(work, System.getenv("CTD_TEST_WORKER_IMAGE"), cache, cachedBlobs(cache));
+            var runner = new HostedPartitionRunner(work, System.getenv("CTD_TEST_WORKER_IMAGE"), cache,
+                    cachedBlobs(cache), packagedSandbox());
             var events = new ArrayList<WorkerTestEventPayload>();
             ready.await(30, TimeUnit.SECONDS);
             var result = runner.execute(assignment, CancellationToken.disabled(), events::add);
@@ -282,6 +292,315 @@ class HostedPartitionRunnerTest {
             Path report = Files.createDirectory(work.resolve("result-" + marker));
             WorkspacePackager.materializeIntoDirectory(seeded, result.outputArtifacts().getFirst(), report);
             return Files.readString(report.resolve("target/report/passed"));
+        }
+    }
+
+    @Test
+    void defaultSettingsReproduceTodaysCommand() {
+        Path in = Path.of("/x/in");
+        Path out = Path.of("/x/out");
+        assertThat(HostedPartitionRunner.command("n", "img", in, out, TestSandbox.DEFAULT, null, null)).isEqualTo(List.of(
+                "docker", "run", "--rm", "--pull=never", "--name", "n", "--network=none",
+                "--user=10002:10002", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+                "--read-only", "--pids-limit=512", "--memory=4g", "--log-driver=none",
+                "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=3g,mode=1777", "--workdir=/tmp",
+                "--env", "HOME=/tmp", "--mount", "type=bind,src=" + in + ",dst=/inputs,readonly",
+                "--mount", "type=bind,src=" + out + ",dst=/outputs", "--entrypoint=java", "img", "-cp",
+                "/opt/citrus/worker/citrus-test-distribution-worker.jar:/opt/citrus/worker/lib/*",
+                HostedPartitionRunner.class.getName()));
+    }
+
+    @Test
+    void settingsChangeOnlyTheirOwnFlags() {
+        Path in = Path.of("/x/in");
+        Path out = Path.of("/x/out");
+        var defaults = HostedPartitionRunner.command("n", "img", in, out, TestSandbox.DEFAULT, null, null);
+        var settings = new TestSandbox(TestSandbox.DOCKER_OFF, TestSandbox.NETWORK_OUTBOUND, 6144, null, 1024, 4096);
+        var command = HostedPartitionRunner.command("n", "img", in, out, settings, "ctd-r1", null);
+
+        // Whole gibibytes keep today's spelling, so the defaults stay byte-identical; other sizes use mebibytes.
+        assertThat(command).contains("--memory=6g", "--pids-limit=1024", "--network=ctd-r1",
+                "/tmp:rw,exec,nosuid,nodev,size=4g,mode=1777");
+        assertThat(changed(defaults, command)).containsExactlyInAnyOrder("--network=ctd-r1", "--pids-limit=1024",
+                "--memory=6g", "/tmp:rw,exec,nosuid,nodev,size=4g,mode=1777");
+        var odd = new TestSandbox(TestSandbox.DOCKER_OFF, TestSandbox.NETWORK_NONE, 1536, null, null, 2560);
+        assertThat(changed(defaults, HostedPartitionRunner.command("n", "img", in, out, odd, null, null)))
+                .containsExactlyInAnyOrder("--memory=1536m", "/tmp:rw,exec,nosuid,nodev,size=2560m,mode=1777");
+    }
+
+    private static List<String> changed(List<String> before, List<String> after) {
+        assertThat(after).hasSameSizeAs(before);
+        var changed = new ArrayList<String>();
+        for (int i = 0; i < before.size(); i++) {
+            if (!before.get(i).equals(after.get(i))) changed.add(after.get(i));
+        }
+        return changed;
+    }
+
+    @Test
+    void safetyFloorHoldsForEverySetting() {
+        var bounds = List.of(new int[]{512, 512, 64, 256}, new int[]{65536, 65536, 32768, 65536});
+        for (String docker : List.of(TestSandbox.DOCKER_OFF, TestSandbox.DOCKER_ISOLATED)) {
+            for (String network : List.of(TestSandbox.NETWORK_NONE, TestSandbox.NETWORK_OUTBOUND)) {
+                for (int[] limits : bounds) {
+                    var settings = new TestSandbox(docker, network, limits[0], limits[1], limits[2], limits[3]);
+                    String privateNetwork = TestSandbox.NETWORK_NONE.equals(settings.network()) ? null : "ctd-r1";
+                    Path testWork = settings.dockerEnabled() ? Path.of("/x/test-work/n") : null;
+                    var command = HostedPartitionRunner.command("n", "img", Path.of("/x/in"), Path.of("/x/out"),
+                            settings, privateNetwork, testWork);
+                    assertThat(command).as(settings.toString())
+                            .contains("--user=10002:10002", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+                                    "--read-only", "--pull=never")
+                            .noneMatch(arg -> arg.startsWith("--privileged") || arg.startsWith("--cap-add")
+                                    || arg.contains("/var/run/docker.sock") || arg.contains("bootstrap.json"));
+                }
+            }
+        }
+    }
+
+    @Test
+    void isolatedDockerPointsTestsAtTheTestDocker() {
+        var command = HostedPartitionRunner.command("n", "img", Path.of("/x/in"), Path.of("/x/out"), ISOLATED,
+                "ctd-r1", Path.of("/x/test-work/n"));
+        assertThat(command)
+                .containsSequence("--env", "DOCKER_HOST=tcp://test-docker:2375")
+                .containsSequence("--env", "TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=" + HostedSandbox.DAEMON_SOCKET)
+                .containsSequence("--mount", "type=bind,src=/x/test-work/n,dst=/ctd-work/n")
+                .contains("--workdir=/ctd-work/n", "--network=ctd-r1")
+                .containsSequence("--env", "TMPDIR=/ctd-work/n/tmp")
+                .containsSequence("--env", "JAVA_TOOL_OPTIONS=-Djava.io.tmpdir=/ctd-work/n/tmp")
+                .doesNotContain("--workdir=/tmp")
+                // Ryuk stays on; the cleanup between partitions is only the safety net.
+                .noneMatch(arg -> arg.contains("RYUK"));
+        // Only the partition's own folder is shared, never its tmp, the work root or anything else.
+        assertThat(command.stream().filter(arg -> arg.startsWith("type=bind,src=/x/test-work")))
+                .containsExactly("type=bind,src=/x/test-work/n,dst=/ctd-work/n");
+        assertThat(command.stream().filter("--mount"::equals)).hasSize(3);
+    }
+
+    @Test
+    void rejectsWorkFolderOrNetworkThatContradictTheSettings() {
+        Path in = Path.of("/x/in");
+        Path out = Path.of("/x/out");
+        Path testWork = Path.of("/x/test-work/n");
+        assertThatThrownBy(() -> HostedPartitionRunner.command("n", "img", in, out, ISOLATED, "ctd-r1", null))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> HostedPartitionRunner.command("n", "img", in, out, TestSandbox.DEFAULT, null, testWork))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> HostedPartitionRunner.command("n", "img", in, out, TestSandbox.DEFAULT, "ctd-r1", null))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> HostedPartitionRunner.command("n", "img", in, out, ISOLATED, null, testWork))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> HostedPartitionRunner.command("n", "img", in, out, ISOLATED, "ctd-r1",
+                Path.of("/x/test-work/a,dst=/etc"))).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void dockerOffRunsWithoutTheTestDocker() throws Exception {
+        try (var cache = WorkerFileCache.open(work.resolve("cache"), false, 0)) {
+            var docker = new HostedSandboxTest.RecordingDocker();
+            var started = new ArrayList<Path>();
+            var runner = runner(cache, sandbox(TestSandbox.DEFAULT, docker), docker, () -> 0L, SUCCEEDS, started);
+            var result = runner.execute(ASSIGNMENT, CancellationToken.disabled(), event -> { });
+            assertThat(result.success()).as(result.errorMessage()).isTrue();
+            assertThat(started).containsExactly((Path) null);
+            assertThat(docker.commands).extracting(command -> command.getFirst()).containsExactly("start-executor");
+        }
+    }
+
+    @Test
+    void reportsExecutorFailureWhenTestDockerIsHealthy() throws Exception {
+        try (var cache = WorkerFileCache.open(work.resolve("cache"), false, 0)) {
+            var docker = emptyingDocker();
+            var runner = runner(cache, isolated(docker), docker, () -> PLENTY, "exit 1", new ArrayList<>());
+
+            var result = runner.execute(ASSIGNMENT, CancellationToken.disabled(), event -> { });
+
+            assertThat(result.success()).isFalse();
+            // "Isolated executor exited with status 1" is mapped as before.
+            assertThat(result.errorMessage()).isEqualTo("Hosted partition failed: IOException");
+            assertCleanedInOrder(docker);
+            assertThat(docker.commands).anyMatch(HostedPartitionRunnerTest::isHealthCheck);
+        }
+    }
+
+    @Test
+    void lostTestDockerThrowsUnavailable() throws Exception {
+        try (var cache = WorkerFileCache.open(work.resolve("cache"), false, 0)) {
+            var docker = emptyingDocker();
+            var emptying = docker.answer;
+            docker.answer = command -> isHealthCheck(command)
+                    ? new HostedSandbox.Result(1, "Cannot connect to the Docker daemon") : emptying.apply(command);
+            var runner = runner(cache, isolated(docker), docker, () -> PLENTY, "exit 1", new ArrayList<>());
+
+            assertThatThrownBy(() -> runner.execute(ASSIGNMENT, CancellationToken.disabled(), event -> { }))
+                    .isInstanceOf(HostedSandbox.Unavailable.class).hasMessage("Test Docker unavailable");
+            assertCleanedInOrder(docker);
+        }
+    }
+
+    @Test
+    void cleansTestDockerBetweenPartitions() throws Exception {
+        try (var cache = WorkerFileCache.open(work.resolve("cache"), false, 0)) {
+            var docker = emptyingDocker();
+            var started = new ArrayList<Path>();
+            var runner = runner(cache, isolated(docker), docker, () -> PLENTY, SUCCEEDS, started);
+
+            for (int attempt = 0; attempt < 2; attempt++) {
+                var result = runner.execute(ASSIGNMENT, CancellationToken.disabled(), event -> { });
+                assertThat(result.success()).as(result.errorMessage()).isTrue();
+            }
+
+            assertThat(docker.commands).contains(List.of("docker", "exec", "--env",
+                    "DOCKER_HOST=unix:///home/rootless/run/docker.sock", TEST_DOCKER, "sh", "-c",
+                    "docker rm -f $(docker ps -aq); docker network prune -f; docker volume prune -af"));
+            assertThat(docker.commands).noneMatch(command -> command.contains("image"));
+            // Every attempt gets a fresh, unpredictable folder directly below the work root.
+            assertThat(started).hasSize(2).doesNotHaveDuplicates().allSatisfy(folder -> {
+                assertThat(folder.getParent()).isEqualTo(work.resolve("test-work"));
+                assertThat(folder.getFileName().toString()).matches("partition-[0-9a-f-]{36}");
+            });
+            for (Path folder : started) {
+                String name = folder.getFileName().toString();
+                assertThat(indexOf(docker, List.of("docker", "exec", "--env",
+                        "DOCKER_HOST=unix:///home/rootless/run/docker.sock", TEST_DOCKER, "rm", "-rf", "/ctd-work/" + name)))
+                        .isGreaterThan(docker.commands.indexOf(List.of("start-executor", name)));
+            }
+            try (var left = Files.list(work.resolve("test-work"))) {
+                assertThat(left).isEmpty();
+            }
+        }
+    }
+
+    @Test
+    void workFolderNameKeepsOnlyDockerNameCharacters() {
+        assertThat(HostedPartitionRunner.workFolderName("../a b/ü:c")).matches("a-b---c-[0-9a-f-]{36}");
+        assertThat(HostedPartitionRunner.workFolderName("..")).matches("partition-[0-9a-f-]{36}");
+        assertThat(HostedPartitionRunner.workFolderName("p".repeat(200))).hasSizeLessThan(110);
+        assertThat(HostedPartitionRunner.workFolderName("p")).isNotEqualTo(HostedPartitionRunner.workFolderName("p"));
+    }
+
+    @Test
+    void prunesImagesWhenRunnerDiskIsLow() throws Exception {
+        try (var cache = WorkerFileCache.open(work.resolve("cache"), false, 0)) {
+            var docker = emptyingDocker();
+            var reads = new AtomicInteger();
+            var started = new ArrayList<Path>();
+            var runner = runner(cache, isolated(docker), docker,
+                    () -> reads.getAndIncrement() == 0 ? (HostedPartitionRunner.MIN_FREE_DISK_MB - 1) << 20 : PLENTY,
+                    SUCCEEDS, started);
+
+            var result = runner.execute(ASSIGNMENT, CancellationToken.disabled(), event -> { });
+
+            assertThat(result.success()).as(result.errorMessage()).isTrue();
+            assertThat(started).hasSize(1);
+            int prune = indexOf(docker, List.of("docker", "exec", TEST_DOCKER, "docker", "-H",
+                    "unix:///home/rootless/run/docker.sock", "image", "prune", "-af"));
+            assertThat(prune).isNotNegative()
+                    .isLessThan(docker.commands.indexOf(List.of("start-executor", started.getFirst().getFileName().toString())));
+        }
+    }
+
+    @Test
+    void failsClearlyWhenRunnerDiskStaysFull() throws Exception {
+        try (var cache = WorkerFileCache.open(work.resolve("cache"), false, 0)) {
+            var docker = emptyingDocker();
+            var started = new ArrayList<Path>();
+            var runner = runner(cache, isolated(docker), docker, () -> 100L << 20, SUCCEEDS, started);
+
+            var result = runner.execute(ASSIGNMENT, CancellationToken.disabled(), event -> { });
+
+            assertThat(result.success()).isFalse();
+            assertThat(result.errorMessage()).isEqualTo("Runner disk nearly full (100 MB free after removing test "
+                    + "images); the runner cannot hold this partition's test images");
+            assertThat(started).isEmpty();
+            assertThat(docker.commands).anyMatch(command -> command.containsAll(List.of("image", "prune")));
+        }
+    }
+
+    private static final long PLENTY = 64L << 30;
+    private static final String SUCCEEDS = "printf '{\"success\":true,\"outputArtifacts\":[]}' > result.json";
+    private static final PartitionAssignPayload ASSIGNMENT = new PartitionAssignPayload("partition", "session", 1,
+            List.of(), Map.of(), List.of());
+
+    private HostedSandbox sandbox(TestSandbox settings, HostedSandboxTest.RecordingDocker docker) {
+        return new HostedSandbox("r-1", IMAGE, settings, work, docker);
+    }
+
+    /** A Docker-on sandbox whose work root exists, as after {@link HostedSandbox#start()}. */
+    private HostedSandbox isolated(HostedSandboxTest.RecordingDocker docker) throws IOException {
+        Files.createDirectory(work.resolve("test-work"));
+        return sandbox(ISOLATED, docker);
+    }
+
+    /** Runs packaged-image partitions without a test Docker. */
+    private HostedSandbox packagedSandbox() {
+        return new HostedSandbox("r-1", System.getenv("CTD_TEST_WORKER_IMAGE"), TestSandbox.DEFAULT, work,
+                new HostedSandbox.ProcessDocker());
+    }
+
+    /** A test Docker that empties a partition folder on {@code rm -rf}, like the real one, and answers all else. */
+    private HostedSandboxTest.RecordingDocker emptyingDocker() {
+        var docker = new HostedSandboxTest.RecordingDocker();
+        docker.answer = command -> {
+            if (command.contains("rm") && command.contains("-rf")) {
+                Path folder = work.resolve("test-work").resolve(Path.of(command.getLast()).getFileName());
+                try (var paths = Files.walk(folder)) {
+                    for (Path path : paths.sorted(java.util.Comparator.reverseOrder()).toList()) {
+                        if (!path.equals(folder)) Files.delete(path);
+                    }
+                } catch (IOException e) {
+                    throw new java.io.UncheckedIOException(e);
+                }
+            }
+            return new HostedSandbox.Result(0, "");
+        };
+        return docker;
+    }
+
+    /** A runner whose executor runs {@code script} in its output folder; it records starts and removals. */
+    private HostedPartitionRunner runner(WorkerFileCache cache, HostedSandbox sandbox,
+                                         HostedSandboxTest.RecordingDocker docker, LongSupplier usableDiskBytes,
+                                         String script, List<Path> started) {
+        return new HostedPartitionRunner(work, IMAGE, cache, cachedBlobs(cache), sandbox, usableDiskBytes) {
+            @Override
+            Process startExecutor(String name, Path input, Path output, Path testWork) throws IOException {
+                started.add(testWork);
+                docker.commands.add(List.of("start-executor", testWork == null ? name : testWork.getFileName().toString()));
+                return new ProcessBuilder("sh", "-c", script).directory(output.toFile()).start();
+            }
+
+            @Override
+            void removeExecutor(String name) {
+                docker.commands.add(List.of("remove-executor", name));
+            }
+        };
+    }
+
+    private static int indexOf(HostedSandboxTest.RecordingDocker docker, List<String> command) {
+        return docker.commands.indexOf(command);
+    }
+
+    private static boolean isHealthCheck(List<String> command) {
+        return command.contains("version");
+    }
+
+    /** The executor is removed first, then the test Docker is cleaned, then the partition folder is deleted. */
+    private void assertCleanedInOrder(HostedSandboxTest.RecordingDocker docker) throws IOException {
+        int removed = -1;
+        int cleaned = -1;
+        int deleted = -1;
+        for (int i = 0; i < docker.commands.size(); i++) {
+            var command = docker.commands.get(i);
+            if (command.getFirst().equals("remove-executor")) removed = i;
+            if (command.contains("docker rm -f $(docker ps -aq); docker network prune -f; docker volume prune -af")) cleaned = i;
+            if (command.contains("rm") && command.contains("-rf")) deleted = i;
+        }
+        assertThat(removed).isNotNegative();
+        assertThat(cleaned).isGreaterThan(removed);
+        assertThat(deleted).isGreaterThan(cleaned);
+        try (var left = Files.list(work.resolve("test-work"))) {
+            assertThat(left).isEmpty();
         }
     }
 

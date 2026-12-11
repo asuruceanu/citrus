@@ -434,6 +434,26 @@ class DistributionWorkerMainTest {
     }
 
     @Test
+    void exitsWithStatusThreeWhenSandboxIsLost() throws Exception {
+        withFakeCoordinator((socket, type) -> { }, port -> {
+            var hosted = new DistributionWorkerConfig.Hosted("r-1", "session", "registration", "reconnect", "pool1",
+                    "key1", "test-secret", "ghcr.io/fixture/ctd-worker@sha256:" + "0".repeat(64),
+                    tempDir.resolve("exchange"), new org.citrusframework.distribution.model.TestSandbox("isolated",
+                    null, null, null, null, null), null);
+            Path bootstrap = Files.writeString(tempDir.resolve("bootstrap.json"), DistributionJson.toJson(hosted));
+            var config = new DistributionWorkerConfig.Builder(new java.util.Properties(), Map.of(
+                    "CITRUS_DIST_HOSTED_BOOTSTRAP", bootstrap.toString())).coordinatorUrl("https://127.0.0.1:" + port)
+                    .cacheDir(tempDir.resolve("hosted-worker")).build();
+            var docker = new HostedSandboxTest.RecordingDocker();
+            docker.answer = command -> new HostedSandbox.Result(1, "Cannot connect to the Docker daemon");
+            var sandbox = new HostedSandbox("r-1", hosted.image(), hosted.testSandbox(), hosted.exchange(), docker);
+            assertTimeoutPreemptively(Duration.ofSeconds(10), () -> assertThat(DistributionWorkerMain.runWorker(config,
+                    0, out, c -> new DistributionWorkerClient(c, sandbox, HostedPartitionRunner::new))).isEqualTo(3));
+            assertThat(output()).contains("Test Docker unavailable");
+        });
+    }
+
+    @Test
     @DisabledOnOs(OS.WINDOWS)
     void shouldExitZeroOnInterruptSignal() throws Exception {
         Path trustStore = tempDir.resolve("trust.p12");

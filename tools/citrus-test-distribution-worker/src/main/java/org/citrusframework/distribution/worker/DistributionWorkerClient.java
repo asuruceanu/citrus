@@ -21,6 +21,7 @@ import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.WebSocket;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -96,11 +97,29 @@ public final class DistributionWorkerClient implements AutoCloseable {
     private volatile CoordinatorBlobClient blobClient;
     private volatile IsolatedPartitionRunner inProcessRunner;
     private volatile ForkedPartitionRunner forkedRunner;
-    private HostedPartitionRunner hostedRunner;
+    private PartitionRunner hostedRunner;
     private boolean registrationSent;
+    /** Test sandbox of a hosted worker, or {@code null}. */
+    private final HostedSandbox sandbox;
+    private final HostedRunnerFactory hostedRunners;
+    private final AtomicBoolean sandboxLost = new AtomicBoolean();
+    private final CompletableFuture<Void> sandboxLostNotification = new CompletableFuture<>();
+
+    /** Creates the runner of a hosted worker's partitions once the worker cache is open. */
+    @FunctionalInterface
+    interface HostedRunnerFactory {
+        PartitionRunner create(Path exchange, String image, WorkerFileCache cache, PartitionBlobs blobs,
+                               HostedSandbox sandbox);
+    }
 
     public DistributionWorkerClient(DistributionWorkerConfig config) {
+        this(config, config.hosted() == null ? null : HostedSandbox.of(config.hosted()), HostedPartitionRunner::new);
+    }
+
+    DistributionWorkerClient(DistributionWorkerConfig config, HostedSandbox sandbox, HostedRunnerFactory hostedRunners) {
         this.config = config;
+        this.sandbox = sandbox;
+        this.hostedRunners = hostedRunners;
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(10))
                 .build();
@@ -162,7 +181,8 @@ public final class DistributionWorkerClient implements AutoCloseable {
         try {
             blobs = new CoordinatorBlobClient(config, cache);
             if (config.hosted() != null) {
-                hostedRunner = new HostedPartitionRunner(config.hosted().exchange(), config.hosted().image(), cache, blobs);
+                hostedRunner = hostedRunners.create(config.hosted().exchange(), config.hosted().image(), cache, blobs,
+                        sandbox);
             }
             inProcessRunner = new IsolatedPartitionRunner(config, cache, blobs);
             forkedRunner = new ForkedPartitionRunner(config, cache, blobs, (assignment, preparation) ->
@@ -212,6 +232,42 @@ public final class DistributionWorkerClient implements AutoCloseable {
     /** Runs the notification once when the coordinator asks this worker to drain, including a prior request. */
     public void onDrainRequested(Runnable notification) {
         drainRequestedNotification.thenRun(notification);
+    }
+
+    /** Runs the notification once when the test Docker is lost, including a prior loss. */
+    public void onSandboxLost(Runnable notification) {
+        sandboxLostNotification.thenRun(notification);
+    }
+
+    /**
+     * Whether the test Docker of this hosted worker was lost. The worker then registers and runs nothing more, and
+     * leaves so that the coordinator retries its partition elsewhere.
+     */
+    public boolean sandboxLost() {
+        return sandboxLost.get();
+    }
+
+    /** Called outside this client's monitor: the notification may stop and close the client. */
+    private void markSandboxLost() {
+        if (sandboxLost.compareAndSet(false, true)) {
+            sandboxLostNotification.complete(null);
+        }
+    }
+
+    /**
+     * Whether this registration advertises Docker: only with Docker on and a test Docker that passes its health check.
+     * A failed check marks the sandbox as lost. Runs outside this client's monitor, since the check may take seconds.
+     */
+    private boolean testDockerReady() {
+        if (sandbox == null || !sandbox.settings().dockerEnabled()) {
+            return false;
+        }
+        if (sandbox.testDockerHealthy()) {
+            return true;
+        }
+        LOG.warn("Test Docker of worker {} failed its health check; the worker does not register", config.workerId());
+        markSandboxLost();
+        return false;
     }
 
     public boolean isConnected() {
@@ -330,7 +386,8 @@ public final class DistributionWorkerClient implements AutoCloseable {
     }
 
     private synchronized void connectInternal() {
-        if (!running.get() || draining.get() || closed.get() || rejectionReason != null || connection != null) {
+        if (!running.get() || draining.get() || closed.get() || rejectionReason != null || connection != null
+                || sandboxLost.get()) {
             return;
         }
         if (registeredLatch.getCount() == 0) {
@@ -374,14 +431,17 @@ public final class DistributionWorkerClient implements AutoCloseable {
     }
 
     @SuppressWarnings("unchecked")
-    private synchronized void register(WorkerWsListener listener, WebSocket ws) {
-        if (connection != listener || closed.get() || !running.get() || rejectionReason != null) {
+    private synchronized void register(WorkerWsListener listener, WebSocket ws, boolean testDocker) {
+        if (connection != listener || closed.get() || !running.get() || rejectionReason != null || sandboxLost.get()) {
             ws.abort();
             return;
         }
         activeWebSocket.set(ws);
         Map<String, String> caps = new LinkedHashMap<>(config.capabilities());
         caps.put("citrus-worker", "true");
+        if (testDocker) {
+            caps.put("docker", "true");
+        }
         var hosted = config.hosted();
         WorkerRegisterPayload register = new WorkerRegisterPayload(config.workerId(), config.hostName(),
                 config.version(), config.poolId(), null, caps, cacheStats(),
@@ -437,7 +497,7 @@ public final class DistributionWorkerClient implements AutoCloseable {
     }
 
     private void scheduleReconnect() {
-        if (!running.get() || draining.get() || closed.get() || rejectionReason != null) {
+        if (!running.get() || draining.get() || closed.get() || rejectionReason != null || sandboxLost.get()) {
             return;
         }
         scheduler.schedule(this::connectInternal, config.reconnectDelayMs(), TimeUnit.MILLISECONDS);
@@ -595,6 +655,11 @@ public final class DistributionWorkerClient implements AutoCloseable {
                 if (closed.get()) {
                     return;
                 }
+                if (sandboxLost.get()) {
+                    LOG.warn("Worker {} rejects partition {} attempt {}: its test Docker is unavailable",
+                            config.workerId(), assign.partitionId(), assign.attempt());
+                    return;
+                }
                 if (!assignments.canAccept()) {
                     // One live partition at a time. A cancelled run that is still winding down does not block: the
                     // new assignment queues behind it on the single-threaded executor.
@@ -634,6 +699,9 @@ public final class DistributionWorkerClient implements AutoCloseable {
                         assignments.finish(assignment);
                         finished = true;
                         sendMessageSafe(durableCompletion.type(), durableCompletion.payload());
+                    } catch (HostedSandbox.Unavailable lost) {
+                        LOG.warn("Test Docker unavailable; leaving so the coordinator retries the partition elsewhere");
+                        markSandboxLost();
                     } finally {
                         if (!finished) {
                             assignments.finish(assignment);
@@ -747,7 +815,12 @@ public final class DistributionWorkerClient implements AutoCloseable {
 
         @Override
         public void onOpen(WebSocket webSocket) {
-            register(this, webSocket);
+            boolean testDocker = testDockerReady();
+            if (sandboxLost.get()) {
+                webSocket.abort();
+                return;
+            }
+            register(this, webSocket, testDocker);
         }
 
         @Override

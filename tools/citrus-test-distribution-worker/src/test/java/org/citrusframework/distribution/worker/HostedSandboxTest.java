@@ -198,6 +198,67 @@ class HostedSandboxTest {
     }
 
     @Test
+    void removesPartitionWorkDirThroughTheTestDocker() throws Exception {
+        var docker = new RecordingDocker();
+        var sandbox = sandbox(ISOLATED, docker);
+        sandbox.start();
+        Path work = sandbox.createPartitionWorkDir("p-1");
+        Files.writeString(work.resolve("tmp").resolve("data"), "x");
+        // The test Docker empties the folder; it cannot remove the folder from the supervisor's work root.
+        docker.answer = command -> {
+            if (command.contains("rm")) {
+                try {
+                    Files.delete(work.resolve("tmp").resolve("data"));
+                    Files.delete(work.resolve("tmp"));
+                } catch (java.io.IOException e) {
+                    throw new java.io.UncheckedIOException(e);
+                }
+            }
+            return new HostedSandbox.Result(0, "");
+        };
+        docker.commands.clear();
+
+        sandbox.removePartitionWorkDir(work);
+
+        assertThat(docker.commands).containsExactly(List.of("docker", "exec", "--env",
+                "DOCKER_HOST=unix:///home/rootless/run/docker.sock", "ctd-test-docker-" + ID, "rm", "-rf", "/ctd-work/p-1"));
+        assertThat(Files.exists(work, LinkOption.NOFOLLOW_LINKS)).isFalse();
+    }
+
+    @Test
+    void failedWorkDirRemovalNeverFollowsLinksOrFails() throws Exception {
+        var docker = new RecordingDocker();
+        var sandbox = sandbox(ISOLATED, docker);
+        sandbox.start();
+        Path work = sandbox.createPartitionWorkDir("p-1");
+        Path outside = Files.writeString(exchange.resolve("outside"), "keep");
+        Files.createSymbolicLink(work.resolve("link"), outside);
+        Files.createSymbolicLink(work.resolve("tmp").resolve("up"), exchange);
+        docker.answer = command -> new HostedSandbox.Result(1, "Error: No such container");
+
+        sandbox.removePartitionWorkDir(work);
+
+        assertThat(outside).hasContent("keep");
+        assertThat(Files.isDirectory(exchange.resolve("test-work"), LinkOption.NOFOLLOW_LINKS)).isTrue();
+        assertThat(Files.exists(work.resolve("link"), LinkOption.NOFOLLOW_LINKS)).isTrue();
+    }
+
+    @Test
+    void removesOnlyFoldersDirectlyBelowTheWorkRoot() throws Exception {
+        var docker = new RecordingDocker();
+        var sandbox = sandbox(ISOLATED, docker);
+        sandbox.start();
+        docker.commands.clear();
+        Path root = exchange.resolve("test-work");
+        for (Path path : List.of(exchange, root, exchange.resolve("p-1"), root.resolve("p-1").resolve("tmp"),
+                root.resolve(".."), root.resolve(".hidden"), Path.of("p-1"))) {
+            assertThatThrownBy(() -> sandbox.removePartitionWorkDir(path)).as(path.toString())
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThat(docker.commands).isEmpty();
+    }
+
+    @Test
     void secondStartReusesTheRunningTestDocker() throws Exception {
         var docker = new RecordingDocker();
         docker.answer = command -> {
