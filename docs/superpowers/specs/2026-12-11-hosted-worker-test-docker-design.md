@@ -76,9 +76,9 @@ These would make the feature a failure even if Testcontainers tests passed:
 
 | Approach | What it means | Why it was or wasn't chosen |
 |---|---|---|
-| **A. Separate test Docker in the worker image (chosen)** | The supervisor starts a second Docker daemon in its own container. The daemon runs as a non-root user inside a user namespace (rootless). Test containers talk only to that daemon. | Works the same on any host that has Docker, so it doesn't depend on the provider. Test code only ever controls an unprivileged daemon. Needs a spike to prove rootless Docker starts on a GitHub-hosted runner. |
+| **A. Separate test Docker in the worker image (chosen)** | The supervisor starts a second Docker daemon in its own container. The daemon runs as a non-root user inside a user namespace (rootless). Test containers talk only to that daemon. | Works the same on any host that has Docker, so it doesn't depend on the provider. Test code only ever controls an unprivileged daemon. Needs proof that rootless Docker starts on a GitHub-hosted runner: the hosted sandbox verification. |
 | B. Mount the runner's Docker socket into the test container | Simplest change. | Test code becomes root on the runner. It could read the job's secrets from memory and request GitHub sign-in tokens for any audience. Unacceptable with fork PRs. |
-| C. Rootless Docker set up by the GitHub workflow on the runner itself | Strong isolation through a separate Linux user on the host. | Setup lives in the GitHub workflow, so every new provider would need its own version. Kept as a fallback if A's spike fails. |
+| C. Rootless Docker set up by the GitHub workflow on the runner itself | Strong isolation through a separate Linux user on the host. | Setup lives in the GitHub workflow, so every new provider would need its own version. Kept as a fallback if A fails the hosted sandbox verification. |
 
 ## Design
 
@@ -148,7 +148,7 @@ flowchart TB
 ```
 
 - **Same image.** The test Docker comes from the worker image itself. The Dockerfile copies the rootless Docker engine from a pinned `docker:<version>-dind-rootless` stage, the same way it already copies the Docker CLI from `docker:29.9.2-cli`. One reviewed, pinned image is pulled once: no extra image to pin and no Docker Hub pull at run time.
-- **One test Docker per worker.** It is shared by both slots and lives as long as the reservation, which keeps an image cache for the session. A hosted worker serves only one build session, so partitions share it only with their own session. Between partitions the supervisor removes leftover containers and networks. *(Design call.)*
+- **One test Docker per worker.** It serves one partition at a time, so a worker with Docker for tests runs one slot, and it lives as long as the reservation, which keeps an image cache for the session. A hosted worker serves only one build session, so partitions share it only with their own session. Between partitions the supervisor removes leftover containers and networks. *(Design call.)*
 - **Startup.** At startup the supervisor:
   1. creates a private network for the worker,
   2. starts the test Docker on it with its own storage volume,
@@ -156,7 +156,7 @@ flowchart TB
   4. only then registers with `docker=true`.
   
   If the check fails, the worker doesn't register at all. It exits with a non-zero status and a clear diagnostic. The coordinator sees a registration timeout for that one reservation and replaces it under the existing rules. A temporary fault on one runner therefore never suspends the pool's revision. *(Design call.)*
-- **Registration window.** The registration credential lasts at most 60 seconds today, and the test Docker must start inside that window. For revisions with Docker for tests on, the coordinator uses a longer window: a coordinator setting with a default of 180 seconds, still capped by the GitHub sign-in token's expiry. The spike measures the real cold start, and the default is set from that. *(Design call.)*
+- **Registration window.** The registration credential lasts at most 60 seconds today, and the test Docker must start inside that window. For revisions with Docker for tests on, the coordinator uses a longer window: a coordinator setting with a default of 180 seconds, still capped by the GitHub sign-in token's expiry. The hosted sandbox verification measures the real cold start (`cold_start_ms`), and the default is checked against it. *(Design call.)*
 - **If the test Docker dies mid-run.** The running partition fails with a "test Docker unavailable" error and is retried elsewhere under the existing retry limit. The worker stops taking work, drains and exits. *(Design call.)*
 - **Test container.** It joins the private network and gets these settings:
   - `DOCKER_HOST=tcp://test-docker:2375`
@@ -169,13 +169,14 @@ flowchart TB
   - the GitHub runner process.
   
   Getting to the secrets would take a rootless-Docker escape plus a privilege escalation.
-- **Engine flags.** Rootless Docker inside a container may need extra flags on the test Docker container. Every process in that container runs as a non-root user. The spike finds the minimum set, the design records the result, and the author approved these limits on 2026-12-11:
+- **Within one session.** The test Docker sees the whole work root, not only the running partition's folder. A work folder the supervisor could not fully remove stays there, so test code of a later partition of the same session can read what an earlier one left behind. It still cannot reach `bootstrap.json` or anything else outside the work root. A hosted worker serves one build session, so this stays within one tenant.
+- **Engine flags.** Rootless Docker inside a container may need extra flags on the test Docker container. Every process in that container runs as a non-root user. The design records the set (`ENGINE_FLAGS`), the hosted sandbox verification proves that the test Docker starts with exactly that set, and the author approved these limits on 2026-12-11:
   - **Allowed without further approval:** flags that only relax filtering on that container: `--security-opt seccomp=unconfined`, `--security-opt apparmor=unconfined`, `--security-opt systempaths=unconfined`, `--device /dev/fuse` and `--device /dev/net/tun`.
   - **Need the author's approval before any code is written:**
     - `--privileged`,
     - any `--cap-add`,
     - any change to the runner host made outside the worker image, such as setting `kernel.apparmor_restrict_unprivileged_userns` in the workflow,
-    - or the spike failing outright. A failed spike does not switch to approach C on its own.
+    - or the hosted sandbox verification failing within these limits. A failed verification does not switch to approach C on its own.
 
 ### 5. Telling the build which tests need Docker
 
@@ -196,11 +197,16 @@ flowchart TB
 
 ## Verification
 
-1. **Spike (first, throwaway).** Start the test Docker from the worker image on a GitHub-hosted `ubuntu-24.04` runner. Run `StartPostgreSQLTest` and `ComposeTest` from inside a test container with the safety floor. Record:
-   - the minimum flags,
-   - the startup time,
-   - whether Ubuntu 24.04's user-namespace restriction blocks it,
-   - whether test code can read `bootstrap.json` or the runner's process memory (it must not).
+1. **Hosted sandbox verification.** `HostedSandboxIT` runs the product code (`HostedSandbox`, `HostedPartitionRunner.command`) and the real worker image. The workflow `.github/workflows/ctd-hosted-sandbox.yml` runs it on a GitHub-hosted `ubuntu-24.04` runner, after the image checks `worker-image.sh` and `worker-slots.sh`, and writes every `CTD-VERIFY` line to the run summary. On failure it adds the runner's `kernel.apparmor_restrict_unprivileged_userns` value and the test Docker's log. It records and asserts:
+   - the test Docker starts with exactly `ENGINE_FLAGS`: no `--privileged`, no `--cap-add`, no published port, no runner Docker socket; and its cold start (`cold_start_ms`),
+   - a second start reuses the running test Docker,
+   - the executor reaches only the rootless test Docker and finds no `/var/run/docker.sock`,
+   - test code that asks the test Docker for a privileged, host-PID container with `/` mounted cannot read `bootstrap.json`, a runner process's environment or the runner's Docker socket; a probe that did not run fails the check,
+   - the user namespace mapping: a test container can bind-mount the executor's private folders, inner UID 65537 is the executor on the host, and the work-folder removal leaves nothing,
+   - the free disk of the test Docker is measured,
+   - `StartPostgreSQLTest` and `ComposeTest` of `connectors/citrus-testcontainers` pass offline inside an executor with the safety floor.
+
+   The run is the evidence for the approved limits in section 4; anything beyond them goes back to the author. Docker Desktop cannot run the rootless engine (`newuidmap` is denied), so local runs fail at the test Docker's start.
 2. **Unit tests**, for:
    - pool capability copying,
    - test sandbox validation,
@@ -215,14 +221,14 @@ flowchart TB
 
 ## Risks
 
-- **Rootless Docker on hosted runners** may need flags that weaken the boundary. The spike decides within the approved limits in section 4. Anything beyond them comes back for approval.
+- **Rootless Docker on hosted runners** may need flags that weaken the boundary. The hosted sandbox verification shows whether it works within the approved limits in section 4. Anything beyond them comes back for approval.
 - **Docker Hub rate limits.** The images tests pull, such as Postgres, Kafka and LocalStack, come from Docker Hub through the runner's shared IP. A registry mirror setting would be a follow-up.
 - **Runner disk.** GitHub's standard runner has about 14 GB of free disk, and test images plus two slots may not fit. The test Docker's storage needs a cap and clear errors.
-- **Startup time.** The test Docker adds a few seconds per worker, measured in the spike.
+- **Startup time.** The test Docker adds a few seconds per worker, measured by the hosted sandbox verification.
 
 ## Left to the builder
 
 - Field names, JSON shape and database columns for the test sandbox and the copied capabilities.
 - The `dockerMemoryMb` default and the test Docker's storage cap, based on runner size, documented in the manual.
-- Whether Testcontainers' cleanup container stays on or the supervisor's cleanup between partitions replaces it. Decide after the spike.
+- Whether Testcontainers' cleanup container stays on or the supervisor's cleanup between partitions replaces it. Decided: it stays on, with `TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE`, and the hosted sandbox verification runs Testcontainers that way.
 - The dashboard layout of the *Test sandbox* group, using the existing provisioning editor's controls.

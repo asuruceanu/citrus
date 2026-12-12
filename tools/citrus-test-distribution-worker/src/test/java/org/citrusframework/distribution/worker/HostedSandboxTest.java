@@ -99,7 +99,7 @@ class HostedSandboxTest {
     }
 
     /** Collects the warnings {@link HostedSandbox} logs while open. */
-    private static final class Warnings extends Handler implements AutoCloseable {
+    static final class Warnings extends Handler implements AutoCloseable {
         private final Logger logger = Logger.getLogger(HostedSandbox.class.getName());
         final List<String> messages = new CopyOnWriteArrayList<>();
 
@@ -124,9 +124,10 @@ class HostedSandboxTest {
         }
     }
 
+    /** A sandbox that never pauses, also not before the health check's second try. */
     private HostedSandbox sandbox(TestSandbox settings, RecordingDocker docker) {
         return new HostedSandbox(ID, IMAGE, settings, exchange, docker, docker.clock::get,
-                Duration.ZERO, Duration.ofSeconds(150));
+                Duration.ZERO, Duration.ZERO, Duration.ofSeconds(150));
     }
 
     private static boolean isHealthCheck(List<String> command) {
@@ -266,7 +267,7 @@ class HostedSandboxTest {
 
         sandbox.removePartitionWorkDir(work);
 
-        // As an argument list without a shell; no janitor, since nothing was left.
+        // One find, as an argument list without a shell; the supervisor then removes the emptied folder.
         assertThat(docker.commands).containsExactly(EMPTY_P1);
         assertThat(Files.exists(work, LinkOption.NOFOLLOW_LINKS)).isFalse();
     }
@@ -278,11 +279,12 @@ class HostedSandboxTest {
         sandbox.start();
         Path work = sandbox.createPartitionWorkDir("p-1");
         Files.writeString(work.resolve("tmp").resolve("data"), "x");
-        // In its user namespace the test Docker cannot unlink the folder itself, so find reports status 1.
+        // Find exits 1 for any entry it could not handle, even one that was gone by then, such as a file a test
+        // container removed meanwhile. Only data left at the end is a problem.
         docker.answer = command -> {
             if (command.contains("rootlesskit")) {
                 emptyFolder(work);
-                return new HostedSandbox.Result(1, "find: cannot delete '/ctd-work/p-1': Permission denied");
+                return new HostedSandbox.Result(1, "find: '/ctd-work/p-1/tmp/gone': No such file or directory");
             }
             return new HostedSandbox.Result(0, "");
         };
@@ -355,7 +357,7 @@ class HostedSandboxTest {
             throw new InterruptedException();
         };
         var shutdown = new HostedSandbox(ID, IMAGE, ISOLATED, exchange, interrupted, docker.clock::get,
-                Duration.ZERO, Duration.ofSeconds(150));
+                Duration.ZERO, Duration.ZERO, Duration.ofSeconds(150));
         try {
             assertThat(shutdown.testDockerHealthy()).isFalse();
             assertThat(Thread.currentThread().isInterrupted()).isTrue();

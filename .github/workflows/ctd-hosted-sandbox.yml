@@ -1,0 +1,97 @@
+name: CTD hosted sandbox
+# Verifies the hosted worker's test sandbox on a GitHub-hosted runner with the real worker
+# image: the rootless test Docker starts within the approved engine flags, test code cannot
+# reach the worker's secrets, and Testcontainers tests pass inside the test executor.
+# Builds the image locally only; nothing is pushed or published.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - tools/citrus-test-distribution-worker/**
+      - tools/citrus-test-distribution/docker/**
+      - .github/workflows/ctd-hosted-sandbox.yml
+  push:
+    paths:
+      - tools/citrus-test-distribution-worker/**
+      - tools/citrus-test-distribution/docker/**
+      - .github/workflows/ctd-hosted-sandbox.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ctd-hosted-sandbox-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CTD_TEST_WORKER_IMAGE: ctd-worker:hosted-sandbox
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Build the worker image
+        run: |
+          set -euo pipefail
+          docker build --file tools/citrus-test-distribution/docker/Dockerfile --target worker \
+            --tag "$CTD_TEST_WORKER_IMAGE" .
+          # The build cache is not needed again; the runner's disk is kept for test images.
+          docker builder prune --all --force
+      - name: Check the worker image
+        run: |
+          set -euo pipefail
+          docker run --rm --pull=never --entrypoint bash \
+            -v "$PWD/tools/citrus-test-distribution/docker/tests:/t:ro" "$CTD_TEST_WORKER_IMAGE" /t/worker-image.sh
+          docker run --rm --pull=never --entrypoint bash \
+            -v "$PWD/tools/citrus-test-distribution/docker:/d:ro" "$CTD_TEST_WORKER_IMAGE" /d/tests/worker-slots.sh
+      - name: Build the worker and the Testcontainers module
+        run: |
+          set -euo pipefail
+          ./mvnw -B -ntp install -pl connectors/citrus-testcontainers,tools/citrus-test-distribution-worker -am \
+            -DskipTests
+          # A build without tests never resolves Surefire's JUnit provider; the executor's run is offline.
+          ./mvnw -B -ntp test -pl connectors/citrus-testcontainers -Dtest=WaitStrategyHelperTest
+          cp -a ~/.m2 .m2
+      - name: Verify the hosted sandbox
+        env:
+          CTD_VERIFY_REPO: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          ./mvnw -B -ntp verify -pl tools/citrus-test-distribution-worker -Dskip.unit.tests=true \
+            -Dit.test=HostedSandboxIT 2>&1 | tee "$RUNNER_TEMP/hosted-sandbox.log"
+      - name: Record the verification
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo '## Hosted sandbox verification'
+            echo '```'
+            grep -h '^CTD-VERIFY ' "$RUNNER_TEMP/hosted-sandbox.log" || echo 'No CTD-VERIFY lines'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Record the runner and the verification logs
+        if: ${{ failure() }}
+        run: |
+          {
+            echo '## Runner'
+            echo '```'
+            echo "kernel.apparmor_restrict_unprivileged_userns=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>&1)"
+            uname -srm
+            docker version --format 'runner Docker {{.Server.Version}}' 2>&1
+            df -h / 2>&1
+            echo '```'
+            # The test Docker's log of every test, and the Maven output and failed reports of the Testcontainers run.
+            for log in tools/citrus-test-distribution-worker/target/hosted-sandbox/*.log; do
+              [ -e "$log" ] || continue
+              echo "## $(basename "$log" .log)"
+              echo '```'
+              tail -n 60 "$log"
+              echo '```'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -120,16 +120,20 @@ final class HostedSandbox {
     private final Docker docker;
     private final LongSupplier nanoTime;
     private final Duration pollInterval;
-    /** Pause before the health check's second try; none for a sandbox that polls without pausing. */
     private final Duration healthRetryPause;
     private final Duration startDeadline;
 
     HostedSandbox(String reservationId, String image, TestSandbox settings, Path exchange, Docker docker) {
-        this(reservationId, image, settings, exchange, docker, System::nanoTime, POLL_INTERVAL, START_DEADLINE);
+        this(reservationId, image, settings, exchange, docker, System::nanoTime, POLL_INTERVAL, HEALTH_RETRY_PAUSE,
+                START_DEADLINE);
     }
 
+    /**
+     * {@code pollInterval} is the pause between health checks while the test Docker starts, {@code healthRetryPause}
+     * the pause before the second try of {@link #testDockerHealthy()}.
+     */
     HostedSandbox(String reservationId, String image, TestSandbox settings, Path exchange, Docker docker,
-                  LongSupplier nanoTime, Duration pollInterval, Duration startDeadline) {
+                  LongSupplier nanoTime, Duration pollInterval, Duration healthRetryPause, Duration startDeadline) {
         if (reservationId == null || !DOCKER_NAME.matcher(reservationId).matches()) {
             throw new IllegalArgumentException("Reservation ID is not a valid Docker name");
         }
@@ -142,9 +146,9 @@ final class HostedSandbox {
         this.exchange = Objects.requireNonNull(exchange, "exchange").toAbsolutePath().normalize();
         this.docker = Objects.requireNonNull(docker, "docker");
         this.nanoTime = nanoTime;
-        this.pollInterval = pollInterval;
-        this.startDeadline = startDeadline;
-        this.healthRetryPause = pollInterval.isZero() ? Duration.ZERO : HEALTH_RETRY_PAUSE;
+        this.pollInterval = Objects.requireNonNull(pollInterval, "pollInterval");
+        this.healthRetryPause = Objects.requireNonNull(healthRetryPause, "healthRetryPause");
+        this.startDeadline = Objects.requireNonNull(startDeadline, "startDeadline");
     }
 
     TestSandbox settings() {

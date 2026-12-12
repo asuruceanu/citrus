@@ -684,7 +684,7 @@ class HostedPartitionRunnerTest {
     /** A sandbox that never pauses, also not before the health check's second try. */
     private HostedSandbox sandbox(TestSandbox settings, HostedSandboxTest.RecordingDocker docker) {
         return new HostedSandbox("r-1", IMAGE, settings, work, docker, docker.clock::get, Duration.ZERO,
-                Duration.ofSeconds(150));
+                Duration.ZERO, Duration.ofSeconds(150));
     }
 
     /** A Docker-on sandbox whose work root exists, as after {@link HostedSandbox#start()}. */
@@ -699,7 +699,10 @@ class HostedPartitionRunnerTest {
                 new HostedSandbox.ProcessDocker());
     }
 
-    /** A test Docker that empties a partition folder on {@code rm -rf}, like the real one, and answers all else. */
+    /**
+     * A test Docker that empties a partition folder on its {@code rootlesskit find -delete}, leaving the folder itself
+     * like the real one, and answers all else.
+     */
     private HostedSandboxTest.RecordingDocker emptyingDocker() {
         var docker = new HostedSandboxTest.RecordingDocker();
         docker.answer = command -> {
