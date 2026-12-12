@@ -146,13 +146,6 @@ public final class DistributionSettings {
     public static final String COORDINATOR_JDBC_POOL_MAX_WAIT_MS_ENV = "CITRUS_DIST_COORDINATOR_JDBC_POOL_MAX_WAIT_MS";
     public static final long DEFAULT_COORDINATOR_JDBC_POOL_MAX_WAIT_MS = 10_000L;
 
-    /** How long a hosted worker whose revision enables Docker for tests may take to register, so the rootless Docker can start. */
-    public static final String COORDINATOR_TEST_DOCKER_REGISTRATION_WINDOW_MS_PROPERTY =
-            "citrus.test.distribution.coordinator.testDockerRegistrationWindowMs";
-    public static final String COORDINATOR_TEST_DOCKER_REGISTRATION_WINDOW_MS_ENV =
-            "CITRUS_DIST_COORDINATOR_TEST_DOCKER_REGISTRATION_WINDOW_MS";
-    public static final long DEFAULT_COORDINATOR_TEST_DOCKER_REGISTRATION_WINDOW_MS = 180_000L;
-
     public static final String COORDINATOR_REQUIRE_AGENT_POOL_PROPERTY =
             "citrus.test.distribution.coordinator.requireAgentPool";
     public static final String COORDINATOR_REQUIRE_AGENT_POOL_ENV = "CITRUS_DIST_COORDINATOR_REQUIRE_AGENT_POOL";

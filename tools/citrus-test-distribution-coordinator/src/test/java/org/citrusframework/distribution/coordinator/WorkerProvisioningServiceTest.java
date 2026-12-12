@@ -122,7 +122,7 @@ class WorkerProvisioningServiceTest {
         try (var db = database()) {
             var ledger = db.workerReservations();
             long revision = ledger.configure("pool", 1, new JdbcWorkerReservationStore.Configuration("fake",
-                    Map.of("docker", "true"), Map.of(), 1, 600_000, null));
+                    Map.of("docker", "true"), Map.of(), 1, 600_000));
             db.saveSession(new BuildSessionRecord("c", "c", "main", "abc", SessionStatus.RUNNING,
                     1, 0, 0, 0, 0, 0, 0, 0, 0, 0));
             ledger.bindSession("c", "pool", revision, "launcher", "verifier", 1_000_000, 1);
@@ -159,7 +159,7 @@ class WorkerProvisioningServiceTest {
         try (var db = database()) {
             var ledger = db.workerReservations();
             long revision = ledger.configure("pool", 1, new JdbcWorkerReservationStore.Configuration("fake",
-                    Map.of("os", "linux", "jdk", "21", "citrus.workspace.v1", "true"), Map.of(), 1, 600_000, null));
+                    Map.of("os", "linux", "jdk", "21", "citrus.workspace.v1", "true"), Map.of(), 1, 600_000));
             db.saveSession(new BuildSessionRecord("c", "c", "main", "abc", SessionStatus.RUNNING,
                     1, 0, 0, 0, 0, 0, 0, 0, 0, 0));
             ledger.bindSession("c", "pool", revision, "launcher", "verifier", 1_000_000, 1);
@@ -602,7 +602,7 @@ class WorkerProvisioningServiceTest {
         database.upsertAgentPool(new AgentPoolRecord("pool", "Workers", Map.of(), 1, 1, 1));
         var ledger = database.workerReservations();
         ledger.configure("pool", 0, new JdbcWorkerReservationStore.Configuration(providerId,
-                Map.of("os", "linux"), settings, runnerLimit, 600_000, null));
+                Map.of("os", "linux"), settings, runnerLimit, 600_000));
         for (String session : List.of("a", "b")) {
             database.saveSession(new BuildSessionRecord(session, session, "main", "abc", SessionStatus.RUNNING,
                     1, 0, 0, 0, 0, 0, 0, 0, 0, 0));

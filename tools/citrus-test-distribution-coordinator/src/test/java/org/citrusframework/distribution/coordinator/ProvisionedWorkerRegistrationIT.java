@@ -63,7 +63,7 @@ class ProvisionedWorkerRegistrationIT {
             db.initialize();
             db.insertAgentPool(new AgentPoolRecord("pool", "Managed", Map.of(), 1, 1, 1), key.stored(),
                     new JdbcWorkerReservationStore.Configuration("fake", Map.of("os","linux"),
-                            Map.of("registrationKeyId", keyId), 1, 600_000, null));
+                            Map.of("registrationKeyId", keyId), 1, 600_000));
             db.insertAgentPool(new AgentPoolRecord("other", "Independent", Map.of(), 2, 1, 1), other.stored());
         }
         ClassLoader parent = Thread.currentThread().getContextClassLoader();
@@ -115,15 +115,12 @@ class ProvisionedWorkerRegistrationIT {
     }
 
     @Test
-    void receiptCarriesSandboxAndLabels() throws Exception {
-        var sandbox = new TestSandbox("isolated", null, null, null, null, null);
-        registerOnNewRevision(Map.of("os", "linux", "docker", "true", "team", "payments"), sandbox, null,
+    void receiptCarriesOnlyTheSessionCredentialAndSlots() throws Exception {
+        registerOnNewRevision(Map.of("os", "linux", "docker", "true", "team", "payments"), null,
                 Map.of("os", "linux"), registered -> {
             var receipt = DistributionJson.mapper().readTree(registered.receipt());
-            assertThat(receipt.path("testSandbox").path("docker").asString()).isEqualTo("isolated");
-            assertThat(receipt.path("testSandbox").path("network").asString()).isEqualTo("outbound");
-            assertThat(DistributionJson.mapper().convertValue(receipt.path("labels"), Map.class))
-                    .isEqualTo(Map.of("team", "payments"));
+            assertThat(receipt.propertyNames()).containsExactlyInAnyOrder("sessionId", "registrationCredential",
+                    "maxSlotsPerWorker");
             assertThat(receipt.path("maxSlotsPerWorker").asString()).isEqualTo("1");
         });
     }
@@ -199,13 +196,7 @@ class ProvisionedWorkerRegistrationIT {
     /** Registers one worker that advertises the given capabilities on a new on-demand pool revision. */
     private void registerOnNewRevision(Map<String, String> declared, Map<String, String> required,
                                        Map<String, String> advertised, RegisteredCheck check) throws Exception {
-        registerOnNewRevision(declared, null, required, advertised, check);
-    }
-
-    private void registerOnNewRevision(Map<String, String> declared, TestSandbox sandbox,
-                                       Map<String, String> required, Map<String, String> advertised,
-                                       RegisteredCheck check) throws Exception {
-        onNewRevision(declared, sandbox, required, provisioned -> {
+        onNewRevision(declared, required, provisioned -> {
             var registration = provisioned.registration(advertised);
             var reply = frame(provisioned.server(), provisioned.key(), WorkerWsMessage.WORKER_REGISTER, registration);
             check.verify(new Registered(provisioned.server(), provisioned.session(), provisioned.bystander(),
@@ -216,7 +207,7 @@ class ProvisionedWorkerRegistrationIT {
 
     @Test
     void partitionOfAWorkerThatLeavesIsRequeued() throws Exception {
-        onNewRevision(Map.of("os", "linux"), null, null, provisioned -> {
+        onNewRevision(Map.of("os", "linux"), null, provisioned -> {
             var server = provisioned.server();
             server.coordinator().submitWork(provisioned.session(), new SubmitWorkRequest("tests", "module", List.of(),
                     Map.of(), List.of(new WorkUnitSpec("pkg.Test", "pkg.Test", null, null, Map.of(), 100L)), 0, 0));
@@ -315,8 +306,7 @@ class ProvisionedWorkerRegistrationIT {
     }
 
     /** Creates a session on a new on-demand pool revision and exchanges the identity of its first reserved worker. */
-    private void onNewRevision(Map<String, String> declared, TestSandbox sandbox,
-                               Map<String, String> required, ProvisionedCheck check) throws Exception {
+    private void onNewRevision(Map<String, String> declared, Map<String, String> required, ProvisionedCheck check) throws Exception {
         var services = Files.createDirectories(root.resolve("META-INF/services"));
         Files.writeString(services.resolve("org.citrusframework.distribution.provisioning.WorkerProvisioner"), FakeWorkerProvisioner.class.getName());
         var config = AuthenticatedTestCluster.configuration().port(0).clock(() -> 1000L).cacheDir(root.resolve("blobs"))
@@ -327,7 +317,7 @@ class ProvisionedWorkerRegistrationIT {
             db.initialize();
             db.insertAgentPool(new AgentPoolRecord("pool", "Managed", Map.of(), 1, 1, 1), key.stored(),
                     new JdbcWorkerReservationStore.Configuration("fake", declared,
-                            Map.of("registrationKeyId", key.stored().metadata().keyId()), 1, 600_000, sandbox));
+                            Map.of("registrationKeyId", key.stored().metadata().keyId()), 1, 600_000));
         }
         ClassLoader parent = Thread.currentThread().getContextClassLoader();
         try (var providers = new URLClassLoader(new java.net.URL[]{root.toUri().toURL()}, parent)) {
@@ -383,7 +373,7 @@ class ProvisionedWorkerRegistrationIT {
                 db.initialize();
                 db.insertAgentPool(new AgentPoolRecord("pool", "Packaged", Map.of(), 1, 1, 1), key.stored(),
                         new JdbcWorkerReservationStore.Configuration("github-actions", Map.of("os", "linux"),
-                                Map.of("registrationKeyId", keyId), 1, 600_000, null));
+                                Map.of("registrationKeyId", keyId), 1, 600_000));
                 try (var server = new DistributionCoordinatorServer(config)) {
                     server.start();
                     var request = new CreateSessionRequest("packaged", "main", "abc", List.of(), 1, 1, List.of(), "packaged", null, "pool", true, "local");

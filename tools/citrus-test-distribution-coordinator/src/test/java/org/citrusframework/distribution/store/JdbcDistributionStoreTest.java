@@ -228,7 +228,7 @@ class JdbcDistributionStoreTest {
                 "pool", "On demand", Map.of(), 1, 1, 1));
         var settings = Map.of("credential", "test-alias");
         long revision = reservations.configure("pool", 0, new JdbcWorkerReservationStore.Configuration(
-                "fixture", Map.of("os", "linux"), settings, 1, 600_000, null));
+                "fixture", Map.of("os", "linux"), settings, 1, 600_000));
         assertThat(revision).isEqualTo(1);
         assertThat(store.listAgentPools()).singleElement().extracting(AgentPoolRecord::providerId).isEqualTo("fixture");
         for (String id : List.of("a", "b")) {
@@ -269,7 +269,7 @@ class JdbcDistributionStoreTest {
 
         // Expansion admits the other session on its original configuration revision.
         reservations.configure("pool", revision, new JdbcWorkerReservationStore.Configuration(
-                "fixture", Map.of("os", "linux"), Map.of("credential", "rotated"), 12, 600_000, null));
+                "fixture", Map.of("os", "linux"), Map.of("credential", "rotated"), 12, 600_000));
         String other = session.equals("a") ? "b" : "a";
         assertThatThrownBy(() -> reservations.reserve("rolled-back", other, "missing-operation", "ACCEPTED", Map.of(), 6))
                 .isInstanceOf(IllegalStateException.class);
@@ -348,7 +348,7 @@ class JdbcDistributionStoreTest {
                     .load().migrate();
             String configuration = DistributionJson.toJson(new JdbcWorkerReservationStore.Configuration("fixture",
                     Map.of("os", "linux", "jdk", "21", "citrus.workspace.v1", "true", "team", "payments"),
-                    Map.of(), 1, 600_000, null));
+                    Map.of(), 1, 600_000));
             try (Connection conn = store.connection()) {
                 JdbcAccountStore.update(conn, """
                         INSERT INTO dist_agent_pools(pool_id,display_name,capabilities_json,priority_order,created_at,updated_at,
@@ -369,11 +369,11 @@ class JdbcDistributionStoreTest {
                 builtInsLast.put("jdk", "21");
                 builtInsLast.put("citrus.workspace.quarkus.v1", "true");
                 onDemandPool(conn, "built-ins-last", 3, new JdbcWorkerReservationStore.Configuration("fixture",
-                        builtInsLast, Map.of(), 1, 600_000, null));
+                        builtInsLast, Map.of(), 1, 600_000));
                 onDemandPool(conn, "only-built-ins", 4, new JdbcWorkerReservationStore.Configuration("fixture",
-                        Map.of("jdk", "21"), Map.of(), 1, 600_000, null));
+                        Map.of("jdk", "21"), Map.of(), 1, 600_000));
                 onDemandPool(conn, "no-capabilities", 5, new JdbcWorkerReservationStore.Configuration("fixture",
-                        Map.of(), Map.of(), 1, 600_000, null));
+                        Map.of(), Map.of(), 1, 600_000));
             }
             store.initialize();
             assertThat(store.findAgentPool("on-demand").orElseThrow().capabilities())
@@ -416,7 +416,7 @@ class JdbcDistributionStoreTest {
         var reservations = store.workerReservations();
         store.upsertAgentPool(new AgentPoolRecord("pool", "On demand", Map.of(), 1, 1, 1));
         long revision = reservations.configure("pool", 0, new JdbcWorkerReservationStore.Configuration(
-                "fixture", Map.of("os", "linux"), Map.of(), 3, 600_000, null));
+                "fixture", Map.of("os", "linux"), Map.of(), 3, 600_000));
         for (String id : List.of("first", "second", "third")) {
             store.saveSession(new BuildSessionRecord(id, id, "main", "abc", SessionStatus.RUNNING,
                     1, 0, 0, 0, 0, 0, 0, 0, 0, 0));
@@ -1059,7 +1059,7 @@ class JdbcDistributionStoreTest {
             store.initialize();
             store.upsertAgentPool(new AgentPoolRecord("pool", "Hosted", Map.of(), 1, 1, 1));
             store.workerReservations().configure("pool", 0, new JdbcWorkerReservationStore.Configuration(
-                    "github-actions", Map.of(), Map.of(), 1, 600_000, null));
+                    "github-actions", Map.of(), Map.of(), 1, 600_000));
             store.upsertWorker(new WorkerRecord("hosted", "host", "1", "pool", "Hosted", Map.of(),
                     WorkerState.OFFLINE, null, null, 1, 1, 1, null, List.of(), 0, null, "github-actions"));
             try (var conn = store.connection(); var stmt = conn.createStatement()) {

@@ -23,7 +23,6 @@ import io.vertx.ext.web.Router;
 import io.vertx.ext.web.RoutingContext;
 import org.citrusframework.distribution.model.BuildSessionResponse;
 import org.citrusframework.distribution.model.SessionStatus;
-import org.citrusframework.distribution.model.TestSandbox;
 import org.citrusframework.distribution.scheduler.CapabilityMatcher;
 import org.citrusframework.distribution.model.WorkerDemandRequest;
 import org.citrusframework.distribution.store.JdbcAccountStore;
@@ -32,29 +31,20 @@ import org.citrusframework.distribution.store.JdbcWorkerReservationStore.Configu
 
 record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoordinator coordinator,
                                 DistributionCoordinatorConfig config) {
-    record Binding(String providerId, Map<String, String> capabilities, TestSandbox testSandbox,
+    record Binding(String providerId, Map<String, String> capabilities,
                    Map<String, String> settings, int maxConcurrentWorkers,
                    Long registrationTimeoutMs, long expectedRevision, Integer maxSlotsPerWorker) {
         Binding {
             settings = settings == null ? Map.of() : Map.copyOf(settings);
             capabilities = capabilities == null ? null : Map.copyOf(capabilities);
-            testSandbox = testSandbox == null ? TestSandbox.DEFAULT : testSandbox;
         }
 
-        /**
-         * Partitions one worker may run at once. Docker for tests allows one: the worker cleans its test Docker after
-         * every partition, which would remove what a concurrent partition is using.
-         */
+        /** Partitions one worker may run at once. */
         int slotLimit() {
             if (maxSlotsPerWorker != null && maxSlotsPerWorker != 1 && maxSlotsPerWorker != 2) {
                 throw new IllegalArgumentException("maxSlotsPerWorker must be 1 or 2");
             }
-            int slots = maxSlotsPerWorker == null ? 1 : maxSlotsPerWorker;
-            if (slots > 1 && testSandbox.dockerEnabled()) {
-                throw new IllegalArgumentException(
-                        "Docker for tests runs one partition per worker; set slots per worker to 1");
-            }
-            return slots;
+            return maxSlotsPerWorker == null ? 1 : maxSlotsPerWorker;
         }
     }
     record Resume(String projectName, String gitCommit, String poolId) {}
@@ -129,7 +119,7 @@ record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoo
             return Map.of("mode", "on-demand", "providerId", binding.providerId(), "maxConcurrentWorkers",
                     binding.maxConcurrentWorkers(), "maxSlotsPerWorker", binding.maxSlotsPerWorker(),
                     "registrationTimeoutMs", binding.registrationTimeoutMs(),
-                    "capabilities", binding.capabilities(), "testSandbox", binding.testSandbox());
+                    "capabilities", binding.capabilities());
         }));
         router.post(pool + "/validate").handler(ctx -> http.respond(ctx, 200, () -> validate(ctx)));
         router.post("/api/v1/provisioning/validate").handler(ctx -> http.respond(ctx, 200, () -> validate(ctx)));
@@ -147,7 +137,7 @@ record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoo
         binding.slotLimit();
         var provider = coordinator.providers.require(binding.providerId());
         var declared = declaredCapabilities(ctx, binding);
-        validatePoolCapabilities(declared, binding.testSandbox());
+        validatePoolCapabilities(declared);
         var audit = coordinator.store().provisioningAudit();
         String operation = audit.beginValidation(ctx.pathParam("poolId"), http.identity(ctx).owner(), now());
         var report = provider.checkConfiguration(binding.settings());
@@ -166,31 +156,10 @@ record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoo
         return binding.capabilities() != null ? binding.capabilities() : current;
     }
 
-    static void validatePoolCapabilities(Map<String, String> declared, TestSandbox sandbox) {
+    static void validatePoolCapabilities(Map<String, String> declared) {
         for (String key : declared.keySet()) {
             if (CapabilityMatcher.isWorkerReported(key)) {
                 throw new IllegalArgumentException("jdk and citrus.workspace.* are reported by the worker image; remove " + key);
-            }
-        }
-        String docker = declared.get("docker");
-        if (docker != null && !sandbox.dockerEnabled()) {
-            throw new IllegalArgumentException("Turn on Docker for tests to declare docker");
-        }
-        if (docker == null && sandbox.dockerEnabled()) {
-            throw new IllegalArgumentException("Declare docker when Docker for tests is on");
-        }
-        if (docker != null && !"true".equals(docker)) {
-            throw new IllegalArgumentException("docker must be true");
-        }
-        String memory = declared.get("memoryMb");
-        if (memory != null) {
-            try {
-                if (Long.parseLong(memory) > sandbox.memoryMb()) {
-                    throw new IllegalArgumentException("memoryMb=" + memory + " exceeds the test sandbox memory ("
-                            + sandbox.memoryMb() + " MB)");
-                }
-            } catch (NumberFormatException notNumeric) {
-                throw new IllegalArgumentException("memoryMb must be a whole number of megabytes");
             }
         }
         CapabilityMatcher.validateCapabilities(declared);
@@ -202,13 +171,13 @@ record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoo
         var provider = providers.require(binding.providerId());
         var descriptor = provider.descriptor();
         var declared = capabilities == null ? Map.<String, String>of() : capabilities;
-        validatePoolCapabilities(declared, binding.testSandbox());
+        validatePoolCapabilities(declared);
         var errors = provider.validate(binding.settings());
         if (!errors.isEmpty()) throw new IllegalArgumentException("Invalid provider settings: " + errors);
         var settings = new HashMap<>(provider.snapshot(binding.settings()));
         settings.put("maxSlotsPerWorker", Integer.toString(slots));
         return new Configuration(descriptor.id(), declared, settings, binding.maxConcurrentWorkers(),
-                binding.registrationTimeoutMs() == null ? 600_000 : binding.registrationTimeoutMs(), binding.testSandbox());
+                binding.registrationTimeoutMs() == null ? 600_000 : binding.registrationTimeoutMs());
     }
 
     private long now() {

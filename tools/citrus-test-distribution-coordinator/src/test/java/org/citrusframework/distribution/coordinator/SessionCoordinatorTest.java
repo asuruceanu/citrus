@@ -3587,9 +3587,8 @@ class SessionCoordinatorTest {
     @Test
     void readsRevisionStoredBeforeTheUpgrade() {
         var stored = DistributionJson.fromJson("""
-                {"providerId":"github-actions","runnerProfile":"linux-jdk21","profileVersion":2,"capabilities":{"os":"linux","jdk":"21","citrus.workspace.v1":"true"},"settings":{"maxSlotsPerWorker":"2"},"maxConcurrentWorkers":3,"registrationTimeoutMs":600000}
+                {"providerId":"github-actions","runnerProfile":"linux-jdk21","profileVersion":2,"capabilities":{"os":"linux","jdk":"21","citrus.workspace.v1":"true"},"settings":{"maxSlotsPerWorker":"2"},"maxConcurrentWorkers":3,"registrationTimeoutMs":600000,"testSandbox":{"docker":"isolated"}}
                 """, JdbcWorkerReservationStore.Configuration.class);
-        assertThat(stored.testSandbox()).isEqualTo(org.citrusframework.distribution.model.TestSandbox.DEFAULT);
         assertThat(stored.maxSlotsPerWorker()).isEqualTo(2);
         assertThat(stored.capabilities()).containsEntry("jdk", "21");
     }
@@ -3598,7 +3597,7 @@ class SessionCoordinatorTest {
     void managedLptPlansTwoSlotsPerRunnerAndKeepsIsolatedGroupsAtRunnerWidth() {
         store.insertAgentPool(new AgentPoolRecord("pool", "Managed", Map.of(), 1, 1, 1), null,
                 new JdbcWorkerReservationStore.Configuration("example-provider", Map.of(),
-                        Map.of("maxSlotsPerWorker", "2"), 1, 600_000, null));
+                        Map.of("maxSlotsPerWorker", "2"), 1, 600_000));
         String session = coordinator.createSession(new CreateSessionRequest("project", "main", "abc", List.of(), 0, 1)).sessionId();
         long now = fixtureClock.get();
         store.workerReservations().bindSession(session, "pool", 1, "launcher", "verifier", now + 60_000, now);
@@ -3675,24 +3674,29 @@ class SessionCoordinatorTest {
     }
 
     @Test
-    void registrationWindowFollowsTheSandbox() throws Exception {
-        long now = fixtureClock.get();
-        var isolated = new org.citrusframework.distribution.model.TestSandbox("isolated", null, null, null, null, null);
-        var off = new org.citrusframework.distribution.model.TestSandbox("off", null, null, null, null, null);
-        assertThat(registrationExpiry(isolated, now + 600_000)).isEqualTo(now + 180_000);
-        assertThat(registrationExpiry(off, now + 600_000)).isEqualTo(now + 60_000);
-        assertThat(registrationExpiry(isolated, now + 90_000)).isEqualTo(now + 90_000);
+    void identityReceiptCarriesOnlySessionCredentialAndSlots() throws Exception {
+        var receipt = exchangeIdentity(fixtureClock.get() + 600_000).receipt();
+        assertThat(receipt).containsOnlyKeys("sessionId", "registrationCredential", "maxSlotsPerWorker");
+        assertThat(receipt).containsEntry("maxSlotsPerWorker", "1");
     }
 
-    private long registrationExpiry(org.citrusframework.distribution.model.TestSandbox sandbox, long tokenExpiresAt)
-            throws Exception {
+    @Test
+    void registrationCredentialLivesAMinuteOrUntilTheTokenExpires() throws Exception {
+        long now = fixtureClock.get();
+        assertThat(exchangeIdentity(now + 600_000).registrationExpiresAt()).isEqualTo(now + 60_000);
+        assertThat(exchangeIdentity(now + 30_000).registrationExpiresAt()).isEqualTo(now + 30_000);
+    }
+
+    private record Exchanged(Map<String, String> receipt, long registrationExpiresAt) {}
+
+    private Exchanged exchangeIdentity(long tokenExpiresAt) throws Exception {
         String url = newDatabaseUrl();
         var local = new JdbcDistributionStore(url, username(), password());
         local.initialize();
         var key = AgentPoolRegistry.issueKey("pool", "", 1);
         local.insertAgentPool(new AgentPoolRecord("pool", "Hosted", Map.of(), 1, 1, 1), key.stored(),
-                new JdbcWorkerReservationStore.Configuration("fake", Map.of("os", "linux"),
-                        Map.of("registrationKeyId", key.stored().metadata().keyId()), 1, 600_000, sandbox));
+                new JdbcWorkerReservationStore.Configuration("fake", Map.of("os", "linux", "docker", "true", "team", "payments"),
+                        Map.of("registrationKeyId", key.stored().metadata().keyId()), 1, 600_000));
         var services = java.nio.file.Files.createDirectories(tempDir.resolve("window-" + UUID.randomUUID()).resolve("META-INF/services"));
         java.nio.file.Files.writeString(services.resolve("org.citrusframework.distribution.provisioning.WorkerProvisioner"),
                 ExpiringIdentityProvisioner.class.getName());
@@ -3701,11 +3705,11 @@ class SessionCoordinatorTest {
                 getClass().getClassLoader())) {
             var config = DistributionCoordinatorConfig.builder().clock(fixtureClock::get)
                     .poolUseGrants(Map.of("pool", Set.of("launcher"))).build();
-            var windowed = new SessionCoordinator(config, local, new CoordinatorEventStreamHub(local),
+            var exchanging = new SessionCoordinator(config, local, new CoordinatorEventStreamHub(local),
                     WorkerProvisionerRegistry.load(loader));
-            createdCoordinators.add(windowed);
+            createdCoordinators.add(exchanging);
             createdStores.add(local);
-            String session = windowed.createSession(new CreateSessionRequest("citrus", "main", "abc", List.of(), 1, 1)).sessionId();
+            String session = exchanging.createSession(new CreateSessionRequest("citrus", "main", "abc", List.of(), 1, 1)).sessionId();
             long now = fixtureClock.get();
             var ledger = local.workerReservations();
             ledger.bindSession(session, "pool", 1, "launcher", "verifier", now + 60_000, now);
@@ -3714,20 +3718,20 @@ class SessionCoordinatorTest {
             assertThat(ledger.claimDispatch("r", now)).isTrue();
             ledger.observe("r", "queued", new WorkerReservation.Result(WorkerReservation.State.QUEUED, "job", "",
                     Instant.ofEpochMilli(now)));
-            windowed.exchangeWorkerIdentity(new SessionCoordinator.WorkerBinding("pool", key.stored().metadata().keyId()),
+            var receipt = exchanging.exchangeWorkerIdentity(new SessionCoordinator.WorkerBinding("pool", key.stored().metadata().keyId()),
                     "r", "test-identity-job");
             try (var conn = java.sql.DriverManager.getConnection(url, username(), password());
                  var stmt = conn.prepareStatement("SELECT registration_expires_at FROM dist_worker_reservations WHERE reservation_id='r'");
                  var rows = stmt.executeQuery()) {
                 assertThat(rows.next()).isTrue();
-                return rows.getLong(1);
+                return new Exchanged(receipt, rows.getLong(1));
             }
         }
     }
 
     private SessionCoordinator.WorkerBinding configureShardPools(int slots) throws Exception {
         var key = AgentPoolRegistry.issueKey("pool", "", 1);
-        var configuration = new JdbcWorkerReservationStore.Configuration("fake", Map.of(), Map.of("maxSlotsPerWorker", Integer.toString(slots)), 1, 600_000, null);
+        var configuration = new JdbcWorkerReservationStore.Configuration("fake", Map.of(), Map.of("maxSlotsPerWorker", Integer.toString(slots)), 1, 600_000);
         store.insertAgentPool(new AgentPoolRecord("pool", "Workers", Map.of(), 1, 1, 1), key.stored(), configuration);
         store.insertAgentPool(new AgentPoolRecord("second", "Other workers", Map.of(), 1, 1, 1), null, configuration);
         startShardCoordinator();
@@ -3879,7 +3883,7 @@ class SessionCoordinatorTest {
         var key = AgentPoolRegistry.issueKey("pool", "", 1);
         store.insertAgentPool(new AgentPoolRecord("pool", "Managed", Map.of(), 1, 1, 1), key.stored(),
                 new JdbcWorkerReservationStore.Configuration("example-provider", Map.of(),
-                        Map.of("maxSlotsPerWorker", "2"), 1, 600_000, null));
+                        Map.of("maxSlotsPerWorker", "2"), 1, 600_000));
         long now = fixtureClock.get();
         var ledger = store.workerReservations();
         ledger.bindSession(session, "pool", 1, "launcher", "verifier", now + 60_000, now);
@@ -4147,7 +4151,7 @@ class SessionCoordinatorTest {
         try (var gated = useGatedStore()) {
             var key = AgentPoolRegistry.issueKey("pool", "", 1);
             gated.insertAgentPool(new AgentPoolRecord("pool", "Hosted", Map.of(), 1, 1, 1), key.stored(),
-                    new JdbcWorkerReservationStore.Configuration("github-actions", Map.of(), Map.of(), 1, 600_000, null));
+                    new JdbcWorkerReservationStore.Configuration("github-actions", Map.of(), Map.of(), 1, 600_000));
             var clock = useControlledClock(false);
             long start = clock.get();
             String session = newSession(1);

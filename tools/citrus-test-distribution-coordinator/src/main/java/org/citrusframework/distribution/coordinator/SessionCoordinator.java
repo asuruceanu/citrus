@@ -1502,7 +1502,7 @@ public final class SessionCoordinator {
                 .map(k -> new WorkerBinding(poolId, keyId));
     }
 
-    Map<String, Object> exchangeWorkerIdentity(WorkerBinding binding, String reservationId, String assertion) {
+    Map<String, String> exchangeWorkerIdentity(WorkerBinding binding, String reservationId, String assertion) {
         var ledger = store.workerReservations();
         var slot = ledger.outstanding().stream().filter(s -> s.reservation().reservationId().equals(reservationId)
                 && s.reservation().poolId().equals(binding.poolId()) && s.dispatchClaimed() && !s.releaseRequested()
@@ -1516,18 +1516,11 @@ public final class SessionCoordinator {
         });
         var secret = RegistrationKeyCrypto.generateSecret().secretKey();
         long now = now();
-        var revision = ledger.configuration(slot.reservation().poolId(), slot.reservation().configurationRevision());
-        long window = revision.testSandbox().dockerEnabled() ? config.testDockerRegistrationWindowMs() : 60_000L;
         if (!ledger.authorizeRegistration(reservationId, binding.poolId(), identity.handle(), identity.attempt(),
                 org.citrusframework.distribution.auth.SessionService.digest(secret),
-                Math.min(now + window, identity.expiresAt().toEpochMilli()), now)) throw new JdbcBrowserSessionStore.Forbidden();
-        var receipt = new java.util.LinkedHashMap<String, Object>();
-        receipt.put("sessionId", slot.reservation().sessionId());
-        receipt.put("registrationCredential", secret);
-        receipt.put("maxSlotsPerWorker", slot.reservation().settings().getOrDefault("maxSlotsPerWorker", "1"));
-        receipt.put("testSandbox", revision.testSandbox());
-        receipt.put("labels", org.citrusframework.distribution.scheduler.CapabilityMatcher.labels(revision.capabilities()));
-        return receipt;
+                Math.min(now + 60_000, identity.expiresAt().toEpochMilli()), now)) throw new JdbcBrowserSessionStore.Forbidden();
+        return Map.of("sessionId", slot.reservation().sessionId(), "registrationCredential", secret,
+                "maxSlotsPerWorker", slot.reservation().settings().getOrDefault("maxSlotsPerWorker", "1"));
     }
 
     synchronized void reconnectBoundWorker(String connectionId, WorkerBinding binding, WorkerRegisterPayload reg,

@@ -33,7 +33,6 @@ import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.model.CoordinatorEvent;
 import org.citrusframework.distribution.model.ManagedSessionReceipt;
 import org.citrusframework.distribution.model.PartitionRecord;
-import org.citrusframework.distribution.model.TestSandbox;
 import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.model.WorkerDemandRequest;
 import org.citrusframework.distribution.model.WorkerStartupState;
@@ -48,14 +47,13 @@ import static org.citrusframework.distribution.store.JdbcBrowserSessionStore.val
 public final class JdbcWorkerReservationStore {
 
     public record Configuration(String providerId, Map<String, String> capabilities, Map<String, String> settings,
-                                int maxConcurrentWorkers, long registrationTimeoutMs, TestSandbox testSandbox) {
+                                int maxConcurrentWorkers, long registrationTimeoutMs) {
         public Configuration {
             if (providerId == null || providerId.isBlank() || maxConcurrentWorkers < 1 || registrationTimeoutMs < 1) {
                 throw new IllegalArgumentException("Supply a provider, positive limit and timeout");
             }
             capabilities = Map.copyOf(capabilities);
             settings = Map.copyOf(settings);
-            testSandbox = testSandbox == null ? TestSandbox.DEFAULT : testSandbox;
         }
 
         public int maxSlotsPerWorker() {

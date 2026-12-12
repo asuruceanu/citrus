@@ -108,11 +108,11 @@ class WorkerProvisioningRoutesIT extends AccountHttpFixture {
         }
     }
 
-    private String createPool(String[] admin, String capabilities, String sandbox) throws Exception {
+    private String createPool(String[] admin, String capabilities) throws Exception {
         var created = browser("POST", "/api/v1/agent-pools", admin[0], """
-                {"displayName":"Hosted","provisioning":{"providerId":"fake","capabilities":%s,"testSandbox":%s,
+                {"displayName":"Hosted","provisioning":{"providerId":"fake","capabilities":%s,
                   "settings":{},"maxConcurrentWorkers":1}}
-                """.formatted(capabilities, sandbox), json(admin));
+                """.formatted(capabilities), json(admin));
         assertThat(created.statusCode()).as(created.body()).isEqualTo(201);
         return DistributionJson.mapper().readTree(created.body()).path("pool").path("poolId").asString();
     }
@@ -122,23 +122,27 @@ class WorkerProvisioningRoutesIT extends AccountHttpFixture {
                 admin[0], "").body()).path("revision").asLong();
     }
 
-    private String binding(String capabilities, String sandbox, long expected) {
+    private String binding(String capabilities, long expected) {
+        return binding(capabilities, 1, expected);
+    }
+
+    private String binding(String capabilities, int slots, long expected) {
         return """
-                {"providerId":"fake","capabilities":%s,"testSandbox":%s,"settings":{},"maxConcurrentWorkers":1,
-                 "expectedRevision":%d}
-                """.formatted(capabilities, sandbox, expected);
+                {"providerId":"fake","capabilities":%s,"settings":{},"maxConcurrentWorkers":1,
+                 "maxSlotsPerWorker":%d,"expectedRevision":%d}
+                """.formatted(capabilities, slots, expected);
     }
 
     @Test
-    void savesCapabilitiesAndSandboxAsANewRevision() throws Exception {
+    void savesCapabilitiesAsANewRevision() throws Exception {
         withFakeProvider(() -> {
             try (var server = new DistributionCoordinatorServer(config())) {
                 server.start();
                 var admin = adminHeaders(server);
-                String poolId = createPool(admin, "{\"os\":\"linux\"}", "{}");
+                String poolId = createPool(admin, "{\"os\":\"linux\"}");
                 long previous = revision(admin, poolId);
                 var saved = browser("PUT", "/api/v1/agent-pools/" + poolId + "/provisioning", admin[0],
-                        binding("{\"os\":\"linux\",\"docker\":\"true\"}", "{\"docker\":\"isolated\"}", previous), json(admin));
+                        binding("{\"os\":\"linux\",\"docker\":\"true\"}", previous), json(admin));
                 assertThat(saved.statusCode()).as(saved.body()).isEqualTo(200);
                 var view = DistributionJson.mapper().readTree(browser("GET",
                         "/api/v1/agent-pools/" + poolId + "/provisioning", admin[0], "").body());
@@ -146,7 +150,6 @@ class WorkerProvisioningRoutesIT extends AccountHttpFixture {
                 var configuration = view.path("configuration");
                 assertThat(configuration.path("capabilities").path("os").asString()).isEqualTo("linux");
                 assertThat(configuration.path("capabilities").path("docker").asString()).isEqualTo("true");
-                assertThat(configuration.path("testSandbox").path("network").asString()).isEqualTo("outbound");
                 var summary = DistributionJson.mapper().readTree(browser("GET", "/api/v1/agent-pools/" + poolId,
                         admin[0], "").body()).path("pool").path("capabilities");
                 assertThat(summary.size()).isEqualTo(2);
@@ -158,127 +161,89 @@ class WorkerProvisioningRoutesIT extends AccountHttpFixture {
     }
 
     @Test
-    void rejectsOutOfRangeSandboxValuesWithTheirOwnMessage() throws Exception {
+    void acceptsDockerCapabilityWithTwoSlots() throws Exception {
         withFakeProvider(() -> {
             try (var server = new DistributionCoordinatorServer(config())) {
                 server.start();
                 var admin = adminHeaders(server);
-                String poolId = createPool(admin, "{\"os\":\"linux\"}", "{}");
+                String poolId = createPool(admin, "{\"os\":\"linux\"}");
                 long revision = revision(admin, poolId);
                 String path = "/api/v1/agent-pools/" + poolId + "/provisioning";
-                var memory = browser("PUT", path, admin[0],
-                        binding("{\"os\":\"linux\"}", "{\"memoryMb\":100}", revision), json(admin));
-                assertThat(memory.statusCode()).as(memory.body()).isEqualTo(400);
-                assertThat(memory.body()).contains("testSandbox.memoryMb must be between 512 and 65536")
-                        .doesNotContain("Cannot construct", "at org.");
-                var docker = browser("PUT", path, admin[0],
-                        binding("{\"os\":\"linux\"}", "{\"docker\":\"host\"}", revision), json(admin));
-                assertThat(docker.statusCode()).as(docker.body()).isEqualTo(400);
-                assertThat(docker.body()).contains("testSandbox.docker must be one of off, isolated")
-                        .doesNotContain("Cannot construct", "at org.");
+                String body = binding("{\"docker\":\"true\"}", 2, revision);
+                for (String target : List.of(path + "/validate", "/api/v1/provisioning/validate")) {
+                    var check = browser("POST", target, admin[0], body, json(admin));
+                    assertThat(check.statusCode()).as(target + ": " + check.body()).isEqualTo(200);
+                }
+                var save = browser("PUT", path, admin[0], body, json(admin));
+                assertThat(save.statusCode()).as(save.body()).isEqualTo(200);
+                var view = DistributionJson.mapper().readTree(browser("GET", path, admin[0], "").body());
+                assertThat(view.path("revision").asLong()).isEqualTo(revision + 1);
+                assertThat(view.path("configuration").path("capabilities").path("docker").asString()).isEqualTo("true");
+                assertThat(view.path("configuration").path("settings").path("maxSlotsPerWorker").asString()).isEqualTo("2");
             }
             return null;
         });
     }
 
     @Test
-    void checkRunsTheSameCapabilityAndSandboxValidationAsSave() throws Exception {
+    void ignoresLegacyTestSandboxInProvisioning() throws Exception {
         withFakeProvider(() -> {
             try (var server = new DistributionCoordinatorServer(config())) {
                 server.start();
                 var admin = adminHeaders(server);
-                String poolId = createPool(admin, "{\"os\":\"linux\"}", "{}");
+                String poolId = createPool(admin, "{\"os\":\"linux\"}");
                 long revision = revision(admin, poolId);
-                String path = "/api/v1/agent-pools/" + poolId + "/provisioning/validate";
-                var check = browser("POST", path, admin[0],
-                        binding("{\"docker\":\"true\"}", "{\"docker\":\"off\"}", revision), json(admin));
-                assertThat(check.statusCode()).as(check.body()).isEqualTo(400);
-                assertThat(check.body()).contains("Turn on Docker for tests to declare docker");
-                var memory = browser("POST", path, admin[0],
-                        binding("{\"os\":\"linux\"}", "{\"memoryMb\":100}", revision), json(admin));
-                assertThat(memory.statusCode()).as(memory.body()).isEqualTo(400);
-                assertThat(memory.body()).contains("testSandbox.memoryMb must be between 512 and 65536");
+                String path = "/api/v1/agent-pools/" + poolId + "/provisioning";
+                String body = binding("{\"os\":\"linux\"}", revision)
+                        .replace("\"settings\"", "\"testSandbox\":{\"docker\":\"isolated\"},\"settings\"");
+                assertThat(body).contains("testSandbox");
+                var save = browser("PUT", path, admin[0], body, json(admin));
+                assertThat(save.statusCode()).as(save.body()).isEqualTo(200);
+                var view = browser("GET", path, admin[0], "");
+                assertThat(view.body()).doesNotContain("testSandbox");
             }
             return null;
         });
     }
 
     @Test
-    void draftCheckValidatesAnEmptyCapabilitySetAgainstTheSandbox() throws Exception {
+    void rejectsWorkerReportedKeysInPoolCapabilities() throws Exception {
+        withFakeProvider(() -> {
+            try (var server = new DistributionCoordinatorServer(config())) {
+                server.start();
+                var admin = adminHeaders(server);
+                String poolId = createPool(admin, "{\"os\":\"linux\"}");
+                long revision = revision(admin, poolId);
+                String path = "/api/v1/agent-pools/" + poolId + "/provisioning";
+                String body = binding("{\"jdk\":\"21\"}", revision);
+                for (var request : List.of(List.of("PUT", path), List.of("POST", path + "/validate"),
+                        List.of("POST", "/api/v1/provisioning/validate"))) {
+                    var rejected = browser(request.get(0), request.get(1), admin[0], body, json(admin));
+                    assertThat(rejected.statusCode()).as(request + ": " + rejected.body()).isEqualTo(400);
+                    assertThat(rejected.body())
+                            .contains("jdk and citrus.workspace.* are reported by the worker image; remove jdk");
+                }
+                assertThat(revision(admin, poolId)).isEqualTo(revision);
+            }
+            return null;
+        });
+    }
+
+    @Test
+    void draftCheckOfAnUnknownPoolIsRejected() throws Exception {
         withFakeProvider(() -> {
             try (var server = new DistributionCoordinatorServer(config())) {
                 server.start();
                 var admin = adminHeaders(server);
                 String body = """
-                        {"providerId":"fake","testSandbox":{"docker":"isolated"},"settings":{},"maxConcurrentWorkers":1}
+                        {"providerId":"fake","settings":{},"maxConcurrentWorkers":1}
                         """;
                 var draft = browser("POST", "/api/v1/provisioning/validate", admin[0], body, json(admin));
-                assertThat(draft.statusCode()).as(draft.body()).isEqualTo(400);
-                assertThat(draft.body()).contains("Declare docker when Docker for tests is on");
+                assertThat(draft.statusCode()).as(draft.body()).isEqualTo(200);
                 var unknown = browser("POST", "/api/v1/agent-pools/missing-pool/provisioning/validate", admin[0],
                         body, json(admin));
                 assertThat(unknown.statusCode()).as(unknown.body()).isEqualTo(400);
                 assertThat(unknown.body()).contains("Unknown worker pool: missing-pool");
-            }
-            return null;
-        });
-    }
-
-    @Test
-    void dockerForTestsRunsOnePartitionPerWorker() throws Exception {
-        withFakeProvider(() -> {
-            try (var server = new DistributionCoordinatorServer(config())) {
-                server.start();
-                var admin = adminHeaders(server);
-                String poolId = createPool(admin, "{\"os\":\"linux\"}", "{}");
-                long revision = revision(admin, poolId);
-                String body = """
-                        {"providerId":"fake","capabilities":{"docker":"true"},"testSandbox":{"docker":"isolated"},
-                         "settings":{},"maxConcurrentWorkers":1,"maxSlotsPerWorker":2,"expectedRevision":%d}
-                        """.formatted(revision);
-                String path = "/api/v1/agent-pools/" + poolId + "/provisioning";
-                for (String target : List.of(path + "/validate", "/api/v1/provisioning/validate")) {
-                    var check = browser("POST", target, admin[0], body, json(admin));
-                    assertThat(check.statusCode()).as(target + ": " + check.body()).isEqualTo(400);
-                    assertThat(check.body())
-                            .contains("Docker for tests runs one partition per worker; set slots per worker to 1");
-                }
-                var save = browser("PUT", path, admin[0], body, json(admin));
-                assertThat(save.statusCode()).as(save.body()).isEqualTo(400);
-                assertThat(save.body()).contains("Docker for tests runs one partition per worker; set slots per worker to 1");
-                assertThat(revision(admin, poolId)).isEqualTo(revision);
-                var oneSlot = browser("PUT", path, admin[0], body.replace("\"maxSlotsPerWorker\":2",
-                        "\"maxSlotsPerWorker\":1"), json(admin));
-                assertThat(oneSlot.statusCode()).as(oneSlot.body()).isEqualTo(200);
-            }
-            return null;
-        });
-    }
-
-    @Test
-    void rejectsInconsistentDockerSettings() throws Exception {
-        withFakeProvider(() -> {
-            try (var server = new DistributionCoordinatorServer(config())) {
-                server.start();
-                var admin = adminHeaders(server);
-                String poolId = createPool(admin, "{\"os\":\"linux\"}", "{}");
-                long revision = revision(admin, poolId);
-                String path = "/api/v1/agent-pools/" + poolId + "/provisioning";
-                var offWithDocker = browser("PUT", path, admin[0],
-                        binding("{\"docker\":\"true\"}", "{\"docker\":\"off\"}", revision), json(admin));
-                assertThat(offWithDocker.statusCode()).isEqualTo(400);
-                assertThat(offWithDocker.body()).contains("Turn on Docker for tests to declare docker");
-                var onWithout = browser("PUT", path, admin[0],
-                        binding("{\"os\":\"linux\"}", "{\"docker\":\"isolated\"}", revision), json(admin));
-                assertThat(onWithout.statusCode()).isEqualTo(400);
-                assertThat(onWithout.body()).contains("Declare docker when Docker for tests is on");
-                var jdk = browser("PUT", path, admin[0], binding("{\"jdk\":\"21\"}", "{}", revision), json(admin));
-                assertThat(jdk.statusCode()).isEqualTo(400);
-                assertThat(jdk.body()).contains("reported by the worker image");
-                var memory = browser("PUT", path, admin[0],
-                        binding("{\"memoryMb\":\"8192\"}", "{\"memoryMb\":4096}", revision), json(admin));
-                assertThat(memory.statusCode()).isEqualTo(400);
-                assertThat(memory.body()).contains("exceeds the test sandbox memory");
             }
             return null;
         });
@@ -290,7 +255,7 @@ class WorkerProvisioningRoutesIT extends AccountHttpFixture {
             try (var server = new DistributionCoordinatorServer(config())) {
                 server.start();
                 var admin = adminHeaders(server);
-                String poolId = createPool(admin, "{\"os\":\"linux\"}", "{}");
+                String poolId = createPool(admin, "{\"os\":\"linux\"}");
                 String path = "/api/v1/agent-pools/" + poolId;
                 var changed = browser("PUT", path, admin[0],
                         "{\"displayName\":\"Hosted\",\"capabilities\":{\"os\":\"linux\",\"gpu\":\"yes\"}}", json(admin));

@@ -17,7 +17,7 @@
 package org.citrusframework.distribution.coordinator;
 
 import org.citrusframework.distribution.config.DistributionJson;
-import org.citrusframework.distribution.model.TestSandbox;
+import org.citrusframework.distribution.store.JdbcWorkerReservationStore.Configuration;
 import org.junit.jupiter.api.Test;
 import tools.jackson.core.JacksonException;
 
@@ -26,22 +26,27 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class RequestJsonTest {
 
+    private static final String INVALID =
+            "{\"providerId\":\"fake\",\"capabilities\":{},\"settings\":{},\"maxConcurrentWorkers\":0,\"registrationTimeoutMs\":1}";
+    private static final String VALID =
+            "{\"providerId\":\"fake\",\"capabilities\":{},\"settings\":{},\"maxConcurrentWorkers\":1,\"registrationTimeoutMs\":1}";
+
     @Test
     void requestBodyReportsTheRecordsOwnValidationMessage() {
-        assertThatThrownBy(() -> RequestJson.parse("{\"memoryMb\":100}", TestSandbox.class))
+        assertThatThrownBy(() -> RequestJson.parse(INVALID, Configuration.class))
                 .isExactlyInstanceOf(IllegalArgumentException.class)
-                .hasMessage("testSandbox.memoryMb must be between 512 and 65536");
+                .hasMessage("Supply a provider, positive limit and timeout");
     }
 
     @Test
     void requestBodyKeepsMalformedJsonAsAParseFailure() {
-        assertThatThrownBy(() -> RequestJson.parse("{", TestSandbox.class)).isInstanceOf(JacksonException.class);
+        assertThatThrownBy(() -> RequestJson.parse("{", Configuration.class)).isInstanceOf(JacksonException.class);
     }
 
     @Test
     void storedColumnsAreNotUnwrapped() {
-        assertThatThrownBy(() -> DistributionJson.fromJson("{\"memoryMb\":100}", TestSandbox.class))
+        assertThatThrownBy(() -> DistributionJson.fromJson(INVALID, Configuration.class))
                 .isInstanceOf(JacksonException.class);
-        assertThat(DistributionJson.fromJson("{\"memoryMb\":1024}", TestSandbox.class).memoryMb()).isEqualTo(1024);
+        assertThat(DistributionJson.fromJson(VALID, Configuration.class).maxConcurrentWorkers()).isEqualTo(1);
     }
 }
