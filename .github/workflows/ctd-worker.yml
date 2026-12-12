@@ -47,6 +47,8 @@ jobs:
       CTD_IMAGE: ghcr.io/asuruceanu/ctd-worker@sha256:ae7de21638f21bf12ab796c923b7bd140cb5fbc549d997064e4a68e9d5638a46
     steps:
       - name: Check out the Docker action
+        if: vars.CTD_TEST_DOCKER == 'true'
+        id: checkout
         uses: actions/checkout@v6
         with:
           sparse-checkout: .github/actions/ctd-test-docker
@@ -123,14 +125,22 @@ jobs:
       - name: Run the packaged supervisor
         env:
           CAPABILITIES: ${{ vars.CTD_WORKER_CAPABILITIES }}
-          TEST_DOCKER: ${{ vars.CTD_TEST_DOCKER }}
+          TEST_DOCKER: ${{ vars.CTD_TEST_DOCKER == 'true' }}
           TEST_DOCKER_SOCKET: ${{ steps.docker.outputs.socket }}
         run: |
           set -euo pipefail
           root="$RUNNER_TEMP/ctd-supervisor"
           trap 'sudo rm -rf -- "$root"' EXIT
           sudo chown -R 10001:10001 "$root"
-          capabilities="$CAPABILITIES"
+          capabilities=""
+          IFS=',' read -r -a declared <<< "$CAPABILITIES"
+          for entry in ${declared[@]+"${declared[@]}"}; do
+            if [[ "$entry" =~ ^[[:space:]]*docker([[:space:]]*=.*)?[[:space:]]*$ ]]; then
+              echo "::warning::Ignoring the docker capability in CTD_WORKER_CAPABILITIES; the workflow declares it when CTD_TEST_DOCKER is true"
+            elif [ -n "$entry" ]; then
+              capabilities="${capabilities:+$capabilities,}$entry"
+            fi
+          done
           docker_args=()
           if [ "$TEST_DOCKER" = true ]; then
             capabilities="${capabilities:+$capabilities,}docker"
@@ -147,7 +157,7 @@ jobs:
             -e CITRUS_DIST_COORDINATOR_URL="$CTD_ORIGIN" -e CITRUS_DIST_WORKER_MAX_SLOTS \
             -e CITRUS_DIST_WORKER_CAPABILITIES="$capabilities" "$CTD_IMAGE"
       - name: Remove the test Docker
-        if: always() && vars.CTD_TEST_DOCKER == 'true'
+        if: always() && vars.CTD_TEST_DOCKER == 'true' && steps.checkout.outcome == 'success'
         uses: ./.github/actions/ctd-test-docker
         with:
           command: stop

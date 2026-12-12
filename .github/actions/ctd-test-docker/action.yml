@@ -1,16 +1,19 @@
+# ---------------------------------------------------------------------------
+# Copyright the original author or authors.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#    http://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-#
+# ---------------------------------------------------------------------------
+
 
 name: CTD test Docker
 description: >-
@@ -44,8 +47,8 @@ runs:
         CHECK_IMAGE: busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
       run: |
         set -euo pipefail
-        [[ "$NETWORK" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]
-        [[ "$WORK_DIR" =~ ^/[A-Za-z0-9_./-]+$ ]]
+        [[ "$NETWORK" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || { echo "::error::Invalid test Docker network name"; exit 1; }
+        [[ "$WORK_DIR" =~ ^/[A-Za-z0-9_./-]+$ ]] || { echo "::error::Invalid test Docker work folder"; exit 1; }
         name=ctd-test-docker
         docker network create "$NETWORK"
         docker run -d --name "$name" --network "$NETWORK" --network-alias test-docker \
@@ -55,15 +58,21 @@ runs:
           --mount "type=bind,src=$WORK_DIR,dst=$WORK_DIR" \
           --mount type=volume,src=ctd-test-docker-data,dst=/home/rootless/.local/share/docker \
           "$DOCKER_IMAGE"
+        deadline=$((SECONDS + 120))
+        # Every probe is bounded by the time left, so the deadline holds even when a probe hangs.
+        probe() {
+          local left=$((deadline - SECONDS))
+          (( left > 0 )) || return 1
+          timeout "$left" "$@"
+        }
         # The daemon's own listening socket is read from its command line, not assumed.
         socket() {
-          docker exec "$name" sh -c 'for p in $(pidof dockerd); do tr "\0" "\n" < "/proc/$p/cmdline"; done' 2>/dev/null \
+          probe docker exec "$name" sh -c 'for p in $(pidof dockerd); do tr "\0" "\n" < "/proc/$p/cmdline"; done' 2>/dev/null \
             | sed -n 's|^--host=unix://||p' | head -n 1
         }
-        deadline=$((SECONDS + 120))
         until sock=$(socket) && [ -n "$sock" ] \
-            && docker exec -e "DOCKER_HOST=unix://$sock" "$name" docker info > /dev/null 2>&1 \
-            && docker exec -e "DOCKER_HOST=unix://$sock" "$name" docker run --rm "$CHECK_IMAGE" true > /dev/null 2>&1; do
+            && probe docker exec -e "DOCKER_HOST=unix://$sock" "$name" docker info > /dev/null 2>&1 \
+            && probe docker exec -e "DOCKER_HOST=unix://$sock" "$name" docker run --rm "$CHECK_IMAGE" true > /dev/null 2>&1; do
           if (( SECONDS >= deadline )); then
             echo "::error::The test Docker did not become ready within 120 seconds"
             docker logs "$name" || true
@@ -71,6 +80,7 @@ runs:
           fi
           sleep 2
         done
+        [[ "$sock" =~ ^/[A-Za-z0-9_./-]+$ ]] || { echo "::error::Unexpected test Docker socket path"; exit 1; }
         echo "socket=$sock" >> "$GITHUB_OUTPUT"
     - name: Stop rootless Docker
       if: inputs.command == 'stop'
