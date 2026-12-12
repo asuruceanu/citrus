@@ -39,86 +39,65 @@ test('defaults to one execution slot and edits a saved two-slot pool', () => {
   expect(binding.maxSlotsPerWorker).toBe(1);
 });
 
-test('replaces the runner profile with capabilities and a test sandbox', () => {
+test('provisioning has capabilities and no test sandbox', () => {
   const binding = draftBinding(provider, {}, {team:'payments'});
   expect(binding).not.toHaveProperty('runnerProfile');
   expect(binding.capabilities).toEqual({team:'payments'});
-  expect(binding.testSandbox).toEqual({docker:'off', network:'none', memoryMb:4096, dockerMemoryMb:6144, pidsLimit:512, tmpMb:3072});
+  expect(binding).not.toHaveProperty('testSandbox');
   const root = render({binding})();
   expect(root.querySelector('select[name=runnerProfile]')).toBeNull();
   const capabilityField = root.querySelector('input[name=capabilities]');
   expect(capabilityField.value).toBe('team=payments');
   expect(root.querySelector('label[for="' + capabilityField.id + '"]').textContent).toBe('Worker capabilities');
-  const sandbox = [...root.querySelectorAll('fieldset')].find(set => set.querySelector('legend').textContent === 'Test sandbox');
-  expect(sandbox.querySelector('select[name="testSandbox.docker"]').value).toBe('off');
-  expect(sandbox.querySelector('select[name="testSandbox.network"]').value).toBe('none');
-  for (const [name, min, max, value] of [['memoryMb', 512, 65536, 4096], ['dockerMemoryMb', 512, 65536, 6144],
-    ['pidsLimit', 64, 32768, 512], ['tmpMb', 256, 65536, 3072]]) {
-    const input = sandbox.querySelector('input[name="testSandbox.' + name + '"]');
-    expect(input.type).toBe('number');
-    expect([input.min, input.max, input.value]).toEqual([String(min), String(max), String(value)]);
-    expect(root.querySelector('#' + input.getAttribute('aria-describedby')).textContent).not.toBe('');
-  }
-  const memory = sandbox.querySelector('input[name="testSandbox.memoryMb"]');
-  memory.value = '8192';
-  memory.dispatchEvent(new Event('input'));
-  expect(binding.testSandbox.memoryMb).toBe(8192);
+  expect(root.querySelector('#' + capabilityField.getAttribute('aria-describedby')).textContent)
+    .toContain("The worker image reports jdk and citrus.workspace.* itself. Declare docker when the workers' launcher provides Docker.");
+  expect([...root.querySelectorAll('legend')].map(legend => legend.textContent)).toEqual(['Provider connection', 'Worker limits']);
+  expect(root.querySelector('[name^="testSandbox."]')).toBeNull();
+  expect(root.textContent).not.toMatch(/Docker for tests/);
 });
 
-test('turning Docker on adds the docker capability and forces outbound', () => {
-  const state = {binding: draftBinding(provider, {}, {team:'payments'})};
+test('ignores a legacy test sandbox and does not send it back', () => {
+  const binding = draftBinding(provider, {configuration:{capabilities:{docker:'true'}, testSandbox:{docker:'isolated'}}});
+  expect(binding.capabilities).toEqual({docker:'true'});
+  expect(binding).not.toHaveProperty('testSandbox');
+  const state = {binding: draftBinding(provider, {})};
   const root = render(state);
-  const docker = () => root().querySelector('select[name="testSandbox.docker"]');
-  const network = () => root().querySelector('select[name="testSandbox.network"]');
-  docker().value = 'isolated';
-  docker().dispatchEvent(new Event('change'));
-  expect(state.binding.capabilities).toEqual({team:'payments', docker:'true'});
-  expect(state.binding.testSandbox.network).toBe('outbound');
-  expect(network().value).toBe('outbound');
-  expect(network().disabled).toBe(true);
-  expect(root().querySelector('#' + network().getAttribute('aria-describedby')).textContent)
-    .toMatch(/tests with Docker always have network access/i);
-  docker().value = 'off';
-  docker().dispatchEvent(new Event('change'));
-  expect(state.binding.capabilities).toEqual({team:'payments'});
-  expect(state.binding.testSandbox.network).toBe('none');
-  expect(network().disabled).toBe(false);
+  const select = root().querySelector('select[name=providerId]');
+  expect(select).not.toBeNull();
+  select.dispatchEvent(new Event('change'));
+  expect(state.binding).not.toHaveProperty('testSandbox');
 });
 
-test('restores saved capabilities and sandbox', () => {
-  const binding = draftBinding(provider, {configuration:{capabilities:{team:'payments'}, testSandbox:{docker:'off', memoryMb:6144}}},
-    {ignored:'true'});
-  expect(binding.capabilities.team).toBe('payments');
-  expect(binding.capabilities).not.toHaveProperty('ignored');
-  expect(binding.testSandbox.memoryMb).toBe(6144);
-  expect(binding.testSandbox.pidsLimit).toBe(512);
+test('two slots stay selectable with the docker capability', () => {
+  const binding = draftBinding(provider, {configuration:{capabilities:{docker:'true'}, settings:{maxSlotsPerWorker:'2'}}});
+  const root = render({binding, errors:{}})();
+  const slots = root.querySelector('select[name="maxSlotsPerWorker"]');
+  expect([...slots.options].map(option => option.value)).toEqual(['1', '2']);
+  expect(slots.value).toBe('2');
+  expect(slots.hasAttribute('aria-invalid')).toBe(false);
+  expect(binding.capabilities).toEqual({docker:'true'});
 });
 
-test('associates server rejections with the capability and test sandbox fields', () => {
+test('restores saved capabilities', () => {
+  const binding = draftBinding(provider, {configuration:{capabilities:{team:'payments'}}}, {ignored:'true'});
+  expect(binding.capabilities).toEqual({team:'payments'});
+});
+
+test('associates server rejections with the capability field', () => {
   expect(fieldError('jdk and citrus.workspace.* are reported by the worker image; remove jdk')).toBe('capabilities');
-  expect(fieldError('Turn on Docker for tests to declare docker')).toBe('capabilities');
-  expect(fieldError('Declare docker when Docker for tests is on')).toBe('capabilities');
-  expect(fieldError('docker must be true')).toBe('capabilities');
-  expect(fieldError('memoryMb=8192 exceeds the test sandbox memory (4096 MB)')).toBe('capabilities');
   expect(fieldError("Invalid capability key 'a b'")).toBe('capabilities');
-  expect(fieldError('testSandbox.pidsLimit must be between 64 and 32768')).toBe('testSandbox.pidsLimit');
   expect(fieldError('Invalid provider settings: {}')).toBeNull();
-  const binding = draftBinding(provider);
-  const root = render({binding, errors:{'testSandbox.pidsLimit':'testSandbox.pidsLimit must be between 64 and 32768'}})();
-  const pids = root.querySelector('input[name="testSandbox.pidsLimit"]');
-  expect(pids.getAttribute('aria-invalid')).toBe('true');
-  expect(root.querySelector('#' + pids.getAttribute('aria-describedby')).textContent).toContain('between 64 and 32768');
+  expect(fieldError('testSandbox.pidsLimit must be between 64 and 32768')).toBeNull();
 });
 
-test('associates the one-partition rule of Docker for tests with the slots per worker field', () => {
-  const message = 'Docker for tests runs one partition per worker; set slots per worker to 1';
+test('associates the slots rejection with the slots per worker field', () => {
+  const message = 'maxSlotsPerWorker must be 1 or 2';
   expect(fieldError(message)).toBe('maxSlotsPerWorker');
-  expect(fieldError('maxSlotsPerWorker must be 1 or 2')).toBe('maxSlotsPerWorker');
   const binding = draftBinding(provider);
   const root = render({binding, errors:{maxSlotsPerWorker:message}})();
   const slots = root.querySelector('select[name="maxSlotsPerWorker"]');
   expect(slots.getAttribute('aria-invalid')).toBe('true');
-  expect(root.querySelector('#' + slots.getAttribute('aria-describedby')).textContent).toContain('one partition per worker');
+  expect(root.querySelector('#' + slots.getAttribute('aria-describedby')).textContent).toContain('must be 1 or 2');
 });
 
 test('reports the origins recorded with the observation', () => {
