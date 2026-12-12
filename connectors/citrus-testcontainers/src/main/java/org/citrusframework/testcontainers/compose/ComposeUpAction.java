@@ -16,11 +16,17 @@
 
 package org.citrusframework.testcontainers.compose;
 
+import java.lang.reflect.Field;
 import java.time.Duration;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
 
+import org.citrusframework.TestResource;
+import org.citrusframework.TestResourceAware;
 import org.citrusframework.api.actions.testcontainers.TestcontainersComposeUpActionBuilder;
 import org.citrusframework.context.TestContext;
 import org.citrusframework.exceptions.CitrusRuntimeException;
@@ -29,6 +35,7 @@ import org.citrusframework.spi.Resources;
 import org.citrusframework.testcontainers.TestContainersSettings;
 import org.citrusframework.testcontainers.actions.AbstractTestcontainersAction;
 import org.citrusframework.testcontainers.actions.TestcontainersActionBuilder;
+import org.citrusframework.testcontainers.actions.TestcontainersResource;
 import org.citrusframework.util.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -40,7 +47,7 @@ import org.testcontainers.utility.Base58;
 
 import static org.citrusframework.testcontainers.TestcontainersHelper.getEnvVarName;
 
-public class ComposeUpAction extends AbstractTestcontainersAction {
+public class ComposeUpAction extends AbstractTestcontainersAction implements TestResourceAware {
 
     private final ComposeContainer container;
     private final String containerName;
@@ -48,6 +55,9 @@ public class ComposeUpAction extends AbstractTestcontainersAction {
     private final boolean autoRemoveResources;
 
     private final Map<String, Integer> exposedServices;
+
+    /** Resources of the service containers started by this action, exposed to the test report */
+    private final List<TestResource> resources = new CopyOnWriteArrayList<>();
 
     private final TestcontainersActionBuilder testcontainers = new TestcontainersActionBuilder();
 
@@ -67,6 +77,18 @@ public class ComposeUpAction extends AbstractTestcontainersAction {
     public void doExecute(TestContext context) {
         container.start();
 
+        Map<String, ContainerState> discoveredServices = discoverServiceContainers();
+        if (!discoveredServices.isEmpty()) {
+            discoveredServices.forEach((instanceName, serviceContainer) ->
+                    resources.add(new TestcontainersResource(instanceName.replaceFirst("[-_]\\d+$", ""), serviceContainer)));
+        } else {
+            for (String serviceName : exposedServices.keySet()) {
+                container.getContainerByServiceName(serviceName)
+                        .ifPresent(serviceContainer -> resources.add(new TestcontainersResource(serviceName, serviceContainer)));
+            }
+        }
+        ComposeDownAction.registerResources(context, container, resources);
+
         if (containerName != null && !context.getReferenceResolver().isResolvable(containerName)) {
             context.getReferenceResolver().bind(containerName, container);
         }
@@ -79,6 +101,47 @@ public class ComposeUpAction extends AbstractTestcontainersAction {
                     .down()
                     .container(container));
         }
+    }
+
+    @Override
+    public List<TestResource> getTestResources() {
+        return List.copyOf(resources);
+    }
+
+    /**
+     * Reads Testcontainers' internal service map when available. Any reflection failure falls back to
+     * the public exposed-service lookup, without affecting compose startup or shutdown.
+     */
+    private Map<String, ContainerState> discoverServiceContainers() {
+        Map<String, ContainerState> discovered = new LinkedHashMap<>();
+        try {
+            Field delegateField = ComposeContainer.class.getDeclaredField("composeDelegate");
+            if (!delegateField.trySetAccessible()) {
+                return Map.of();
+            }
+            Object delegate = delegateField.get(container);
+            if (delegate == null) {
+                return Map.of();
+            }
+
+            Class<?> delegateType = Class.forName("org.testcontainers.containers.ComposeDelegate");
+            Field servicesField = delegateType.getDeclaredField("serviceInstanceMap");
+            if (!servicesField.trySetAccessible()) {
+                return Map.of();
+            }
+            Object services = servicesField.get(delegate);
+            if (services instanceof Map<?, ?> serviceMap) {
+                serviceMap.forEach((instanceName, serviceContainer) -> {
+                    if (instanceName instanceof String name && serviceContainer instanceof ContainerState state) {
+                        discovered.put(name, state);
+                    }
+                });
+            }
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+            logger.debug("Unable to discover all compose services; using exposed services only", e);
+            return Map.of();
+        }
+        return discovered;
     }
 
     /**

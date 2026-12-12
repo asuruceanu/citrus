@@ -16,9 +16,12 @@
 
 package org.citrusframework.camel.actions;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.Collectors;
 
 import org.citrusframework.context.TestContext;
 import org.citrusframework.exceptions.CitrusRuntimeException;
@@ -37,6 +40,10 @@ public class CamelIntegrationExitWatcher {
     private static final Logger logger = LoggerFactory.getLogger(CamelIntegrationExitWatcher.class);
 
     static final String CONTEXT_VARIABLE = "citrus:integration-exit-watcher";
+
+    private static final String CAUSED_BY_PREFIX = "Caused by:";
+
+    private static final int TAIL_LINES = 20;
 
     private final Map<String, CompletableFuture<?>> watched = new ConcurrentHashMap<>();
 
@@ -113,37 +120,73 @@ public class CamelIntegrationExitWatcher {
     static String extractErrorDetail(ProcessAndOutput pao) {
         try {
             String output = pao.getOutput();
-            if (output == null || output.isBlank()) {
-                return "";
-            }
-
-            String[] lines = output.split("\\R");
-
-            String lastCausedBy = null;
-            for (String line : lines) {
-                String trimmed = line.trim();
-                if (trimmed.startsWith("Caused by:")) {
-                    lastCausedBy = trimmed;
-                }
-            }
+            String lastCausedBy = extractLastCausedBy(output);
             if (lastCausedBy != null) {
-                return lastCausedBy.substring("Caused by: ".length()).trim();
+                return lastCausedBy;
             }
 
-            int tailStart = Math.max(0, lines.length - 20);
-            StringBuilder tail = new StringBuilder();
-            for (int i = tailStart; i < lines.length; i++) {
-                if (!lines[i].isBlank()) {
-                    if (!tail.isEmpty()) {
-                        tail.append(" | ");
-                    }
-                    tail.append(lines[i].trim());
-                }
-            }
-            return tail.toString();
+            return tail(output, TAIL_LINES).stream()
+                    .map(String::trim)
+                    .filter(line -> !line.isBlank())
+                    .collect(Collectors.joining(" | "));
         } catch (Exception e) {
             logger.debug("Failed to extract error detail from integration output", e);
             return "";
         }
+    }
+
+    /**
+     * Extracts the text after the {@code Caused by: } prefix of the last such line in the process output.
+     * @param pao the process and its output
+     * @return the last caused by detail or {@code null} when the output has no such line
+     */
+    static String extractLastCausedBy(ProcessAndOutput pao) {
+        return extractLastCausedBy(pao.getOutput());
+    }
+
+    private static String extractLastCausedBy(String output) {
+        if (output == null || output.isBlank()) {
+            return null;
+        }
+
+        String lastCausedBy = null;
+        for (String line : lines(output)) {
+            String trimmed = line.trim();
+            if (trimmed.startsWith(CAUSED_BY_PREFIX)) {
+                lastCausedBy = trimmed;
+            }
+        }
+
+        if (lastCausedBy == null) {
+            return null;
+        }
+
+        return lastCausedBy.substring(CAUSED_BY_PREFIX.length()).trim();
+    }
+
+    /**
+     * Reduces the given output to its last lines. The lines are returned as they are, so every caller
+     * decides how to format them.
+     * @param output the output to reduce
+     * @param lines the maximum number of lines to keep
+     * @return the last lines of the output, never {@code null}
+     */
+    static List<String> tail(String output, int lines) {
+        if (output == null || output.isBlank()) {
+            return List.of();
+        }
+
+        String[] allLines = lines(output);
+        int tailStart = Math.max(0, allLines.length - Math.max(lines, 0));
+
+        List<String> tail = new ArrayList<>();
+        for (int i = tailStart; i < allLines.length; i++) {
+            tail.add(allLines[i]);
+        }
+        return tail;
+    }
+
+    private static String[] lines(String output) {
+        return output.split("\\R");
     }
 }
