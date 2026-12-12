@@ -513,7 +513,8 @@ In a module with both local and remote tests, the Maven test process starts the 
 prepares and submits remote partitions. Worker execution can continue alongside the local tests once a worker
 accepts a partition.
 
-The first accepted remote submission starts the pool's registration clock (ten minutes by default).
+The first accepted remote submission starts the pool's registration clock (ten minutes by default, the pool's registration timeout for its workers as a
+whole; it is separate from the per-worker window after sign-in in <<tools-test-distribution-test-sandbox>>).
 A worker ready before submission can start work immediately. A worker admitted just before the deadline still receives the full execution allowance for that submission.
 If registration expires, Maven reports an infrastructure failure and preserves results already produced locally.
 The Maven extension renews the session lease during the build. The coordinator defaults to a 90-second lease and a five-minute abandonment grace period, configurable with `CITRUS_DIST_SESSION_LEASE_MS` and `CITRUS_DIST_SESSION_ABANDONMENT_GRACE_MS`.
@@ -538,9 +539,10 @@ Capabilities are of three kinds:
   worker image measures, such as `arch`, pin that image in the trusted workflow.
 * *Built in.* `jdk` and `citrus.workspace.*` depend on the pinned worker image, so you do not declare them. The
   save refuses them with `jdk and citrus.workspace.* are reported by the worker image; remove <key>`. Each revision
-  keeps the built-in capabilities of its most recently registered worker. Until a worker has registered, the
-  coordinator skips them when it checks a submission, and a mismatch shows up when the worker registers. Afterwards a
-  build that needs a JDK the image lacks is rejected up front (<<tools-test-distribution-requires>>).
+  keeps the built-in capabilities of its most recently registered worker. When the coordinator checks a
+  submission, it compares them with the values of that worker. Without one, it uses the built-ins the revision
+  declares (only a revision saved before the upgrade does). With neither, it skips them, and a mismatch shows up
+  when the first worker registers. Once values exist, a build that needs a JDK the image lacks is rejected up front (<<tools-test-distribution-requires>>).
 * *Labels.* Every other key, such as `team=payments`, is a routing label. No machine can prove a label, so the
   worker repeats the labels it receives from the coordinator.
 
@@ -639,11 +641,12 @@ so Testcontainers tests can start containers, publish ports and pull images.
   until free disk space drops below 2048 MB. The supervisor then removes the images.
 * The worker registers with the coordinator only after the test Docker passed a health check, and then advertises
   `docker=true`. If the engine does not start, the worker exits without registering and the coordinator replaces the
-  reservation under its usual rules. It does not suspend the pool's revision.
+  reservation under its usual rules. A failing engine does not suspend the pool's revision. A worker that registers
+  without a declared capability does, for example `docker` from an image without Docker for tests support.
 * If the test Docker is lost while the worker runs, the worker leaves with exit status 3 and sends no result. The
   coordinator requeues the partition on another worker, up to the retry limit of the session.
-* The engine needs time to start. For a revision with Docker for tests on, the coordinator therefore gives the
-  worker a longer registration window: `testDockerRegistrationWindowMs`, 180000 (three minutes) by default
+* The engine needs time to start. For a revision with Docker for tests on, the coordinator therefore gives each
+  worker a longer window to register after its sign-in (not the pool's registration timeout): `testDockerRegistrationWindowMs`, 180000 (three minutes) by default
   (<<tools-test-distribution-coordinator-env>>). A revision without Docker for tests keeps a window of 60 seconds.
   The sign-in token of the workflow still limits both.
 
@@ -663,9 +666,9 @@ it. *Docker memory (MB)* limits the engine and all the containers it starts toge
 service set a test starts. A partition that starts with free disk below 2048 MB, after the images were removed, fails with a message
 that the runner's disk is nearly full.
 
-NOTE: A new worker image must be pinned in the trusted workflow before pools use it for Docker for tests. A worker
-that does not support the setting does not advertise `docker`, fails the registration check and is handled as a
-faulty worker.
+NOTE: Pin a worker image that supports Docker for tests in the trusted workflow before you turn it on for a pool.
+A worker from an older image does not advertise `docker` while the pool declares it. Its registration fails the
+capability check and the coordinator suspends the pool's revision.
 
 [[tools-test-distribution-requires]]
 === Requiring capabilities for a module's tests
