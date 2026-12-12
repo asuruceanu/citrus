@@ -286,6 +286,38 @@ class HostedPartitionRunnerTest {
     }
 
     @Test
+    void executorEmptiesItsPartitionFolderWithoutFollowingLinks() throws IOException {
+        Path folder = HostedPartitionRunner.createPartitionWork(Files.createDirectory(work.resolve("root")));
+        Path nested = Files.createDirectories(folder.resolve("tmp/cdtmp-1/compose/data"));
+        Files.writeString(nested.resolve("file"), "x");
+        Files.writeString(folder.resolve("top"), "x");
+        Path outside = Files.createDirectory(work.resolve("outside"));
+        Path kept = Files.writeString(outside.resolve("kept"), "x");
+        Files.createSymbolicLink(folder.resolve("tmp/link"), outside);
+        Files.createSymbolicLink(folder.resolve("file-link"), kept);
+
+        HostedPartitionRunner.emptyPartitionWork(folder);
+
+        assertThat(folder).isDirectory().isEmptyDirectory();
+        assertThat(kept).hasContent("x");
+        try (var targets = Files.list(outside)) {
+            assertThat(targets).containsExactly(kept);
+        }
+        // The supervisor then removes the folder itself.
+        HostedPartitionRunner.removePartitionWork(folder);
+        assertThat(folder).doesNotExist();
+    }
+
+    @Test
+    void executorFindsItsPartitionFolderOnlyThroughTheSharedTempDirectory() {
+        assertThat(HostedPartitionRunner.executorPartitionWork("/ctd-work/0123456789abcdef/tmp"))
+                .isEqualTo(PARTITION_WORK);
+        for (String other : Arrays.asList(null, " ", "/tmp", "tmp", "/ctd-work/x/other", "/ctd-work/x/../tmp")) {
+            assertThat(HostedPartitionRunner.executorPartitionWork(other)).as(String.valueOf(other)).isNull();
+        }
+    }
+
+    @Test
     void forkedTempDirectoryLeavesRoomForUnixSocketNames() throws Exception {
         // The longest partition folder, below the longest work directory the executor options accept.
         String longest = "/" + "w".repeat(ExecutorOptions.MAX_WORK_DIR_LENGTH - 1) + "/" + "f".repeat(16);

@@ -153,6 +153,42 @@ class HostedPartitionRunner implements PartitionRunner {
      * in place; it never changes the partition's result.
      */
     static void removePartitionWork(Path folder) {
+        List<String> left = deleteBottomUp(folder, false);
+        if (!left.isEmpty()) {
+            LOG.log(System.Logger.Level.WARNING, "Could not remove partition work folder " + folder + " completely; "
+                    + left.size() + " entries left, first: " + left.getFirst());
+        }
+    }
+
+    /**
+     * Executor side: empties its partition folder, bottom-up without following links, before the executor exits. The
+     * supervisor cannot delete what the executor's user created, so this leaves it only the folder itself and files of
+     * other users, such as those of the launcher's services. Best effort: whatever cannot be deleted stays.
+     */
+    static void emptyPartitionWork(Path folder) {
+        deleteBottomUp(folder, true);
+    }
+
+    /**
+     * The executor's partition folder: the parent of {@code TMPDIR}, which the supervisor sets to the folder's
+     * {@code tmp} only when it mounts a work folder; {@code null} without one.
+     */
+    static Path executorPartitionWork(String tmpdir) {
+        if (tmpdir == null || tmpdir.isBlank()) {
+            return null;
+        }
+        Path tmp = Path.of(tmpdir);
+        return tmp.isAbsolute() && tmp.equals(tmp.normalize()) && tmp.getNameCount() > 1
+                && tmp.getFileName().toString().equals("tmp") ? tmp.getParent() : null;
+    }
+
+    /**
+     * Deletes {@code folder}'s entries, and unless {@code keepFolder} the folder itself, bottom-up without following
+     * links.
+     *
+     * @return the entries that could not be deleted, empty when all are gone
+     */
+    private static List<String> deleteBottomUp(Path folder, boolean keepFolder) {
         List<String> left = new ArrayList<>();
         try {
             Files.walkFileTree(folder, new SimpleFileVisitor<>() {
@@ -170,7 +206,9 @@ class HostedPartitionRunner implements PartitionRunner {
 
                 @Override
                 public FileVisitResult postVisitDirectory(Path directory, IOException failure) {
-                    delete(directory);
+                    if (!keepFolder || !directory.equals(folder)) {
+                        delete(directory);
+                    }
                     return FileVisitResult.CONTINUE;
                 }
 
@@ -185,10 +223,7 @@ class HostedPartitionRunner implements PartitionRunner {
         } catch (IOException failure) {
             left.add(folder + " (" + failure.getClass().getSimpleName() + ")");
         }
-        if (!left.isEmpty()) {
-            LOG.log(System.Logger.Level.WARNING, "Could not remove partition work folder " + folder + " completely; "
-                    + left.size() + " entries left, first: " + left.getFirst());
-        }
+        return left;
     }
 
     Process startExecutor(String name, Path input, Path output, Path partitionWork) throws IOException {
@@ -407,7 +442,22 @@ class HostedPartitionRunner implements PartitionRunner {
             }
         }
         var assignment = DistributionJson.fromJson(Files.readString(input.resolve("assignment.json")), PartitionAssignPayload.class);
-        var config = executorConfig(EXECUTOR_CACHE, System.getenv("TMPDIR"));
+        String tmpdir = System.getenv("TMPDIR");
+        var config = executorConfig(EXECUTOR_CACHE, tmpdir);
+        try {
+            execute(input, output, assignment, config);
+        } finally {
+            // After the result and outputs are written to /outputs; the forked test JVM is gone by now.
+            Path partitionWork = executorPartitionWork(tmpdir);
+            if (partitionWork != null) {
+                emptyPartitionWork(partitionWork);
+            }
+        }
+    }
+
+    /** Runs the assignment in a forked JVM and writes its events, result and timing to {@code output}. */
+    private static void execute(Path input, Path output, PartitionAssignPayload assignment,
+                                DistributionWorkerConfig config) throws IOException {
         try (var cache = openExecutorCache(config);
              var events = Files.newBufferedWriter(output.resolve("events.jsonl"))) {
             PartitionBlobs files = new PartitionBlobs() {
