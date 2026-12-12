@@ -208,7 +208,7 @@ The coordinator gives each pool a unique, stable pool ID; copy it into the worke
 
 A partition runs on a pooled worker only when the worker's advertised capabilities satisfy every requirement of the partition, and the pool's capabilities satisfy every requirement except `jdk` and the `citrus.workspace.*` capabilities. The build adds those to every forked partition, and every worker reports them about itself, so a pool does not need to declare them. Declare everything else a job needs on the pool, for example `docker`: a worker advertising `docker=true` in a pool without `docker` does not get jobs that need Docker. Workers may advertise more capabilities than the pool. Values match regardless of case. Numeric `cpuCores` and `memoryMb` requirements are minimums.
 
-An on-demand pool declares its capabilities in its provisioning settings instead, (<<tools-test-distribution-on-demand-capabilities>>).
+An on-demand pool declares its capabilities in its provisioning settings instead (<<tools-test-distribution-on-demand-capabilities>>).
 
 ==== Split-ahead headroom
 

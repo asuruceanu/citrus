@@ -264,6 +264,8 @@ git commit -m "refactor(ctd): ship the worker image without a Docker engine and 
 
 ### Task 6: The GitHub workflow provides Docker
 
+> **Changed by the author on 2026-12-12, after execution:** the Docker steps were moved inline into `ctd-worker.yml`; `.github/actions/ctd-test-docker`, `.github/workflows/ctd-worker-docker.yml` and `AttachedDockerIT` were removed. See the spec, section 5 and Verification 4.
+
 **Files:**
 - Create: `.github/actions/ctd-test-docker/action.yml` (composite; inputs `command` = `start`|`stop`, `network`, `work-dir`)
 - Modify: `.github/workflows/ctd-worker.yml`
@@ -292,6 +294,8 @@ git commit -m "feat(ctd): provide Docker for tests from the GitHub worker workfl
 ```
 
 ### Task 7: Hosted verification of the workflow's Docker
+
+> **Changed by the author on 2026-12-12, after execution:** the Docker steps were moved inline into `ctd-worker.yml`; `.github/actions/ctd-test-docker`, `.github/workflows/ctd-worker-docker.yml` and `AttachedDockerIT` were removed. See the spec, section 5 and Verification 4.
 
 **Files:**
 - Delete: `.github/workflows/ctd-hosted-sandbox.yml`

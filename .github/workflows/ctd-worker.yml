@@ -36,7 +36,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     permissions:
-      contents: read
       packages: read
       id-token: write
     env:
@@ -45,14 +44,9 @@ jobs:
       CTD_ORIGIN: ${{ vars.CTD_COORDINATOR_ORIGIN }}
       # Copy the reviewed image reference from the worker publication run summary.
       CTD_IMAGE: ghcr.io/asuruceanu/ctd-worker@sha256:ae7de21638f21bf12ab796c923b7bd140cb5fbc549d997064e4a68e9d5638a46
+      TEST_DOCKER_IMAGE: docker:29.9.2-dind-rootless@sha256:ae083cc7de51e7a8e5a597f8fb774ca7914c408a95fc0f1477826a913479518a
+      TEST_DOCKER_CHECK_IMAGE: busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
     steps:
-      - name: Check out the Docker action
-        if: vars.CTD_TEST_DOCKER == 'true'
-        id: checkout
-        uses: actions/checkout@v6
-        with:
-          sparse-checkout: .github/actions/ctd-test-docker
-          persist-credentials: false
       - name: Pull the approved immutable worker image
         env:
           PACKAGE_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -69,11 +63,43 @@ jobs:
       - name: Start the test Docker
         id: docker
         if: vars.CTD_TEST_DOCKER == 'true'
-        uses: ./.github/actions/ctd-test-docker
-        with:
-          command: start
-          network: ctd-${{ inputs.reservation }}
-          work-dir: /ctd-work
+        # A rootless Docker service container for the tests. It mounts neither the runner's
+        # Docker socket nor any supervisor file, and uses only the approved engine flags.
+        run: |
+          set -euo pipefail
+          docker network create "ctd-$RESERVATION"
+          docker run -d --name ctd-test-docker --network "ctd-$RESERVATION" --network-alias test-docker \
+            --security-opt=seccomp=unconfined --security-opt=apparmor=unconfined --security-opt=systempaths=unconfined \
+            --device=/dev/fuse --device=/dev/net/tun \
+            --env DOCKER_TLS_CERTDIR= \
+            --mount type=bind,src=/ctd-work,dst=/ctd-work \
+            --mount type=volume,src=ctd-test-docker-data,dst=/home/rootless/.local/share/docker \
+            "$TEST_DOCKER_IMAGE"
+          deadline=$((SECONDS + 120))
+          # Every probe is bounded by the time left, so the deadline holds even when a probe hangs.
+          probe() {
+            local left=$((deadline - SECONDS))
+            (( left > 0 )) || return 1
+            timeout "$left" "$@"
+          }
+          # The daemon's own listening socket is read from its command line, not assumed.
+          socket() {
+            # shellcheck disable=SC2016 # expanded by the shell inside the service container
+            probe docker exec ctd-test-docker sh -c 'for p in $(pidof dockerd); do tr "\0" "\n" < "/proc/$p/cmdline"; done' 2>/dev/null \
+              | sed -n 's|^--host=unix://||p' | head -n 1
+          }
+          until sock=$(socket) && [ -n "$sock" ] \
+              && probe docker exec -e "DOCKER_HOST=unix://$sock" ctd-test-docker docker info > /dev/null 2>&1 \
+              && probe docker exec -e "DOCKER_HOST=unix://$sock" ctd-test-docker docker run --rm "$TEST_DOCKER_CHECK_IMAGE" true > /dev/null 2>&1; do
+            if (( SECONDS >= deadline )); then
+              echo "::error::The test Docker did not become ready within 120 seconds"
+              docker logs ctd-test-docker || true
+              exit 1
+            fi
+            sleep 2
+          done
+          [[ "$sock" =~ ^/[A-Za-z0-9_./-]+$ ]] || { echo "::error::Unexpected test Docker socket path"; exit 1; }
+          echo "socket=$sock" >> "$GITHUB_OUTPUT"
       - name: Exchange the workflow identity for the reservation credential
         env:
           POOL_KEY: ${{ secrets.CTD_POOL_KEY }}
@@ -159,11 +185,11 @@ jobs:
             -e CITRUS_DIST_COORDINATOR_URL="$CTD_ORIGIN" -e CITRUS_DIST_WORKER_MAX_SLOTS \
             -e CITRUS_DIST_WORKER_CAPABILITIES="$capabilities" "$CTD_IMAGE"
       - name: Remove the test Docker
-        if: always() && vars.CTD_TEST_DOCKER == 'true' && steps.checkout.outcome == 'success'
-        uses: ./.github/actions/ctd-test-docker
-        with:
-          command: stop
-          network: ctd-${{ inputs.reservation }}
+        if: always() && vars.CTD_TEST_DOCKER == 'true'
+        run: |
+          docker rm --force --volumes ctd-test-docker || true
+          docker volume rm --force ctd-test-docker-data || true
+          docker network rm "ctd-$RESERVATION" || true
       - name: Remove the test Docker work folder
         if: always() && vars.CTD_TEST_DOCKER == 'true'
         run: sudo rm -rf -- /ctd-work

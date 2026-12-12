@@ -118,7 +118,7 @@ For pools with `CTD_TEST_DOCKER=true`, it:
 
 The Docker service container never mounts `bootstrap.json`, the runner's Docker socket or any other supervisor file. Test code controls only a non-root daemon in its own user namespace, as in the superseded design. Pools without `CTD_TEST_DOCKER` run exactly as today.
 
-The steps are defined once and used both by the worker workflow and by the verification workflow (section Verification), as a reusable workflow, composite action or script. The builder chooses the form.
+The steps live in `ctd-worker.yml` itself, with no separate action or verification workflow (author decision, 2026-12-12).
 
 ### 6. Documentation
 
@@ -131,12 +131,12 @@ The steps are defined once and used both by the worker workflow and by the verif
 1. **Unit tests** for the executor command: every safety-floor flag is present for every combination of options; the network, environment and work-folder options produce exactly the expected flags; invalid values are rejected. Unit tests for hosted capability declaration, including ignored collisions.
 2. **Executor integration test**, runnable on Docker Desktop: with the product's `HostedPartitionRunner.command`, an executor attached to a test network reaches a service on that network by alias, sees the passed environment, sees the shared work folder at the identical path, has no `/var/run/docker.sock` and cannot reach the host network.
 3. **Coordinator tests** on HSQLDB and PostgreSQL: the receipt no longer carries `testSandbox` or `labels`; registration rejects a hosted worker missing a pool capability; provisioning accepts two slots for any pool.
-4. **Hosted verification workflow** on a GitHub-hosted `ubuntu-24.04` runner, using the same Docker steps as the worker workflow and the real worker image: the Docker service starts with exactly the approved flags; an executor built by the product code runs `StartPostgreSQLTest` and `ComposeTest` of `connectors/citrus-testcontainers`; a probe in the executor that asks the attached Docker for a privileged, host-PID container with `/` mounted cannot read `bootstrap.json`, a runner process's environment or the runner's Docker socket, and the probe proves it ran. The rootless Docker may refuse the privileged container outright; a refusal counts only with exit status 125 and the engine's permission error, and is recorded; a second probe with all capabilities, host PID and `/` mounted then proves the attached Docker ran it and still cannot reach those secrets.
+4. **Hosted run** of `ctd-worker.yml` on a GitHub-hosted `ubuntu-24.04` runner for a pool with `CTD_TEST_DOCKER=true`: the Docker service starts with exactly the approved flags and becomes ready, and the executor runs `StartPostgreSQLTest` and `ComposeTest` of `connectors/citrus-testcontainers` through it. That the test code cannot reach `bootstrap.json`, runner process environments or the runner's Docker socket rests on the workflow's mounts (the service container mounts none of them) and on the executor's safety floor; no separate probe checks it.
 5. **End to end:** re-run the `connectors` session (`sess-65265d41-5a6`) against a pool with `CTD_TEST_DOCKER=true` and `docker` in its capabilities; then against a pool without `docker` and confirm the `UNSATISFIABLE_POOL_CAPABILITIES` rejection.
 
 ## Risks
 
-- **Rootless Docker on hosted runners** depends on the runner kernel and AppArmor settings. The verification workflow proves it within the approved flags; anything beyond them goes back to the author.
+- **Rootless Docker on hosted runners** depends on the runner kernel and AppArmor settings. The first hosted run (Verification 4) proves it within the approved flags; anything beyond them goes back to the author.
 - **Write access through bind mounts.** Containers of the rootless Docker run as mapped users, so they may be unable to write into folders the executor created. The verification runs the Compose test to prove the shared folder works for the marked tests; the fix, if needed, stays in the workflow or in the folder permissions the executor creates.
 - **Docker Hub pulls** of the Docker service image and of test images go through the runner's shared IP. The service image is pinned by digest.
 
@@ -146,6 +146,5 @@ Nothing on this branch has been pushed or deployed. `V20` and `V21` stay as they
 
 ## Left to the builder
 
-- The form of the shared Docker steps (reusable workflow, composite action or script).
 - Exact parsing of `CITRUS_DIST_EXECUTOR_ENV` values that contain commas, if any are needed.
 - How the existing branch commits are reverted or reworked, as long as the branch ends in one deployable state with a reviewed history.

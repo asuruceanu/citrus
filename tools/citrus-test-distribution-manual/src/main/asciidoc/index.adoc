@@ -658,13 +658,17 @@ workflow itself declares `docker` when `CTD_TEST_DOCKER` is `true`.
 |===
 
 With `CTD_TEST_DOCKER=true`, the workflow creates a private network, starts a rootless Docker service container on it
-with the alias `test-docker` (the shared steps are in `.github/actions/ctd-test-docker`), waits until that Docker can
+with the alias `test-docker`, waits until that Docker can
 run a container, and only then exchanges the workflow identity for the worker's credentials. It starts the supervisor
 with the executor attached to the network, `DOCKER_HOST=tcp://test-docker:2375`, the Testcontainers socket override,
 the shared work folder and `docker` declared. It removes the service container, its storage and the network when
 the job ends. The service container mounts neither the runner's Docker socket nor any file of the supervisor, so test
-code controls only a non-root engine in its own user namespace. The workflow `.github/workflows/ctd-worker-docker.yml`
-verifies this on a GitHub-hosted runner.
+code controls only a non-root engine in its own user namespace.
+
+IMPORTANT: Only a worker image built from this version reads `CITRUS_DIST_EXECUTOR_*` and
+`CITRUS_DIST_WORKER_CAPABILITIES`. Publish the image and update `CTD_IMAGE` in the workflow before you set
+`CTD_TEST_DOCKER` or `CTD_WORKER_CAPABILITIES`; an older image starts workers without `docker`, so a pool that declares
+it rejects them.
 
 Add `docker` to the pool's capabilities in *Configure provisioning* whenever you set `CTD_TEST_DOCKER=true`. Without
 it, the pool never receives tests that require `docker`. A build that requires it fails with
