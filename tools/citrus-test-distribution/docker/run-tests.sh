@@ -129,12 +129,32 @@ awk -v version="$version" -v artifact="$extension_id" '
     { print }
 ' .mvn/extensions.xml > "$settings_dir/.mvn/extensions.xml"
 
+# Test failures do not stop Maven, so a failing unit test no longer skips its module's integration tests.
+# The test reports written during this run decide whether a test failed. A crashed test JVM still fails Maven.
+run_started="$settings_dir/run-started"
+: > "$run_started"
+failed_test_reports() {
+    find "$repo_dir" -name node_modules -prune -o -type f \( -path '*/target/surefire-reports/TEST-*.xml' \
+        -o -path '*/target/failsafe-reports/TEST-*.xml' \) -newer "$run_started" -print0 |
+        xargs -0 grep -lE '<testsuite [^>]*(failures|errors)="[1-9]' /dev/null
+}
+report_test_failures() {
+    failed=$(failed_test_reports) || true  # grep reports "no match" as an error
+    if [ -n "$failed" ]; then
+        printf '%s\n' 'Tests failed. See these reports:' "$failed" >&2
+        return 1
+    fi
+}
+
 if [ -n "$shard_pool" ]; then
+    status=0
     MAVEN_BASEDIR="$settings_dir" python3 .github/scripts/test-shards.py --launch-managed "$shard_pool" \
         -B -ntp --fail-at-end verify "-Dmaven.repo.local=$local_repo" -Dmaven.source.skip=true -Dmaven.javadoc.skip=true \
+        -Dmaven.test.failure.ignore=true \
         "-Dcitrus.test.distribution.coordinatorUrl=$coordinator_url" -Dcitrus.test.distribution.fallbackLocal=false \
-        -Dcitrus.test.distribution.minRemoteDurationMs=0 -Dcitrus.test.distribution.minRemoteColdUnits=0 "$@"
-    exit $?
+        -Dcitrus.test.distribution.minRemoteDurationMs=0 -Dcitrus.test.distribution.minRemoteColdUnits=0 "$@" || status=$?
+    report_test_failures || exit 1
+    exit $status
 fi
 
 if [ -n "$selector" ]; then
@@ -149,11 +169,13 @@ fi
 # Preserve both the live console output and the reactor outcome.
 verify_log="$settings_dir/verify.log"
 { maven "$settings_dir" --fail-never -Dstyle.color=never verify -Dmaven.source.skip=true -Dmaven.javadoc.skip=true \
+    -Dmaven.test.failure.ignore=true \
     -Dcitrus.test.distribution.enabled=true \
     "-Dcitrus.test.distribution.coordinatorUrl=$coordinator_url" \
     -Dcitrus.test.distribution.fallbackLocal=false \
     -Dcitrus.test.distribution.minRemoteDurationMs=0 \
     -Dcitrus.test.distribution.minRemoteColdUnits=0 "$@" || echo failed > "$settings_dir/maven-failed"; } | tee "$verify_log"
+report_test_failures || exit 1
 if [ -f "$settings_dir/maven-failed" ] || grep -Fqx '[INFO] Build failures were ignored.' "$verify_log" ||
     grep -Fqx '[INFO] BUILD FAILURE' "$verify_log" || ! grep -Fqx '[INFO] BUILD SUCCESS' "$verify_log"; then
     exit 1

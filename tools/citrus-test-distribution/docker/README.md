@@ -205,7 +205,7 @@ from that module. To let two independent modules build and submit tests concurre
 MAVEN_CONFIG='-T 2' ./tools/citrus-test-distribution/docker/run-tests.sh -all
 ```
 
-Verification attempts downstream modules after a test failure and the script exits with a failure if Maven reports a failed build. A missing prerequisite can still prevent a module from building. Individual tests retain their configured skip conditions.
+Verification attempts downstream modules after a test failure, and a failing unit test no longer skips its module's integration tests (`-Dmaven.test.failure.ignore=true`). The script exits with a failure, listing the test reports, if any test report written during the run shows a failure or error, or if Maven reports a failed build. A missing prerequisite can still prevent a module from building. Individual tests retain their configured skip conditions.
 
 Maven still waits for module dependencies. All four local worker containers share the CPU and
 memory assigned to Rancher Desktop.
