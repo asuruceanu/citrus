@@ -653,16 +653,15 @@ Docker.
 
 |`CTD_WORKER_CAPABILITIES`
 |Comma-separated capabilities the workflow declares for every worker of the pool, for example `team=payments`. They
-are passed to `CITRUS_DIST_WORKER_CAPABILITIES`. A `docker` entry here is removed with a warning, because the
-workflow itself declares `docker` when `CTD_TEST_DOCKER` is `true`.
+are passed to `CITRUS_DIST_WORKER_CAPABILITIES`. Add `docker` here when you set `CTD_TEST_DOCKER=true`, for example
+`docker,team=payments`.
 |===
 
-With `CTD_TEST_DOCKER=true`, the workflow creates a private network, starts a rootless Docker service container on it
-with the alias `test-docker`, waits until that Docker can
-run a container, and only then exchanges the workflow identity for the worker's credentials. It starts the supervisor
-with the executor attached to the network, `DOCKER_HOST=tcp://test-docker:2375`, the Testcontainers socket override,
-the shared work folder and `docker` declared. It removes the service container, its storage and the network when
-the job ends. The service container mounts neither the runner's Docker socket nor any file of the supervisor, so test
+With `CTD_TEST_DOCKER=true`, the workflow creates the network `ctd-tests`, starts a rootless Docker container named
+`test-docker` on it, waits until that Docker answers, and only then exchanges the workflow identity for the worker's
+credentials. It starts the supervisor with the executor attached to the network, `DOCKER_HOST=tcp://test-docker:2375`,
+the Testcontainers socket override and the shared work folder `/ctd-work`. It removes the container, the network and
+the folder when the job ends. The service container mounts neither the runner's Docker socket nor any file of the supervisor, so test
 code controls only a non-root engine in its own user namespace.
 
 IMPORTANT: Only a worker image built from this version reads `CITRUS_DIST_EXECUTOR_*` and

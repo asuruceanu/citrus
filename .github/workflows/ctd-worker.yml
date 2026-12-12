@@ -44,8 +44,6 @@ jobs:
       CTD_ORIGIN: ${{ vars.CTD_COORDINATOR_ORIGIN }}
       # Copy the reviewed image reference from the worker publication run summary.
       CTD_IMAGE: ghcr.io/asuruceanu/ctd-worker@sha256:ae7de21638f21bf12ab796c923b7bd140cb5fbc549d997064e4a68e9d5638a46
-      TEST_DOCKER_IMAGE: docker:29.9.2-dind-rootless@sha256:ae083cc7de51e7a8e5a597f8fb774ca7914c408a95fc0f1477826a913479518a
-      TEST_DOCKER_CHECK_IMAGE: busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
     steps:
       - name: Pull the approved immutable worker image
         env:
@@ -57,49 +55,18 @@ jobs:
           trap 'rm -rf "$DOCKER_CONFIG"' EXIT
           printf '%s' "$PACKAGE_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker pull "$CTD_IMAGE"
-      - name: Create the work folder for the test Docker
+      - name: Start Docker for the tests
         if: vars.CTD_TEST_DOCKER == 'true'
-        run: sudo install -d -m 0755 -o 10001 -g 10001 /ctd-work
-      - name: Start the test Docker
-        id: docker
-        if: vars.CTD_TEST_DOCKER == 'true'
-        # A rootless Docker service container for the tests. It mounts neither the runner's
-        # Docker socket nor any supervisor file, and uses only the approved engine flags.
         run: |
-          set -euo pipefail
-          docker network create "ctd-$RESERVATION"
-          docker run -d --name ctd-test-docker --network "ctd-$RESERVATION" --network-alias test-docker \
-            --security-opt=seccomp=unconfined --security-opt=apparmor=unconfined --security-opt=systempaths=unconfined \
-            --device=/dev/fuse --device=/dev/net/tun \
-            --env DOCKER_TLS_CERTDIR= \
-            --mount type=bind,src=/ctd-work,dst=/ctd-work \
-            --mount type=volume,src=ctd-test-docker-data,dst=/home/rootless/.local/share/docker \
-            "$TEST_DOCKER_IMAGE"
-          deadline=$((SECONDS + 120))
-          # Every probe is bounded by the time left, so the deadline holds even when a probe hangs.
-          probe() {
-            local left=$((deadline - SECONDS))
-            (( left > 0 )) || return 1
-            timeout "$left" "$@"
-          }
-          # The daemon's own listening socket is read from its command line, not assumed.
-          socket() {
-            # shellcheck disable=SC2016 # expanded by the shell inside the service container
-            probe docker exec ctd-test-docker sh -c 'for p in $(pidof dockerd); do tr "\0" "\n" < "/proc/$p/cmdline"; done' 2>/dev/null \
-              | sed -n 's|^--host=unix://||p' | head -n 1
-          }
-          until sock=$(socket) && [ -n "$sock" ] \
-              && probe docker exec -e "DOCKER_HOST=unix://$sock" ctd-test-docker docker info > /dev/null 2>&1 \
-              && probe docker exec -e "DOCKER_HOST=unix://$sock" ctd-test-docker docker run --rm "$TEST_DOCKER_CHECK_IMAGE" true > /dev/null 2>&1; do
-            if (( SECONDS >= deadline )); then
-              echo "::error::The test Docker did not become ready within 120 seconds"
-              docker logs ctd-test-docker || true
-              exit 1
-            fi
-            sleep 2
-          done
-          [[ "$sock" =~ ^/[A-Za-z0-9_./-]+$ ]] || { echo "::error::Unexpected test Docker socket path"; exit 1; }
-          echo "socket=$sock" >> "$GITHUB_OUTPUT"
+          # A separate rootless Docker for the tests. Test code never gets the runner's Docker socket.
+          sudo install -d -m 0755 -o 10001 -g 10001 /ctd-work
+          docker network create ctd-tests
+          docker run -d --name test-docker --network ctd-tests \
+            --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined \
+            --device /dev/fuse --device /dev/net/tun \
+            -e DOCKER_TLS_CERTDIR= -v /ctd-work:/ctd-work \
+            docker:29.9.2-dind-rootless
+          timeout 120 sh -c 'until docker exec test-docker docker -H tcp://127.0.0.1:2375 info >/dev/null 2>&1; do sleep 2; done'
       - name: Exchange the workflow identity for the reservation credential
         env:
           POOL_KEY: ${{ secrets.CTD_POOL_KEY }}
@@ -152,44 +119,30 @@ jobs:
         env:
           CAPABILITIES: ${{ vars.CTD_WORKER_CAPABILITIES }}
           TEST_DOCKER: ${{ vars.CTD_TEST_DOCKER == 'true' }}
-          TEST_DOCKER_SOCKET: ${{ steps.docker.outputs.socket }}
         run: |
           set -euo pipefail
           root="$RUNNER_TEMP/ctd-supervisor"
           trap 'sudo rm -rf -- "$root"' EXIT
           sudo chown -R 10001:10001 "$root"
-          capabilities=""
-          IFS=',' read -r -a declared <<< "$CAPABILITIES"
-          for entry in ${declared[@]+"${declared[@]}"}; do
-            if [[ "$entry" =~ ^[[:space:]]*docker([[:space:]]*=.*)?[[:space:]]*$ ]]; then
-              echo "::warning::Ignoring the docker capability in CTD_WORKER_CAPABILITIES; the workflow declares it when CTD_TEST_DOCKER is true"
-            elif [ -n "$entry" ]; then
-              capabilities="${capabilities:+$capabilities,}$entry"
-            fi
-          done
-          docker_args=()
+          test_docker=()
           if [ "$TEST_DOCKER" = true ]; then
-            capabilities="${capabilities:+$capabilities,}docker"
-            # The rootless Docker refuses privileged containers, and Testcontainers starts its Ryuk
-            # clean-up container privileged by default, so Ryuk is started unprivileged.
-            docker_args=(-v /ctd-work:/ctd-work
-              -e "CITRUS_DIST_EXECUTOR_NETWORK=ctd-$RESERVATION"
+            # The tests use the Docker started above. Testcontainers starts its clean-up container (Ryuk)
+            # privileged by default, which the rootless Docker refuses, so it is started unprivileged.
+            test_docker=(-v /ctd-work:/ctd-work
+              -e CITRUS_DIST_EXECUTOR_NETWORK=ctd-tests
               -e CITRUS_DIST_EXECUTOR_WORK_DIR=/ctd-work
-              -e "CITRUS_DIST_EXECUTOR_ENV=DOCKER_HOST=tcp://test-docker:2375,TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=$TEST_DOCKER_SOCKET,TESTCONTAINERS_RYUK_CONTAINER_PRIVILEGED=false")
+              -e "CITRUS_DIST_EXECUTOR_ENV=DOCKER_HOST=tcp://test-docker:2375,TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/run/user/1000/docker.sock,TESTCONTAINERS_RYUK_CONTAINER_PRIVILEGED=false")
           fi
           docker run --rm --pull=never --init --group-add "$(stat -c %g /var/run/docker.sock)" \
             -v /var/run/docker.sock:/var/run/docker.sock \
             -v "$root/bootstrap.json:/run/ctd/bootstrap.json:ro" -v "$root/exchange:$root/exchange" \
-            "${docker_args[@]}" \
+            "${test_docker[@]}" \
             -e CITRUS_DIST_HOSTED_BOOTSTRAP=/run/ctd/bootstrap.json \
             -e CITRUS_DIST_COORDINATOR_URL="$CTD_ORIGIN" -e CITRUS_DIST_WORKER_MAX_SLOTS \
-            -e CITRUS_DIST_WORKER_CAPABILITIES="$capabilities" "$CTD_IMAGE"
-      - name: Remove the test Docker
+            -e CITRUS_DIST_WORKER_CAPABILITIES="$CAPABILITIES" "$CTD_IMAGE"
+      - name: Remove Docker for the tests
         if: always() && vars.CTD_TEST_DOCKER == 'true'
         run: |
-          docker rm --force --volumes ctd-test-docker || true
-          docker volume rm --force ctd-test-docker-data || true
-          docker network rm "ctd-$RESERVATION" || true
-      - name: Remove the test Docker work folder
-        if: always() && vars.CTD_TEST_DOCKER == 'true'
-        run: sudo rm -rf -- /ctd-work
+          docker rm --force --volumes test-docker || true
+          docker network rm ctd-tests || true
+          sudo rm -rf -- /ctd-work

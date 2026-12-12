@@ -105,15 +105,15 @@ Rules:
 `.github/workflows/ctd-worker.yml` is this repository's deployment of the GitHub Actions provider, not product code. Each pool already has its own GitHub environment (`ctd-<pool>`), and two environment variables there configure the launcher:
 
 - `CTD_WORKER_CAPABILITIES`: capabilities the workflow declares for every worker of the pool, for example `team=payments`. They are passed to `CITRUS_DIST_WORKER_CAPABILITIES`. This replaces the receipt's `labels`, so a pool's label capabilities are declared by its launcher. *(Design call.)*
-- `CTD_TEST_DOCKER=true`: the workflow provides Docker and adds `docker` to the declared capabilities.
+- `CTD_TEST_DOCKER=true`: the workflow provides Docker; the pool owner adds `docker` to `CTD_WORKER_CAPABILITIES`.
 
 For pools with `CTD_TEST_DOCKER=true`, it:
 
 1. creates a private network for the worker,
-2. starts the rootless Docker service container on it with alias `test-docker`, from `docker:29.9.2-dind-rootless` pinned by digest, with only the engine flags the author approved on 2026-12-11 (`--security-opt seccomp=unconfined`, `--security-opt apparmor=unconfined`, `--security-opt systempaths=unconfined`, `--device /dev/fuse`, `--device /dev/net/tun`) and the work folder shared at the identical path,
-3. waits until that Docker answers and can run a container, and fails the job otherwise,
+2. starts the rootless Docker service container on it with alias `test-docker`, from `docker:29.9.2-dind-rootless`, with only the engine flags the author approved on 2026-12-11 (`--security-opt seccomp=unconfined`, `--security-opt apparmor=unconfined`, `--security-opt systempaths=unconfined`, `--device /dev/fuse`, `--device /dev/net/tun`) and the work folder shared at the identical path,
+3. waits until that Docker answers, and fails the job otherwise,
 4. only then exchanges the workflow identity for the receipt, so the 60-second registration credential is not spent on Docker start-up (today the exchange already runs after the image pull; it moves after the Docker steps too). Docker start-up still counts against the reservation's registration timeout, so the manual tells owners of Docker pools to check that timeout,
-5. starts the supervisor with `CITRUS_DIST_EXECUTOR_NETWORK`, `CITRUS_DIST_EXECUTOR_ENV` (`DOCKER_HOST`, the Testcontainers socket override and `TESTCONTAINERS_RYUK_CONTAINER_PRIVILEGED=false`, because the rootless Docker refuses privileged containers and Testcontainers starts its clean-up container privileged by default), `CITRUS_DIST_EXECUTOR_WORK_DIR` and `CITRUS_DIST_WORKER_CAPABILITIES=docker`,
+5. starts the supervisor with `CITRUS_DIST_EXECUTOR_NETWORK`, `CITRUS_DIST_EXECUTOR_ENV` (`DOCKER_HOST`, the Testcontainers socket override and `TESTCONTAINERS_RYUK_CONTAINER_PRIVILEGED=false`, because the rootless Docker refuses privileged containers and Testcontainers starts its clean-up container privileged by default), `CITRUS_DIST_EXECUTOR_WORK_DIR` and `CITRUS_DIST_WORKER_CAPABILITIES` from `CTD_WORKER_CAPABILITIES`,
 6. removes the service container, its storage and the network when the job ends.
 
 The Docker service container never mounts `bootstrap.json`, the runner's Docker socket or any other supervisor file. Test code controls only a non-root daemon in its own user namespace, as in the superseded design. Pools without `CTD_TEST_DOCKER` run exactly as today.
@@ -138,7 +138,7 @@ The steps live in `ctd-worker.yml` itself, with no separate action or verificati
 
 - **Rootless Docker on hosted runners** depends on the runner kernel and AppArmor settings. The first hosted run (Verification 4) proves it within the approved flags; anything beyond them goes back to the author.
 - **Write access through bind mounts.** Containers of the rootless Docker run as mapped users, so they may be unable to write into folders the executor created. The verification runs the Compose test to prove the shared folder works for the marked tests; the fix, if needed, stays in the workflow or in the folder permissions the executor creates.
-- **Docker Hub pulls** of the Docker service image and of test images go through the runner's shared IP. The service image is pinned by digest.
+- **Docker Hub pulls** of the Docker service image and of test images go through the runner's shared IP.
 
 ## Compatibility
 
