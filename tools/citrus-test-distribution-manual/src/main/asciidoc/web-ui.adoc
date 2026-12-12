@@ -181,21 +181,20 @@ On the pool detail page, save mandatory capabilities and split-ahead headroom. A
 [.ctd-guide-shot]
 image::ctd/pool-detail.png[Linux pool detail with its editable settings and registration key controls,link={imagesdir}/ctd/pool-detail.png]
 
-In *Create Pool*, choose how workers join and enter a pool name. Open *Scheduling options* to set mandatory capabilities or split-ahead headroom. For an *Independently managed* pool, *Scheduling options → Execution slots per worker* accepts *1*, *2*, or *Use worker setting*. Choose *Use worker setting* to honor each worker’s `CITRUS_DIST_WORKER_MAX_SLOTS`. You can change this in *Manage* and restart workers to apply it. For an on-demand pool, choose *Continue to provider*, configure the connection and set the worker capabilities, the test sandbox, the worker limit, execution slots per worker (one or two), and registration timeout. In *Manage*, administrators can open *Configure provisioning* to edit those settings. The worker source and bound provider are fixed when the pool is created. Use the connection check before saving. The GitHub Actions credential reference is the alias of a GitHub App credential installed on the coordinator host, not in the dashboard (see `CTD_GITHUB_CREDENTIAL_DIR` in `tools/citrus-test-distribution/docker/README.md`). After creating the pool, issue its registration key privately, install it in the pool's protected workflow environment and record the key ID in the pool settings.
+In *Create Pool*, choose how workers join and enter a pool name. Open *Scheduling options* to set mandatory capabilities or split-ahead headroom. For an *Independently managed* pool, *Scheduling options → Execution slots per worker* accepts *1*, *2*, or *Use worker setting*. Choose *Use worker setting* to honor each worker’s `CITRUS_DIST_WORKER_MAX_SLOTS`. You can change this in *Manage* and restart workers to apply it. For an on-demand pool, choose *Continue to provider*, configure the connection and set the worker capabilities, the worker limit, execution slots per worker (one or two), and registration timeout. In *Manage*, administrators can open *Configure provisioning* to edit those settings. The worker source and bound provider are fixed when the pool is created. Use the connection check before saving. The GitHub Actions credential reference is the alias of a GitHub App credential installed on the coordinator host, not in the dashboard (see `CTD_GITHUB_CREDENTIAL_DIR` in `tools/citrus-test-distribution/docker/README.md`). After creating the pool, issue its registration key privately, install it in the pool's protected workflow environment and record the key ID in the pool settings.
 
 .The provisioning card displays the settings supplied by the selected provider.
 [.ctd-guide-shot]
-image::ctd/provisioned-pool.png[Pool provisioning settings, capabilities and test sandbox,link={imagesdir}/ctd/provisioned-pool.png]
+image::ctd/provisioned-pool.png[Pool provisioning settings and capabilities,link={imagesdir}/ctd/provisioned-pool.png]
 
 The provisioning editor has these groups:
 
-* *Provider connection* holds the provider's fields and *Worker capabilities*. Enter capabilities such as `os=linux` or `team=payments`. The worker image reports `jdk` and `citrus.workspace.*` itself, so do not enter them.
-* *Test sandbox* sets *Docker for tests* (*Off* or *Isolated*), *Test network*, *Test memory (MB)*, *Docker memory (MB)*, *Process limit* and *Scratch space (MB)*. Choosing *Isolated* adds the `docker` capability, removes it again when you choose *Off*, and sets *Test network* to *Outbound*, because tests with Docker always have network access. *Docker memory (MB)* applies only with *Isolated*. Each field shows its allowed range in its help text.
-* *Worker limits* holds *Maximum concurrent workers*, *Execution slots per worker* and *Registration timeout (minutes)*. *Isolated* Docker allows one slot per worker.
+* *Provider connection* holds the provider's fields and *Worker capabilities*. Enter capabilities such as `os=linux` or `team=payments`. The worker image reports `jdk` and `citrus.workspace.*` itself, so do not enter them. Declare `docker` when the workers' launcher provides Docker (<<tools-test-distribution-test-docker>>).
+* *Worker limits* holds *Maximum concurrent workers*, *Execution slots per worker* and *Registration timeout (minutes)*.
 
-*Check configuration* runs the same validation as *Save provisioning* and *Create pool*, plus the provider's connection checks. A rejection that belongs to one field, such as a capability, *Docker for tests*, a sandbox limit or *Execution slots per worker*, appears at that field. Any other message appears above the buttons. Saving creates a new provisioning revision, which new sessions use. Existing sessions keep the revision they started with. Defaults, ranges and the safety floor are described in <<tools-test-distribution-test-sandbox>>.
+*Check configuration* runs the same validation as *Save provisioning* and *Create pool*, plus the provider's connection checks. A rejection that belongs to one field, such as a capability or *Execution slots per worker*, appears at that field. Any other message appears above the buttons. Saving creates a new provisioning revision, which new sessions use. Existing sessions keep the revision they started with.
 
-On the pool detail page of an on-demand pool (*Edit Pool*), the capabilities are read-only and carry the hint *Edit in the pool's provisioning settings*. Change them in *Configure provisioning*, so that the capabilities and the sandbox cannot drift apart.
+On the pool detail page of an on-demand pool (*Edit Pool*), the capabilities are read-only and carry the hint *Edit in the pool's provisioning settings*. Change them in *Configure provisioning*, so that the capabilities of a revision stay in one place.
 
 Build Sessions shows where Maven submitted the build. Workers and the session waterfall show where each worker or assignment attempt ran. A workstation submission can have Actions attempts, including a retry on another worker. Older records can lack an origin.
 
@@ -209,7 +208,7 @@ The coordinator gives each pool a unique, stable pool ID; copy it into the worke
 
 A partition runs on a pooled worker only when the worker's advertised capabilities satisfy every requirement of the partition, and the pool's capabilities satisfy every requirement except `jdk` and the `citrus.workspace.*` capabilities. The build adds those to every forked partition, and every worker reports them about itself, so a pool does not need to declare them. Declare everything else a job needs on the pool, for example `docker`: a worker advertising `docker=true` in a pool without `docker` does not get jobs that need Docker. Workers may advertise more capabilities than the pool. Values match regardless of case. Numeric `cpuCores` and `memoryMb` requirements are minimums.
 
-An on-demand pool declares its capabilities in its provisioning settings instead, together with its test sandbox (<<tools-test-distribution-on-demand-capabilities>>).
+An on-demand pool declares its capabilities in its provisioning settings instead, (<<tools-test-distribution-on-demand-capabilities>>).
 
 ==== Split-ahead headroom
 

@@ -1,3 +1,5 @@
+**Status:** Superseded on 2026-12-12 by [the Docker as a worker capability plan](./2026-12-12-docker-as-worker-capability.md) and its [design](../specs/2026-12-12-docker-as-worker-capability-design.md).
+
 # Docker for Tests on Hosted Workers Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.

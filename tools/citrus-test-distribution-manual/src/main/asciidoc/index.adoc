@@ -514,7 +514,7 @@ prepares and submits remote partitions. Worker execution can continue alongside 
 accepts a partition.
 
 The first accepted remote submission starts the pool's registration clock (ten minutes by default, the pool's registration timeout for its workers as a
-whole; it is separate from the per-worker window after sign-in in <<tools-test-distribution-test-sandbox>>).
+whole; it includes the time the launcher needs to start Docker for tests, <<tools-test-distribution-test-docker>>).
 A worker ready before submission can start work immediately. A worker admitted just before the deadline still receives the full execution allowance for that submission.
 If registration expires, Maven reports an infrastructure failure and preserves results already produced locally.
 The Maven extension renews the session lease during the build. The coordinator defaults to a 90-second lease and a five-minute abandonment grace period, configurable with `CITRUS_DIST_SESSION_LEASE_MS` and `CITRUS_DIST_SESSION_ABANDONMENT_GRACE_MS`.
@@ -525,150 +525,157 @@ last partition as *Last partition end to session end*. The interval can include 
 [[tools-test-distribution-on-demand-capabilities]]
 === Capabilities of an on-demand pool
 
-An on-demand pool declares the capabilities of the workers it starts, in *Configure provisioning* under
-*Worker capabilities*. The coordinator saves them with each provisioning revision, together with the test sandbox
-(<<tools-test-distribution-test-sandbox>>). A build's tests run on the pool only when it declares every capability
-they require. Declare them like those of an independently managed pool (<<pool-capabilities>>). A bare key means `true`.
+An on-demand pool declares the capabilities its workers must have, in *Configure provisioning* under
+*Worker capabilities*. The coordinator saves them with each provisioning revision. A build's tests run on the pool
+only when it declares every capability they require. Declare them like those of an independently managed pool
+(<<pool-capabilities>>). A bare key means `true`.
 
-Capabilities are of three kinds:
+The coordinator does not make the workers have these capabilities. Whoever launches the workers declares them
+(<<tools-test-distribution-hosted-capabilities>>). When a worker registers without every capability its pool declares,
+the coordinator rejects it and suspends the pool's revision. New sessions then cannot use the revision until you save
+a corrected one.
 
-* *Measured.* Each worker measures `os`, `arch`, `cpuCores`, `memoryMb` and `docker` about itself. The worker
-  advertises `docker=true` only after its test Docker passed a health check (<<tools-test-distribution-test-sandbox>>).
-  When a worker registers without every capability its pool declares, the coordinator suspends the pool's revision.
-  New sessions then cannot use it until you save a corrected revision. Before you declare a key that only a newer
-  worker image measures, such as `arch`, pin that image in the trusted workflow.
+Capabilities are of two kinds:
+
 * *Built in.* `jdk` and `citrus.workspace.*` depend on the pinned worker image, so you do not declare them. The
   save refuses them with `jdk and citrus.workspace.* are reported by the worker image; remove <key>`. Each revision
   keeps the built-in capabilities of its most recently registered worker. When the coordinator checks a
   submission, it compares them with the values of that worker. Without one, it uses the built-ins the revision
   declares (only a revision saved before the upgrade does). With neither, it skips them, and a mismatch shows up
   when the first worker registers. Once values exist, a build that needs a JDK the image lacks is rejected up front (<<tools-test-distribution-requires>>).
-* *Labels.* Every other key, such as `team=payments`, is a routing label. No machine can prove a label, so the
-  worker repeats the labels it receives from the coordinator.
+* *Declared by the launcher.* Every other key, such as `docker` or `team=payments`, is declared by the workers'
+  launcher. No machine can prove a label, so the coordinator trusts what the launcher declares.
 
-The save and *Check configuration* run the same validation. Besides the rule for built-in capabilities, they reject
-these declarations:
-
-[cols="3,4",options="header"]
-|===
-|Message |Cause
-|`Turn on Docker for tests to declare docker`
-|`docker` is declared while *Docker for tests* is *Off*.
-
-|`Declare docker when Docker for tests is on`
-|*Docker for tests* is *Isolated* but `docker` is not declared. The dashboard adds and removes `docker` when you
-change *Docker for tests*; the API does not.
-
-|`docker must be true`
-|`docker` has another value.
-
-|`memoryMb=<value> exceeds the test sandbox memory (<n> MB)`
-|The declared `memoryMb` is larger than *Test memory (MB)*.
-
-|`memoryMb must be a whole number of megabytes`
-|`memoryMb` is not a number.
-|===
+The save and *Check configuration* run the same validation, and reject a declaration of a built-in capability.
 
 An existing pool keeps the capabilities of its current revision. They change only when you save a new revision. The
 dashboard's *Edit Pool* page shows the capabilities of an on-demand pool read-only, with a hint to edit them in the
 pool's provisioning settings (<<ctd-dashboard-guide>>).
 
-[[tools-test-distribution-test-sandbox]]
-=== Test sandbox and Docker for tests
+[[tools-test-distribution-hosted-capabilities]]
+=== Hosted workers declare their capabilities
 
-A hosted worker runs every test partition in a locked container. The pool's *Test sandbox* settings, saved with each
-provisioning revision, set that container's limits. Their defaults equal the limits that applied before the settings
-existed, so an existing pool keeps its sandbox until you change it.
+A hosted worker declares capabilities the same way as every other worker. It advertises, in this order:
 
-.Test sandbox settings
-[cols="2,2,2,4",options="header"]
+. the detected capabilities `os`, `arch`, `cpuCores`, `jdk` and `memoryMb`. `memoryMb` is the memory limit of the
+  executor (the locked container that runs the tests, `CITRUS_DIST_EXECUTOR_MEMORY_MB` below), because that is what a
+  test can use;
+. the `citrus.workspace.*` capabilities of the worker image;
+. everything in `CITRUS_DIST_WORKER_CAPABILITIES`, a comma-separated list where a bare key means `true`, for
+  example `docker,team=payments`.
+
+Detected capabilities win. If `CITRUS_DIST_WORKER_CAPABILITIES` declares a detected key with a different value, the
+worker ignores that entry and logs a warning. The worker image does not start, check or clean up any Docker engine and
+ships none; a capability such as `docker` is only a statement by whoever launches the worker.
+
+[[tools-test-distribution-executor-options]]
+=== Executor options for the launcher
+
+The supervisor of a hosted worker runs every test partition in a locked container, the executor. Whoever launches the
+worker can attach the executor to a network, pass it environment variables, share a work folder with it and size it.
+The settings are read from the environment first, then from the system property. The defaults keep the executor
+unconnected and unchanged.
+
+.Executor options
+[cols="3,3,2,4",options="header"]
 |===
-|Dashboard label |API field (`testSandbox`) |Default and range |Meaning
+|Environment variable |System property (`citrus.test.distribution.worker.executor.` plus) |Default and range |Meaning
 
-|*Docker for tests*
-|`docker`
-|`off`; `off` or `isolated`
-|`isolated` gives the tests their own Docker engine (see below) and requires the capability `docker`.
-
-|*Test network*
+|`CITRUS_DIST_EXECUTOR_NETWORK`
 |`network`
-|`none`; `none` or `outbound`
-|`none` blocks all network access. `outbound` lets tests connect to other hosts. `isolated` Docker forces `outbound`.
+|none (`--network=none`)
+|Name of an existing Docker network the executor joins. Must be a plain network name; `host`, `none` (which keeps the default) and modes such as `container:<id>` are refused.
 
-|*Test memory (MB)*
+|`CITRUS_DIST_EXECUTOR_ENV`
+|`env`
+|empty
+|Comma-separated `NAME=value` pairs set in the executor, for example `DOCKER_HOST=tcp://test-docker:2375`. `HOME`, `TMPDIR`, `PATH`, `CLASSPATH`, `JAVA_HOME`, `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`, `_JAVA_OPTIONS` and every name starting with `CITRUS_DIST_` are refused. A value cannot contain a comma or a line break.
+
+|`CITRUS_DIST_EXECUTOR_WORK_DIR`
+|`workDir`
+|none (work folder on the executor's `/tmp`)
+|An existing host folder, absolute and at most 23 characters, without a comma. The supervisor creates one folder per partition in it and mounts only that folder into the executor at the identical path. The launcher can share the folder with its Docker so that bind mounts resolve on both sides.
+
+|`CITRUS_DIST_EXECUTOR_MEMORY_MB`
 |`memoryMb`
 |`4096`; 512 to 65536
-|Memory of the container that runs the tests.
+|`--memory` of the executor. The worker advertises it as `memoryMb`.
 
-|*Docker memory (MB)*
-|`dockerMemoryMb`
-|`6144`; 512 to 65536
-|Memory of the test Docker and every container it runs. Used only with `isolated`.
-
-|*Process limit*
+|`CITRUS_DIST_EXECUTOR_PIDS_LIMIT`
 |`pidsLimit`
 |`512`; 64 to 32768
-|Maximum number of processes in the test container.
+|`--pids-limit` of the executor.
 
-|*Scratch space (MB)*
+|`CITRUS_DIST_EXECUTOR_TMP_MB`
 |`tmpMb`
 |`3072`; 256 to 65536
-|Size of the test container's temporary file system.
+|Size of the executor's `/tmp`.
 |===
 
-A value outside its range is rejected with `testSandbox.<field> must be between <min> and <max>`.
+An invalid value makes a hosted worker exit with status 1 before it registers, and names the setting. Both slots of a
+two-slot worker use the same options.
 
-*Safety floor.* No setting weakens the way the worker starts the test container. It always runs as user
-`10002:10002` with `--cap-drop=ALL`, `--security-opt=no-new-privileges`, a read-only root file system and
-`--pull=never`. It is never started with `--privileged` or `--cap-add`, and it never receives the runner's
-`docker.sock` or the worker's `bootstrap.json`.
+*Safety floor.* No option weakens the way the worker starts the executor. It always runs with `--rm`, `--pull=never`,
+as user `10002:10002`, with `--cap-drop=ALL`, `--security-opt=no-new-privileges`, a read-only root file system,
+a process and a memory limit, `--log-driver=none` and a `/tmp` tmpfs. It is never started with `--privileged` or
+`--cap-add`, never publishes a port, and never receives a Docker socket or any file of the supervisor, such as
+`bootstrap.json`.
 
-==== Docker for tests
+[[tools-test-distribution-test-docker]]
+=== Providing Docker for tests
 
-With *Docker for tests* set to *Isolated*, the supervisor starts a second Docker engine next to the test container,
-so Testcontainers tests can start containers, publish ports and pull images.
+The worker image ships no Docker engine and the product does not manage one. Tests that start containers, such as
+Testcontainers tests, need Docker that the workers' launcher provides and attaches to the executor. The launcher must:
 
-* The engine is a rootless dockerd 29.9.2 from the worker image itself. It runs as user `10003` in its own user
-  namespace on a private network created for this worker, and tests reach it only as `tcp://test-docker:2375`.
-  The supervisor publishes no port on the runner.
-* The test container's user `10002` is mapped into that user namespace. Tests can therefore bind-mount their own
-  files, including JUnit `@TempDir` folders.
-* The worker image starts the engine with only these extra settings: seccomp, AppArmor and `systempaths` confinement
-  off for that one container, plus the devices `/dev/fuse` and `/dev/net/tun`. The engine container is never
-  privileged and has no added capabilities.
-* Testcontainers' Ryuk cleanup container stays on. Between partitions the supervisor also removes the containers,
-  networks and volumes the tests left in the test Docker. The test images stay in its cache for the next partition,
-  until free disk space drops below 2048 MB. The supervisor then removes the images.
-* The worker registers with the coordinator only after the test Docker passed a health check, and then advertises
-  `docker=true`. If the engine does not start, the worker exits without registering and the coordinator replaces the
-  reservation under its usual rules. A failing engine does not suspend the pool's revision. A worker that registers
-  without a declared capability does, for example `docker` from an image without Docker for tests support.
-* If the test Docker is lost while the worker runs, the worker leaves with exit status 3 and sends no result. The
-  coordinator requeues the partition on another worker, up to the retry limit of the session.
-* The engine needs time to start. For a revision with Docker for tests on, the coordinator therefore gives each
-  worker a longer window to register after its sign-in (not the pool's registration timeout): `testDockerRegistrationWindowMs`, 180000 (three minutes) by default
-  (<<tools-test-distribution-coordinator-env>>). A revision without Docker for tests keeps a window of 60 seconds.
-  The sign-in token of the workflow still limits both.
+. provide a Docker engine the executor can reach, and put the engine and the executor on the same network
+  (`CITRUS_DIST_EXECUTOR_NETWORK`);
+. tell the tests where it is, for example with `CITRUS_DIST_EXECUTOR_ENV=DOCKER_HOST=tcp://test-docker:2375`;
+. share the work folder at the same path with the engine and the executor (`CITRUS_DIST_EXECUTOR_WORK_DIR`), so
+  that bind mounts and Compose files resolve for both;
+. declare `docker` in `CITRUS_DIST_WORKER_CAPABILITIES`, and list `docker` in the pool's capabilities, so that only
+  tests that require Docker (<<tools-test-distribution-requires>>) go to these workers.
 
-Docker for tests runs one partition per worker, because the supervisor cleans the test Docker after every partition.
-Choosing *2* for *Execution slots per worker* is refused with `Docker for tests runs one partition per worker; set
-slots per worker to 1`, by the dashboard, by the provisioning API and by a worker image that is started with two slots.
-The supervisor then starts one slot and logs the same message. Use *Maximum concurrent workers* to run several
-partitions at once.
+If the attached Docker fails, the tests that need it fail as ordinary test failures. The worker keeps serving, and
+the pool and its revision are not suspended.
 
-*Isolation boundary.* The boundary is the build session: a hosted worker serves one session, so all test code on it
-comes from one tenant. Partitions of the same worker reservation can see each other's leftover work folders through
-the shared test Docker. Test code can never reach the worker's `bootstrap.json` secrets or the runner's Docker.
-Tests with Docker always have network access, because the engine needs it to pull images.
+==== The GitHub Actions workflow as the example
 
-*Sizing.* A standard GitHub-hosted runner has about 14 GB of free disk, and the images that tests pull count against
-it. *Docker memory (MB)* limits the engine and all the containers it starts together, so size it for the largest
-service set a test starts. A partition that starts with free disk below 2048 MB, after the images were removed, fails with a message
-that the runner's disk is nearly full.
+This repository's `.github/workflows/ctd-worker.yml` does this for the GitHub Actions provider. It is a deployment
+of the provider, not product code. Each pool has its own GitHub environment, `ctd-<pool>`, with two variables:
 
-NOTE: Pin a worker image that supports Docker for tests in the trusted workflow before you turn it on for a pool.
-A worker from an older image does not advertise `docker` while the pool declares it. Its registration fails the
-capability check and the coordinator suspends the pool's revision.
+[cols="2,5",options="header"]
+|===
+|Variable |Effect
+
+|`CTD_TEST_DOCKER`
+|`true` makes the workflow provide Docker for the pool's workers. Any other value, or none, runs workers without
+Docker.
+
+|`CTD_WORKER_CAPABILITIES`
+|Comma-separated capabilities the workflow declares for every worker of the pool, for example `team=payments`. They
+are passed to `CITRUS_DIST_WORKER_CAPABILITIES`. A `docker` entry here is removed with a warning, because the
+workflow itself declares `docker` when `CTD_TEST_DOCKER` is `true`.
+|===
+
+With `CTD_TEST_DOCKER=true`, the workflow creates a private network, starts a rootless Docker service container on it
+with the alias `test-docker` (the shared steps are in `.github/actions/ctd-test-docker`), waits until that Docker can
+run a container, and only then exchanges the workflow identity for the worker's credentials. It starts the supervisor
+with the executor attached to the network, `DOCKER_HOST=tcp://test-docker:2375`, the Testcontainers socket override,
+the shared work folder and `docker` declared. It removes the service container, its storage and the network when
+the job ends. The service container mounts neither the runner's Docker socket nor any file of the supervisor, so test
+code controls only a non-root engine in its own user namespace. The workflow `.github/workflows/ctd-worker-docker.yml`
+verifies this on a GitHub-hosted runner.
+
+Add `docker` to the pool's capabilities in *Configure provisioning* whenever you set `CTD_TEST_DOCKER=true`. Without
+it, the pool never receives tests that require `docker`. A build that requires it fails with
+`UNSATISFIABLE_POOL_CAPABILITIES` (<<tools-test-distribution-requires>>).
+
+NOTE: Starting the Docker service counts against the reservation's registration timeout (up to 120 seconds
+for the Docker alone). Check *Registration timeout (minutes)* of a pool with Docker before you turn it on.
+
+NOTE: The workflow's rootless Docker refuses privileged containers, so tests must not need them. Testcontainers
+starts its clean-up container (Ryuk) privileged by default, so the workflow sets
+`TESTCONTAINERS_RYUK_CONTAINER_PRIVILEGED=false`. Set it the same way when you attach another rootless Docker.
 
 [[tools-test-distribution-requires]]
 === Requiring capabilities for a module's tests
@@ -699,8 +706,8 @@ example:
 UNSATISFIABLE_POOL_CAPABILITIES: pool revision 7 cannot satisfy docker=true (missing)
 ----
 
-A value that is declared but different appears as `(advertises <value>)` instead of `(missing)`. Enable Docker for
-tests on the pool, or select another pool. On independently managed pools, a requirement such as `docker` also needs
+A value that is declared but different appears as `(advertises <value>)` instead of `(missing)`. Declare `docker` on the pool
+(and have its launcher declare it, <<tools-test-distribution-test-docker>>), or select another pool. On independently managed pools, a requirement such as `docker` also needs
 the pool itself to declare it (<<pool-capabilities>>). Add `docker` to the pools whose workers have Docker. Otherwise
 tests that require `docker` wait until the session times out (<<tools-test-distribution-troubleshooting>>).
 
@@ -1144,13 +1151,6 @@ plain HTTP (<<tools-test-distribution-plain-http>>).
 |`citrus.test.distribution.coordinator.maxWavesPerWorker`
 |`2`
 |Target maximum number of adaptive LPT partitions per eligible worker.
-
-|`CITRUS_DIST_COORDINATOR_TEST_DOCKER_REGISTRATION_WINDOW_MS`
-|`citrus.test.distribution.coordinator.testDockerRegistrationWindowMs`
-|`180000`
-|How long a hosted worker of a pool with Docker for tests has to register after it signs in, while its test Docker
-starts. Pools without Docker for tests keep 60 seconds. The GitHub sign-in token's expiry still caps it
-(<<tools-test-distribution-test-sandbox>>).
 
 |`CITRUS_DIST_COORDINATOR_REQUIRE_AGENT_POOL`
 |`citrus.test.distribution.coordinator.requireAgentPool`
@@ -1824,7 +1824,8 @@ need to declare them (<<pool-capabilities>>). An on-demand pool must not declare
 Use `CITRUS_DIST_WORKER_CAPABILITIES` or its system property to add or override tags. A bare tag means `true`.
 The worker merges `-C` / `--capabilities` entries over the inherited tags. For example, with
 `CITRUS_DIST_WORKER_CAPABILITIES=zone=east,large-fixtures`, passing `-C zone=west` advertises `zone=west`
-and `large-fixtures=true`. The worker always reports its actual `jdk` and sets the protocol marker `citrus-worker=true`.
+and `large-fixtures=true`. The worker always reports its actual `jdk` and sets the protocol marker `citrus-worker=true`. Hosted workers
+also detect `os`, `arch`, `cpuCores` and `memoryMb` (<<tools-test-distribution-hosted-capabilities>>).
 
 === Local file cache
 

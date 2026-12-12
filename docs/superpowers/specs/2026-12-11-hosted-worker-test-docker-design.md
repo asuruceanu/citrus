@@ -2,7 +2,7 @@
 
 **Author** Andrei Suruceanu\
 **Date** 2026-12-11\
-**Status** Approved by the author on 2026-12-11.\
+**Status** Superseded on 2026-12-12 by [Docker for tests as an operator-provided worker capability](./2026-12-12-docker-as-worker-capability-design.md).\
 **Baseline** `incubator/test-distribution` at `97cbbb17e8`\
 **Builds on** [GitHub Actions worker pool design](./2026-12-04-github-actions-worker-pool-design.md)
 
