@@ -2233,6 +2233,12 @@ a.brand { color: var(--nav-text); text-decoration: none; }
 .pool-scheduling .pool-grid { margin-top: 16px; }
 .pool-grid .dashboard-label { width: 100%; }
 .pool-grid input, .pool-grid select { max-width: 100%; }
+/* Form dropdowns fit their choices, like the dashboard's other dropdowns; text and number fields keep the column width. */
+.provisioning-fields select.search-input, .dashboard-label > select.search-input {
+  width: fit-content;
+  min-width: min(10rem, 100%);
+  justify-self: start;
+}
 
 .provisioning-fields > .provisioning-control { max-width: 380px; margin-bottom: 16px; }
 .provisioning-control { min-width: 0; }
