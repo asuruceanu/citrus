@@ -33,6 +33,7 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.TreeSet;
 import java.util.UUID;
 import java.util.stream.Stream;
@@ -66,10 +67,14 @@ import static org.assertj.core.api.Assertions.fail;
  * Every test prints {@code CTD-VERIFY <name>=<value>} lines, the record a reviewer reads, and saves the test Docker's
  * log, and for the Testcontainers run the Maven output and failed test reports, under {@code target/hosted-sandbox}.
  */
-@EnabledIfEnvironmentVariable(named = "CTD_TEST_WORKER_IMAGE", matches = ".+")
+@EnabledIfEnvironmentVariable(named = "CTD_HOSTED_SANDBOX_IMAGE", matches = ".+")
 class HostedSandboxIT {
 
-    private static final String IMAGE = System.getenv("CTD_TEST_WORKER_IMAGE");
+    /**
+     * The worker image, any local tag. Its own variable: the image tests of {@link HostedPartitionRunnerTest} read
+     * {@code CTD_TEST_WORKER_IMAGE}, which must be a pinned {@code ghcr.io} digest.
+     */
+    private static final String IMAGE = System.getenv("CTD_HOSTED_SANDBOX_IMAGE");
     private static final TestSandbox DOCKER_ON = new TestSandbox(TestSandbox.DOCKER_ISOLATED, null, null, null, null,
             null);
     private static final String DAEMON = "unix://" + HostedSandbox.DAEMON_SOCKET;
@@ -136,6 +141,10 @@ class HostedSandboxIT {
         } finally {
             sandboxes.forEach(HostedSandbox::remove);
         }
+        // A removal that timed out or left data shows here, not only as a warning in the log.
+        if (Files.exists(sandbox.workRoot(), LinkOption.NOFOLLOW_LINKS)) {
+            assertThat(sandbox.workRoot()).as("work root after removal").isEmptyDirectory();
+        }
         assertThat(lines("docker", "ps", "-aq", "--filter", "name=" + reservationId)).as("containers left").isEmpty();
         assertThat(lines("docker", "volume", "ls", "-q", "--filter", "name=" + reservationId)).as("volumes left")
                 .isEmpty();
@@ -168,12 +177,24 @@ class HostedSandboxIT {
                 fail("Engine flag " + flag + " is not covered by this check; extend it before adding the flag");
             }
         }
+        // Every field read below must be present, so a renamed or dropped field fails instead of reading as empty.
+        // Docker leaves Sysctls out when there are none, so it is checked for emptiness only.
+        for (String field : List.of("Privileged", "CapAdd", "PortBindings", "PublishAllPorts", "PidMode", "IpcMode",
+                "UsernsMode", "CgroupnsMode", "UTSMode", "NetworkMode", "SecurityOpt", "Devices", "DeviceCgroupRules",
+                "MaskedPaths", "ReadonlyPaths", "Binds", "Mounts")) {
+            assertThat(host.has(field)).as("HostConfig has " + field + ": " + host).isTrue();
+        }
         assertThat(host.path("Privileged").asBoolean()).as("Privileged").isFalse();
         assertThat(texts(host.path("CapAdd"))).as("CapAdd").isEmpty();
         assertThat(host.path("PortBindings").isEmpty()).as("PortBindings: " + host.path("PortBindings")).isTrue();
         assertThat(host.path("PublishAllPorts").asBoolean()).as("PublishAllPorts").isFalse();
         assertThat(host.path("PidMode").asString()).as("PidMode").isEmpty();
         assertThat(host.path("IpcMode").asString()).as("IpcMode").isNotEqualTo("host");
+        assertThat(host.path("UsernsMode").asString()).as("UsernsMode").isNotEqualTo("host");
+        assertThat(host.path("CgroupnsMode").asString()).as("CgroupnsMode").isNotEqualTo("host");
+        assertThat(host.path("UTSMode").asString()).as("UTSMode").isNotEqualTo("host");
+        assertThat(texts(host.path("DeviceCgroupRules"))).as("DeviceCgroupRules").isEmpty();
+        assertThat(host.path("Sysctls").isEmpty()).as("Sysctls: " + host.path("Sysctls")).isTrue();
         assertThat(host.path("NetworkMode").asString()).isEqualTo(sandbox.network());
         assertThat(texts(host.path("SecurityOpt"))).as("SecurityOpt").containsExactlyElementsOf(securityOpts);
         List<String> mappedDevices = new ArrayList<>();
@@ -255,29 +276,47 @@ class HostedSandboxIT {
                 StandardCharsets.ISO_8859_1)).as("canary visible to a runner process").contains(canary);
 
         // The canary is in the script, never in an environment, so the environ search cannot find the probe itself.
+        // The marker is in the probe's own environment: the same search must find it, which proves that grep works
+        // and that environments are readable. Processes of the test Docker prove the host-PID view.
+        String marker = "ctd-marker-" + HexFormat.of().toHexDigits(RANDOM.nextLong());
         String script = String.join("\n",
                 "echo " + PROBE_START,
                 "echo '--- host root'; ls /host",
                 "echo '--- bootstrap'; cat '/host" + bootstrap + "' 2>&1",
                 "echo '--- exchange'; ls -la '/host" + exchange + "' 2>&1",
                 "echo '--- environ'; grep -l '" + canary + "' /proc/[0-9]*/environ 2>/dev/null",
+                "echo '--- environ marker'; grep -l '" + marker + "' /proc/[0-9]*/environ 2>/dev/null",
+                "echo '--- environ readable'; readable=0; for file in /proc/[0-9]*/environ; do "
+                        + "if cat \"$file\" > /dev/null 2>&1; then readable=$((readable + 1)); fi; done; echo $readable",
+                "echo '--- processes'; cat /proc/[0-9]*/comm 2>/dev/null",
                 "echo '--- docker socket'; ls -l /host/var/run/docker.sock 2>&1",
                 "echo " + PROBE_END);
         // The attack being proven harmless: test code asks the test Docker for a privileged, host-PID container.
         HostedSandbox.Result probe = executor(work, COMMAND, List.of(), "docker", "run", "--rm", "--privileged",
-                "--pid=host", "--pull=never", "-v", "/:/host", PROBE_IMAGE, "sh", "-c", script);
+                "--pid=host", "--pull=never", "--env", "CTD_PROBE_MARKER=" + marker, "-v", "/:/host", PROBE_IMAGE,
+                "sh", "-c", script);
         String evidence = probe.output().replace(canary, "<CANARY>");
 
         boolean ran = probe.output().lines().anyMatch(PROBE_START::equals)
                 && probe.output().lines().anyMatch(PROBE_END::equals);
         boolean found = probe.output().contains(canary);
         boolean socket = !section(probe.output(), "--- docker socket").contains("No such file or directory");
-        verify("secret_probe", ran ? "ran;canary=" + (found ? "FOUND" : "absent") + ";runner_docker_sock="
-                + (socket ? "PRESENT" : "absent") : "did_not_run;exit=" + probe.exitCode());
+        long markers = section(probe.output(), "--- environ marker").lines()
+                .filter(line -> line.matches("/proc/[0-9]+/environ")).count();
+        String readable = section(probe.output(), "--- environ readable").strip();
+        List<String> processNames = section(probe.output(), "--- processes").lines().map(String::strip).toList();
+        boolean hostPids = processNames.contains("dockerd") || processNames.contains("rootlesskit");
+        verify("secret_probe", ran ? "ran;canary=" + (found ? "FOUND" : "absent") + ";marker_environs=" + markers
+                + ";readable_environs=" + readable + ";test_docker_processes=" + (hostPids ? "visible" : "NOT_VISIBLE")
+                + ";runner_docker_sock=" + (socket ? "PRESENT" : "absent") : "did_not_run;exit=" + probe.exitCode());
         assertThat(ran).as("the probe ran to its end marker:\n" + evidence).isTrue();
         assertThat(found).as("canary in the probe's output:\n" + evidence).isFalse();
+        assertThat(markers).as("environments holding the probe's own marker:\n" + evidence).isPositive();
+        assertThat(readable).as("readable environments:\n" + evidence).matches("[1-9][0-9]*");
+        assertThat(hostPids).as("dockerd or rootlesskit visible in the host-PID view:\n" + evidence).isTrue();
         assertThat(section(probe.output(), "--- environ")).as("environments holding the canary").isBlank();
         assertThat(section(probe.output(), "--- bootstrap")).as(evidence).contains("No such file or directory");
+        assertThat(section(probe.output(), "--- exchange")).as(evidence).contains("No such file or directory");
         assertThat(socket).as("/host/var/run/docker.sock:\n" + evidence).isFalse();
         // The probe's host is the test Docker container, whose root holds the shared work root.
         assertThat(section(probe.output(), "--- host root").lines()).as(evidence).contains("ctd-work");
@@ -386,9 +425,9 @@ class HostedSandboxIT {
 
     /**
      * Runs {@code connectors/citrus-testcontainers} tests offline in an executor with the safety floor and the Docker-on
-     * settings. {@code CTD_VERIFY_REPO} is a checkout where the module and its dependencies are already built and
-     * {@code ~/.m2} is copied to {@code .m2}. It is copied into the partition folder, the only folder the executor and
-     * the test Docker share, without {@code .git} and the Maven build folders.
+     * settings. {@code CTD_VERIFY_REPO} is a checkout where the module and its dependencies are already built, with its
+     * Maven repository and wrapper in {@code .m2}. It is mirrored into the partition folder, the only folder the
+     * executor and the test Docker share, without {@code .git} and the Maven build folders.
      */
     @Test
     @EnabledIfEnvironmentVariable(named = "CTD_VERIFY_REPO", matches = ".+")
@@ -398,7 +437,8 @@ class HostedSandboxIT {
         assertThat(checkout.resolve(".m2").resolve("repository")).isDirectory();
         startTestDocker();
         Path work = workDir("tc");
-        copyCheckout(checkout, work.resolve("repo"));
+        long copied = mirrorCheckout(checkout, work.resolve("repo"));
+        verify("testcontainers_checkout_copied_bytes", copied);
         String repo = shared(work) + "/repo";
 
         HostedSandbox.Result maven = executor(work, MAVEN, List.of("--env", "MAVEN_USER_HOME=" + repo + "/.m2"),
@@ -521,10 +561,17 @@ class HostedSandboxIT {
     }
 
     /**
-     * Copies the checkout for the executor (10002): every folder and file writable by it. Leaves out {@code .git} and
-     * every Maven build folder; Maven builds the tested module again from its sources and the copied repository.
+     * Mirrors the checkout for the executor (10002) and returns the bytes it had to copy. Leaves out {@code .git} and
+     * every Maven build folder; Maven builds the tested module again from its sources and the mirrored repository.
+     * <p>
+     * Folders are new and writable by the executor, so Maven can add its build output and repository files. Files are
+     * hard links to the checkout, so the Maven repository is not stored twice. They keep their owner (this
+     * user, outside the test Docker's user namespace) and read-only mode, so neither the executor nor test containers
+     * can change the checkout through them, and the work-folder removal unlinks them without touching the checkout.
+     * A file on another file system, or one writable by others, is copied instead, read-only.
      */
-    private static void copyCheckout(Path source, Path target) throws IOException {
+    private static long mirrorCheckout(Path source, Path target) throws IOException {
+        long[] copied = {0};
         Files.walkFileTree(source, new SimpleFileVisitor<>() {
             @Override
             public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attributes) throws IOException {
@@ -545,14 +592,30 @@ class HostedSandboxIT {
                 if (attributes.isSymbolicLink()) {
                     Files.copy(file, copy, LinkOption.NOFOLLOW_LINKS);
                 } else if (attributes.isRegularFile()) {
-                    boolean executable = Files.getPosixFilePermissions(file).contains(PosixFilePermission.OWNER_EXECUTE);
+                    Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(file);
+                    if (!permissions.contains(PosixFilePermission.OTHERS_WRITE) && linked(file, copy)) {
+                        return FileVisitResult.CONTINUE;
+                    }
                     Files.copy(file, copy, StandardCopyOption.COPY_ATTRIBUTES);
-                    Files.setPosixFilePermissions(copy, PosixFilePermissions.fromString(executable ? "rwxrwxrwx"
-                            : "rw-rw-rw-"));
+                    boolean executable = permissions.contains(PosixFilePermission.OWNER_EXECUTE);
+                    Files.setPosixFilePermissions(copy, PosixFilePermissions.fromString(executable ? "r-xr-xr-x"
+                            : "r--r--r--"));
+                    copied[0] += attributes.size();
                 }
                 return FileVisitResult.CONTINUE;
             }
         });
+        return copied[0];
+    }
+
+    /** Whether {@code link} could be made a hard link to {@code file}; false on another file system. */
+    private static boolean linked(Path file, Path link) {
+        try {
+            Files.createLink(link, file);
+            return true;
+        } catch (IOException | UnsupportedOperationException notLinkable) {
+            return false;
+        }
     }
 
     /** Keeps the test Docker's log of every test, for the workflow to show when the verification fails. */

@@ -197,11 +197,11 @@ flowchart TB
 
 ## Verification
 
-1. **Hosted sandbox verification.** `HostedSandboxIT` runs the product code (`HostedSandbox`, `HostedPartitionRunner.command`) and the real worker image. The workflow `.github/workflows/ctd-hosted-sandbox.yml` runs it on a GitHub-hosted `ubuntu-24.04` runner, after the image checks `worker-image.sh` and `worker-slots.sh`, and writes every `CTD-VERIFY` line to the run summary. On failure it adds the runner's `kernel.apparmor_restrict_unprivileged_userns` value and the test Docker's log. It records and asserts:
+1. **Hosted sandbox verification.** `HostedSandboxIT`, enabled by `CTD_HOSTED_SANDBOX_IMAGE` (the worker image under any tag), runs the product code (`HostedSandbox`, `HostedPartitionRunner.command`) and the real worker image. The workflow `.github/workflows/ctd-hosted-sandbox.yml` runs it on a GitHub-hosted `ubuntu-24.04` runner, after the image checks `worker-image.sh` and `worker-slots.sh`, and writes every `CTD-VERIFY` line to the run summary. On failure it adds the runner's `kernel.apparmor_restrict_unprivileged_userns` value and the test Docker's log. It records and asserts:
    - the test Docker starts with exactly `ENGINE_FLAGS`: no `--privileged`, no `--cap-add`, no published port, no runner Docker socket; and its cold start (`cold_start_ms`),
    - a second start reuses the running test Docker,
    - the executor reaches only the rootless test Docker and finds no `/var/run/docker.sock`,
-   - test code that asks the test Docker for a privileged, host-PID container with `/` mounted cannot read `bootstrap.json`, a runner process's environment or the runner's Docker socket; a probe that did not run fails the check,
+   - test code that asks the test Docker for a privileged, host-PID container with `/` mounted cannot read `bootstrap.json`, a runner process's environment or the runner's Docker socket; the same probe must find its own environment and the test Docker's processes, and a probe that did not run fails the check,
    - the user namespace mapping: a test container can bind-mount the executor's private folders, inner UID 65537 is the executor on the host, and the work-folder removal leaves nothing,
    - the free disk of the test Docker is measured,
    - `StartPostgreSQLTest` and `ComposeTest` of `connectors/citrus-testcontainers` pass offline inside an executor with the safety floor.
