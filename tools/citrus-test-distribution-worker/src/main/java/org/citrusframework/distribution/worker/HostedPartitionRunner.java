@@ -17,14 +17,20 @@
 package org.citrusframework.distribution.worker;
 
 import java.io.IOException;
+import java.nio.file.DirectoryIteratorException;
+import java.nio.file.DirectoryStream;
 import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.FileSystemException;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.SecureDirectoryStream;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributeView;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.SecureRandom;
@@ -56,6 +62,9 @@ class HostedPartitionRunner implements PartitionRunner {
     private static final Path EXECUTOR_CACHE = Path.of("/tmp/ctd-cache");
     /** Partition folders are shared with whatever the launcher attached, whose users may differ from the executor's. */
     private static final Set<PosixFilePermission> SHARED_FOLDER = PosixFilePermissions.fromString("rwxrwxrwx");
+    private static final Set<PosixFilePermission> PRIVATE_FOLDER = PosixFilePermissions.fromString("rwxr-xr-x");
+    /** Deeper partition folders are left in place rather than risk the supervisor's stack. */
+    private static final int MAX_REMOVAL_DEPTH = 256;
     private static final SecureRandom RANDOM = new SecureRandom();
 
     private final Path exchange;
@@ -132,32 +141,113 @@ class HostedPartitionRunner implements PartitionRunner {
 
     /**
      * Creates a fresh, unpredictable folder for one partition directly below {@code workDir}, with a {@code tmp} folder
-     * inside; both are writable for everyone, since the executor and whatever the launcher attached use them.
+     * inside; both end up writable for everyone, since the executor and whatever the launcher attached use them.
      */
     static Path createPartitionWork(Path workDir) throws IOException {
+        return createPartitionWork(workDir, folder -> { });
+    }
+
+    /**
+     * Creates the partition folder. {@code tmp} is created and shared while only this process can write the folder, so
+     * nothing can stand in for it; the folder itself is widened last. Modes are set without following links.
+     *
+     * @param beforeSharing called with the folder right before it is widened
+     */
+    static Path createPartitionWork(Path workDir, Consumer<Path> beforeSharing) throws IOException {
         while (true) {
             Path folder = workDir.resolve(HexFormat.of().toHexDigits(RANDOM.nextLong()));
             try {
-                Files.createDirectory(folder);
+                Files.createDirectory(folder, PosixFilePermissions.asFileAttribute(PRIVATE_FOLDER));
             } catch (FileAlreadyExistsException taken) {
                 continue;
             }
-            Files.setPosixFilePermissions(folder, SHARED_FOLDER);
-            Files.setPosixFilePermissions(Files.createDirectory(folder.resolve("tmp")), SHARED_FOLDER);
-            return folder;
+            try {
+                shareWithoutFollowingLinks(Files.createDirectory(folder.resolve("tmp")));
+                beforeSharing.accept(folder);
+                shareWithoutFollowingLinks(folder);
+                return folder;
+            } catch (IOException | RuntimeException failure) {
+                removePartitionWork(folder);
+                throw failure;
+            }
         }
     }
 
     /**
-     * Deletes a partition folder bottom-up without following links. Whatever cannot be deleted is logged once and left
-     * in place; it never changes the partition's result.
+     * Makes a folder writable for everyone; a link is refused, never followed. Linux refuses to change a link's mode
+     * without following it; the explicit check covers JDKs on other platforms that follow it anyway.
+     */
+    static void shareWithoutFollowingLinks(Path folder) throws IOException {
+        if (!Files.isDirectory(folder, LinkOption.NOFOLLOW_LINKS)) {
+            throw new FileSystemException(folder.toString(), null, "Not a directory; refusing to share it");
+        }
+        Files.getFileAttributeView(folder, PosixFileAttributeView.class, LinkOption.NOFOLLOW_LINKS)
+                .setPermissions(SHARED_FOLDER);
+    }
+
+    /**
+     * Removes a partition folder after its executor is gone. Others may still write the folder, so where the platform
+     * offers a {@link SecureDirectoryStream} its entries are deleted depth-first relative to open directories, never
+     * following links; elsewhere only the folder itself is deleted, which succeeds once the executor emptied it.
+     * Whatever is left is logged once; it never changes the partition's result.
      */
     static void removePartitionWork(Path folder) {
-        List<String> left = deleteBottomUp(folder, false);
+        List<String> left = new ArrayList<>();
+        Path name = folder.getFileName();
+        try (DirectoryStream<Path> parent = Files.newDirectoryStream(folder.getParent())) {
+            if (parent instanceof SecureDirectoryStream<Path> secure) {
+                emptySecurely(secure, name, folder, 0, left);
+                try {
+                    secure.deleteDirectory(name);
+                } catch (IOException failure) {
+                    left.add(describe(folder, failure));
+                }
+            } else {
+                Files.delete(folder);
+            }
+        } catch (IOException failure) {
+            left.add(describe(folder, failure));
+        }
         if (!left.isEmpty()) {
             LOG.log(System.Logger.Level.WARNING, "Could not remove partition work folder " + folder + " completely; "
                     + left.size() + " entries left, first: " + left.getFirst());
         }
+    }
+
+    /**
+     * Deletes the entries of directory {@code name}, opened relative to {@code parent} without following links, and
+     * of its subdirectories depth-first. An entry swapped for a link is deleted as the link or left, never followed.
+     */
+    private static void emptySecurely(SecureDirectoryStream<Path> parent, Path name, Path shown, int depth,
+                                      List<String> left) {
+        if (depth >= MAX_REMOVAL_DEPTH) {
+            left.add(shown + " (nested too deeply)");
+            return;
+        }
+        try (SecureDirectoryStream<Path> directory = parent.newDirectoryStream(name, LinkOption.NOFOLLOW_LINKS)) {
+            List<Path> entries = new ArrayList<>();
+            directory.forEach(entry -> entries.add(entry.getFileName()));
+            for (Path entry : entries) {
+                try {
+                    boolean isDirectory = directory.getFileAttributeView(entry, BasicFileAttributeView.class,
+                            LinkOption.NOFOLLOW_LINKS).readAttributes().isDirectory();
+                    if (isDirectory) {
+                        emptySecurely(directory, entry, shown.resolve(entry), depth + 1, left);
+                        directory.deleteDirectory(entry);
+                    } else {
+                        directory.deleteFile(entry);
+                    }
+                } catch (IOException failure) {
+                    left.add(describe(shown.resolve(entry), failure));
+                }
+            }
+        } catch (IOException | DirectoryIteratorException failure) {
+            left.add(shown + " (" + failure.getClass().getSimpleName() + ")");
+        }
+    }
+
+    private static String describe(Path path, IOException failure) {
+        return path + " (" + failure.getClass().getSimpleName() + ")";
     }
 
     /**
@@ -166,7 +256,7 @@ class HostedPartitionRunner implements PartitionRunner {
      * other users, such as those of the launcher's services. Best effort: whatever cannot be deleted stays.
      */
     static void emptyPartitionWork(Path folder) {
-        deleteBottomUp(folder, true);
+        deleteEntries(folder);
     }
 
     /**
@@ -182,48 +272,40 @@ class HostedPartitionRunner implements PartitionRunner {
                 && tmp.getFileName().toString().equals("tmp") ? tmp.getParent() : null;
     }
 
-    /**
-     * Deletes {@code folder}'s entries, and unless {@code keepFolder} the folder itself, bottom-up without following
-     * links.
-     *
-     * @return the entries that could not be deleted, empty when all are gone
-     */
-    private static List<String> deleteBottomUp(Path folder, boolean keepFolder) {
-        List<String> left = new ArrayList<>();
+    /** Deletes {@code folder}'s entries bottom-up without following links; failures are skipped. */
+    private static void deleteEntries(Path folder) {
         try {
             Files.walkFileTree(folder, new SimpleFileVisitor<>() {
                 @Override
                 public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) {
-                    delete(file);
+                    deleteQuietly(file);
                     return FileVisitResult.CONTINUE;
                 }
 
                 @Override
                 public FileVisitResult visitFileFailed(Path file, IOException failure) {
-                    left.add(file + " (" + failure.getClass().getSimpleName() + ")");
                     return FileVisitResult.CONTINUE;
                 }
 
                 @Override
                 public FileVisitResult postVisitDirectory(Path directory, IOException failure) {
-                    if (!keepFolder || !directory.equals(folder)) {
-                        delete(directory);
+                    if (!directory.equals(folder)) {
+                        deleteQuietly(directory);
                     }
                     return FileVisitResult.CONTINUE;
                 }
 
-                private void delete(Path path) {
+                private void deleteQuietly(Path path) {
                     try {
                         Files.delete(path);
-                    } catch (IOException failure) {
-                        left.add(path + " (" + failure.getClass().getSimpleName() + ")");
+                    } catch (IOException ignored) {
+                        // Best effort: what is left belongs to someone else or is removed by the supervisor.
                     }
                 }
             });
-        } catch (IOException failure) {
-            left.add(folder + " (" + failure.getClass().getSimpleName() + ")");
+        } catch (IOException ignored) {
+            // Best effort, as above.
         }
-        return left;
     }
 
     Process startExecutor(String name, Path input, Path output, Path partitionWork) throws IOException {

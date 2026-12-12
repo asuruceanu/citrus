@@ -22,6 +22,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.SecureRandom;
 import java.util.ArrayList;
@@ -54,6 +55,8 @@ import org.citrusframework.distribution.model.WorkerTestEventPayload;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -236,13 +239,74 @@ class HostedPartitionRunnerTest {
     }
 
     @Test
+    void partitionFolderIsWidenedOnlyAfterItsTmpIsShared() throws IOException {
+        var checked = new AtomicBoolean();
+        Path folder = HostedPartitionRunner.createPartitionWork(work, created -> {
+            try {
+                assertThat(Files.getPosixFilePermissions(created)).as("nobody else can write the folder yet")
+                        .doesNotContain(PosixFilePermission.GROUP_WRITE, PosixFilePermission.OTHERS_WRITE);
+                assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(created.resolve("tmp"))))
+                        .isEqualTo("rwxrwxrwx");
+                checked.set(true);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        });
+        assertThat(checked).isTrue();
+        assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(folder))).isEqualTo("rwxrwxrwx");
+    }
+
+    @Test
+    void aLinkStandingInForTmpIsNeverShared() throws IOException {
+        Path outside = Files.createDirectory(work.resolve("outside"),
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        Path folder = HostedPartitionRunner.createPartitionWork(Files.createDirectory(work.resolve("root")), created -> {
+            try {
+                // What another user could plant if the folder were shared before its tmp.
+                Files.delete(created.resolve("tmp"));
+                Files.createSymbolicLink(created.resolve("tmp"), outside);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        });
+        assertThat(folder.resolve("tmp")).isSymbolicLink();
+        assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(outside))).isEqualTo("rwx------");
+        assertThatThrownBy(() -> HostedPartitionRunner.shareWithoutFollowingLinks(folder.resolve("tmp")))
+                .isInstanceOf(IOException.class);
+        assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(outside))).isEqualTo("rwx------");
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    void supervisorRemovalDoesNotFollowLinksOutOfThePartitionFolder() throws IOException {
+        Path folder = HostedPartitionRunner.createPartitionWork(Files.createDirectory(work.resolve("root")));
+        Path nested = Files.createDirectories(folder.resolve("tmp/cdtmp-1/compose/data"));
+        Files.writeString(nested.resolve("file"), "x");
+        Path outside = Files.createDirectory(work.resolve("outside"));
+        Path kept = Files.writeString(outside.resolve("kept"), "x");
+        Files.createSymbolicLink(nested.resolve("link"), outside);
+        Files.createSymbolicLink(folder.resolve("file-link"), kept);
+
+        try (var warnings = new Warnings()) {
+            HostedPartitionRunner.removePartitionWork(folder);
+            assertThat(warnings.messages).isEmpty();
+        }
+        assertThat(folder).doesNotExist();
+        assertThat(kept).hasContent("x");
+        try (var targets = Files.list(outside)) {
+            assertThat(targets).containsExactly(kept);
+        }
+    }
+
+    @Test
     void executorWorksInItsOwnPartitionFolderThatIsRemovedAfterwards() throws Exception {
         Path root = shortWorkRoot();
         var options = new ExecutorOptions(null, Map.of(), root, 4096, 512, 3072);
         var started = new ArrayList<Path>();
         try (var cache = WorkerFileCache.open(work.resolve("cache"), false, 0)) {
-            var runner = runner(cache, options, "mkdir \"$1/tmp/fork\" && touch \"$1/tmp/fork/file\" && " + SUCCEEDS,
-                    started);
+            // Like the real executor, the fixture empties its partition folder before it exits.
+            var runner = runner(cache, options, "mkdir \"$1/tmp/fork\" && touch \"$1/tmp/fork/file\" && "
+                    + "rm -rf \"$1\"/* && " + SUCCEEDS, started);
             for (int attempt = 0; attempt < 2; attempt++) {
                 var result = runner.execute(ASSIGNMENT, CancellationToken.disabled(), event -> { });
                 assertThat(result.success()).as(result.errorMessage()).isTrue();
