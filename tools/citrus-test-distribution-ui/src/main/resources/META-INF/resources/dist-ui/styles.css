@@ -592,6 +592,8 @@ select:disabled { opacity: 0.65; cursor: not-allowed; }
 @supports (appearance: base-select) {
   @media (hover: hover) and (pointer: fine) and (forced-colors: none) {
     select, select::picker(select) { appearance: base-select; }
+    /* A base-select lays out as a row: centre the text with the arrow and keep the arrow at the end of wide fields. */
+    select { align-items: center; justify-content: space-between; }
     select::picker-icon {
       content: "";
       width: 6px;
