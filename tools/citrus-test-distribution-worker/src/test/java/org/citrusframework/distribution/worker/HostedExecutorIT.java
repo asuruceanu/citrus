@@ -17,16 +17,15 @@
 package org.citrusframework.distribution.worker;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 import org.junit.jupiter.api.AfterEach;
@@ -48,6 +47,7 @@ class HostedExecutorIT {
     private static final String IMAGE = System.getenv("CTD_EXECUTOR_IT_IMAGE");
     /** The resolved path: macOS engines share /private/tmp and do not follow the /tmp link. */
     private static final Path SHORT_ROOT = realTmp();
+    private static final Duration TIMEOUT = Duration.ofMinutes(2);
 
     private final String suffix = UUID.randomUUID().toString().substring(0, 8);
     private final String network = "ctd-it-net-" + suffix;
@@ -80,7 +80,7 @@ class HostedExecutorIT {
                 "--network-alias", "svc", "--entrypoint", "jwebserver", IMAGE, "-b", "0.0.0.0", "-p", "8000")).exit());
         ExecutorOptions options = new ExecutorOptions(network, Map.of(), null, 1024, 128, 256);
 
-        Result result = probe(options, null, """
+        ExecutorProbe.Result result = probe(options, null, """
                 for attempt in $(seq 1 30); do
                     if exec 3<>/dev/tcp/svc/8000 2>/dev/null; then
                         printf 'GET / HTTP/1.0\\r\\n\\r\\n' >&3
@@ -101,7 +101,7 @@ class HostedExecutorIT {
     void attachedExecutorSeesTheLauncherEnvironment() throws Exception {
         ExecutorOptions options = new ExecutorOptions(null, Map.of("PROBE_VALUE", "ok"), null, 1024, 128, 256);
 
-        Result result = probe(options, null, "printenv PROBE_VALUE");
+        ExecutorProbe.Result result = probe(options, null, "printenv PROBE_VALUE");
 
         assertEquals(0, result.exit(), result.output());
         assertEquals("ok", result.output().strip());
@@ -113,7 +113,7 @@ class HostedExecutorIT {
         ExecutorOptions options = new ExecutorOptions(null, Map.of(), workDir, 1024, 128, 256);
         Path partitionWork = HostedPartitionRunner.createPartitionWork(workDir);
 
-        Result result = probe(options, partitionWork, "pwd; echo inside > probe.txt");
+        ExecutorProbe.Result result = probe(options, partitionWork, "pwd; echo inside > probe.txt");
 
         assertEquals(0, result.exit(), result.output());
         assertEquals(partitionWork.toString(), result.output().strip());
@@ -122,7 +122,7 @@ class HostedExecutorIT {
 
     @Test
     void executorKeepsTheSafetyFloor() throws Exception {
-        Result result = probe(ExecutorOptions.DEFAULT, null, """
+        ExecutorProbe.Result result = probe(ExecutorOptions.DEFAULT, null, """
                 echo "uid=$(id -u)"
                 if touch /etc/probe 2>/dev/null; then echo root-writable; else echo root-read-only; fi
                 echo "$(grep CapEff /proc/self/status)"
@@ -139,21 +139,17 @@ class HostedExecutorIT {
 
     @Test
     void defaultExecutorHasOnlyLoopback() throws Exception {
-        Result result = probe(ExecutorOptions.DEFAULT, null, "ls /sys/class/net");
+        ExecutorProbe.Result result = probe(ExecutorOptions.DEFAULT, null, "ls /sys/class/net");
 
         assertEquals(0, result.exit(), result.output());
         assertEquals("lo", result.output().strip());
     }
 
     /** Runs the product command with the partition runner replaced by a bash script. */
-    private Result probe(ExecutorOptions options, Path partitionWork, String script) throws Exception {
-        List<String> command = new ArrayList<>(HostedPartitionRunner.command("ctd-it-exec-" + suffix, IMAGE, input,
-                output, options, partitionWork));
-        int entrypoint = command.indexOf("--entrypoint=java");
-        assertTrue(entrypoint > 0, "The command no longer ends with the java entrypoint");
-        List<String> probe = new ArrayList<>(command.subList(0, entrypoint));
-        probe.addAll(List.of("--entrypoint=bash", IMAGE, "-c", script));
-        return run(probe);
+    private ExecutorProbe.Result probe(ExecutorOptions options, Path partitionWork, String script) throws Exception {
+        List<String> command = HostedPartitionRunner.command("ctd-it-exec-" + suffix, IMAGE, input, output, options,
+                partitionWork);
+        return ExecutorProbe.run(ExecutorProbe.replaceRunner(command, IMAGE, "bash", List.of("-c", script)), TIMEOUT);
     }
 
     private Path folder(String prefix) throws IOException {
@@ -172,20 +168,10 @@ class HostedExecutorIT {
         }
     }
 
-    private static Result docker(List<String> arguments) throws Exception {
+    private static ExecutorProbe.Result docker(List<String> arguments) throws Exception {
         List<String> command = new ArrayList<>();
         command.add("docker");
         command.addAll(arguments);
-        return run(command);
-    }
-
-    private static Result run(List<String> command) throws Exception {
-        Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
-        String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-        assertTrue(process.waitFor(120, TimeUnit.SECONDS), "Timed out: " + command);
-        return new Result(process.exitValue(), output);
-    }
-
-    private record Result(int exit, String output) {
+        return ExecutorProbe.run(command, TIMEOUT);
     }
 }
