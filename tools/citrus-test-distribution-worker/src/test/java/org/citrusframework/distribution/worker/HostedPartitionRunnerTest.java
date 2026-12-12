@@ -25,6 +25,7 @@ import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.SecureRandom;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -32,10 +33,12 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.logging.Handler;
@@ -64,6 +67,7 @@ import org.junit.platform.engine.CancellationToken;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 class HostedPartitionRunnerTest {
@@ -303,10 +307,10 @@ class HostedPartitionRunnerTest {
         Path root = shortWorkRoot();
         var options = new ExecutorOptions(null, Map.of(), root, 4096, 512, 3072);
         var started = new ArrayList<Path>();
-        try (var cache = WorkerFileCache.open(work.resolve("cache"), false, 0)) {
-            // Like the real executor, the fixture empties its partition folder before it exits.
-            var runner = runner(cache, options, "mkdir \"$1/tmp/fork\" && touch \"$1/tmp/fork/file\" && "
-                    + "rm -rf \"$1\"/* && " + SUCCEEDS, started);
+        // Like the real executor, the fixture empties its partition folder before it exits.
+        try (var cache = WorkerFileCache.open(work.resolve("cache"), false, 0);
+             var runner = runner(cache, options, "mkdir \"$1/tmp/fork\" && touch \"$1/tmp/fork/file\" && "
+                     + "rm -rf \"$1\"/* && " + SUCCEEDS, started)) {
             for (int attempt = 0; attempt < 2; attempt++) {
                 var result = runner.execute(ASSIGNMENT, CancellationToken.disabled(), event -> { });
                 assertThat(result.success()).as(result.errorMessage()).isTrue();
@@ -344,8 +348,64 @@ class HostedPartitionRunnerTest {
                     + "\"$1/locked\" && " + SUCCEEDS, started);
             var result = runner.execute(ASSIGNMENT, CancellationToken.disabled(), event -> { });
             assertThat(result.success()).as(result.errorMessage()).isTrue();
+            runner.close();
             assertThat(started.getFirst().resolve("locked/file")).exists();
             assertThat(warnings.messages).singleElement().asString().contains(started.getFirst().toString());
+        }
+    }
+
+    @Test
+    void aBlockedRemovalNeverHoldsTheResultAndIsAbandonedAfterItsDeadline() throws Exception {
+        Path root = shortWorkRoot();
+        var options = new ExecutorOptions(null, Map.of(), root, 4096, 512, 3072);
+        var started = new ArrayList<Path>();
+        var release = new CountDownLatch(1);
+        var removals = new AtomicInteger();
+        Consumer<Path> blockingFirst = folder -> {
+            if (removals.getAndIncrement() == 0) {
+                // Like an open() of a FIFO that no writer ever opens.
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            } else {
+                HostedPartitionRunner.removePartitionWork(folder);
+            }
+        };
+        try (var cache = WorkerFileCache.open(work.resolve("cache"), false, 0);
+             var warnings = new Warnings();
+             var runner = runner(cache, options, SUCCEEDS, started, blockingFirst, Duration.ofMillis(300))) {
+            for (int attempt = 0; attempt < 2; attempt++) {
+                var result = assertTimeoutPreemptively(Duration.ofSeconds(10),
+                        () -> runner.execute(ASSIGNMENT, CancellationToken.disabled(), event -> { }));
+                assertThat(result.success()).as(result.errorMessage()).isTrue();
+            }
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (warnings.messages.isEmpty() && System.nanoTime() < deadline) {
+                TimeUnit.MILLISECONDS.sleep(20);
+            }
+            assertThat(warnings.messages).singleElement().asString().contains(started.getFirst().toString());
+            // The stuck removal is left behind; a fresh thread removes the next folder.
+            long removed = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (Files.exists(started.get(1)) && System.nanoTime() < removed) {
+                TimeUnit.MILLISECONDS.sleep(20);
+            }
+            assertThat(started.get(1)).doesNotExist();
+            assertThat(started.getFirst()).exists();
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void aFolderThatVanishedDuringRemovalLeavesNoWarning() throws IOException {
+        Path folder = HostedPartitionRunner.createPartitionWork(Files.createDirectory(work.resolve("root")));
+        Files.delete(folder.resolve("tmp"));
+        Files.delete(folder);
+        try (var warnings = new Warnings()) {
+            HostedPartitionRunner.removePartitionWork(folder);
+            assertThat(warnings.messages).isEmpty();
         }
     }
 
@@ -633,7 +693,13 @@ class HostedPartitionRunnerTest {
      */
     private HostedPartitionRunner runner(WorkerFileCache cache, ExecutorOptions options, String script,
                                          List<Path> started) {
-        return new HostedPartitionRunner(work, IMAGE, cache, cachedBlobs(cache), options) {
+        return runner(cache, options, script, started, HostedPartitionRunner::removePartitionWork,
+                PartitionWorkCleanup.REMOVAL_DEADLINE);
+    }
+
+    private HostedPartitionRunner runner(WorkerFileCache cache, ExecutorOptions options, String script,
+                                         List<Path> started, Consumer<Path> removal, Duration removalDeadline) {
+        return new HostedPartitionRunner(work, IMAGE, cache, cachedBlobs(cache), options, removal, removalDeadline) {
             @Override
             Process startExecutor(String name, Path input, Path output, Path partitionWork) throws IOException {
                 started.add(partitionWork);
@@ -663,13 +729,14 @@ class HostedPartitionRunnerTest {
         };
     }
 
-    /** Collects the warnings {@link HostedPartitionRunner} logs while open. */
+    /** Collects the warnings {@link HostedPartitionRunner} and its {@link PartitionWorkCleanup} log while open. */
     private static final class Warnings extends Handler implements AutoCloseable {
-        private final Logger logger = Logger.getLogger(HostedPartitionRunner.class.getName());
+        private final List<Logger> loggers = List.of(Logger.getLogger(HostedPartitionRunner.class.getName()),
+                Logger.getLogger(PartitionWorkCleanup.class.getName()));
         final List<String> messages = new CopyOnWriteArrayList<>();
 
         Warnings() {
-            logger.addHandler(this);
+            loggers.forEach(logger -> logger.addHandler(this));
         }
 
         @Override
@@ -685,7 +752,7 @@ class HostedPartitionRunnerTest {
 
         @Override
         public void close() {
-            logger.removeHandler(this);
+            loggers.forEach(logger -> logger.removeHandler(this));
         }
     }
 }

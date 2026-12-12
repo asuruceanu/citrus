@@ -24,6 +24,7 @@ import java.nio.file.FileSystemException;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.SecureDirectoryStream;
 import java.nio.file.SimpleFileVisitor;
@@ -34,6 +35,7 @@ import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.SecureRandom;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HexFormat;
@@ -56,7 +58,7 @@ import org.junit.platform.engine.CancellationToken;
  * locked down whatever its {@link ExecutorOptions}: they only attach it to what the worker's launcher provides (a
  * network, environment variables, a shared work folder) and size it.
  */
-class HostedPartitionRunner implements PartitionRunner {
+class HostedPartitionRunner implements PartitionRunner, AutoCloseable {
     private static final System.Logger LOG = System.getLogger(HostedPartitionRunner.class.getName());
     /** The executor's cache, on its private {@code /tmp}. */
     private static final Path EXECUTOR_CACHE = Path.of("/tmp/ctd-cache");
@@ -72,9 +74,20 @@ class HostedPartitionRunner implements PartitionRunner {
     private final PartitionBlobs blobs;
     private final WorkerFileCache cache;
     private final ExecutorOptions options;
+    private final PartitionWorkCleanup cleanup;
 
     HostedPartitionRunner(Path exchange, String image, WorkerFileCache cache, PartitionBlobs blobs,
                           ExecutorOptions options) {
+        this(exchange, image, cache, blobs, options, HostedPartitionRunner::removePartitionWork,
+                PartitionWorkCleanup.REMOVAL_DEADLINE);
+    }
+
+    /**
+     * @param removal         removes one partition work folder, on the cleanup thread
+     * @param removalDeadline time after which a removal is abandoned
+     */
+    HostedPartitionRunner(Path exchange, String image, WorkerFileCache cache, PartitionBlobs blobs,
+                          ExecutorOptions options, Consumer<Path> removal, Duration removalDeadline) {
         if (image == null || !image.matches("ghcr\\.io/[a-z0-9_-]+/ctd-worker@sha256:[0-9a-f]{64}")) {
             throw new IllegalArgumentException("Hosted partition execution requires a pinned worker image");
         }
@@ -83,6 +96,7 @@ class HostedPartitionRunner implements PartitionRunner {
         this.blobs = blobs;
         this.cache = cache;
         this.options = Objects.requireNonNull(options, "options");
+        this.cleanup = new PartitionWorkCleanup(removal, removalDeadline);
     }
 
     /**
@@ -200,13 +214,13 @@ class HostedPartitionRunner implements PartitionRunner {
                 try {
                     secure.deleteDirectory(name);
                 } catch (IOException failure) {
-                    left.add(describe(folder, failure));
+                    leave(left, folder, failure);
                 }
             } else {
                 Files.delete(folder);
             }
         } catch (IOException failure) {
-            left.add(describe(folder, failure));
+            leave(left, folder, failure);
         }
         if (!left.isEmpty()) {
             LOG.log(System.Logger.Level.WARNING, "Could not remove partition work folder " + folder + " completely; "
@@ -238,16 +252,21 @@ class HostedPartitionRunner implements PartitionRunner {
                         directory.deleteFile(entry);
                     }
                 } catch (IOException failure) {
-                    left.add(describe(shown.resolve(entry), failure));
+                    leave(left, shown.resolve(entry), failure);
                 }
             }
-        } catch (IOException | DirectoryIteratorException failure) {
-            left.add(shown + " (" + failure.getClass().getSimpleName() + ")");
+        } catch (IOException failure) {
+            leave(left, shown, failure);
+        } catch (DirectoryIteratorException failure) {
+            leave(left, shown, failure.getCause());
         }
     }
 
-    private static String describe(Path path, IOException failure) {
-        return path + " (" + failure.getClass().getSimpleName() + ")";
+    /** Records an entry that could not be deleted; one that vanished meanwhile counts as removed. */
+    private static void leave(List<String> left, Path path, IOException failure) {
+        if (!(failure instanceof NoSuchFileException)) {
+            left.add(path + " (" + failure.getClass().getSimpleName() + ")");
+        }
     }
 
     /**
@@ -402,8 +421,8 @@ class HostedPartitionRunner implements PartitionRunner {
                 removeExecutor(name);
             }
             if (partitionWork != null) {
-                // Only after the executor is gone, so nothing writes the folder any more.
-                removePartitionWork(partitionWork);
+                // Only after the executor is gone; in the background, since others sharing the folder may block it.
+                cleanup.submit(partitionWork);
             }
             if (root != null) {
                 try (var paths = Files.walk(root)) {
@@ -413,6 +432,12 @@ class HostedPartitionRunner implements PartitionRunner {
                 }
             }
         }
+    }
+
+    /** Gives pending partition work removals a short grace; whatever still runs is left to its daemon thread. */
+    @Override
+    public void close() {
+        cleanup.close();
     }
 
     /** Keeps the slot occupied until the engine acknowledges removal (also succeeds for an absent container). */

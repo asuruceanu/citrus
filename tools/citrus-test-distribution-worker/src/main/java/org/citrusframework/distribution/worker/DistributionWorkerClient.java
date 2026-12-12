@@ -298,7 +298,18 @@ public final class DistributionWorkerClient implements AutoCloseable {
                     forked.killActiveForks();
                 }
             } finally {
-                closeResources();
+                try {
+                    HostedPartitionRunner hosted;
+                    synchronized (this) {
+                        hosted = hostedRunner;
+                    }
+                    if (hosted != null) {
+                        // A short grace for pending partition work removals; they never hold the shutdown longer.
+                        hosted.close();
+                    }
+                } finally {
+                    closeResources();
+                }
             }
         }
     }
