@@ -144,10 +144,12 @@ jobs:
           docker_args=()
           if [ "$TEST_DOCKER" = true ]; then
             capabilities="${capabilities:+$capabilities,}docker"
+            # The rootless Docker refuses privileged containers, and Testcontainers starts its Ryuk
+            # clean-up container privileged by default, so Ryuk is started unprivileged.
             docker_args=(-v /ctd-work:/ctd-work
               -e "CITRUS_DIST_EXECUTOR_NETWORK=ctd-$RESERVATION"
               -e CITRUS_DIST_EXECUTOR_WORK_DIR=/ctd-work
-              -e "CITRUS_DIST_EXECUTOR_ENV=DOCKER_HOST=tcp://test-docker:2375,TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=$TEST_DOCKER_SOCKET")
+              -e "CITRUS_DIST_EXECUTOR_ENV=DOCKER_HOST=tcp://test-docker:2375,TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=$TEST_DOCKER_SOCKET,TESTCONTAINERS_RYUK_CONTAINER_PRIVILEGED=false")
           fi
           docker run --rm --pull=never --init --group-add "$(stat -c %g /var/run/docker.sock)" \
             -v /var/run/docker.sock:/var/run/docker.sock \

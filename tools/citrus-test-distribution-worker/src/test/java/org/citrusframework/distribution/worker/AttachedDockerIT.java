@@ -117,7 +117,8 @@ class AttachedDockerIT {
         // The settings the worker workflow gives the supervisor, resolved the way the supervisor resolves them.
         options = ExecutorOptions.resolve(new Properties(), Map.of(EXECUTOR_NETWORK_ENV, NETWORK,
                 EXECUTOR_WORK_DIR_ENV, WORK_DIR,
-                EXECUTOR_ENV_ENV, "DOCKER_HOST=tcp://test-docker:2375,TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=" + SOCKET));
+                EXECUTOR_ENV_ENV, "DOCKER_HOST=tcp://test-docker:2375,TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=" + SOCKET
+                        + ",TESTCONTAINERS_RYUK_CONTAINER_PRIVILEGED=false"));
         input = Files.createDirectory(exchange.resolve("inputs"));
         output = Files.createDirectory(exchange.resolve("outputs"));
         Files.setPosixFilePermissions(input, PosixFilePermissions.fromString("rwxr-xr-x"));
@@ -214,8 +215,10 @@ class AttachedDockerIT {
         Path checkout = module.getParent().getParent();
         assertThat(checkout.resolve("mvnw")).isExecutable();
         assertThat(checkout.resolve(".m2").resolve("repository")).isDirectory();
-        long copied = mirrorCheckout(checkout, partition.resolve("repo"));
-        verify("testcontainers_checkout_copied_bytes", copied);
+        Mirror mirror = mirrorCheckout(checkout, partition.resolve("repo"));
+        // Which path the mirror took: hard links on the checkout's file system, copies elsewhere.
+        verify("testcontainers_checkout", "linked_files=" + mirror.linkedFiles() + ";copied_files="
+                + mirror.copiedFiles() + ";copied_bytes=" + mirror.copiedBytes());
         String repo = partition.resolve("repo").toString();
 
         ExecutorProbe.Result maven = executor(MAVEN, "bash", "-c", "export MAVEN_USER_HOME=" + repo + "/.m2 && cd "
@@ -367,7 +370,7 @@ class AttachedDockerIT {
     }
 
     /**
-     * Mirrors the checkout for the executor (10002) and returns the bytes it had to copy. Leaves out {@code .git} and
+     * Mirrors the checkout for the executor (10002) and returns how many files it linked and copied. Leaves out {@code .git} and
      * every Maven build folder; Maven builds the tested module again from its sources and the mirrored repository.
      * <p>
      * Folders are new and writable by the executor, so Maven can add its build output and repository files. Files are
@@ -376,8 +379,8 @@ class AttachedDockerIT {
      * users, can change the checkout through them, and removing the partition folder unlinks them without touching the
      * checkout. Every other file, and one on another file system, is copied read-only.
      */
-    private static long mirrorCheckout(Path source, Path target) throws IOException {
-        long[] copied = {0};
+    private static Mirror mirrorCheckout(Path source, Path target) throws IOException {
+        long[] counts = {0, 0, 0};
         // The new folder belongs to this JVM's user.
         int owner = (int) Files.getAttribute(Files.createDirectory(target), "unix:uid", LinkOption.NOFOLLOW_LINKS);
         Files.walkFileTree(source, new SimpleFileVisitor<>() {
@@ -408,18 +411,23 @@ class AttachedDockerIT {
                     boolean protectedFile = fileOwner == owner && !permissions.contains(PosixFilePermission.GROUP_WRITE)
                             && !permissions.contains(PosixFilePermission.OTHERS_WRITE);
                     if (protectedFile && linked(file, copy)) {
+                        counts[0]++;
                         return FileVisitResult.CONTINUE;
                     }
                     Files.copy(file, copy, StandardCopyOption.COPY_ATTRIBUTES);
                     boolean executable = permissions.contains(PosixFilePermission.OWNER_EXECUTE);
                     Files.setPosixFilePermissions(copy, PosixFilePermissions.fromString(executable ? "r-xr-xr-x"
                             : "r--r--r--"));
-                    copied[0] += attributes.size();
+                    counts[1]++;
+                    counts[2] += attributes.size();
                 }
                 return FileVisitResult.CONTINUE;
             }
         });
-        return copied[0];
+        return new Mirror(counts[0], counts[1], counts[2]);
+    }
+
+    private record Mirror(long linkedFiles, long copiedFiles, long copiedBytes) {
     }
 
     /** Whether {@code link} could be made a hard link to {@code file}; false on another file system. */
