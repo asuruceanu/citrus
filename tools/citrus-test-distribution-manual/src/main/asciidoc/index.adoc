@@ -109,7 +109,7 @@ This walk-through starts a coordinator and one worker on your machine, then runs
 projects on them. You need Java 21 or later, a Citrus checkout and a project that meets the
 <<tools-test-distribution-requirements,requirements>>. To try CTD without creating certificates yourself, use the
 local Docker stack in `tools/citrus-test-distribution/docker/README.md` instead. It starts a coordinator, PostgreSQL
-and eight workers and creates the first administrator for you.
+and four workers and creates the first administrator for you.
 
 The worker and the build connect to the coordinator over HTTPS by default, so this walk-through gives the coordinator
 a certificate even on one machine. To skip the certificate and the trust store on a machine or network you trust, see
@@ -1662,7 +1662,7 @@ WARNING: Do not use `JAVA_TOOL_OPTIONS` for worker JVM options. The worker passe
 it forks, so the options would also apply to the tests. If an environment-wide JVM option loads a Java agent, use an absolute path to the agent JAR because each slot has its own working directory.
 
 The image sets `CITRUS_DIST_WORKER_CACHE_DIR=/var/lib/citrus/cache`. For the Compose stack with a coordinator,
-PostgreSQL and eight workers, including image-specific environment settings, see
+PostgreSQL and four workers, including image-specific environment settings, see
 `tools/citrus-test-distribution/docker/README.md`.
 
 [[tools-test-distribution-worker-configuration]]

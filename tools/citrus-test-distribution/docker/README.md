@@ -78,7 +78,7 @@ the coordinator's status. The `/api/v1/workers` endpoint lists registered worker
 
 ## Workers
 
-Compose registers the eight replicas in the **Local Docker** worker pool. A one-time service
+Compose registers the four replicas in the **Local Docker** worker pool. A one-time service
 runs before the workers start and reuses the pool and its active registration key on later
 starts. The key is stored in the project’s `pool-registration` volume, mounted read-only by
 the workers. The Overview summarizes pool capacity, and Workers lists each replica and its slots.
@@ -99,7 +99,7 @@ copies and starts its own test JVM. A different input set, such as the Failsafe 
 JARs still use the slot's cache. The waterfall shows one **Inputs** lane per worker and measures each partition's
 wait for shared inputs. **Other startup** estimates the remaining time before its first test.
 
-Compose uses the replica number as the registered ID (`worker-1` through `worker-8` by default). A replacement worker registers under the same ID and starts with a fresh cache. Use `CITRUS_DIST_WORKERS` to resize the pool and
+Compose uses the replica number as the registered ID (`worker-1` through `worker-4` by default). A replacement worker registers under the same ID and starts with a fresh cache. Use `CITRUS_DIST_WORKERS` to resize the pool and
 `CITRUS_DIST_WORKER_CAPABILITIES` to advertise tags required by your tests.
 
 ### Add a worker during a run
@@ -115,7 +115,7 @@ coordinator restart, extra batches restored from the database cannot be taken by
 restart until the initial batches of the submission have finished. Then add one worker by hand:
 
 ```sh
-docker compose -f tools/citrus-test-distribution/docker/compose.yaml up -d --no-recreate --scale worker=9 worker
+docker compose -f tools/citrus-test-distribution/docker/compose.yaml up -d --no-recreate --scale worker=5 worker
 ```
 
 `--no-recreate` keeps the running replicas untouched, and the new replica takes the next free number.
@@ -207,7 +207,7 @@ MAVEN_CONFIG='-T 2' ./tools/citrus-test-distribution/docker/run-tests.sh -all
 
 Verification attempts downstream modules after a test failure and the script exits with a failure if Maven reports a failed build. A missing prerequisite can still prevent a module from building. Individual tests retain their configured skip conditions.
 
-Maven still waits for module dependencies. All eight local worker containers share the CPU and
+Maven still waits for module dependencies. All four local worker containers share the CPU and
 memory assigned to Rancher Desktop.
 
 The script builds the Maven distribution extension and prerequisites with tests skipped and uses a
@@ -248,7 +248,7 @@ stop, and cleanup when you select a project name.
 | `CITRUS_DIST_WORKER_HANDSHAKE_TIMEOUT_MS` | `90000` | Time allowed for a forked test JVM to connect to its worker during startup. |
 | `CITRUS_DIST_WORKER_JAVA_OPTS` | Empty | JVM options for the worker JVM, for example `-Xmx2g`. Split on whitespace; quoting is not supported. Applies to both slot JVMs. Only the primary receives command-line JDWP options. Forked test JVMs have separate options. |
 | `CITRUS_DIST_WORKER_MAX_SLOTS` | `1` | Fallback for independently managed pools using **Use worker setting**. Set to `2` to allow a second concurrent partition. |
-| `CITRUS_DIST_WORKERS` | `8` | Sets the number of worker replicas. |
+| `CITRUS_DIST_WORKERS` | `4` | Sets the number of worker replicas. |
 | `CITRUS_DIST_WORKER_DRAIN_TIMEOUT` | `10m` | How long a worker waits for its running batch after `SIGTERM` or a drain. Same duration format as `stop_grace_period` (`90s`, `1.5m`, `1h30m`). Use at least 2 minutes. Also the container stop grace period. |
 | `CITRUS_DIST_JDBC_PASSWORD` | `citrus` | Sets the initial PostgreSQL password and the coordinator's JDBC password. Configure it before creating the database volume. To change it later, update the PostgreSQL role as well. |
 | `CITRUS_DIST_AUDIT_RETENTION_DAYS` | 90 | Days to retain authentication and administration audit events. |

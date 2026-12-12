@@ -130,7 +130,7 @@ services:
         condition: service_healthy
       pool-init:
         condition: service_completed_successfully
-    scale: ${CITRUS_DIST_WORKERS:-8}
+    scale: ${CITRUS_DIST_WORKERS:-4}
     stop_grace_period: ${CITRUS_DIST_WORKER_DRAIN_TIMEOUT:-10m}
     init: true
     restart: on-failure
