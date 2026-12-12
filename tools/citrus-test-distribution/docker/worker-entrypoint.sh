@@ -61,83 +61,40 @@ if [[ -z "${CITRUS_DIST_HOSTED_BOOTSTRAP:-}" ]]; then
     export CITRUS_DIST_WORKER_OVERFLOW_DIR="$PWD/overflow-slot"
     exec java "${java_opts[@]}" "${worker_command[@]}" "$@"
 fi
-slots=${CITRUS_DIST_WORKER_MAX_SLOTS:-1}
-case "$slots" in
-    1|2) ;;
+case "${CITRUS_DIST_WORKER_MAX_SLOTS:-1}" in
+    1) exec java "${java_opts[@]}" "${worker_command[@]}" "$@" ;;
+    2) ;;
     *) echo 'CITRUS_DIST_WORKER_MAX_SLOTS must be 1 or 2' >&2; exit 2 ;;
 esac
-
-# The supervisor's private network and test Docker exist while any slot runs.
-# A debugger agent would suspend the helper JVM, so the helper never gets one.
-sandbox_opts=()
-for opt in "${java_opts[@]}"; do
-    case "$opt" in
-        -agentlib:jdwp|-agentlib:jdwp=*|-Xrunjdwp:*) ;;
-        *) sandbox_opts+=("$opt") ;;
-    esac
-done
-sandbox=(java "${sandbox_opts[@]}" -cp '/opt/citrus/worker/citrus-test-distribution-worker.jar:/opt/citrus/worker/lib/*'
-    org.citrusframework.distribution.worker.HostedSandbox)
-
-# The test Docker is cleaned after every partition, which would remove what a
-# second slot's partition is using. Docker for tests therefore runs one slot.
-# Its answer is read from stdout, so this JVM gets none of the worker's Java
-# options: an agent could print there too.
-if [[ "$slots" == 2 ]]; then
-    allowed=$(env -u JAVA_TOOL_OPTIONS -u JDK_JAVA_OPTIONS -u _JAVA_OPTIONS java \
-        -cp '/opt/citrus/worker/citrus-test-distribution-worker.jar:/opt/citrus/worker/lib/*' \
-        org.citrusframework.distribution.worker.HostedSandbox slots "$slots") || exit 2
-    case "$allowed" in
-        1|2) ;;
-        *) echo 'Could not read the slots allowed by the hosted worker bootstrap' >&2; exit 2 ;;
-    esac
-    if [[ "$allowed" != "$slots" ]]; then
-        echo "Docker for tests runs one partition per worker; starting 1 slot instead of CITRUS_DIST_WORKER_MAX_SLOTS=$slots" >&2
-        slots=$allowed
-    fi
-fi
 
 # Each slot has its own JVM, working directory, cache lock and durable result journal.
 # Hosted supervisors derive the shared worker ID from the reservation in the bootstrap.
 overflow_dir="$PWD/overflow-slot"
+mkdir -p "$overflow_dir"
 children=()
 stop_slots() {
     trap - TERM INT
     kill -TERM "${children[@]}" 2>/dev/null || true
     wait || true
 }
-trap 'stop_slots; "${sandbox[@]}" remove || true; exit 0' TERM INT
-# Bash runs a trap only after a foreground command returns. The helper JVM runs as
-# a child, so TERM or INT stops it at once and the trap still removes the sandbox.
-"${sandbox[@]}" start &
-children+=("$!")
-started=0
-wait "${children[0]}" || started=$?
-children=()
-if [[ "$started" != 0 ]]; then
-    "${sandbox[@]}" remove || true
-    exit 3
-fi
+trap 'stop_slots; exit 0' TERM INT
 # Bash ignores SIGINT in background jobs. Reset it so their test JVMs can handle it.
 env --default-signal=INT java "${java_opts[@]}" "${worker_command[@]}" "$@" &
 children+=("$!")
-if [[ "$slots" == 2 ]]; then
-    mkdir -p "$overflow_dir"
-    (
-        overflow_opts=()
-        for opt in "${java_opts[@]}"; do
-            case "$opt" in
-                -agentlib:jdwp|-agentlib:jdwp=*|-Xrunjdwp:*) continue ;;
-                -javaagent:/*) ;;
-                -javaagent:*) opt="-javaagent:$PWD/${opt#-javaagent:}" ;;
-            esac
-            overflow_opts+=("$opt")
-        done
-        cd "$overflow_dir"
-        exec env --default-signal=INT java "${overflow_opts[@]}" -Dcitrus.test.distribution.worker.overflowSlot=true "${worker_command[@]}" "$@" --cache-dir="$overflow_dir/cache"
-    ) &
-    children+=("$!")
-fi
+(
+    overflow_opts=()
+    for opt in "${java_opts[@]}"; do
+        case "$opt" in
+            -agentlib:jdwp|-agentlib:jdwp=*|-Xrunjdwp:*) continue ;;
+            -javaagent:/*) ;;
+            -javaagent:*) opt="-javaagent:$PWD/${opt#-javaagent:}" ;;
+        esac
+        overflow_opts+=("$opt")
+    done
+    cd "$overflow_dir"
+    exec env --default-signal=INT java "${overflow_opts[@]}" -Dcitrus.test.distribution.worker.overflowSlot=true "${worker_command[@]}" "$@" --cache-dir="$overflow_dir/cache"
+) &
+children+=("$!")
 status=0
 wait -n || status=$?
 if [[ "$status" == 0 ]]; then
@@ -149,5 +106,4 @@ if [[ "$status" == 0 ]]; then
 else
     stop_slots
 fi
-"${sandbox[@]}" remove || true
 exit "$status"

@@ -63,14 +63,7 @@ From a private operator client issue a registration key for this pool. Install i
 
 ## Docker for tests on hosted workers
 
-A pool's provisioning settings (**Worker pools → Manage → Configure provisioning**) declare the worker capabilities and a **Test sandbox**. With **Docker for tests** set to **Isolated**, the worker image starts a second, rootless Docker engine for the tests, so Testcontainers tests run on hosted workers. The runner's own Docker socket never reaches test code.
-
-The engine is part of the worker image. The Dockerfile copies it from a pinned `docker:29.9.2-dind-rootless` stage, next to the Docker CLI, so no further image is pulled at run time. The worker entrypoint drives it with two steps of the `HostedSandbox` helper in the worker jar:
-
-- `HostedSandbox start` runs before the worker slot starts. It creates a private Docker network for the reservation, starts the engine on it as user `10003` with its own storage volume, and waits until a health check passes. Test containers reach the engine only as `tcp://test-docker:2375`. If the engine does not start, the entrypoint removes what it created and exits with status 3 without registering the worker.
-- `HostedSandbox remove` runs when the slot exits or the entrypoint receives `TERM` or `INT`. It removes the engine, its volume, any container left on the private network and the network itself.
-
-The worker advertises `docker=true` only after the health check passed. Docker for tests runs one partition per worker. With `CITRUS_DIST_WORKER_MAX_SLOTS=2`, the entrypoint starts one slot and logs `Docker for tests runs one partition per worker`. The engine container runs with seccomp, AppArmor and `systempaths` unconfined and with the devices `/dev/fuse` and `/dev/net/tun`, never privileged and with no added capabilities. The test container still runs as `10002:10002` with all capabilities dropped. The user `10002` is mapped into the engine's user namespace, so tests can bind-mount their own files. If the engine is lost during a run, the worker leaves with status 3 and sends no result, and the coordinator requeues the partition. The coordinator's `testDockerRegistrationWindowMs` (180000 milliseconds by default) gives the engine time to start. The manual describes the settings, the isolation boundary and sizing under [Test sandbox and Docker for tests](../../citrus-test-distribution-manual/src/main/asciidoc/index.adoc#tools-test-distribution-test-sandbox).
+The worker image ships no Docker engine. A launcher that wants Docker for tests provides it and sets the `CITRUS_DIST_EXECUTOR_*` options for the executor (see the [manual](../../citrus-test-distribution-manual/src/main/asciidoc/index.adoc)).
 
 ## Coordinator
 
