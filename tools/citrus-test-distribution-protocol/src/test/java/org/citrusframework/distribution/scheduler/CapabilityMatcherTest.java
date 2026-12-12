@@ -173,12 +173,6 @@ class CapabilityMatcherTest {
     }
 
     @Test
-    void labelsExcludeMeasuredAndBuiltInKeys() {
-        assertThat(CapabilityMatcher.labels(Map.of("os", "linux", "docker", "true", "jdk", "21",
-                "citrus.workspace.v1", "true", "team", "payments"))).isEqualTo(Map.of("team", "payments"));
-    }
-
-    @Test
     void builtInsKeepOnlyWorkerReportedEntries() {
         assertThat(CapabilityMatcher.builtIns(Map.of("os", "linux", "jdk", "21", "team", "x")))
                 .isEqualTo(Map.of("jdk", "21"));

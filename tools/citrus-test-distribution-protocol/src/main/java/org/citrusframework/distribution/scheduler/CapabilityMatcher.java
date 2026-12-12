@@ -122,22 +122,6 @@ public final class CapabilityMatcher {
 
     private static final String WORKSPACE_CAPABILITY_PREFIX = "citrus.workspace.";
 
-    /** Capabilities a worker measures on its host; they are never declared as pool labels. */
-    public static final Set<String> MEASURED_KEYS = Set.of("os", "arch", "cpuCores", "memoryMb", "docker");
-
-    /** The declared entries that are neither measured nor reported by the worker: the pool's own labels. */
-    public static Map<String, String> labels(Map<String, String> declared) {
-        Map<String, String> labels = new LinkedHashMap<>();
-        if (declared != null) {
-            declared.forEach((key, value) -> {
-                if (!MEASURED_KEYS.contains(key) && !isWorkerReported(key)) {
-                    labels.put(key, value);
-                }
-            });
-        }
-        return labels;
-    }
-
     /** The worker-reported entries of the given capabilities. */
     public static Map<String, String> builtIns(Map<String, String> capabilities) {
         Map<String, String> builtIns = new LinkedHashMap<>();

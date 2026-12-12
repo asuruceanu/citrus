@@ -30,11 +30,11 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import io.vertx.core.Vertx;
 import io.vertx.core.http.ServerWebSocket;
-import org.citrusframework.distribution.model.TestSandbox;
 import org.citrusframework.testsupport.PostgresTestDatabase;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
@@ -436,22 +436,21 @@ class DistributionWorkerMainTest {
     }
 
     @Test
-    void exitsWithStatusThreeWhenSandboxIsLost() throws Exception {
-        withFakeCoordinator((socket, type) -> { }, port -> {
+    void workerExitsWithOneWhenExecutorOptionsAreInvalid() throws Exception {
+        var messages = new AtomicInteger();
+        withFakeCoordinator((socket, type) -> messages.incrementAndGet(), port -> {
             var hosted = new DistributionWorkerConfig.Hosted("r-1", "session", "registration", "reconnect", "pool1",
                     "key1", "test-secret", "ghcr.io/fixture/ctd-worker@sha256:" + "0".repeat(64),
-                    tempDir.resolve("exchange"), new TestSandbox("isolated",
-                    null, null, null, null, null), null);
+                    tempDir.resolve("exchange"));
             Path bootstrap = Files.writeString(tempDir.resolve("bootstrap.json"), DistributionJson.toJson(hosted));
-            var config = new DistributionWorkerConfig.Builder(new Properties(), Map.of(
-                    "CITRUS_DIST_HOSTED_BOOTSTRAP", bootstrap.toString())).coordinatorUrl("https://127.0.0.1:" + port)
-                    .cacheDir(tempDir.resolve("hosted-worker")).build();
-            var docker = new HostedSandboxTest.RecordingDocker();
-            docker.answer = command -> new HostedSandbox.Result(1, "Cannot connect to the Docker daemon");
-            var sandbox = new HostedSandbox("r-1", hosted.image(), hosted.testSandbox(), hosted.exchange(), docker);
-            assertTimeoutPreemptively(Duration.ofSeconds(10), () -> assertThat(DistributionWorkerMain.runWorker(config,
-                    0, out, c -> new DistributionWorkerClient(c, sandbox, HostedPartitionRunner::new))).isEqualTo(3));
-            assertThat(output()).contains("Test Docker unavailable");
+            var environment = Map.of("CITRUS_DIST_HOSTED_BOOTSTRAP", bootstrap.toString(),
+                    DistributionSettings.EXECUTOR_NETWORK_ENV, "host");
+            assertTimeoutPreemptively(Duration.ofSeconds(10), () -> assertThat(DistributionWorkerMain.run(new String[]{
+                    "--coordinator-url", "https://127.0.0.1:" + port, "--cache-dir",
+                    tempDir.resolve("hosted-worker").toString()}, out, new Properties(), environment)).isEqualTo(1));
+            assertThat(output()).contains("Invalid Citrus Test Distribution Worker options",
+                    DistributionSettings.EXECUTOR_NETWORK_ENV).doesNotContain("connected to");
+            assertThat(messages).as("no registration attempted").hasValue(0);
         });
     }
 
