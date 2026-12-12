@@ -16,7 +16,10 @@
 
 package org.citrusframework;
 
+import java.lang.reflect.Array;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -77,6 +80,16 @@ public final class TestResult {
      * Failure type information
      */
     private @Nullable String failureType;
+
+    /**
+     * Name of the failed test action
+     */
+    private @Nullable String failedActionName;
+
+    /**
+     * Path of the failed test action
+     */
+    private @Nullable String failedActionPath;
 
     /**
      * Execution duration
@@ -203,6 +216,58 @@ public final class TestResult {
     }
 
     @Nullable
+    public String getFailedActionName() {
+        return failedActionName;
+    }
+
+    @Nullable
+    public String getFailedActionPath() {
+        return failedActionPath;
+    }
+
+    public TestResult withFailedAction(String name, String path) {
+        this.failedActionName = name;
+        this.failedActionPath = path;
+        return this;
+    }
+
+    /**
+     * Creates an independent copy of this result, including its failure details and parameters.
+     * Mutable metadata such as duration and the failed action are copied to the new instance.
+     * Parameter values that are maps, collections or arrays are copied one level deep, so mutating
+     * the original value does not leak into the copy. Any other value is shared as-is and is expected
+     * to be immutable.
+     */
+    public TestResult copy() {
+        TestResult copy = new TestResult(result, testName, className);
+        parameters.forEach((name, value) -> copy.parameters.put(name, copyParameterValue(value)));
+        copy.cause = cause;
+        copy.errorMessage = errorMessage;
+        copy.failureStack = failureStack;
+        copy.failureType = failureType;
+        copy.failedActionName = failedActionName;
+        copy.failedActionPath = failedActionPath;
+        copy.duration = duration;
+        return copy;
+    }
+
+    private static Object copyParameterValue(Object value) {
+        if (value instanceof Map<?, ?> map) {
+            return new HashMap<>(map);
+        }
+        if (value instanceof Collection<?> collection) {
+            return new ArrayList<>(collection);
+        }
+        if (value != null && value.getClass().isArray()) {
+            int length = Array.getLength(value);
+            Object copy = Array.newInstance(value.getClass().getComponentType(), length);
+            System.arraycopy(value, 0, copy, 0, length);
+            return copy;
+        }
+        return value;
+    }
+
+    @Nullable
     public Duration getDuration() {
         return duration;
     }
@@ -304,6 +369,14 @@ public final class TestResult {
             builder.withProperty("failureType", failureType);
         }
 
+        if (failedActionName != null && failedActionPath != null) {
+            builder.withProperty("failedAction")
+                    .withObject()
+                        .withProperty("name", failedActionName)
+                        .withProperty("path", failedActionPath)
+                    .closeObject();
+        }
+
         if (nonNull(duration)) {
             builder.withProperty("duration", duration.toMillis());
         }
@@ -339,6 +412,13 @@ public final class TestResult {
 
         if (failureType != null) {
             builder.withProperty("failureType", failureType);
+        }
+
+        if (failedActionName != null && failedActionPath != null) {
+            builder.withObject("failedAction")
+                    .withProperty("name", failedActionName)
+                    .withProperty("path", failedActionPath)
+                    .closeObject();
         }
 
         if (nonNull(duration)) {

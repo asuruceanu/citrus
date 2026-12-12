@@ -43,7 +43,7 @@ jobs:
       POOL: ${{ inputs.pool }}
       CTD_ORIGIN: ${{ vars.CTD_COORDINATOR_ORIGIN }}
       # Copy the reviewed image reference from the worker publication run summary.
-      CTD_IMAGE: ghcr.io/asuruceanu/ctd-worker@sha256:ae7de21638f21bf12ab796c923b7bd140cb5fbc549d997064e4a68e9d5638a46
+      CTD_IMAGE: ghcr.io/asuruceanu/ctd-worker@sha256:9b797d6375542088795788012d2fadec839a2bb45791c8ec58b7432dd08641fa
     steps:
       - name: Pull the approved immutable worker image
         env:

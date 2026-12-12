@@ -27,6 +27,7 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import org.citrusframework.CitrusSettings;
+import org.citrusframework.ReceivedMessageAware;
 import org.citrusframework.api.actions.ReceiveActionBuilder;
 import org.citrusframework.context.TestContext;
 import org.citrusframework.endpoint.Endpoint;
@@ -89,7 +90,7 @@ import static org.citrusframework.validation.CustomValidatorStrategy.EXCLUSIVE;
  *
  * @since 2008
  */
-public class ReceiveMessageAction extends AbstractTestAction implements MessageAwareTestAction {
+public class ReceiveMessageAction extends AbstractTestAction implements MessageAwareTestAction, ReceivedMessageAware {
 
     /**
      * Build message selector with name value pairs
@@ -159,7 +160,13 @@ public class ReceiveMessageAction extends AbstractTestAction implements MessageA
     private final boolean isExplicitMessageType;
 
     /** Allows access to the received message for later reference */
-    private Message processedMessage;
+    private volatile Message processedMessage;
+
+    /** The message this action expects, kept for the test report */
+    private volatile Message controlMessage;
+
+    /** Class name of the validator that rejected the received message, kept for the test report */
+    private volatile String failedValidator;
 
     private static final Logger logger = LoggerFactory.getLogger(ReceiveMessageAction.class);
 
@@ -191,6 +198,11 @@ public class ReceiveMessageAction extends AbstractTestAction implements MessageA
      */
     @Override
     public void doExecute(TestContext context) {
+        // the messages and the validation result of a previous execution of this action must not show up in the report of this one
+        processedMessage = null;
+        controlMessage = null;
+        failedValidator = null;
+
         Message receivedMessage;
         String selector = MessageSelectorBuilder.build(messageSelector, messageSelectorMap, context);
 
@@ -202,6 +214,8 @@ public class ReceiveMessageAction extends AbstractTestAction implements MessageA
         }
 
         if (receivedMessage == null) {
+            rememberControlMessage(context);
+
             CitrusRuntimeException messageNotAvailableException = new CitrusRuntimeException("Failed to receive message - message is not available");
             // preserve exceptions that have been raised while the receiving action was waiting for the message
             if (context.hasExceptions()) {
@@ -261,6 +275,9 @@ public class ReceiveMessageAction extends AbstractTestAction implements MessageA
      * Override this message if you want to add additional message validation
      */
     protected void validateMessage(Message message, TestContext context) {
+        // save message for later reference, before any processing that may fail
+        rememberReceivedMessage(message);
+
         messageProcessors.forEach(processor -> processor.process(message, context));
 
         logger.debug("Received message:\n{}", message.print(context));
@@ -270,9 +287,8 @@ public class ReceiveMessageAction extends AbstractTestAction implements MessageA
             variableExtractor.extractVariables(message, context);
         }
 
-        // save message for later reference
-        this.processedMessage = message;
         Message controlMessage = createControlMessage(context, messageType);
+        this.controlMessage = controlMessage;
         if (hasText(controlMessage.getName())) {
             context.getMessageStore().storeMessage(controlMessage.getName(), message);
         } else {
@@ -304,7 +320,7 @@ public class ReceiveMessageAction extends AbstractTestAction implements MessageA
 
             if (nonNull(validators) && !validators.isEmpty()) {
                 for (MessageValidator<? extends ValidationContext> messageValidator : validators) {
-                    messageValidator.validateMessage(message, controlMessage, context, activeValidationContexts);
+                    validateWith(messageValidator, message, controlMessage, context, activeValidationContexts);
                 }
 
                 if (validators.parallelStream()
@@ -312,7 +328,7 @@ public class ReceiveMessageAction extends AbstractTestAction implements MessageA
                         .noneMatch(DefaultMessageHeaderValidator.class::isAssignableFrom)) {
                     MessageValidator<? extends ValidationContext> defaultMessageHeaderValidator = context.getMessageValidatorRegistry().getDefaultMessageHeaderValidator();
                     if (defaultMessageHeaderValidator != null) {
-                        defaultMessageHeaderValidator.validateMessage(message, controlMessage, context, activeValidationContexts);
+                        validateWith(defaultMessageHeaderValidator, message, controlMessage, context, activeValidationContexts);
                     }
                 }
             } else {
@@ -323,14 +339,14 @@ public class ReceiveMessageAction extends AbstractTestAction implements MessageA
                         context.getMessageValidatorRegistry().findMessageValidators(messageType, message, mustFindValidator);
 
                 for (MessageValidator<? extends ValidationContext> messageValidator : activeValidators) {
-                    messageValidator.validateMessage(message, controlMessage, context, activeValidationContexts);
+                    validateWith(messageValidator, message, controlMessage, context, activeValidationContexts);
                 }
 
                 if (CitrusSettings.isPerformDefaultValidation() &&
                         activeValidationContexts.stream().anyMatch(validationContext -> validationContext.getStatus() == ValidationStatus.UNKNOWN)) {
                     var defaultValidator = context.getMessageValidatorRegistry().getDefaultMessageValidator();
                     if (activeValidators.stream().noneMatch(validator -> defaultValidator.getClass().isInstance(validator))) {
-                        defaultValidator.validateMessage(message, controlMessage, context, activeValidationContexts);
+                        validateWith(defaultValidator, message, controlMessage, context, activeValidationContexts);
                     }
                 }
             }
@@ -347,6 +363,42 @@ public class ReceiveMessageAction extends AbstractTestAction implements MessageA
                                 unusedValidationContextString
                         ));
             }
+        }
+    }
+
+    /**
+     * Runs the given validator and remembers the validator that rejected the received message for the test report.
+     * Validators report a rejection with any runtime exception, not only with a {@link ValidationException}.
+     */
+    protected final void validateWith(MessageValidator<? extends ValidationContext> messageValidator, Message message,
+            Message controlMessage, TestContext context, List<ValidationContext> validationContexts) {
+        try {
+            messageValidator.validateMessage(message, controlMessage, context, validationContexts);
+        } catch (RuntimeException | Error e) {
+            failedValidator = messageValidator.getClass().getName();
+            throw e;
+        }
+    }
+
+    /** Keeps the received message before subclass-specific validation can fail. */
+    protected final void rememberReceivedMessage(Message message) {
+        this.processedMessage = message;
+    }
+
+    /** Remembers a subclass-specific validator that rejected the received message. */
+    protected final void recordFailedValidator(Class<?> validatorType) {
+        this.failedValidator = validatorType.getName();
+    }
+
+    /**
+     * Keeps the control message of a receive that got no message, so the test report can show what was expected.
+     * A control message that cannot be created must not replace the error of the failed receive.
+     */
+    private void rememberControlMessage(TestContext context) {
+        try {
+            this.controlMessage = createControlMessage(context, messageType);
+        } catch (RuntimeException | Error e) {
+            logger.debug("Unable to create the control message of the failed receive action", e);
         }
     }
 
@@ -502,6 +554,21 @@ public class ReceiveMessageAction extends AbstractTestAction implements MessageA
      */
     public Optional<Message> getMessage() {
         return Optional.ofNullable(processedMessage);
+    }
+
+    @Override
+    public Optional<Message> getControlMessage() {
+        return Optional.ofNullable(controlMessage);
+    }
+
+    @Override
+    public Optional<Message> getReceivedMessage() {
+        return Optional.ofNullable(processedMessage);
+    }
+
+    @Override
+    public Optional<String> getFailedValidator() {
+        return Optional.ofNullable(failedValidator);
     }
 
     public Endpoint getEndpoint() {

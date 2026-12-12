@@ -48,6 +48,7 @@ import static java.util.Objects.nonNull;
 import static java.util.concurrent.Executors.newSingleThreadExecutor;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.stream.Collectors.toMap;
+import static org.apache.commons.lang3.exception.ExceptionUtils.getRootCause;
 import static org.citrusframework.kafka.endpoint.KafkaMessageConsumerUtils.parseConsumerRecordsToMessage;
 import static org.citrusframework.kafka.endpoint.KafkaMessageConsumerUtils.resolveTopic;
 import static org.citrusframework.util.StringUtils.hasText;
@@ -122,22 +123,16 @@ public class KafkaMessageFilteringConsumer extends AbstractSelectiveMessageConsu
         }
 
         Duration messageTimeout = Duration.ofMillis(timeout);
-        Duration pollTimeout = kafkaMessageFilter.getPollTimeout();
-        boolean pollUsesReceiveBudget = pollTimeout.compareTo(messageTimeout) >= 0;
-        if (pollTimeout.compareTo(messageTimeout) > 0) {
+        if (kafkaMessageFilter.getPollTimeout().compareTo(messageTimeout) > 0) {
             logger.warn(
                     "Truncating poll timeout to maximum message timeout ({} ms) - having one single poll exceeding the total timeout would prevent proper timeout handling",
                     messageTimeout.toMillis());
-            pollTimeout = messageTimeout;
+            kafkaMessageFilter.setPollTimeout(messageTimeout);
         }
 
-        var consumerRecords = findMatchingMessageInTopicWithTimeout(topic, timeout, pollTimeout);
+        var consumerRecords = findMatchingMessageInTopicWithTimeout(topic, timeout);
 
         if (consumerRecords.isEmpty()) {
-            // The final poll and the future can complete in either order when they share the receive budget.
-            if (pollUsesReceiveBudget) {
-                throw new MessageTimeoutException(timeout, topic);
-            }
             throw new CitrusRuntimeException("Failed to resolve Kafka message using selector: " + selector);
         }
 
@@ -151,11 +146,11 @@ public class KafkaMessageFilteringConsumer extends AbstractSelectiveMessageConsu
         return received;
     }
 
-    private List<ConsumerRecord<Object, Object>> findMatchingMessageInTopicWithTimeout(String topic, long timeout, Duration pollTimeout) {
+    private List<ConsumerRecord<Object, Object>> findMatchingMessageInTopicWithTimeout(String topic, long timeout) {
         logger.trace("Applied timeout is {} ms", timeout);
 
         var executorService = newSingleThreadExecutor();
-        final Future<List<ConsumerRecord<Object, Object>>> handler = executorService.submit(() -> findMessagesSatisfyingMatcher(topic, pollTimeout));
+        final Future<List<ConsumerRecord<Object, Object>>> handler = executorService.submit(() -> findMessagesSatisfyingMatcher(topic));
 
         try {
             return handler.get(timeout, MILLISECONDS);
@@ -165,22 +160,22 @@ public class KafkaMessageFilteringConsumer extends AbstractSelectiveMessageConsu
         } catch (ExecutionException e) {
             throw new CitrusRuntimeException(format("Failed to receive message on Kafka topic '%s'", topic), e);
         } catch (TimeoutException e) {
-            logger.error("Timed out after {} ms waiting for a message on Kafka topic '{}'", timeout, topic);
+            logger.error("Failed to receive message on  Kafka topic '{}': {}", topic, getRootCause(e).getMessage());
 
             handler.cancel(true);
 
             throw new MessageTimeoutException(timeout, topic, e);
         } finally {
-            shutdownExecutorAwaitingCurrentPoll(executorService, pollTimeout);
+            shutdownExecutorAwaitingCurrentPoll(executorService);
         }
     }
 
-    private void shutdownExecutorAwaitingCurrentPoll(ExecutorService executorService, Duration pollTimeout) {
+    private void shutdownExecutorAwaitingCurrentPoll(ExecutorService executorService) {
         executorService.shutdown();
         try {
-            if (!executorService.awaitTermination(pollTimeout.toMillis(), MILLISECONDS)) {
+            if (!executorService.awaitTermination(kafkaMessageFilter.getPollTimeout().toMillis(), MILLISECONDS)) {
                 executorService.shutdownNow();
-                if (!executorService.awaitTermination(pollTimeout.toMillis(), MILLISECONDS)) {
+                if (!executorService.awaitTermination(kafkaMessageFilter.getPollTimeout().toMillis(), MILLISECONDS)) {
                     logger.error("Executor did not terminate, check for memory leaks!");
                 }
             }
@@ -200,7 +195,7 @@ public class KafkaMessageFilteringConsumer extends AbstractSelectiveMessageConsu
     }
 
     @SuppressWarnings("unchecked")
-    private List<ConsumerRecord<Object, Object>> findMessagesSatisfyingMatcher(String topic, Duration pollTimeout) {
+    private List<ConsumerRecord<Object, Object>> findMessagesSatisfyingMatcher(String topic) {
         List<TopicPartition> partitions = consumer.partitionsFor(topic).stream()
                 .map(partitionInfo -> new TopicPartition(topic, partitionInfo.partition()))
                 .toList();
@@ -214,14 +209,29 @@ public class KafkaMessageFilteringConsumer extends AbstractSelectiveMessageConsu
 
         var matchingConsumerRecords = new ArrayList<ConsumerRecord<Object, Object>>();
 
-        while (true) {
+        // The surrounding future bounds this loop by the receive timeout and interrupts
+        // this thread on expiry. Until then, keep polling while no record matches: the
+        // matching record may only be published after this receive has started.
+        while (!currentThread().isInterrupted()) {
+            var pollTimeout = kafkaMessageFilter.getPollTimeout();
+            if (pollTimeout.isZero() || pollTimeout.isNegative()) {
+                pollTimeout = Duration.ofMillis(100);
+            }
+
             var consumerRecords = consumer.poll(pollTimeout);
             if (consumerRecords.isEmpty()) {
-                break;  // No more records to process
+                if (!matchingConsumerRecords.isEmpty()) {
+                    break;  // No more records to process
+                }
+                logger.trace("No matching record on topic '{}' yet - keep polling until receive timeout", topic);
+                continue;
             }
 
             for (ConsumerRecord<Object, Object> consumerRecord : consumerRecords) {
-                if (isConsumerRecordNewerThanEndTime(consumerRecord, endTime)) {
+                if (isConsumerRecordNewerThanEndTime(consumerRecord, endTime)
+                        && !matchingConsumerRecords.isEmpty()) {
+                    // Records newer than the lookback window only end the search once
+                    // a match exists. Duplicates inside the window are still collected.
                     return matchingConsumerRecords;
                 } else if (!isConsumerRecordOlderThanStartTime(consumerRecord, startTime)
                         && kafkaMessageFilter.getKafkaMessageSelector().matches(consumerRecord)) {
