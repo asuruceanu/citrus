@@ -59,14 +59,6 @@ final class HostedSandbox {
     static final String DATA_ROOT = "/home/rootless/.local/share/docker";
     static final String LAUNCHER = "/usr/local/bin/ctd-test-docker";
     static final String HEALTH_IMAGE = "ctd-health";
-    /** User of test executors and of the janitor that opens their directories. */
-    static final String EXECUTOR_UID = "10002";
-    static final String EXECUTOR_USER = EXECUTOR_UID + ":" + EXECUTOR_UID;
-    /** Limits of the janitor container: it runs only {@code find} and its {@code chmod} and {@code rm} children. */
-    static final int JANITOR_PIDS_LIMIT = 64;
-    static final String JANITOR_MEMORY = "128m";
-    /** {@code docker run} exits with 125 when Docker fails, and with 126 or 127 when the command cannot run. */
-    private static final int DOCKER_RUN_FAILURE = 125;
     /** Pause before the health check's second try; a single stalled {@code docker exec} is not a lost test Docker. */
     private static final Duration HEALTH_RETRY_PAUSE = Duration.ofSeconds(1);
 
@@ -257,51 +249,24 @@ final class HostedSandbox {
     }
 
     /**
-     * Removes a directory that {@link #createPartitionWorkDir(String)} created. Its contents may belong to the rootless
-     * test Docker's users, which only its own user namespace can delete, so {@code rootlesskit} empties the directory
-     * there. What that leaves belongs to the executor's user; then a janitor container with the executor's safety floor
-     * opens those directories, and the directory is emptied once more. The supervisor removes the emptied directory
-     * itself, without following links. Only data left at the end is logged; nothing is thrown.
+     * Removes a directory that {@link #createPartitionWorkDir(String)} created. Its contents belong to the test
+     * executor and to the test Docker's users. The image maps all of them into the test Docker's user namespace, so
+     * {@code rootlesskit} empties the directory there. The supervisor removes the emptied directory itself, without
+     * following links. Only data left at the end is logged; nothing is thrown.
      *
      * @throws IllegalArgumentException if {@code directory} is not a partition directory directly below the work root
      */
     void removePartitionWorkDir(Path directory) {
         Path name = directory == null ? null : directory.getFileName();
-        if (name == null || !workRoot().equals(directory.getParent()) || !DOCKER_NAME.matcher(name.toString()).matches()
-                || directory.toString().indexOf(',') >= 0) {
+        if (name == null || !workRoot().equals(directory.getParent()) || !DOCKER_NAME.matcher(name.toString()).matches()) {
             throw new IllegalArgumentException("Not a partition work directory: " + directory);
         }
+        // Find reports entries it could not delete with status 1; only data left at the end is a problem.
         Result emptied = emptyInTestDocker(directory);
-        if (deleted(directory)) {
-            return;
-        }
-        // Find reports entries it could not change with status 1; only data left at the end is a problem.
-        String janitor = "ctd-janitor-" + name;
-        Result opened = callQuietly(janitorCommand(janitor, image, directory), CLEAN_TIMEOUT);
-        if (opened.exitCode() < 0 || opened.exitCode() >= DOCKER_RUN_FAILURE) {
-            // Docker did not run the janitor to its end, so its container may still exist.
-            removeQuietly(List.of("docker", "rm", "-f", janitor));
-        }
-        Result emptiedAgain = emptyInTestDocker(directory);
         if (!deleted(directory)) {
             LOG.log(System.Logger.Level.WARNING, "Partition work directory " + directory + " still holds data; "
-                    + "test Docker removal (exit " + emptied.exitCode() + ", then " + emptiedAgain.exitCode() + "): "
-                    + emptiedAgain.output().strip() + "; janitor (exit " + opened.exitCode() + "): "
-                    + opened.output().strip());
+                    + "test Docker removal (exit " + emptied.exitCode() + "): " + emptied.output().strip());
         }
-    }
-
-    /**
-     * The janitor of a partition directory: the executor's user and safety floor, no network, only that directory. It
-     * makes the executor's directories writable for everyone and unlinks the executor's files, never following links.
-     */
-    static List<String> janitorCommand(String name, String image, Path directory) {
-        String shared = WORK_ROOT + "/" + directory.getFileName();
-        return List.of("docker", "run", "--rm", "--name", name, "--pull=never", "--network=none",
-                "--user=" + EXECUTOR_USER, "--cap-drop=ALL", "--security-opt=no-new-privileges", "--read-only",
-                "--pids-limit=" + JANITOR_PIDS_LIMIT, "--memory=" + JANITOR_MEMORY, "--log-driver=none", "--mount", "type=bind,src=" + directory + ",dst=" + shared, "--entrypoint=find",
-                image, "-P", shared, "-user", EXECUTOR_UID, "(", "-type", "d", "-exec", "chmod", "0777", "{}", ";",
-                "-o", "-type", "f", "-exec", "rm", "-f", "--", "{}", "+", ")");
     }
 
     /**

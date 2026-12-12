@@ -297,96 +297,23 @@ class HostedSandboxTest {
     }
 
     @Test
-    void warnsWhenDataIsLeftAfterTheJanitor() throws Exception {
+    void warnsWhenDataIsLeft() throws Exception {
         var docker = new RecordingDocker();
         var sandbox = sandbox(ISOLATED, docker);
         sandbox.start();
         Path work = sandbox.createPartitionWorkDir("p-1");
         Files.writeString(work.resolve("tmp").resolve("data"), "x");
-        docker.answer = command -> new HostedSandbox.Result(1, "Permission denied");
+        docker.answer = command -> new HostedSandbox.Result(1, "find: cannot delete '/ctd-work/p-1/tmp': Permission denied");
         docker.commands.clear();
 
         try (var warnings = new Warnings()) {
             sandbox.removePartitionWorkDir(work);
-            assertThat(warnings.messages).singleElement().asString().contains("still holds data", "janitor (exit 1)");
+            assertThat(warnings.messages).singleElement().asString()
+                    .contains("still holds data", "(exit 1)", "Permission denied");
         }
-        // Find's status 1 ends the janitor normally, so there is no container to remove.
-        assertThat(docker.commands).hasSize(3).doesNotContain(List.of("docker", "rm", "-f", "ctd-janitor-p-1"));
-    }
-
-    @Test
-    void removesAJanitorThatDockerDidNotFinish() throws Exception {
-        var docker = new RecordingDocker();
-        var sandbox = sandbox(ISOLATED, docker);
-        sandbox.start();
-        Path work = sandbox.createPartitionWorkDir("p-1");
-        Files.writeString(work.resolve("tmp").resolve("data"), "x");
-        docker.answer = command -> command.get(1).equals("run")
-                ? new HostedSandbox.Result(125, "docker: Error response from daemon") : new HostedSandbox.Result(1, "");
-        docker.commands.clear();
-
-        sandbox.removePartitionWorkDir(work);
-
-        assertThat(docker.commands).contains(List.of("docker", "rm", "-f", "ctd-janitor-p-1"));
-    }
-
-    @Test
-    void janitorOpensTheExecutorsDirectoriesWhenDataIsLeft() throws Exception {
-        var docker = new RecordingDocker();
-        var sandbox = sandbox(ISOLATED, docker);
-        sandbox.start();
-        Path work = sandbox.createPartitionWorkDir("p-1");
-        Files.writeString(work.resolve("tmp").resolve("data"), "x");
-        var removals = new AtomicInteger();
-        // The executor's directories block the first removal; the janitor opens them for the second.
-        docker.answer = command -> {
-            if (command.contains("rootlesskit") && removals.incrementAndGet() == 2) {
-                emptyFolder(work);
-            }
-            // Find exits with 1 whenever it leaves something, also in the janitor.
-            return new HostedSandbox.Result(command.contains("rootlesskit") || command.get(1).equals("run") ? 1 : 0, "");
-        };
-        docker.commands.clear();
-
-        try (var warnings = new Warnings()) {
-            sandbox.removePartitionWorkDir(work);
-            assertThat(warnings.messages).as("data is gone at the end").isEmpty();
-        }
-
-        assertThat(docker.commands).hasSize(3);
-        assertThat(docker.commands.get(0)).isEqualTo(EMPTY_P1);
-        assertThat(docker.commands.get(1)).isEqualTo(List.of("docker", "run", "--rm", "--name", "ctd-janitor-p-1",
-                "--pull=never", "--network=none", "--user=10002:10002", "--cap-drop=ALL",
-                "--security-opt=no-new-privileges", "--read-only", "--pids-limit=64", "--memory=128m",
-                "--log-driver=none", "--mount",
-                "type=bind,src=" + work + ",dst=/ctd-work/p-1", "--entrypoint=find", IMAGE, "-P", "/ctd-work/p-1",
-                "-user", "10002", "(", "-type", "d", "-exec", "chmod", "0777", "{}", ";", "-o", "-type", "f", "-exec",
-                "rm", "-f", "--", "{}", "+", ")"));
-        assertThat(docker.commands.get(2)).isEqualTo(EMPTY_P1);
-        assertThat(Files.exists(work, LinkOption.NOFOLLOW_LINKS)).isFalse();
-    }
-
-    @Test
-    void janitorKeepsTheExecutorsSafetyFloor() {
-        var command = HostedSandbox.janitorCommand("ctd-janitor-p", IMAGE, Path.of("/x/test-work/p"));
-        var flags = Set.of("--rm", "--pull=never", "--network=none", "--user=10002:10002", "--cap-drop=ALL",
-                "--security-opt=no-new-privileges", "--read-only", "--log-driver=none", "--entrypoint=find",
-                "--pids-limit=" + HostedSandbox.JANITOR_PIDS_LIMIT, "--memory=" + HostedSandbox.JANITOR_MEMORY);
-        var options = command.subList(2, command.indexOf(IMAGE));
-        var mounts = new ArrayList<String>();
-        for (int i = 0; i < options.size(); i++) {
-            switch (options.get(i)) {
-                case "--name" -> assertThat(options.get(++i)).isEqualTo("ctd-janitor-p");
-                case "--mount" -> mounts.add(options.get(++i));
-                default -> assertThat(flags).as("unexpected janitor option " + options.get(i)).contains(options.get(i));
-            }
-        }
-        assertThat(options).containsAll(flags);
-        assertThat(mounts).containsExactly("type=bind,src=/x/test-work/p,dst=/ctd-work/p");
-        // Never follows links, and touches only what the executor's user owns.
-        assertThat(command.subList(command.indexOf(IMAGE) + 1, command.size()))
-                .startsWith("-P", "/ctd-work/p", "-user", "10002")
-                .doesNotContain("-L", "-H", "-follow");
+        // One removal in the test Docker; nothing runs with the runner's Docker.
+        assertThat(docker.commands).containsExactly(EMPTY_P1);
+        assertThat(work.resolve("tmp").resolve("data")).hasContent("x");
     }
 
     @Test
