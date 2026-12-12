@@ -2765,6 +2765,32 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void rejectsWorkThatNoSelfManagedPoolOffersInsteadOfWaiting() {
+        var pool = coordinator.createAgentPool("Local Docker", JDK, true, null);
+        var key = pool.generatedKey();
+        var reporting = new java.util.HashMap<>(JDK);
+        reporting.put("docker", "true");
+        var worker = new Worker("docker-worker");
+        coordinator.registerBoundWorker(worker.connectionId,
+                coordinator.verifyWorkerUpgrade(pool.pool().poolId(), key.metadata().keyId(), key.secretKey()).orElseThrow(),
+                new WorkerRegisterPayload("docker-worker", "host", reporting), worker.received::add, () -> {});
+        String session = newSession(1);
+
+        // The worker reports docker, but its pool does not offer it, so no worker may take the work.
+        assertThatThrownBy(() -> demand(session, "needs-docker", Map.of("docker", "true", "jdk", "21")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("UNSATISFIABLE_POOL_CAPABILITIES: no worker pool offers docker=true");
+        assertThat(store.listPartitions(session)).isEmpty();
+        assertThat(worker.assignments()).isEmpty();
+
+        var declared = new java.util.HashMap<>(JDK);
+        declared.put("docker", "true");
+        coordinator.updateAgentPool(pool.pool().poolId(), "Local Docker", declared);
+        demand(session, "needs-docker", Map.of("docker", "true", "jdk", "21"));
+        assertThat(worker.assignments()).hasSize(1);
+    }
+
+    @Test
     void connectionTransfersStayWithTheirAssignedRunAndStopAtGraceDeadline() {
         var now = useControlledClock(true);
         var pool = coordinator.createAgentPool("assigned", JDK, true, null);
@@ -2984,8 +3010,11 @@ class SessionCoordinatorTest {
         var worker = join("w", plain.pool().poolId(), plain.generatedKey().secretKey(),
                 Map.of("jdk", "25", "docker", "true", "citrus.workspace.v1", "true", "citrus.workspace.jvm-layout.v1", "true"));
         String session = newSession(1);
-        demand(session, "docker", Map.of("jdk", ">=21", "docker", "true"));
-        assertThat(worker.assignments()).as("docker is not declared by the pool").isEmpty();
+        assertThatThrownBy(() -> demand(session, "docker", Map.of("jdk", ">=21", "docker", "true")))
+                .as("docker is not declared by the pool")
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("UNSATISFIABLE_POOL_CAPABILITIES: no worker pool offers docker=true");
+        assertThat(worker.assignments()).isEmpty();
         demand(session, "forked", Map.of("jdk", ">=21", "citrus.workspace.jvm-layout.v1", "true"));
         assertThat(worker.lastAssignment().workUnits().getFirst().key()).isEqualTo("forked");
     }
@@ -3010,7 +3039,11 @@ class SessionCoordinatorTest {
         var next = join("y", low.pool().poolId(), low.generatedKey().secretKey(), JDK);
         var fallback = join("a", null, null, JDK);
         String session = newSession(1);
-        demand(session, "docker", DOCKER);
+        // The preferred worker reports docker, but no pool declares it, so the work is refused instead of waiting.
+        assertThatThrownBy(() -> demand(session, "docker", DOCKER))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("UNSATISFIABLE_POOL_CAPABILITIES: no worker pool offers docker=true");
+        assertThat(preferred.assignments()).isEmpty();
         demand(session, "first", JDK);
         assertThat(preferred.lastAssignment().workUnits().getFirst().key()).isEqualTo("first");
         demand(session, "second", JDK);
@@ -3018,7 +3051,7 @@ class SessionCoordinatorTest {
         demand(session, "third", JDK);
         assertThat(fallback.lastAssignment().workUnits().getFirst().key()).isEqualTo("third");
         var sample = coordinator.sampleUsageNow();
-        assertThat(sample.activeJobs()).hasSize(2).allSatisfy(j -> assertThat(j.activeSessionIds()).containsExactly(session));
+        assertThat(sample.activeJobs()).hasSize(1).allSatisfy(j -> assertThat(j.activeSessionIds()).containsExactly(session));
         assertThat(coordinator.queryHistoricalUsage("1h", "").series().getLast().activeJobs()).isOne();
         assertThat(coordinator.queryHistoricalUsage("1h", "docker").series().getLast().connected()).isZero();
     }

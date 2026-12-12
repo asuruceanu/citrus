@@ -711,8 +711,16 @@ UNSATISFIABLE_POOL_CAPABILITIES: pool revision 7 cannot satisfy docker=true (mis
 
 A value that is declared but different appears as `(advertises <value>)` instead of `(missing)`. Declare `docker` on the pool
 (and have its launcher declare it, <<tools-test-distribution-test-docker>>), or select another pool. On independently managed pools, a requirement such as `docker` also needs
-the pool itself to declare it (<<pool-capabilities>>). Add `docker` to the pools whose workers have Docker. Otherwise
-tests that require `docker` wait until the session times out (<<tools-test-distribution-troubleshooting>>).
+the pool itself to declare it (<<pool-capabilities>>). Add `docker` to the pools whose workers have Docker. When no
+independently managed pool declares it, and no connected worker without a pool offers it, Maven fails the module at once
+with:
+
+----
+UNSATISFIABLE_POOL_CAPABILITIES: no worker pool offers docker=true
+----
+
+When each requirement is declared by some pool but no single pool declares all of them, the message ends with
+`together`. A coordinator with no pools at all keeps the tests waiting, because a worker without a pool may still join.
 
 [[tools-test-distribution-docker-images]]
 == Docker Images for Production Deployments
@@ -2265,8 +2273,8 @@ the build host runs it locally when `fallbackLocal` is `true`. Check the worker'
 or other sessions keep the workers busy. Compare the partition's required capabilities with the *Workers* view. A
 requirement other than `jdk` and `citrus.workspace.*`, such as `docker=true`, must also be declared on the worker's
 pool, not only advertised by the worker (<<pool-capabilities>>).
-For an on-demand pool without the capability, Maven fails the module at once with `UNSATISFIABLE_POOL_CAPABILITIES`
-(<<tools-test-distribution-requires>>).
+When no pool declares a requirement at all, Maven fails the module at once with `UNSATISFIABLE_POOL_CAPABILITIES`
+instead of waiting (<<tools-test-distribution-requires>>).
 
 |Dependent modules are skipped after a test failure.
 |Deferred test failures need `--fail-at-end` and `verify` as the only goal
