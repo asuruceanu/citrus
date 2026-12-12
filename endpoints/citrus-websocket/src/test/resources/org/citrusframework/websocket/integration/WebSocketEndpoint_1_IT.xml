@@ -97,7 +97,7 @@
     <echo>
       <message>Testing dynamic web socket endpoints by sending with dynamic client endpoint</message>
     </echo>
-    <send endpoint="ws://localhost:12080/websocket1">
+    <send endpoint="ws://localhost:${echoHttpServer.port}/websocket1">
       <message type="json">
         <body>
           <data>{

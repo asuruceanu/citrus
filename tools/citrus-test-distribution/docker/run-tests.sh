@@ -1,0 +1,160 @@
+#!/bin/sh
+#
+# Copyright the original author or authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+set -eu
+
+usage() {
+    printf 'Usage: %s (-all | -module <artifactId-or-module-path> | -shards <pool-id>) [-name <session-display-name>] [-- <Maven options>...]\n' "${0##*/}"
+}
+
+usage_error() {
+    usage >&2
+    exit 2
+}
+
+mode=
+selector=
+shard_pool=
+session_name=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --) shift; break ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -shards)
+            [ -z "$mode" ] || usage_error
+            mode=$1
+            shift
+            case "${1:-}" in ''|-*) usage_error ;; esac
+            shard_pool=$1
+            ;;
+        -all|-module)
+            [ -z "$mode" ] || usage_error
+            mode=$1
+            if [ "$mode" = -module ]; then
+                shift
+                case "${1:-}" in
+                    ''|-*|!*|*,*) usage_error ;;
+                    *[/:]*) selector=$1 ;;
+                    *) selector=:$1 ;;
+                esac
+            fi
+            ;;
+        -name)
+            [ -z "$session_name" ] || usage_error
+            shift
+            case "${1:-}" in
+                -*) usage_error ;;
+                *[![:space:]]*) session_name=$1 ;;
+                *) usage_error ;;
+            esac
+            ;;
+        *) usage_error ;;
+    esac
+    shift
+done
+[ -n "$mode" ] || usage_error
+[ -z "$shard_pool" ] || [ -z "$session_name" ] || usage_error
+
+script_dir=$(CDPATH= cd "$(dirname "$0")" && pwd -P)
+cd "$script_dir"
+project_name=${COMPOSE_PROJECT_NAME:-citrus-test-distribution}
+coordinator_url=${CITRUS_DIST_COORDINATOR_URL:-}
+if [ -z "$coordinator_url" ]; then
+    if ! address=$(docker compose --project-name "$project_name" --file "$script_dir/compose.yaml" \
+        port coordinator 8765) || [ -z "$address" ]; then
+        printf 'The Compose coordinator has no published address. Run %s/start.sh first.\n' "$script_dir" >&2
+        exit 1
+    fi
+    coordinator_url="https://$address"
+fi
+
+repo_dir=$(CDPATH= cd "$script_dir/../../.." && pwd -P)
+cd "$repo_dir"
+local_repo="$repo_dir/target/citrus-distribution/maven-repository"
+
+maven() {
+    maven_base=$1
+    shift
+    MAVEN_BASEDIR="$maven_base" ./mvnw -B -ntp \
+        "-Dmaven.repo.local=$local_repo" "-Dmaven.repo.local.tail=$HOME/.m2/repository" "$@"
+}
+
+version=$(maven "$repo_dir" -q -N help:evaluate -Dexpression=project.version -DforceStdout -Dstyle.color=never)
+case "$version" in
+    ''|*[!a-zA-Z0-9._+-]*)
+        printf '%s\n' 'Could not determine the Citrus Maven project version.' >&2
+        exit 1
+        ;;
+esac
+
+extension_id=citrus-test-distribution-maven-extension
+if [ -n "$shard_pool" ]; then
+    # Each independent -pl reactor needs all of its upstream artifacts installed.
+    "$script_dir/bootstrap-maven-extension.sh" "$local_repo" --all
+else
+    "$script_dir/bootstrap-maven-extension.sh" "$local_repo" "$selector"
+fi
+
+# Use an invocation-specific descriptor so the checkout's Maven config stays untouched.
+settings_dir=$(mktemp -d "${TMPDIR:-/tmp}/citrus-dist-maven.XXXXXX")
+trap 'rm -r "$settings_dir"' 0
+trap 'exit 130' INT
+trap 'exit 143' TERM
+cp -R .mvn "$settings_dir/.mvn"
+awk -v version="$version" -v artifact="$extension_id" '
+    index($0, "<artifactId>" artifact "</artifactId>") { found = 1 }
+    /<\/extensions>[[:space:]]*$/ && !found {
+        print "  <extension>"
+        print "    <groupId>org.citrusframework.mvn</groupId>"
+        print "    <artifactId>" artifact "</artifactId>"
+        print "    <version>" version "</version>"
+        print "  </extension>"
+    }
+    { print }
+' .mvn/extensions.xml > "$settings_dir/.mvn/extensions.xml"
+
+if [ -n "$shard_pool" ]; then
+    MAVEN_BASEDIR="$settings_dir" python3 .github/scripts/test-shards.py --launch-managed "$shard_pool" \
+        -B -ntp --fail-at-end verify "-Dmaven.repo.local=$local_repo" "-Dmaven.repo.local.tail=$HOME/.m2/repository" \
+        "-Dcitrus.test.distribution.coordinatorUrl=$coordinator_url" -Dcitrus.test.distribution.fallbackLocal=false \
+        -Dcitrus.test.distribution.minRemoteDurationMs=0 -Dcitrus.test.distribution.minRemoteColdUnits=0 "$@"
+    exit $?
+fi
+
+if [ -n "$selector" ]; then
+    set -- -pl "$selector" "$@"
+fi
+
+if [ -n "$session_name" ]; then
+    set -- "$@" "-Dcitrus.test.distribution.projectName=$session_name"
+fi
+
+# Maven's fail-never mode visits downstream projects, but suppresses its failure exit code.
+# Preserve both the live console output and the reactor outcome.
+verify_log="$settings_dir/verify.log"
+{ maven "$settings_dir" --fail-never -Dstyle.color=never verify \
+    -Dcitrus.test.distribution.enabled=true \
+    "-Dcitrus.test.distribution.coordinatorUrl=$coordinator_url" \
+    -Dcitrus.test.distribution.fallbackLocal=false \
+    -Dcitrus.test.distribution.minRemoteDurationMs=0 \
+    -Dcitrus.test.distribution.minRemoteColdUnits=0 "$@" || echo failed > "$settings_dir/maven-failed"; } | tee "$verify_log"
+if [ -f "$settings_dir/maven-failed" ] || grep -Fqx '[INFO] Build failures were ignored.' "$verify_log" ||
+    grep -Fqx '[INFO] BUILD FAILURE' "$verify_log" || ! grep -Fqx '[INFO] BUILD SUCCESS' "$verify_log"; then
+    exit 1
+fi

@@ -1,0 +1,375 @@
+[[tools-test-distribution-ui]]
+= CTD Web UI
+ifndef::imagesdir[:imagesdir: images]
+ifndef::doctype-book[:!webfonts:]
+
+[.ctd-guide-intro]
+****
+image:ctd/wordmark.png[Citrus Test Distribution,220]
+
+To investigate a failing build, look for the session that ran it, the test attempt that failed, and the output captured on its worker or build host. Start in *Build Sessions* and follow those clues, or use *Historical Usage* to see whether the team had enough workers at the time.
+
+<<ctd-guide-runs,Investigate a build>> · <<ctd-guide-fleet,Inspect the fleet>> · <<ctd-guide-access,Sign in>> · <<ctd-guide-account,Manage your account>> · <<ctd-guide-admin,Administer CTD>> · <<ctd-guide-live,Live updates and links>>
+****
+
+[[ctd-dashboard-guide]]The coordinator serves the CTD Web UI at `https://<host>:<port>/ui/` whenever `citrus-test-distribution-ui` is on its classpath; `citrus-test-distribution-coordinator` includes it. The UI is a single-page application built from ES modules with `htm` templates and SVG charts. It needs no Node.js build step and loads nothing from a CDN.
+
+Open `/ui/` on your coordinator. Everyone signed in sees the same team runs, history and logs. Members can submit builds. Maintainers and administrators can also stop a running build and manage workers. At the foot of the sidebar, *Account* opens your settings and *Help* opens this manual in a new tab. Administrators also see *Administration*. The top-right theme control switches between light and dark.
+
+[[ctd-guide-runs]]
+== Investigate a build
+
+=== Overview
+
+Start here to see whether builds are progressing and workers are available. *Session Pass Rate* counts completed sessions. A running session contributes to the active count. Select a recent build to open its timeline, or open *Workers* when the online count is lower than expected.
+
+.The recent builds and worker health panels put the headline counts in context.
+[.ctd-guide-shot]
+image::ctd/overview.png[Overview with session metrics and worker health grouped by pool,link={imagesdir}/ctd/overview.png]
+
+The Overview (`#overview`) counts:
+
+* *Build Sessions* and *Session Pass Rate*: `PASSED` sessions out of completed sessions.
+* *Online Workers*: workers that are not `OFFLINE` (`IDLE`, `BUSY` and `DRAINING`) out of all registered workers.
+* *Distribution Speedup*: total serial test time divided by the distributed wall-clock time.
+* *Blob Cache Efficiency*: `cachedBlobs / totalBlobs`.
+* *Flaky Tests Detected*: tests that failed or were interrupted on a first attempt and passed when the partition was retried automatically.
+
+Below the counts, *Recent Build Sessions* and *Worker Health* link to the session or worker.
+
+=== Build Sessions
+
+Find the build by project, branch, commit or session ID. In the example, searching for `feature/order-status` finds the Orders integration run. Expand a sharded build to compare its individual sessions. Open a session to inspect its partitions, tests, failures and files.
+
+.The branch and commit identify which revision produced a result.
+[.ctd-guide-shot]
+image::ctd/sessions.png[Build Sessions showing the Orders integration run on the feature branch,link={imagesdir}/ctd/sessions.png]
+
+Build Sessions (`#sessions`) are named after the root Maven project; point at the name to see the modules the session ran. Filter by session ID, Git branch, commit SHA or project name, and by status: `ALL`, `RUNNING`, `PASSED`, `FAILED` or `ABORTED`. A `RUNNING` session shows test progress, the blob cache hit rate and the elapsed time as partitions and `@LocalOnly` tests report. While a session is running, the Sessions page fetches fresh counts every four seconds, including when the event stream is quiet. Hosted workers forward test results during partition execution.
+
+Select the *Local* or *GitHub Actions* icon beside a session to open *Maven submission*. For grouped builds, use *Shard* to see each invocation separately. The Maven extension records user properties when it creates the session, including the resolved values of repository paths, partition policy, pool, thresholds and run group. Other property names can appear with *Value hidden* to protect credentials. The popup loads these details on demand and indicates when the property count or size limit omitted additional settings. The popup also shows recorded project selectors (`-pl`) and the no-transfer-progress switch (`-ntp`) when observed. For sessions without a submission snapshot, it shows the available run context and the first work submission with recorded test JVM properties. These values reflect the worker configuration and can differ from the original Maven command line.
+
+Maven loads the submitting extension before it builds the reactor. For shards using private Maven repositories, bootstrap the seed from the checkout containing submission capture, before copying it to the shards:
+
+[source,shell]
+----
+tools/citrus-test-distribution/docker/bootstrap-maven-extension.sh "$seed_repository"
+----
+
+Run each shard with its copy as `-Dmaven.repo.local` and the extension enabled in `.mvn/extensions.xml`. An older extension can have the same SNAPSHOT version and submit a session without its Maven flags. Updating the coordinator alone cannot supply those flags. The Docker test runner performs this bootstrap automatically.
+
+
+A session page (`#session/<sessionId>/<tab>`) shows five counts: *Passed Tests*, *Failed Tests*, *Flaky Recovered*, *Total session time* (with its serial sum) and *Blob Cache Hit*. While the session is `RUNNING`, *✕ Abort Session* stops it. A `FAILED` session shows a banner with the failure reason, for example the failing module and its number of failed tests. The page has four tabs: *Waterfall & Partitions* (`waterfall`), *Test Executions* (`tests`), *Failing Tests* (`failures`) and *Changed Files* (`files`).
+
+=== Session Waterfall
+
+Open *Waterfall & Partitions* within a session. The axis starts at session opening. The amber band shows the time from first work submission to first partition assignment. Partition execution spans the first assignment through the last finish across workers. Module filters retain the session-wide axis. Live intervals update while the session runs. A dash marks unavailable timing, and partitions without recorded intervals remain accessible in the breakdown. Read a worker lane from left to right to see when a partition ran. Select a module to isolate its work, or use *Show Maven build time (estimated)* to see time between modules. Below the chart, search the partition table by module, worker or work unit.
+
+.The module legend and worker timeline show how work was distributed over time.
+[.ctd-guide-shot]
+image::ctd/waterfall.png[Waterfall chart for the order-service module,link={imagesdir}/ctd/waterfall.png]
+
+Bars are coloured by Maven module. When a worker disconnects or stalls during a partition, attempt `#1` stays on that worker's lane as `LOST`, and attempt `#2` appears on the lane of the worker that took over.
+
+Reading gaps in the chart:
+
+* With *Show Maven build time (estimated)*, a shaded band marks time between two remote modules in which Maven built
+  or ran tests locally. It can also include time a submission waited for a worker. A blank gap between two partitions
+  of the same module is not labelled.
+* The chart shows one session only. In a run group, a gap often means the workers were busy with partitions of
+  another shard; open that shard's session to see them.
+* Amber markers on a lane show *Shared input preparation*: the worker preparing compiled classes and resources for
+  one or more partitions.
+* The speedup badge on a session is the *Estimated test speedup*: the total test time divided by the elapsed time. A
+  value of 1.6 means 1.6 seconds of test time ran for every second of the build.
+
+Select a bar or partition ID for the attempt number, assigned worker, required capabilities and work units. If a worker was lost, compare that attempt with the retry to see where execution continued.
+
+.A partition detail window connects one assignment to the tests it was meant to execute.
+[.ctd-guide-shot]
+image::ctd/partition.png[Partition detail showing assignment and work units,link={imagesdir}/ctd/partition.png]
+
+*Where the time went* shows coordinator elapsed time from assignment to completion. The worker reports input download time, bytes received from the coordinator, download count, local cache hits, file preparation, executor and JUnit startup, test execution, and reporting. A worker that reuses its JVM can report zero JVM startup time. Managed executor startup includes launching the isolated container and its test JVM. Reporting includes worker-side teardown and output collection. Completion journaling and delivery occur after the worker takes its final reading.
+Test execution spans the first test start through the last finish. The sum of individual test durations can exceed this span when tests run concurrently.
+Unattributed time is the remainder after measured phases are counted once, allowing for overlap. Missing measurements appear as *Unavailable*, including on older workers and unfinished attempts. A historical attempt can still show the sum of its recorded test durations.
+
+The partition detail window shows the state, attempt number, worker, required capabilities, the failure or eviction reason (`errorMessage`), the work units and the tests that ran. Under *Workspace & External Test Resources* it lists the module (`moduleName`), the recorded isolation mode, `workingDirectory`, the materialized `inputPaths`, the declared `outputPaths` and the collected `producedOutputs`.
+
+=== Test Executions
+
+Use the status filters or search for a class, method, worker or partition. *Maven host* narrows the table to tests that ran locally. In the Orders example, three checks passed and one failed. Select the failed execution to inspect that specific attempt.
+
+.The execution list separates individual test results within one session.
+[.ctd-guide-shot]
+image::ctd/tests.png[Test Executions showing passing and failing order checks,link={imagesdir}/ctd/tests.png]
+
+The list covers remote and `@LocalOnly` executions. Filter by `ALL`, `FAILED`, `FLAKY`, `PASSED` or `SKIPPED`, and search by test class, method, worker ID or Citrus endpoint. On workers and in local fallback runs, Citrus records the endpoint names or URIs each test used, through `CitrusInstanceManager` and `TestActionListener`. They appear as badges in the list and in the test's detail window. A log icon marks executions with captured output and opens the detail window on its *Logs* tab.
+
+=== Failing Tests
+
+Open *Failing Tests* for the assertion message and available stack trace. Here, the service returned `pending` when the test expected `accepted`. Choose *View logs* for the surrounding output. A partition that crashed before reporting a test can still have a diagnostic entry here.
+
+.The failure message identifies the first discrepancy to investigate.
+[.ctd-guide-shot]
+image::ctd/failures.png[Failing Tests with the unexpected order status and a link to logs,link={imagesdir}/ctd/failures.png]
+
+Each failed test has *Copy Trace* and *View logs*. When a partition fails or is lost with an `errorMessage`, a diagnostic card shows it even if no test finished: for example a crashed forked JVM, a `ClassNotFoundException`, a write to an undeclared working directory (`cwdCheck=FAIL`) or an aborted partition.
+
+=== Execution logs
+
+Open the log icon on a test or choose *Logs* in its detail window. Switch among *All*, *Output* and *Errors*, then search for a value such as `pending`. The arrows move between matches. Use the link to the execution when sharing a failure with a teammate who can access the dashboard.
+
+.Output and error lines preserve the sequence around the failed assertion.
+[.ctd-guide-shot]
+image::ctd/logs.png[Execution log with standard output and error lines for the failed order test,link={imagesdir}/ctd/logs.png]
+
+The detail window of a failed test has a *Failure* tab with the stack trace and a *Logs* tab with the captured output. Link straight to the logs with `#session/<sessionId>/tests/<executionId>/logs`. Which tests have their output captured is described in <<tools-test-distribution-output>>.
+
+=== Changed Files
+
+Open *Changed Files* to inspect the tracked workspace changes captured when the session started. Expand a file to see its recorded diff. Here, the changed expectation gives the team a concrete line to compare with the failure. Older runs or files without a captured patch may show only a path.
+
+.Expanding the Orders test resource reveals the changed expectation.
+[.ctd-guide-shot]
+image::ctd/files.png[Changed Files with the orders.xml diff expanded,link={imagesdir}/ctd/files.png]
+
+The coordinator keeps at most 8 KiB of diff preview per file and 32 KiB per session. Older sessions show only the recorded file paths.
+
+=== Test History & Flakiness
+
+Use this page when you know the test name but not the build. Search across sessions, narrow by project, and select *Last attempt failed* or *Flaky*. In CTD, a flaky result means a test recovered on a worker retry. Sorting by duration helps surface repeatedly slow tests.
+
+.The history table combines attempt counts, pass rate and average duration.
+[.ctd-guide-shot]
+image::ctd/history.png[Test History with project and outcome filters above order test results,link={imagesdir}/ctd/history.png]
+
+Choose *View runs* on a row to see the attempts grouped by session. Open the relevant session to return to its execution details.
+
+.The run list takes you from an aggregate result back to its evidence.
+[.ctd-guide-shot]
+image::ctd/history-runs.png[View runs dialog showing historical attempts grouped by session,link={imagesdir}/ctd/history-runs.png]
+
+The flaky count in the sidebar opens this page with the *Flaky* filter (`#history?outcome=flaky`).
+
+[[ctd-guide-fleet]]
+== Inspect the fleet
+
+=== Workers
+
+*Connected* opens by default and shows idle, busy and draining workers. Choose *All* for the full inventory or *Offline* for disconnected workers. In both views, an offline GitHub Actions worker shows *Finished* once the coordinator records its reservation as terminated. Build history keeps the worker ID and origin for each assignment attempt.
+
+Search by worker ID, host or capability. Workers are grouped by pool, so you can see where a busy worker is serving a build. Use *Warning* for registration issues or *Low Disk* for workers short of cache space. Check the last heartbeat before investigating a slow assignment.
+
+.The worker row places its state, host and capabilities together.
+[.ctd-guide-shot]
+image::ctd/workers.png[Workers grouped under the Linux integration pool,link={imagesdir}/ctd/workers.png]
+
+Each row of Workers (`#workers`) shows the worker ID, host, version, capabilities, state, last heartbeat and current test or partition. Workers without a pool have a group of their own. *Warning* also shows how long a warned worker has until it is disconnected. Workers that report local file cache statistics show the cleanup policy, the number and size of cached blobs, usable disk space and evictions. *Low Disk* selects workers whose usable disk space is below their configured buffer.
+
+[[tools-test-distribution-agent-pools]]
+=== Worker Pools
+
+Pools group workers with common capabilities. Use the list to compare capacity and scheduling priority. A Maintainer or Administrator can choose *Create Pool*, give it a recognizable name and add requirements such as `jdk=21`. Open the pool name to inspect or edit it.
+
+.The pool list is the starting point for managing worker groups.
+[.ctd-guide-shot]
+image::ctd/pools.png[Worker Pools listing the Linux integration workers pool,link={imagesdir}/ctd/pools.png]
+
+On the pool detail page, save mandatory capabilities and split-ahead headroom. Administrators can generate a *registration key* for workers joining this pool. Copy a new key when it is shown. For a tool that creates or maintains pools, use <<ctd-guide-pool-credentials,Pool credentials>>.
+
+.The pool detail page keeps registration keys alongside the pool they belong to.
+[.ctd-guide-shot]
+image::ctd/pool-detail.png[Linux pool detail with its editable settings and registration key controls,link={imagesdir}/ctd/pool-detail.png]
+
+In *Create Pool*, choose how workers join and enter a pool name. Open *Scheduling options* to set mandatory capabilities or split-ahead headroom. For an *Independently managed* pool, *Scheduling options → Execution slots per worker* accepts *1*, *2*, or *Use worker setting*. Choose *Use worker setting* to honor each worker’s `CITRUS_DIST_WORKER_MAX_SLOTS`. You can change this in *Manage* and restart workers to apply it. For an on-demand pool, choose *Continue to provider*, configure the connection and set the worker limit, execution slots per worker (one or two), and registration timeout. In *Manage*, administrators can open *Configure provisioning* to edit those settings. The worker source and bound provider are fixed when the pool is created. Use the connection check before saving. The GitHub Actions credential reference is the alias of a GitHub App credential installed on the coordinator host, not in the dashboard (see `CTD_GITHUB_CREDENTIAL_DIR` in `tools/citrus-test-distribution/docker/README.md`). After creating the pool, issue its registration key privately, install it in the pool's protected workflow environment and record the key ID in the pool settings.
+
+.The provisioning card displays the settings supplied by the selected provider.
+[.ctd-guide-shot]
+image::ctd/provisioned-pool.png[Pool provisioning settings and runner profile,link={imagesdir}/ctd/provisioned-pool.png]
+
+Build Sessions shows where Maven submitted the build. Workers and the session waterfall show where each worker or assignment attempt ran. A workstation submission can have Actions attempts, including a retry on another worker. Older records can lack an origin.
+
+When a session finishes, the coordinator asks every connected slot on its managed workers to drain and exit. The coordinator allows one minute for each runner to exit. At the next scheduled provider check after that deadline, it requests cancellation if the runner is still active. The session records the test outcomes even when the provider needs to cancel the runner.
+
+Administrators can open *Administration → Provisioning audit log*, search by pool, session or request ID, and select an operation. The operations list shows 20 matches per page. Open an operation to page through its reservations (10 per page) and observed steps (25 per page) independently. Expand a reservation for worker and provider details, or select its ID in the step filter to show its history alongside operation-wide events. Failed operations show the first failure even when that step is on a later page. A queued run alone does not establish a quota problem.
+
+==== Pool capabilities
+
+The coordinator gives each pool a unique, stable pool ID; copy it into the worker configuration. For example, a pool with `docker` and `jdk=21` admits Java 21 workers that advertise `docker=true`. A bare capability means `true`. In a REST request, give the values as strings, for example `{"displayName":"Container workers","capabilities":{"docker":"true","jdk":"21"},"generateRegistrationKey":true}`.
+
+A partition runs on a pooled worker only when the worker's advertised capabilities satisfy every requirement of the partition, and the pool's capabilities satisfy every requirement except `jdk` and the `citrus.workspace.*` capabilities. The build adds those to every forked partition, and every worker reports them about itself, so a pool does not need to declare them. Declare everything else a job needs on the pool, for example `docker`: a worker advertising `docker=true` in a pool without `docker` does not get jobs that need Docker. Workers may advertise more capabilities than the pool. Values match regardless of case. Numeric `cpuCores` and `memoryMb` requirements are minimums.
+
+==== Split-ahead headroom
+
+Split-ahead headroom (`splitAheadWorkers`, 0 to 100, default 0) plans for workers that are not online yet. A submission is split for the online workers plus that many extra partitions. A worker that connects later, or an existing worker once it is free, takes an extra partition. The setting applies when work is submitted, and a module's first run stays one partition. When several pools match a submission's capabilities, their headroom values are added up. Each shard of a run group adds the full headroom, so N shards can plan up to N × headroom extra batches.
+
+Headroom applies only with the default LPT partition policy, when the module has a measured run time and the duration target (`minPartitionDurationMs`) is above 0. It is ignored for the `AVAILABLE_WORKERS` policy and for an explicit partition size. A submission without capability requirements matches every pool, so the headroom of every pool is added. After a coordinator restart, a worker that connected after the restart cannot take extra partitions restored from the database until the first partitions of that submission have finished.
+
+==== Pool priority
+
+Drag a pool, or use *Up* and *Down*, to change the order. The coordinator checks the highest-priority pool first (`priorityOrder=0`). If its matching workers are busy or unavailable, an idle matching worker from the next pool can take the partition straight away.
+
+[[tools-test-distribution-registration-keys]]
+==== Registration keys and grace windows
+
+Generate a registration key when you create the pool or under *Manage* → *Registration Keys*. Copy the full `ctrk_...` value into the worker's secret configuration while it is displayed; the coordinator stores only its hash. Later, the dashboard shows the key prefix, description, last use and whether it is revoked. The pool key authenticates the WebSocket upgrade together with the pool ID and key ID. After a final key check, the coordinator issues a connection credential for transfers of assigned work.
+
+A pool can have several active keys. To rotate a key, generate a replacement, update the workers' configuration and restart them with the new key. Check that they registered and that the new key shows *Last used* details before you revoke the old key. The coordinator checks the registered key again on renewal.
+
+[cols="2,4",options="header"]
+|===
+|Worker warning |What happens
+|`KEY_REVOKED`
+|New registrations and partition assignments stop immediately. A busy worker can finish its current work until it disconnects or the revocation deadline passes (one hour by default).
+|`POOL_CAPABILITY_MISMATCH`
+|After a pool edit, connected workers that no longer have all mandatory capabilities get four hours to comply. During that time they can still receive work that matches both the old and new capabilities. Restart them with the required capabilities, or correct the pool, before the deadline.
+|`POOL_DELETED`
+|The coordinator stops assigning new partitions from the deleted pool immediately. Connected workers get four hours to finish existing work. Reconfigure and restart them with another pool and its key.
+|===
+
+=== Historical Usage
+
+Choose *1 hour*, *24 hours* or *7 days*. Compare *Connected* workers with *Utilized* workers and *Desired* capacity. If desired capacity exceeds the connected count, filter by a requirement such as `jdk=21` to see which part of the fleet was under pressure. Point at a chart bucket or use the arrow keys to inspect it.
+
+.Use the same time window and capability filter across the usage charts.
+[.ctd-guide-shot]
+image::ctd/usage.png[Historical Usage showing the capability editor and capacity charts,link={imagesdir}/ctd/usage.png]
+
+*Connected* counts online workers, *Utilized* counts workers handling work, and *Desired* counts active and pending partitions. The REST response also reports active partitions for the whole fleet. Desired demand fills compatible pools in priority order up to their connected capacity; the rest goes to the highest-priority compatible pool. A deleted pool keeps its connected and utilized counts while its workers stay connected during the grace window, but gets no new desired demand.
+
+The capability filter, for example `docker,jdk=21`, applies to job requirements, pool capabilities and capabilities advertised by workers without a pool. All terms must match. Each bucket shows the peak of each value in that interval.
+
+The coordinator samples every 15 seconds and keeps seven days by default. Embedded coordinators can change this with `DistributionCoordinatorConfig.Builder.usageSampleIntervalMs` and `usageRetentionMs`. The dashboard refreshes the charts at the interval given in the response header `X-Citrus-Usage-Sample-Interval-Ms`.
+
+[[ctd-guide-access]]
+== Sign in and recover access
+
+=== First administrator setup
+
+An uninitialized coordinator opens *Welcome to Citrus Test Distribution*. Enter the first administrator’s email, choose a password and confirm it. Complete this step before sharing the instance with your team. The local Docker desktop launcher can perform this setup and open the dashboard signed in.
+
+.The welcome form creates the administrator who will manage the team.
+[.ctd-guide-shot]
+image::ctd/setup.png[Welcome page with the first administrator registration form,link={imagesdir}/ctd/setup.png]
+
+=== Sign up and account confirmation
+
+Choose *Sign up* from Login when local registration is open. A local signup creates an active Member. Use at least 15 characters with uppercase and lowercase letters, a number and a symbol. If GitHub is enabled, the form also offers GitHub registration.
+
+.The registration form checks the password and its confirmation before submission.
+[.ctd-guide-shot]
+image::ctd/register.png[Create your account form with password guidance and confirmation,link={imagesdir}/ctd/register.png]
+
+After local registration or first-admin setup, copy the *Default API Credential* if you intend to use it, then continue to sign in. The secret is shown once. The example masks the issued values.
+
+.The confirmation page is the opportunity to save the initial credential.
+[.ctd-guide-shot]
+image::ctd/account-created.png[Administrator created confirmation with the credential values concealed,link={imagesdir}/ctd/account-created.png]
+
+=== Login
+
+Use your CTD email and password, or choose GitHub if your administrator has enabled it. *Keep me signed in* is checked on Login and off on Registration. On a shared computer, clear it before signing in.
+
+.Login offers the sign-in methods enabled for this coordinator.
+[.ctd-guide-shot]
+image::ctd/login.png[Login page with email, password, Keep me signed in and recovery controls,link={imagesdir}/ctd/login.png]
+
+=== Forgot password
+
+For a local account, choose *Forgot password?* and *Copy checklist*. Send the checklist with your CTD sign-in email to a team administrator so they can reset the password in *User Management*. For a GitHub account, follow the GitHub recovery link and return to CTD afterward.
+
+.The checklist identifies the account and the coordinator where help is needed.
+[.ctd-guide-shot]
+image::ctd/recovery.png[Forgot password page with the administrator checklist and GitHub recovery option,link={imagesdir}/ctd/recovery.png]
+
+=== Resume session
+
+After 30 minutes of inactivity, a remembered browser offers *Resume session*. Choose it to return to CTD, or *Sign in instead* to use another account. Live updates and background polling do not count as user activity. The remembered sign-in lasts up to 30 days.
+
+.Resuming requires a deliberate action in the remembered browser.
+[.ctd-guide-shot]
+image::ctd/resume.png[Paused session page with Resume session and Sign in instead,link={imagesdir}/ctd/resume.png]
+
+[[ctd-guide-account]]
+== Manage your account
+
+=== Profile
+
+Open *Account → Profile* to edit your first and last name. Email is read-only. Choose *Save changes* to update the name shown in the dashboard. For GitHub accounts, CTD imports names on first sign-in and keeps later edits made here.
+
+.The profile card shows the account identity and the names you can edit.
+[.ctd-guide-shot]
+image::ctd/profile.png[Profile page with editable names and a read-only sign-in email,link={imagesdir}/ctd/profile.png]
+
+=== Change password
+
+Local-password users can open *Account → Change password*. Enter the current password, choose a new one that satisfies the checklist, and repeat it in the confirmation field. If you have forgotten the current password, use the administrator-assisted recovery flow.
+
+.The password requirements and confirmation field provide feedback as you type.
+[.ctd-guide-shot]
+image::ctd/change-password.png[Change password page with current, new and confirmation fields,link={imagesdir}/ctd/change-password.png]
+
+=== API credentials
+
+Open *Account → API credentials* to create a named credential for a build or integration. New credentials created here inherit your account permissions and can have an expiry. Copy the secret when issued. Choose *Rotate secret* when updating an integration. Existing bearer tokens can run until expiry. Choose *Revoke* to invalidate the credential and its tokens immediately.
+
+.Separate names help you rotate or revoke the intended integration.
+[.ctd-guide-shot]
+image::ctd/api-credentials.png[API credential list showing the default credential and Orders CI,link={imagesdir}/ctd/api-credentials.png]
+
+=== Sign out
+
+Open *Account → Sign out*, check the identity shown, and confirm to end the session in this browser. Use this when you finish working on a shared computer.
+
+.The confirmation identifies which browser session you are ending.
+[.ctd-guide-shot]
+image::ctd/logout.png[Sign out confirmation showing the signed-in account,link={imagesdir}/ctd/logout.png]
+
+[[ctd-guide-admin]]
+== Administer CTD
+
+=== User Management
+
+Open *Administration → Users*. Search by name or email and filter by role or activation status. Choose *Edit* to manage a teammate’s role, activation or local password. GitHub-only users recover their passwords through GitHub. CTD requires at least one active administrator with a local password.
+
+.The directory shows the sign-in method beside each person’s role and status.
+[.ctd-guide-shot]
+image::ctd/users.png[User Management showing an administrator and a Member with local accounts,link={imagesdir}/ctd/users.png]
+
+=== Authentication Providers
+
+*Username and password* is the default provider. Turn off *Allow local sign-up* to remove the Login link and close direct local registration. Existing local users can still sign in. The GitHub card starts disabled and shows the provider’s current state.
+
+.The local registration switch and GitHub settings are independent.
+[.ctd-guide-shot]
+image::ctd/providers.png[Authentication Providers with local sign-up enabled and GitHub disabled,link={imagesdir}/ctd/providers.png]
+
+Before enabling GitHub, configure the coordinator with a stable `CITRUS_DIST_ENCRYPTION_KEY` (`base64:` followed by a Base64-encoded 32-byte key) and set `CITRUS_DIST_PUBLIC_ORIGIN` to the dashboard’s public HTTPS origin. Keep the encryption key across restarts so the coordinator can read the saved client secret.
+
+Choose *Configure* for the GitHub OAuth application settings. Use the displayed callback URL in GitHub, enter the client ID and secret, and optionally restrict sign-in by organization. GitHub sign-in requires a verified primary email. Disabling GitHub blocks new and in-progress sign-ins while retaining saved settings and existing sessions.
+
+.The expanded GitHub card contains the callback and sign-in configuration.
+[.ctd-guide-shot]
+image::ctd/github-settings.png[Expanded GitHub provider settings with the configuration fields,link={imagesdir}/ctd/github-settings.png]
+
+[[ctd-guide-pool-credentials]]
+=== Pool credentials
+
+Open *Administration → Pool credentials*, or choose *Issue provisioner credential* from Worker Pools. Give the credential a label and select the pools the provisioner may manage. You can reserve a name for a pool that has yet to be created. Copy the secret on issuance. Any active administrator can review the bindings or revoke the credential here.
+
+.The bindings column shows exactly which pools a provisioner can manage.
+[.ctd-guide-shot]
+image::ctd/provisioners.png[Pool credentials listing a provisioner bound to Linux integration workers,link={imagesdir}/ctd/provisioners.png]
+
+[[ctd-guide-live]]
+== Live updates and links
+
+=== Live updates
+
+When it loads, the UI opens an `EventSource` stream on `/api/v1/events/stream` and shows *Live SSE* in the top bar. Bursts of events are combined, so frequent `test.event` updates refresh the views without overloading the browser. If the stream disconnects or a reverse proxy blocks it, the UI polls every 4 seconds instead and shows *Polling*. Elapsed times of `RUNNING` sessions keep counting in the browser, and the UI reconnects the stream once the coordinator is reachable again.
+
+=== Links to views
+
+Each view and session tab has its own URL hash: `#overview`, `#sessions`, `#session/<sessionId>/<tab>`, `#workers`, `#pools`, `#usage` and `#history`. Reloading the page keeps the view, and you can share the link with anyone who can sign in.
+
+Long lists (build sessions, partitions, test executions and test history) are split into pages. A table returns to its first page when the selected session or one of its filters changes.

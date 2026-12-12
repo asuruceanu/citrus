@@ -1,0 +1,49 @@
+# Opt-in hosted workers. Compose 2.24.4+ supports the port replacement tag.
+services:
+  coordinator:
+    ports: !reset []
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        if [ -z "$${CITRUS_DIST_PUBLIC_ORIGIN:-}" ]; then
+          port=$${CTD_HTTPS_PORT##*:}
+          CITRUS_DIST_PUBLIC_ORIGIN="https://$$CTD_PUBLIC_HOST"
+          case "$$port" in 443|0) ;; *) CITRUS_DIST_PUBLIC_ORIGIN="$$CITRUS_DIST_PUBLIC_ORIGIN:$$port" ;; esac
+          export CITRUS_DIST_PUBLIC_ORIGIN
+        fi
+        exec java -jar /opt/citrus/coordinator/citrus-test-distribution-coordinator.jar "$$@"
+      - coordinator
+    environment:
+      CTD_PUBLIC_HOST: ${CTD_PUBLIC_HOST:-ctd.citrus.org}
+      CTD_HTTPS_PORT: ${CTD_HTTPS_PORT:-443}
+      CITRUS_DIST_GITHUB_APP_CATALOGUE: /run/ctd-github/catalogue.json
+      CITRUS_DIST_POOL_USE_GRANTS: ${CITRUS_DIST_POOL_USE_GRANTS:-}
+    volumes:
+      - ${CTD_GITHUB_CREDENTIAL_DIR:-./github-apps}:/run/ctd-github:ro
+  pool-init:
+    profiles: [independent-workers]
+  worker:
+    profiles: [independent-workers]
+    scale: 0
+  caddy:
+    image: caddy:2-alpine
+    ports:
+      - "${CTD_HTTP_PORT:-80}:80"
+      - "${CTD_HTTPS_PORT:-443}:443"
+    environment:
+      CTD_PUBLIC_HOST: ${CTD_PUBLIC_HOST:-ctd.citrus.org}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${CITRUS_DIST_CA_FILE:-./tls/ca.pem}:/tls/ca.pem:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      coordinator:
+        condition: service_healthy
+      local-admin:
+        condition: service_completed_successfully
+    restart: unless-stopped
+volumes:
+  caddy-data:
+  caddy-config:

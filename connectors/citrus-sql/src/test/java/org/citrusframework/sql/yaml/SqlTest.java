@@ -18,6 +18,7 @@ package org.citrusframework.sql.yaml;
 
 import java.util.List;
 
+import org.citrusframework.testsupport.PostgresTestDatabase;
 import org.citrusframework.TestCase;
 import org.citrusframework.TestCaseMetaInfo;
 import org.citrusframework.sql.actions.ExecuteSQLAction;
@@ -50,10 +51,10 @@ public class SqlTest extends AbstractYamlActionTest {
 
     @BeforeAll
     public void setupDataSource() {
-        dataSource.setDriverClassName("org.hsqldb.jdbcDriver");
-        dataSource.setUrl("jdbc:hsqldb:mem:sql-yaml-test");
-        dataSource.setUsername("sa");
-        dataSource.setPassword("");
+        dataSource.setDriverClassName("org.postgresql.Driver");
+        dataSource.setUrl(PostgresTestDatabase.newDatabaseUrl());
+        dataSource.setUsername(PostgresTestDatabase.username());
+        dataSource.setPassword(PostgresTestDatabase.password());
 
         new JdbcTemplate(dataSource).update("create table message (id integer, text varchar(50))");
     }
