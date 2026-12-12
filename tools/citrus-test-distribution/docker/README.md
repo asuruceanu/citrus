@@ -331,8 +331,10 @@ The Dockerfile uses these flags while building the images.
 | `-DincludeScope=runtime` | In the `playwright-cli` stage, copies the runtime dependencies of `connectors/citrus-playwright`. |
 | `-DoutputDirectory=/opt/playwright-cli` | Places them where the worker stage runs the Playwright CLI to install Chromium. They are not copied into the image. |
 
-The runner uses `-Dmaven.repo.local=<directory>` for its checkout-local repository and
-`-Dmaven.repo.local.tail=<directory>` to reuse dependencies from the usual host Maven cache. It uses
+The runner uses `-Dmaven.repo.local=<directory>` for its checkout-local repository. Its test run does not
+fall back to the host Maven cache, because the build loads the Mockito agent from that repository, so the
+first run downloads the test dependencies into it. Installing the extension's prerequisites still uses
+`-Dmaven.repo.local.tail=<directory>` to reuse dependencies from the host Maven cache. The runner uses
 `-Dexpression=project.version`, `-DforceStdout`, and `-Dstyle.color=never` when reading the checkout's
 Maven version for the temporary extension descriptor.
 

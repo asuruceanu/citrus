@@ -92,7 +92,7 @@ maven() {
     maven_base=$1
     shift
     MAVEN_BASEDIR="$maven_base" ./mvnw -B -ntp \
-        "-Dmaven.repo.local=$local_repo" "-Dmaven.repo.local.tail=$HOME/.m2/repository" "$@"
+        "-Dmaven.repo.local=$local_repo" "$@"
 }
 
 version=$(maven "$repo_dir" -q -N help:evaluate -Dexpression=project.version -DforceStdout -Dstyle.color=never)
@@ -131,7 +131,7 @@ awk -v version="$version" -v artifact="$extension_id" '
 
 if [ -n "$shard_pool" ]; then
     MAVEN_BASEDIR="$settings_dir" python3 .github/scripts/test-shards.py --launch-managed "$shard_pool" \
-        -B -ntp --fail-at-end verify "-Dmaven.repo.local=$local_repo" "-Dmaven.repo.local.tail=$HOME/.m2/repository" \
+        -B -ntp --fail-at-end verify "-Dmaven.repo.local=$local_repo" \
         "-Dcitrus.test.distribution.coordinatorUrl=$coordinator_url" -Dcitrus.test.distribution.fallbackLocal=false \
         -Dcitrus.test.distribution.minRemoteDurationMs=0 -Dcitrus.test.distribution.minRemoteColdUnits=0 "$@"
     exit $?
