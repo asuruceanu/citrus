@@ -60,7 +60,9 @@ test('ignores a legacy test sandbox and does not send it back', () => {
   const binding = draftBinding(provider, {configuration:{capabilities:{docker:'true'}, testSandbox:{docker:'isolated'}}});
   expect(binding.capabilities).toEqual({docker:'true'});
   expect(binding).not.toHaveProperty('testSandbox');
-  const state = {binding: draftBinding(provider, {})};
+  // A binding that still carries a legacy sandbox: the provider-change rebuild must be what drops it.
+  const state = {binding: {...draftBinding(provider, {}), testSandbox:{docker:'isolated'}}};
+  expect(state.binding).toHaveProperty('testSandbox');
   const root = render(state);
   const select = root().querySelector('select[name=providerId]');
   expect(select).not.toBeNull();
