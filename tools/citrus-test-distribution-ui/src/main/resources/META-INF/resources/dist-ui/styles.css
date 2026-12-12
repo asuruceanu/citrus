@@ -1899,6 +1899,9 @@ tbody tr.clickable-row:hover {
 }
 
 form.dashboard-actions { align-items: end; }
+/* A text field in an action row gets room to type, as wide as the one-time key field. */
+form.dashboard-actions > .dashboard-label { flex: 0 1 33rem; }
+form.dashboard-actions > .dashboard-label > .search-input { width: 100%; }
 .capability-editor { width: min(24rem, 100%); }
 .capability-editor > .dashboard-actions { margin-top: 6px; }
 .capability-editor .search-input { flex: 1 1 14rem; }
