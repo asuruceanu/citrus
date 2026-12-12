@@ -77,16 +77,16 @@ record ExecutorOptions(String network, Map<String, String> environment, Path wor
         checkRange(EXECUTOR_TMP_MB_ENV, tmpMb, 256, 65536);
     }
 
-    /** Resolves the options; a system property wins over the environment variable, like other worker settings. */
+    /** Resolves the options; the environment variable wins over the system property, like other worker settings. */
     static ExecutorOptions resolve(Properties properties, Map<String, String> environment) {
-        String network = setting(properties, environment, EXECUTOR_NETWORK_PROPERTY, EXECUTOR_NETWORK_ENV);
+        String network = resolveSetting(properties, environment, EXECUTOR_NETWORK_PROPERTY, EXECUTOR_NETWORK_ENV);
         if ("none".equals(network)) {
             network = null;
         }
         Map<String, String> env = parseEnvironment(
-                setting(properties, environment, EXECUTOR_ENV_PROPERTY, EXECUTOR_ENV_ENV));
+                resolveSetting(properties, environment, EXECUTOR_ENV_PROPERTY, EXECUTOR_ENV_ENV));
         Path workDir = null;
-        String dir = setting(properties, environment, EXECUTOR_WORK_DIR_PROPERTY, EXECUTOR_WORK_DIR_ENV);
+        String dir = resolveSetting(properties, environment, EXECUTOR_WORK_DIR_PROPERTY, EXECUTOR_WORK_DIR_ENV);
         if (dir != null) {
             workDir = Path.of(dir);
             if (!Files.isDirectory(workDir)) {
@@ -129,18 +129,9 @@ record ExecutorOptions(String network, Map<String, String> environment, Path wor
         }
     }
 
-    private static String setting(Properties properties, Map<String, String> environment, String propertyKey,
-                                  String environmentKey) {
-        String value = properties.getProperty(propertyKey);
-        if (value == null || value.isBlank()) {
-            value = environment.get(environmentKey);
-        }
-        return value == null || value.isBlank() ? null : value.trim();
-    }
-
     private static int number(Properties properties, Map<String, String> environment, String propertyKey,
                               String environmentKey, int fallback) {
-        String value = setting(properties, environment, propertyKey, environmentKey);
+        String value = resolveSetting(properties, environment, propertyKey, environmentKey);
         if (value == null) {
             return fallback;
         }

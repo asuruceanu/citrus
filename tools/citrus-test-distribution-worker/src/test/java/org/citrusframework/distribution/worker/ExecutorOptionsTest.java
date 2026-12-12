@@ -72,11 +72,20 @@ class ExecutorOptionsTest {
     }
 
     @Test
-    void propertyOverridesEnvironment() {
+    void environmentOverridesProperty() {
         Properties p = new Properties();
         p.setProperty("citrus.test.distribution.executor.network", "from-property");
         ExecutorOptions o = ExecutorOptions.resolve(p, Map.of("CITRUS_DIST_EXECUTOR_NETWORK", "from-env"));
-        assertEquals("from-property", o.network());
+        assertEquals("from-env", o.network());
+    }
+
+    @Test
+    void propertyIsUsedWhenEnvironmentIsAbsentOrBlank() {
+        Properties p = new Properties();
+        p.setProperty("citrus.test.distribution.executor.network", "from-property");
+        assertEquals("from-property", ExecutorOptions.resolve(p, Map.of()).network());
+        assertEquals("from-property",
+                ExecutorOptions.resolve(p, Map.of("CITRUS_DIST_EXECUTOR_NETWORK", " ")).network());
     }
 
     @Test

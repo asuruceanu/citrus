@@ -647,6 +647,12 @@ public final class DistributionSettings {
                 DEVELOCITY_AGENT_CAPABILITIES_ENV);
     }
 
+    /** Resolves a worker setting: environment variable first, then system property; blank counts as unset. */
+    public static String resolveSetting(Properties properties, Map<String, String> environment,
+                                        String propertyKey, String environmentKey) {
+        return resolveWorkerSetting(properties, environment, propertyKey, environmentKey, null);
+    }
+
     private static String resolveWorkerSetting(Properties properties, Map<String, String> environment,
                                                String propertyKey, String environmentKey, String aliasKey) {
         String value = environment.get(environmentKey);
