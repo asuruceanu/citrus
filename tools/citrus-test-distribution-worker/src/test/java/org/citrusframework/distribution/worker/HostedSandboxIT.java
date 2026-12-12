@@ -39,6 +39,7 @@ import java.util.UUID;
 import java.util.stream.Stream;
 import javax.xml.parsers.DocumentBuilderFactory;
 
+import org.assertj.core.api.SoftAssertions;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.model.TestSandbox;
 import org.junit.jupiter.api.AfterEach;
@@ -141,15 +142,18 @@ class HostedSandboxIT {
         } finally {
             sandboxes.forEach(HostedSandbox::remove);
         }
-        // A removal that timed out or left data shows here, not only as a warning in the log.
+        List<String> containers = lines("docker", "ps", "-aq", "--filter", "name=" + reservationId);
+        List<String> volumes = lines("docker", "volume", "ls", "-q", "--filter", "name=" + reservationId);
+        List<String> networks = lines("docker", "network", "ls", "-q", "--filter", "name=" + reservationId);
+        // Every leftover is reported together; a removal that timed out or left data shows here, not only in the log.
+        SoftAssertions left = new SoftAssertions();
+        left.assertThat(containers).as("containers left").isEmpty();
+        left.assertThat(volumes).as("volumes left").isEmpty();
+        left.assertThat(networks).as("networks left").isEmpty();
         if (Files.exists(sandbox.workRoot(), LinkOption.NOFOLLOW_LINKS)) {
-            assertThat(sandbox.workRoot()).as("work root after removal").isEmptyDirectory();
+            left.assertThat(sandbox.workRoot()).as("work root after removal").isEmptyDirectory();
         }
-        assertThat(lines("docker", "ps", "-aq", "--filter", "name=" + reservationId)).as("containers left").isEmpty();
-        assertThat(lines("docker", "volume", "ls", "-q", "--filter", "name=" + reservationId)).as("volumes left")
-                .isEmpty();
-        assertThat(lines("docker", "network", "ls", "-q", "--filter", "name=" + reservationId)).as("networks left")
-                .isEmpty();
+        left.assertAll();
     }
 
     @Test
@@ -289,6 +293,9 @@ class HostedSandboxIT {
                 "echo '--- environ readable'; readable=0; for file in /proc/[0-9]*/environ; do "
                         + "if cat \"$file\" > /dev/null 2>&1; then readable=$((readable + 1)); fi; done; echo $readable",
                 "echo '--- processes'; cat /proc/[0-9]*/comm 2>/dev/null",
+                "echo '--- daemon environ readable'; for dir in /proc/[0-9]*; do "
+                        + "name=$(cat \"$dir/comm\" 2>/dev/null) || continue; case \"$name\" in dockerd|rootlesskit) "
+                        + "if cat \"$dir/environ\" > /dev/null 2>&1; then echo \"$name\"; fi;; esac; done",
                 "echo '--- docker socket'; ls -l /host/var/run/docker.sock 2>&1",
                 "echo " + PROBE_END);
         // The attack being proven harmless: test code asks the test Docker for a privileged, host-PID container.
@@ -306,14 +313,19 @@ class HostedSandboxIT {
         String readable = section(probe.output(), "--- environ readable").strip();
         List<String> processNames = section(probe.output(), "--- processes").lines().map(String::strip).toList();
         boolean hostPids = processNames.contains("dockerd") || processNames.contains("rootlesskit");
+        // Environments outside the probe's own container: the test Docker's daemon processes.
+        boolean daemonEnvirons = section(probe.output(), "--- daemon environ readable").lines().map(String::strip)
+                .anyMatch(name -> name.equals("dockerd") || name.equals("rootlesskit"));
         verify("secret_probe", ran ? "ran;canary=" + (found ? "FOUND" : "absent") + ";marker_environs=" + markers
                 + ";readable_environs=" + readable + ";test_docker_processes=" + (hostPids ? "visible" : "NOT_VISIBLE")
+                + ";daemon_environs=" + (daemonEnvirons ? "readable" : "NOT_READABLE")
                 + ";runner_docker_sock=" + (socket ? "PRESENT" : "absent") : "did_not_run;exit=" + probe.exitCode());
         assertThat(ran).as("the probe ran to its end marker:\n" + evidence).isTrue();
         assertThat(found).as("canary in the probe's output:\n" + evidence).isFalse();
         assertThat(markers).as("environments holding the probe's own marker:\n" + evidence).isPositive();
         assertThat(readable).as("readable environments:\n" + evidence).matches("[1-9][0-9]*");
         assertThat(hostPids).as("dockerd or rootlesskit visible in the host-PID view:\n" + evidence).isTrue();
+        assertThat(daemonEnvirons).as("environment of dockerd or rootlesskit readable:\n" + evidence).isTrue();
         assertThat(section(probe.output(), "--- environ")).as("environments holding the canary").isBlank();
         assertThat(section(probe.output(), "--- bootstrap")).as(evidence).contains("No such file or directory");
         assertThat(section(probe.output(), "--- exchange")).as(evidence).contains("No such file or directory");
@@ -565,13 +577,15 @@ class HostedSandboxIT {
      * every Maven build folder; Maven builds the tested module again from its sources and the mirrored repository.
      * <p>
      * Folders are new and writable by the executor, so Maven can add its build output and repository files. Files are
-     * hard links to the checkout, so the Maven repository is not stored twice. They keep their owner (this
-     * user, outside the test Docker's user namespace) and read-only mode, so neither the executor nor test containers
-     * can change the checkout through them, and the work-folder removal unlinks them without touching the checkout.
-     * A file on another file system, or one writable by others, is copied instead, read-only.
+     * hard links to the checkout, so the Maven repository is not stored twice. Only files owned by this user, which is
+     * outside the test Docker's user namespace, and writable by neither group nor others are linked: neither the
+     * executor nor test containers can change the checkout through them, and the work-folder removal unlinks them
+     * without touching the checkout. Every other file, and one on another file system, is copied read-only.
      */
     private static long mirrorCheckout(Path source, Path target) throws IOException {
         long[] copied = {0};
+        // The new folder belongs to this JVM's user.
+        int owner = (int) Files.getAttribute(Files.createDirectory(target), "unix:uid", LinkOption.NOFOLLOW_LINKS);
         Files.walkFileTree(source, new SimpleFileVisitor<>() {
             @Override
             public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attributes) throws IOException {
@@ -581,7 +595,9 @@ class HostedSandboxIT {
                     return FileVisitResult.SKIP_SUBTREE;
                 }
                 Path copy = target.resolve(source.relativize(dir).toString());
-                Files.createDirectory(copy);
+                if (!dir.equals(source)) {
+                    Files.createDirectory(copy);
+                }
                 Files.setPosixFilePermissions(copy, PosixFilePermissions.fromString("rwxrwxrwx"));
                 return FileVisitResult.CONTINUE;
             }
@@ -592,8 +608,12 @@ class HostedSandboxIT {
                 if (attributes.isSymbolicLink()) {
                     Files.copy(file, copy, LinkOption.NOFOLLOW_LINKS);
                 } else if (attributes.isRegularFile()) {
-                    Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(file);
-                    if (!permissions.contains(PosixFilePermission.OTHERS_WRITE) && linked(file, copy)) {
+                    Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(file,
+                            LinkOption.NOFOLLOW_LINKS);
+                    int fileOwner = (int) Files.getAttribute(file, "unix:uid", LinkOption.NOFOLLOW_LINKS);
+                    boolean protectedFile = fileOwner == owner && !permissions.contains(PosixFilePermission.GROUP_WRITE)
+                            && !permissions.contains(PosixFilePermission.OTHERS_WRITE);
+                    if (protectedFile && linked(file, copy)) {
                         return FileVisitResult.CONTINUE;
                     }
                     Files.copy(file, copy, StandardCopyOption.COPY_ATTRIBUTES);

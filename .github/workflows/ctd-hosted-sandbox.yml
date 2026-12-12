@@ -71,6 +71,7 @@ jobs:
           docker run --rm --pull=never --entrypoint bash \
             -v "$PWD/tools/citrus-test-distribution/docker:/d:ro" "$WORKER_IMAGE" /d/tests/worker-slots.sh
       - name: Build the worker and the Testcontainers module
+        id: maven-build
         run: |
           set -euo pipefail
           ./mvnw -B -ntp install -Dmaven.repo.local="$MAVEN_REPOSITORY" \
@@ -78,6 +79,18 @@ jobs:
           # A build without tests never resolves Surefire's JUnit provider; the executor's run is offline.
           ./mvnw -B -ntp test -Dmaven.repo.local="$MAVEN_REPOSITORY" -pl connectors/citrus-testcontainers \
             -Dtest=WaitStrategyHelperTest
+      # Saved once the build has resolved the dependencies, so a later verification failure does not keep it cold.
+      - name: Save the Maven repository
+        if: >-
+          ${{ !cancelled() && steps.maven-build.outcome == 'success' && github.event_name != 'pull_request'
+          && steps.maven-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            .m2/repository
+            .m2/wrapper
+            !.m2/repository/org/citrusframework
+          key: ${{ steps.maven-cache.outputs.cache-primary-key }}
       - name: Verify the hosted sandbox
         env:
           CTD_HOSTED_SANDBOX_IMAGE: ${{ env.WORKER_IMAGE }}
@@ -92,15 +105,6 @@ jobs:
             -Dskip.unit.tests=true -Dit.test=HostedSandboxIT 2>&1 | tee "$RUNNER_TEMP/hosted-sandbox.log" || status=$?
           echo "::$token::"
           exit "$status"
-      - name: Save the Maven repository
-        if: ${{ success() && github.event_name != 'pull_request' && steps.maven-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v5
-        with:
-          path: |
-            .m2/repository
-            .m2/wrapper
-            !.m2/repository/org/citrusframework
-          key: ${{ steps.maven-cache.outputs.cache-primary-key }}
       - name: Record the verification
         if: ${{ !cancelled() }}
         run: |
