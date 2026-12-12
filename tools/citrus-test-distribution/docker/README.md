@@ -326,8 +326,8 @@ The Dockerfile uses these flags while building the images.
 | Property | Effect |
 | --- | --- |
 | `-DskipTests` | Skips test execution during packaging. The test runner also uses this for prerequisites. |
-| `-Dmaven.source.skip=true` | Skips source JAR generation. |
-| `-Dmaven.javadoc.skip=true` | Skips Javadoc JAR generation. |
+| `-Dmaven.source.skip=true` | Skips source JAR generation. The test runner also skips it during test runs. |
+| `-Dmaven.javadoc.skip=true` | Skips Javadoc JAR generation. The test runner also skips it during test runs. |
 | `-DincludeScope=runtime` | In the `playwright-cli` stage, copies the runtime dependencies of `connectors/citrus-playwright`. |
 | `-DoutputDirectory=/opt/playwright-cli` | Places them where the worker stage runs the Playwright CLI to install Chromium. They are not copied into the image. |
 

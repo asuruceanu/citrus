@@ -131,7 +131,7 @@ awk -v version="$version" -v artifact="$extension_id" '
 
 if [ -n "$shard_pool" ]; then
     MAVEN_BASEDIR="$settings_dir" python3 .github/scripts/test-shards.py --launch-managed "$shard_pool" \
-        -B -ntp --fail-at-end verify "-Dmaven.repo.local=$local_repo" \
+        -B -ntp --fail-at-end verify "-Dmaven.repo.local=$local_repo" -Dmaven.source.skip=true -Dmaven.javadoc.skip=true \
         "-Dcitrus.test.distribution.coordinatorUrl=$coordinator_url" -Dcitrus.test.distribution.fallbackLocal=false \
         -Dcitrus.test.distribution.minRemoteDurationMs=0 -Dcitrus.test.distribution.minRemoteColdUnits=0 "$@"
     exit $?
@@ -148,7 +148,7 @@ fi
 # Maven's fail-never mode visits downstream projects, but suppresses its failure exit code.
 # Preserve both the live console output and the reactor outcome.
 verify_log="$settings_dir/verify.log"
-{ maven "$settings_dir" --fail-never -Dstyle.color=never verify \
+{ maven "$settings_dir" --fail-never -Dstyle.color=never verify -Dmaven.source.skip=true -Dmaven.javadoc.skip=true \
     -Dcitrus.test.distribution.enabled=true \
     "-Dcitrus.test.distribution.coordinatorUrl=$coordinator_url" \
     -Dcitrus.test.distribution.fallbackLocal=false \
