@@ -23,11 +23,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 
+import org.citrusframework.distribution.config.DistributionSettings;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import static org.citrusframework.distribution.config.DistributionSettings.EXECUTOR_NETWORK_PROPERTY;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -74,7 +76,7 @@ class ExecutorOptionsTest {
     @Test
     void environmentOverridesProperty() {
         Properties p = new Properties();
-        p.setProperty("citrus.test.distribution.executor.network", "from-property");
+        p.setProperty(EXECUTOR_NETWORK_PROPERTY, "from-property");
         ExecutorOptions o = ExecutorOptions.resolve(p, Map.of("CITRUS_DIST_EXECUTOR_NETWORK", "from-env"));
         assertEquals("from-env", o.network());
     }
@@ -82,10 +84,21 @@ class ExecutorOptionsTest {
     @Test
     void propertyIsUsedWhenEnvironmentIsAbsentOrBlank() {
         Properties p = new Properties();
-        p.setProperty("citrus.test.distribution.executor.network", "from-property");
+        p.setProperty(EXECUTOR_NETWORK_PROPERTY, "from-property");
         assertEquals("from-property", ExecutorOptions.resolve(p, Map.of()).network());
         assertEquals("from-property",
                 ExecutorOptions.resolve(p, Map.of("CITRUS_DIST_EXECUTOR_NETWORK", " ")).network());
+    }
+
+    @Test
+    void propertyNamesAreStable() {
+        String prefix = "citrus.test.distribution.worker.executor.";
+        assertEquals(prefix + "network", DistributionSettings.EXECUTOR_NETWORK_PROPERTY);
+        assertEquals(prefix + "env", DistributionSettings.EXECUTOR_ENV_PROPERTY);
+        assertEquals(prefix + "workDir", DistributionSettings.EXECUTOR_WORK_DIR_PROPERTY);
+        assertEquals(prefix + "memoryMb", DistributionSettings.EXECUTOR_MEMORY_MB_PROPERTY);
+        assertEquals(prefix + "pidsLimit", DistributionSettings.EXECUTOR_PIDS_LIMIT_PROPERTY);
+        assertEquals(prefix + "tmpMb", DistributionSettings.EXECUTOR_TMP_MB_PROPERTY);
     }
 
     @Test
