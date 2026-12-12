@@ -202,6 +202,18 @@ public final class DistributionSettings {
 
     public static final String WORKER_CAPABILITIES_PROPERTY = "citrus.test.distribution.worker.capabilities";
     public static final String WORKER_CAPABILITIES_ENV = "CITRUS_DIST_WORKER_CAPABILITIES";
+    public static final String EXECUTOR_NETWORK_PROPERTY = "citrus.test.distribution.executor.network";
+    public static final String EXECUTOR_NETWORK_ENV = "CITRUS_DIST_EXECUTOR_NETWORK";
+    public static final String EXECUTOR_ENV_PROPERTY = "citrus.test.distribution.executor.env";
+    public static final String EXECUTOR_ENV_ENV = "CITRUS_DIST_EXECUTOR_ENV";
+    public static final String EXECUTOR_WORK_DIR_PROPERTY = "citrus.test.distribution.executor.workDir";
+    public static final String EXECUTOR_WORK_DIR_ENV = "CITRUS_DIST_EXECUTOR_WORK_DIR";
+    public static final String EXECUTOR_MEMORY_MB_PROPERTY = "citrus.test.distribution.executor.memoryMb";
+    public static final String EXECUTOR_MEMORY_MB_ENV = "CITRUS_DIST_EXECUTOR_MEMORY_MB";
+    public static final String EXECUTOR_PIDS_LIMIT_PROPERTY = "citrus.test.distribution.executor.pidsLimit";
+    public static final String EXECUTOR_PIDS_LIMIT_ENV = "CITRUS_DIST_EXECUTOR_PIDS_LIMIT";
+    public static final String EXECUTOR_TMP_MB_PROPERTY = "citrus.test.distribution.executor.tmpMb";
+    public static final String EXECUTOR_TMP_MB_ENV = "CITRUS_DIST_EXECUTOR_TMP_MB";
     public static final String DEVELOCITY_AGENT_CAPABILITIES_ENV = "TEST_DISTRIBUTION_AGENT_CAPABILITIES";
 
     public static final String WORKER_CACHE_DIR_PROPERTY = "citrus.test.distribution.worker.cacheDir";
