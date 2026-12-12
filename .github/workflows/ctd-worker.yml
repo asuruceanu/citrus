@@ -36,6 +36,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     permissions:
+      contents: read
       packages: read
       id-token: write
     env:
@@ -45,6 +46,11 @@ jobs:
       # Copy the reviewed image reference from the worker publication run summary.
       CTD_IMAGE: ghcr.io/asuruceanu/ctd-worker@sha256:ae7de21638f21bf12ab796c923b7bd140cb5fbc549d997064e4a68e9d5638a46
     steps:
+      - name: Check out the Docker action
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: .github/actions/ctd-test-docker
+          persist-credentials: false
       - name: Pull the approved immutable worker image
         env:
           PACKAGE_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -55,6 +61,17 @@ jobs:
           trap 'rm -rf "$DOCKER_CONFIG"' EXIT
           printf '%s' "$PACKAGE_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker pull "$CTD_IMAGE"
+      - name: Create the work folder for the test Docker
+        if: vars.CTD_TEST_DOCKER == 'true'
+        run: sudo install -d -m 0755 -o 10001 -g 10001 /ctd-work
+      - name: Start the test Docker
+        id: docker
+        if: vars.CTD_TEST_DOCKER == 'true'
+        uses: ./.github/actions/ctd-test-docker
+        with:
+          command: start
+          network: ctd-${{ inputs.reservation }}
+          work-dir: /ctd-work
       - name: Exchange the workflow identity for the reservation credential
         env:
           POOL_KEY: ${{ secrets.CTD_POOL_KEY }}
@@ -104,13 +121,37 @@ jobs:
               poolSecret=key["secret"], keyId=key["keyId"], reconnectSecret=secrets.token_urlsafe(32),
               image=env["CTD_IMAGE"], exchange=str(exchange))))
       - name: Run the packaged supervisor
+        env:
+          CAPABILITIES: ${{ vars.CTD_WORKER_CAPABILITIES }}
+          TEST_DOCKER: ${{ vars.CTD_TEST_DOCKER }}
+          TEST_DOCKER_SOCKET: ${{ steps.docker.outputs.socket }}
         run: |
           set -euo pipefail
           root="$RUNNER_TEMP/ctd-supervisor"
           trap 'sudo rm -rf -- "$root"' EXIT
           sudo chown -R 10001:10001 "$root"
+          capabilities="$CAPABILITIES"
+          docker_args=()
+          if [ "$TEST_DOCKER" = true ]; then
+            capabilities="${capabilities:+$capabilities,}docker"
+            docker_args=(-v /ctd-work:/ctd-work
+              -e "CITRUS_DIST_EXECUTOR_NETWORK=ctd-$RESERVATION"
+              -e CITRUS_DIST_EXECUTOR_WORK_DIR=/ctd-work
+              -e "CITRUS_DIST_EXECUTOR_ENV=DOCKER_HOST=tcp://test-docker:2375,TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=$TEST_DOCKER_SOCKET")
+          fi
           docker run --rm --pull=never --init --group-add "$(stat -c %g /var/run/docker.sock)" \
             -v /var/run/docker.sock:/var/run/docker.sock \
             -v "$root/bootstrap.json:/run/ctd/bootstrap.json:ro" -v "$root/exchange:$root/exchange" \
+            "${docker_args[@]}" \
             -e CITRUS_DIST_HOSTED_BOOTSTRAP=/run/ctd/bootstrap.json \
-            -e CITRUS_DIST_COORDINATOR_URL="$CTD_ORIGIN" -e CITRUS_DIST_WORKER_MAX_SLOTS "$CTD_IMAGE"
+            -e CITRUS_DIST_COORDINATOR_URL="$CTD_ORIGIN" -e CITRUS_DIST_WORKER_MAX_SLOTS \
+            -e CITRUS_DIST_WORKER_CAPABILITIES="$capabilities" "$CTD_IMAGE"
+      - name: Remove the test Docker
+        if: always() && vars.CTD_TEST_DOCKER == 'true'
+        uses: ./.github/actions/ctd-test-docker
+        with:
+          command: stop
+          network: ctd-${{ inputs.reservation }}
+      - name: Remove the test Docker work folder
+        if: always() && vars.CTD_TEST_DOCKER == 'true'
+        run: sudo rm -rf -- /ctd-work
