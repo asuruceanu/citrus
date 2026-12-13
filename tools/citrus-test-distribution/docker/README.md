@@ -100,7 +100,7 @@ JARs still use the slot's cache. The waterfall shows one **Inputs** lane per wor
 wait for shared inputs. **Other startup** estimates the remaining time before its first test.
 
 Compose uses the replica number as the registered ID (`worker-1` through `worker-4` by default). A replacement worker registers under the same ID and starts with a fresh cache. Use `CITRUS_DIST_WORKERS` to resize the pool and
-`CITRUS_DIST_WORKER_EXTRA_CAPABILITIES` to advertise more tags required by your tests. Every worker always keeps `docker=true`.
+`CITRUS_DIST_WORKER_EXTRA_CAPABILITIES` to advertise more tags required by your tests. Every worker always keeps `docker=true`, even if an extra tag sets `docker` to another value.
 
 ### Add a worker during a run
 
