@@ -414,6 +414,49 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    void repairsPoolCapabilitiesThatV21CutAtABraceOnHsql() throws Exception {
+        String url = "jdbc:hsqldb:mem:brace_caps_" + UUID.randomUUID();
+        try (var store = new JdbcDistributionStore(url, "SA", "")) {
+            migrateTo(store, url, "20");
+            var legacy = Map.of("os", "linux", "team", "pay}ments", "quoted", "a\"b", "jdk", "21",
+                    "citrus.workspace.v1", "true");
+            var tokens = Map.of("os", "linux", "jdk", "21");
+            try (Connection conn = store.connection()) {
+                onDemandPool(conn, "braces", 1, new JdbcWorkerReservationStore.Configuration("fixture", legacy,
+                        Map.of(), 1, 600_000));
+                onDemandPool(conn, "tokens", 2, new JdbcWorkerReservationStore.Configuration("fixture", tokens,
+                        Map.of(), 1, 600_000));
+                JdbcAccountStore.update(conn, """
+                        INSERT INTO dist_agent_pools(pool_id,display_name,capabilities_json,priority_order,created_at,updated_at)
+                        VALUES ('independent','Independent','{"gpu":"true"}',3,1,1)
+                        """);
+            }
+            migrateTo(store, url, "21");
+            try (Connection conn = store.connection()) {
+                assertThat(JdbcBrowserSessionStore.value(conn,
+                        "SELECT capabilities_json FROM dist_agent_pools WHERE pool_id='braces'"))
+                        .as("V21 cut the value at its brace").contains("\"team\":\"pay}").doesNotContain("ments");
+            }
+
+            store.initialize();
+            assertThat(store.findAgentPool("braces").orElseThrow().capabilities()).containsExactlyInAnyOrderEntriesOf(
+                    Map.of("os", "linux", "team", "pay}ments", "quoted", "a\"b"));
+            assertThat(store.findAgentPool("tokens").orElseThrow().capabilities()).isEqualTo(Map.of("os", "linux"));
+            assertThat(store.findAgentPool("independent").orElseThrow().capabilities()).isEqualTo(Map.of("gpu", "true"));
+        }
+    }
+
+    private static void migrateTo(JdbcDistributionStore store, String url, String target) {
+        org.flywaydb.core.Flyway.configure().dataSource(store.dataSource()).target(target)
+                .table("dist_schema_history").locations("classpath:org/citrusframework/distribution/migration")
+                .placeholders(Map.of("longTextType", JdbcDistributionStore.resolveLongTextType(url),
+                        "failureOutputType", JdbcDistributionStore.resolveBinaryType(url),
+                        "postgresOnly", url.startsWith("jdbc:postgresql:") ? "" : "-- ",
+                        "hsqldbOnly", url.startsWith("jdbc:postgresql:") ? "-- " : ""))
+                .load().migrate();
+    }
+
+    @Test
     void recordsObservedCapabilitiesOnHsql() throws Exception {
         try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:observed_" + UUID.randomUUID(), "SA", "")) {
             store.initialize();
