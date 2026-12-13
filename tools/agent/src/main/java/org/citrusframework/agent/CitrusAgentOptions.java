@@ -18,6 +18,7 @@ package org.citrusframework.agent;
 
 import java.util.Arrays;
 import java.util.LinkedList;
+import java.util.stream.Collectors;
 
 import org.citrusframework.api.agent.CitrusAgentConfiguration;
 import org.citrusframework.exceptions.CitrusRuntimeException;
@@ -26,8 +27,12 @@ import org.citrusframework.util.StringUtils;
 
 public class CitrusAgentOptions extends CitrusAppOptions<CitrusAgentConfiguration> {
 
+    private final CliOption<CitrusAgentConfiguration> helpOption;
+
     protected CitrusAgentOptions() {
         super();
+        this.helpOption = options.stream().filter(option -> "--help".equals(option.getFullName()))
+                .findFirst().orElseThrow();
 
         options.add(new CliOption<>("P", "port", "Server port") {
             @Override
@@ -41,19 +46,49 @@ public class CitrusAgentOptions extends CitrusAppOptions<CitrusAgentConfiguratio
         });
     }
 
+    @Override
+    public CitrusAgentConfiguration apply(String[] arguments) {
+        return apply(new CitrusAgentConfiguration(), arguments);
+    }
+
+    @Override
     public CitrusAgentConfiguration apply(CitrusAgentConfiguration configuration, String[] arguments) {
+        ParsedOptions parsed = parse(configuration, arguments);
+        if (parsed.usage() != null) {
+            // Keep the inherited help and configuration behavior for direct callers of apply().
+            helpOption.processOption(configuration, "--help", new LinkedList<>());
+        }
+        return parsed.configuration();
+    }
+
+    ParsedOptions parse(CitrusAgentConfiguration configuration, String[] arguments) {
         LinkedList<String> args = new LinkedList<>(Arrays.asList(arguments));
+        boolean helpRequested = false;
 
         while (!args.isEmpty()) {
             String arg = args.removeFirst();
+            if ("--help".equals(arg) || "-h".equals(arg)) {
+                helpRequested = true;
+                continue;
+            }
 
             for (CliOption<CitrusAgentConfiguration> option : options) {
-                if (option.processOption(configuration, arg, args)) {
+                if (option != helpOption && option.processOption(configuration, arg, args)) {
                     break;
                 }
             }
         }
 
-        return configuration;
+        return new ParsedOptions(configuration, helpRequested ? usage() : null);
+    }
+
+    private String usage() {
+        return options.stream()
+                .map(CliOption::getInformation)
+                .collect(Collectors.joining(System.lineSeparator(),
+                        "Citrus application option usage:" + System.lineSeparator(), ""));
+    }
+
+    record ParsedOptions(CitrusAgentConfiguration configuration, String usage) {
     }
 }

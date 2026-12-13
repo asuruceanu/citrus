@@ -16,6 +16,7 @@
 
 package org.citrusframework.sql.yaml;
 
+import org.citrusframework.testsupport.PostgresTestDatabase;
 import org.citrusframework.TestCase;
 import org.citrusframework.TestCaseMetaInfo;
 import org.citrusframework.sql.actions.ExecutePLSQLAction;
@@ -40,10 +41,10 @@ public class PlsqlTest extends AbstractYamlActionTest {
 
     @BeforeAll
     public void setupDataSource() {
-        dataSource.setDriverClassName("org.hsqldb.jdbcDriver");
-        dataSource.setUrl("jdbc:hsqldb:mem:plsql-yaml-test");
-        dataSource.setUsername("sa");
-        dataSource.setPassword("");
+        dataSource.setDriverClassName("org.postgresql.Driver");
+        dataSource.setUrl(PostgresTestDatabase.newDatabaseUrl());
+        dataSource.setUsername(PostgresTestDatabase.username());
+        dataSource.setPassword(PostgresTestDatabase.password());
     }
 
     @Test

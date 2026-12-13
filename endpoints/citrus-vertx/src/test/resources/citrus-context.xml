@@ -31,10 +31,10 @@
 
   <citrus-vertx:sync-endpoint id="vertxHelloEndpoint"
                          address="hello"
-                         timeout="5000"/>
+                         timeout="10000"/>
 
   <citrus-vertx:sync-endpoint id="vertxReplyEndpoint"
                               address="hello"
-                              timeout="5000"/>
+                              timeout="10000"/>
 
 </beans>

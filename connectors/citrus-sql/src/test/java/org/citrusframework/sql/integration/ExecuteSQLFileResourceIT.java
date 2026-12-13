@@ -34,7 +34,7 @@ import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.test.context.ContextConfiguration;
 
 @CitrusSpringSupport
-@Isolated("ITs share one HSQLDB in-memory database (jdbc:hsqldb:mem:test)")
+@Isolated("ITs share the SQL suite tables")
 @ContextConfiguration(classes = CitrusSpringConfig.class)
 public class ExecuteSQLFileResourceIT implements TestActionSupport {
 

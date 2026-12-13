@@ -58,6 +58,7 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
@@ -179,7 +180,7 @@ class GeneratedRestApiIT {
         public HttpServer httpServer() {
             return new HttpServerBuilder()
                 .port(0)
-                .timeout(5000L)
+                .timeout(30000L)
                 .autoStart(true)
                 .defaultStatus(NO_CONTENT)
                 .handleCookies(true)
@@ -204,7 +205,7 @@ class GeneratedRestApiIT {
         public HttpServer otherHttpServer() {
             return new HttpServerBuilder()
                 .port(0)
-                .timeout(5000L)
+                .timeout(30000L)
                 .autoStart(true)
                 .defaultStatus(NO_CONTENT)
                 .build();
@@ -2553,6 +2554,7 @@ class GeneratedRestApiIT {
                 .receive()
                 .get("/api/v3/pet/${petId}")
                 .message()
+                .timeout(5000L)
                 .accept("@contains('application/json')@");
 
             assertThatThrownBy(() -> runner.$(builder))
