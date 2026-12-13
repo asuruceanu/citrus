@@ -65,6 +65,7 @@ import org.junit.jupiter.api.condition.DisabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.platform.engine.CancellationToken;
+import org.slf4j.LoggerFactory;
 
 import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -374,6 +375,15 @@ class ForkedPartitionRunnerTest {
         @Test
         void printB() {
             System.out.println("hello-B");
+        }
+    }
+
+    /** Logs through SLF4J, as Citrus tests do; the test binds SLF4J to Log4j's default console configuration. */
+    public static class LoggingFixture {
+        @Test
+        void logsAndFails() {
+            LoggerFactory.getLogger(LoggingFixture.class).error("logged-through-slf4j");
+            throw new AssertionError("expected failure");
         }
     }
 
@@ -917,6 +927,28 @@ class ForkedPartitionRunnerTest {
     }
 
     @Test
+    void failedTestOutputIncludesWhatTheTestLoggedThroughALoggingFramework() throws Exception {
+        DistributionWorkerConfig config = workerConfig(tempDir.resolve("worker-cache"), "http://127.0.0.1:9");
+        BlobCacheDirectory cache = new BlobCacheDirectory(config.cacheDir());
+        List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
+        // A console appender keeps the System.out it saw when logging started, so capture must be installed first.
+        List<Class<?>> log4j = List.of(Class.forName("org.apache.logging.log4j.LogManager"),
+                Class.forName("org.apache.logging.log4j.core.LoggerContext"),
+                Class.forName("org.apache.logging.slf4j.SLF4JServiceProvider"));
+
+        IsolatedPartitionRunner.PartitionExecutionResult result = new ForkedPartitionRunner(config).execute(
+                assignment(cache, Map.of(), log4j, unit(LoggingFixture.class, "logsAndFails")),
+                CancellationToken.create(), events::add);
+
+        assertThat(result.success()).as(result.errorMessage()).isTrue();
+        WorkerTestEventPayload failed = finishedEvent(events, "logsAndFails()");
+        assertThat(failed.status()).isEqualTo(TestOutcomeStatus.FAILED);
+        assertThat(failed.output().state()).isEqualTo(TestOutputState.CAPTURED);
+        assertThat(failed.output().chunks()).extracting(OutputChunk::text).anySatisfy(text ->
+                assertThat(text).contains("logged-through-slf4j"));
+    }
+
+    @Test
     void uploadsNoLogToACoordinatorThatDoesNotAcceptOutput() throws Exception {
         try (StubCoordinator coordinator = new StubCoordinator(201)) {
             DistributionWorkerConfig config = workerConfig(tempDir.resolve("worker-cache"), coordinator.url());
@@ -1119,9 +1151,25 @@ class ForkedPartitionRunnerTest {
     static PartitionAssignPayload assignment(BlobCacheDirectory cache, Map<String, String> props,
                                                      List<WorkspaceFileSet> inputs, List<String> outputs,
                                                      WorkUnitSpec... units) throws Exception {
+        return assignment(cache, props, inputs, outputs, List.of(), units);
+    }
+
+    /** A partition whose classpath also holds the code sources of {@code extraAnchors}. */
+    private static PartitionAssignPayload assignment(BlobCacheDirectory cache, Map<String, String> props,
+                                                     List<Class<?>> extraAnchors, WorkUnitSpec... units)
+            throws Exception {
+        return assignment(cache, props, List.of(), List.of(), extraAnchors, units);
+    }
+
+    private static PartitionAssignPayload assignment(BlobCacheDirectory cache, Map<String, String> props,
+                                                     List<WorkspaceFileSet> inputs, List<String> outputs,
+                                                     List<Class<?>> extraAnchors, WorkUnitSpec... units)
+            throws Exception {
         List<ArtifactRef> classpath = new ArrayList<>();
-        for (Class<?> anchor : List.of(ForkedPartitionRunnerTest.class, Test.class,
-                Class.forName("org.junit.jupiter.engine.JupiterTestEngine"))) {
+        List<Class<?>> anchors = new ArrayList<>(List.of(ForkedPartitionRunnerTest.class, Test.class,
+                Class.forName("org.junit.jupiter.engine.JupiterTestEngine")));
+        anchors.addAll(extraAnchors);
+        for (Class<?> anchor : anchors) {
             Path location = Path.of(anchor.getProtectionDomain().getCodeSource().getLocation().toURI());
             ClasspathPackager.PackagedArtifact packaged = ClasspathPackager.packagePath(location);
             if (packaged.sourceFile() != null) {

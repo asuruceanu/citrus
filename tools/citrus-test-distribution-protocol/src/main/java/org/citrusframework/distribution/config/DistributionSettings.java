@@ -281,7 +281,30 @@ public final class DistributionSettings {
     public enum OutputCaptureMode {
         ALL,
         FAILED,
-        NONE
+        NONE;
+
+        /**
+         * Parses the output capture mode; {@code null}/blank yields {@link #ALL}.
+         * <p>
+         * Unlike the rest of {@link DistributionSettings}, this never loads the settings class or its logger. A forked
+         * test JVM reads the mode before it installs output capture, and a logging framework started any earlier
+         * would keep writing to the original {@code System.out}, so nothing a test logged would be captured.
+         *
+         * @throws IllegalArgumentException for an unknown mode
+         */
+        public static OutputCaptureMode parse(String rawValue) {
+            if (rawValue == null || rawValue.isBlank()) {
+                return ALL;
+            }
+            String value = rawValue.trim();
+            for (OutputCaptureMode mode : values()) {
+                if (mode.name().equalsIgnoreCase(value)) {
+                    return mode;
+                }
+            }
+            throw new IllegalArgumentException("Invalid value '" + value + "' for " + OUTPUT_CAPTURE_PROPERTY
+                    + " - expected one of " + String.join(", ", Arrays.stream(values()).map(Enum::name).toList()));
+        }
     }
 
     /** How a worker reacts when a test partition writes into the worker daemon's working directory. */
@@ -436,7 +459,7 @@ public final class DistributionSettings {
      * @throws IllegalArgumentException for an unknown mode
      */
     public static OutputCaptureMode parseOutputCaptureMode(String rawValue) {
-        return parseEnum(rawValue, OutputCaptureMode.class, OutputCaptureMode.ALL, OUTPUT_CAPTURE_PROPERTY);
+        return OutputCaptureMode.parse(rawValue);
     }
 
     /** The configured output capture mode (system property, then environment variable, default {@code ALL}). */

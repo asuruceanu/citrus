@@ -397,4 +397,14 @@ class ProtocolModelSerializationTest {
         assertThatThrownBy(() -> DistributionSettings.parseOutputCaptureMode("x"))
                 .isInstanceOf(IllegalArgumentException.class);
     }
+
+    @Test
+    void outputCaptureModeParsesWithoutTheSettingsClass() {
+        assertThat(DistributionSettings.OutputCaptureMode.parse(" ")).isEqualTo(DistributionSettings.OutputCaptureMode.ALL);
+        assertThat(DistributionSettings.OutputCaptureMode.parse(" none ")).isEqualTo(DistributionSettings.OutputCaptureMode.NONE);
+        assertThatThrownBy(() -> DistributionSettings.OutputCaptureMode.parse("x"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Invalid value 'x' for " + DistributionSettings.OUTPUT_CAPTURE_PROPERTY
+                        + " - expected one of ALL, FAILED, NONE");
+    }
 }
