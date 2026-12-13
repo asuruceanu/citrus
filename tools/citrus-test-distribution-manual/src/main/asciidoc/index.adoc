@@ -594,7 +594,7 @@ unconnected and unchanged.
 |`CITRUS_DIST_EXECUTOR_WORK_DIR`
 |`workDir`
 |none (work folder on the executor's `/tmp`)
-|An existing host folder, absolute and at most 23 characters, without a comma. The supervisor creates one folder per partition in it and mounts only that folder into the executor at the identical path. The launcher can share the folder with its Docker so that bind mounts resolve on both sides.
+|An existing host folder, absolute and at most 23 characters, without a comma. The supervisor creates one folder per partition in it and mounts only that folder into the executor at the identical path. The launcher can share the folder with its Docker so that bind mounts resolve on both sides. The forked test JVM's `java.io.tmpdir` is in the partition folder and is readable, but not writable, by other users, so a Docker engine running as another user can read files a test bind-mounts from it.
 
 |`CITRUS_DIST_EXECUTOR_MEMORY_MB`
 |`memoryMb`

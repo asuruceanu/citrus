@@ -528,6 +528,12 @@ class HostedPartitionRunnerTest {
              var workspace = cache.createWorkspace(true)) {
             assertThat(workspace.childTmpDir()).startsWith(shared.toRealPath());
             assertThat(workspace.childTmpDir()).isDirectory();
+            // The launcher's Docker runs as another user and must read files a test bind-mounts from its temp
+            // directory; nobody else may write there, and its owner marker stays private.
+            assertThat(Files.getPosixFilePermissions(workspace.childTmpDir()))
+                    .isEqualTo(PosixFilePermissions.fromString("rwxr-xr-x"));
+            assertThat(Files.getPosixFilePermissions(workspace.childTmpDir().resolve(".citrus-workspace-owner")))
+                    .isEqualTo(PosixFilePermissions.fromString("rw-------"));
         }
 
         // Without a work folder no TMPDIR is set, and forks keep today's short temp directory.
@@ -537,6 +543,9 @@ class HostedPartitionRunnerTest {
             try (var cache = HostedPartitionRunner.openExecutorCache(off);
                  var workspace = cache.createWorkspace(true)) {
                 assertThat(workspace.childTmpDir().getParent()).isEqualTo(Path.of("/tmp"));
+                // The shared system temp directory keeps forked temp directories private.
+                assertThat(Files.getPosixFilePermissions(workspace.childTmpDir()))
+                        .isEqualTo(PosixFilePermissions.fromString("rwx------"));
             }
         }
     }
