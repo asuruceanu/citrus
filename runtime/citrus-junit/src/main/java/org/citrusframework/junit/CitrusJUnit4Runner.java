@@ -25,6 +25,7 @@ import org.citrusframework.util.StringUtils;
 import org.junit.Test;
 import org.junit.internal.runners.statements.InvokeMethod;
 import org.junit.runners.BlockJUnit4ClassRunner;
+import org.junit.runner.Description;
 import org.junit.runners.model.FrameworkMethod;
 import org.junit.runners.model.InitializationError;
 import org.junit.runners.model.Statement;
@@ -43,6 +44,14 @@ public class CitrusJUnit4Runner extends BlockJUnit4ClassRunner {
      */
     public CitrusJUnit4Runner(Class<?> clazz) throws InitializationError {
         super(clazz);
+    }
+
+    @Override
+    protected Description describeChild(FrameworkMethod method) {
+        if (method instanceof CitrusFrameworkMethod citrus && citrus.getSourceDisplayName() != null) {
+            return Description.createTestDescription(getTestClass().getJavaClass(), citrus.getSourceDisplayName(), method.getAnnotations());
+        }
+        return super.describeChild(method);
     }
 
     @Override

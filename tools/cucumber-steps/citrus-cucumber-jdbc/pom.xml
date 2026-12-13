@@ -15,6 +15,11 @@
   <name>Citrus :: Tools :: Cucumber Steps :: JDBC</name>
   <description>Citrus Cucumber JDBC</description>
 
+  <properties>
+    <!-- Citrus Test Distribution: the JDBC feature test starts a PostgreSQL container, so remote workers must offer Docker. -->
+    <citrus.test.distribution.requires>docker</citrus.test.distribution.requires>
+  </properties>
+
   <dependencies>
     <dependency>
       <groupId>io.cucumber</groupId>

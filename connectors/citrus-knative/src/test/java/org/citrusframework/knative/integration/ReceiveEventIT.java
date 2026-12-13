@@ -30,6 +30,9 @@ import org.junit.jupiter.api.Test;
 
 public class ReceiveEventIT extends AbstractKnativeIT implements TestActionSupport {
 
+    /** Generous for a loaded worker; a passing run replies in milliseconds. */
+    private static final long EVENT_TIMEOUT_MS = 10_000L;
+
     @BindToRegistry
     public HttpServer knativeBroker = HttpEndpoints.http()
             .server()
@@ -51,6 +54,7 @@ public class ReceiveEventIT extends AbstractKnativeIT implements TestActionSuppo
                 .send()
                 .fork(true)
                 .brokerUrl("http://localhost:%d".formatted(knativeBroker.getPort()))
+                .timeout(EVENT_TIMEOUT_MS)
                 .eventData("Hello Knative broker"));
 
         runner.then(
@@ -58,6 +62,7 @@ public class ReceiveEventIT extends AbstractKnativeIT implements TestActionSuppo
                     .event()
                     .receive()
                     .server(knativeBroker)
+                    .timeout(EVENT_TIMEOUT_MS)
                     .eventData("Hello Knative broker")
                     .attribute("ce-id", "@notNull()@")
                     .attribute("ce-type", "org.citrusframework.event.test")
