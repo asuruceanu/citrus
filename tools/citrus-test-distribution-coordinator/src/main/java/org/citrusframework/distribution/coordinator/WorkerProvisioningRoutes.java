@@ -111,7 +111,8 @@ record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoo
         router.get(pool).handler(ctx -> http.respond(ctx, 200, () -> {
             var stored = coordinator.store().findAgentPool(ctx.pathParam("poolId")).orElseThrow();
             if (stored.provisioningRevision() == null) return Map.of("mode", "independent");
-            var binding = coordinator.store().workerReservations().configuration(stored.poolId(), stored.provisioningRevision());
+            var binding = editable(stored.capabilities(),
+                    coordinator.store().workerReservations().configuration(stored.poolId(), stored.provisioningRevision()));
             var caller = http.identity(ctx);
             if (caller.grants().contains("providers.manage") && !caller.machine()) {
                 return Map.of("mode", "on-demand", "revision", stored.provisioningRevision(), "configuration", binding);
@@ -154,6 +155,16 @@ record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoo
         var current = poolId == null ? Map.<String, String>of() : coordinator.poolCapabilities(poolId);
         if (current == null) throw new IllegalArgumentException("Unknown worker pool: " + poolId);
         return binding.capabilities() != null ? binding.capabilities() : current;
+    }
+
+    /**
+     * The saved revision as an operator edits it, with the pool's capabilities. A revision saved before workers
+     * reported their built-ins (jdk, citrus.workspace.*) still declares them, and sending those back would be refused;
+     * the pool holds the same declaration without them.
+     */
+    static Configuration editable(Map<String, String> poolCapabilities, Configuration saved) {
+        return new Configuration(saved.providerId(), poolCapabilities, saved.settings(), saved.maxConcurrentWorkers(),
+                saved.registrationTimeoutMs());
     }
 
     static void validatePoolCapabilities(Map<String, String> declared) {

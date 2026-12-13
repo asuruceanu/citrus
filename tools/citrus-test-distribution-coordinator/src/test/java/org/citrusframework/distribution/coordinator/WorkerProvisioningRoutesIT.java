@@ -230,6 +230,34 @@ class WorkerProvisioningRoutesIT extends AccountHttpFixture {
     }
 
     @Test
+    void savesUnrelatedSettingsOfARevisionThatDeclaresBuiltIns() throws Exception {
+        withFakeProvider(() -> {
+            try (var server = new DistributionCoordinatorServer(config())) {
+                server.start();
+                var admin = adminHeaders(server);
+                String poolId = createPool(admin, "{\"os\":\"linux\"}");
+                // A revision saved from the linux-jdk21 runner profile, before workers reported their built-ins.
+                long legacy = server.store().workerReservations().configure(poolId, revision(admin, poolId),
+                        new org.citrusframework.distribution.store.JdbcWorkerReservationStore.Configuration("fake",
+                                java.util.Map.of("os", "linux", "jdk", "21", "citrus.workspace.v1", "true"),
+                                java.util.Map.of("maxSlotsPerWorker", "1"), 1, 600_000));
+                String path = "/api/v1/agent-pools/" + poolId + "/provisioning";
+                var view = DistributionJson.mapper().readTree(browser("GET", path, admin[0], "").body());
+                var capabilities = view.path("configuration").path("capabilities");
+                assertThat(capabilities.size()).isEqualTo(1);
+                assertThat(capabilities.path("os").asString()).isEqualTo("linux");
+
+                // Send the editable binding back, as the dashboard does, with only the worker limit changed.
+                var save = browser("PUT", path, admin[0], binding(capabilities.toString(), legacy)
+                        .replace("\"maxConcurrentWorkers\":1", "\"maxConcurrentWorkers\":2"), json(admin));
+                assertThat(save.statusCode()).as(save.body()).isEqualTo(200);
+                assertThat(revision(admin, poolId)).isEqualTo(legacy + 1);
+            }
+            return null;
+        });
+    }
+
+    @Test
     void draftCheckOfAnUnknownPoolIsRejected() throws Exception {
         withFakeProvider(() -> {
             try (var server = new DistributionCoordinatorServer(config())) {
