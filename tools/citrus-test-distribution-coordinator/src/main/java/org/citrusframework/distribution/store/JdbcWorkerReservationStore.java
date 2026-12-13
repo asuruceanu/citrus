@@ -23,9 +23,11 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.UUID;
 
@@ -102,36 +104,45 @@ public final class JdbcWorkerReservationStore {
     /**
      * A session's pool placement. {@code observedCapabilities} holds the built-in capabilities ({@code jdk},
      * {@code citrus.workspace.*}) the revision's most recently registered worker reported; it is empty until a worker
-     * registers. Until then, built-in requirements are compared with the built-ins the revision declares (revisions saved
-     * before workers reported them), or skipped when it declares none.
+     * registers. {@code connectedBuiltIns} holds those of every worker still bound to a live reservation of the
+     * revision, which differ while a rolling update of the worker image is in progress. Work is accepted when one of
+     * these runtimes can run it. Until a worker reports, built-in requirements are compared with the built-ins the
+     * revision declares (revisions saved before workers reported them), or skipped when it declares none.
      */
     public record Placement(String sessionId, String launcherId, long leaseUntil, boolean closed,
-                            Configuration config, ManagedSessionReceipt receipt, Map<String, String> observedCapabilities) {
+                            Configuration config, ManagedSessionReceipt receipt, Map<String, String> observedCapabilities,
+                            List<Map<String, String>> connectedBuiltIns) {
         public Placement {
             observedCapabilities = observedCapabilities == null ? Map.of() : Map.copyOf(observedCapabilities);
+            connectedBuiltIns = connectedBuiltIns == null ? List.of() : List.copyOf(connectedBuiltIns);
         }
 
         /** Whether this revision can run work with these requirements, as far as is known before a worker starts. */
         public boolean satisfies(Map<String, String> requirements) {
-            return CapabilityMatcher.matchesManaged(requirements, config.capabilities(), observedBuiltIns());
+            return CapabilityMatcher.matchesManagedRuntimes(requirements, config.capabilities(), observedRuntimes());
         }
 
         public void requireCapabilities(Collection<Map<String, String>> groups) {
             var unmet = new TreeSet<String>();
             for (var group : groups) {
-                if (group == null) {
+                if (group == null || satisfies(group)) {
                     continue;
                 }
+                int before = unmet.size();
                 group.forEach((key, required) -> {
                     if (!satisfies(java.util.Collections.singletonMap(key, required))) {
                         String actual = config.capabilities().get(key);
-                        var builtIns = observedBuiltIns();
-                        if (actual == null && builtIns != null && CapabilityMatcher.isWorkerReported(key)) {
-                            actual = builtIns.get(key);
+                        var latest = latestBuiltIns();
+                        if (actual == null && latest != null && CapabilityMatcher.isWorkerReported(key)) {
+                            actual = latest.get(key);
                         }
                         unmet.add(key + "=" + required + (actual == null ? " (missing)" : " (advertises " + actual + ")"));
                     }
                 });
+                if (unmet.size() == before) {
+                    // Each requirement is met by some worker, but no single worker meets them all.
+                    unmet.add(new TreeMap<>(CapabilityMatcher.builtIns(group)) + " (no worker offers them together)");
+                }
             }
             if (!unmet.isEmpty()) {
                 throw new IllegalArgumentException("UNSATISFIABLE_POOL_CAPABILITIES: pool revision "
@@ -140,10 +151,24 @@ public final class JdbcWorkerReservationStore {
         }
 
         /**
-         * The built-ins to compare with: those a worker reported, else those a revision saved before the upgrade
-         * declares, so it schedules exactly as before; {@code null} (skip built-ins) when there are neither.
+         * The runtimes to compare built-ins with: the most recently registered worker and every connected one, else
+         * the built-ins a revision saved before the upgrade declares, so it schedules exactly as before; {@code null}
+         * (skip built-ins) when there are none of these.
          */
-        private Map<String, String> observedBuiltIns() {
+        private List<Map<String, String>> observedRuntimes() {
+            var runtimes = new LinkedHashSet<Map<String, String>>();
+            if (!observedCapabilities.isEmpty()) {
+                runtimes.add(observedCapabilities);
+            }
+            runtimes.addAll(connectedBuiltIns);
+            if (!runtimes.isEmpty()) {
+                return List.copyOf(runtimes);
+            }
+            var declared = latestBuiltIns();
+            return declared == null ? null : List.of(declared);
+        }
+
+        private Map<String, String> latestBuiltIns() {
             if (!observedCapabilities.isEmpty()) {
                 return observedCapabilities;
             }
@@ -176,7 +201,27 @@ public final class JdbcWorkerReservationStore {
                 String observed = rows.getString("observed_capabilities_json");
                 return new Placement(sessionId, rows.getString("launcher_id"), rows.getLong("lease_until"),
                         rows.getBoolean("admission_closed"), DistributionJson.fromJson(rows.getString("configuration_json"),
-                        Configuration.class), receipt, observed == null ? Map.of() : DistributionJson.fromJson(observed, REQUIREMENTS));
+                        Configuration.class), receipt, observed == null ? Map.of() : DistributionJson.fromJson(observed, REQUIREMENTS),
+                        connectedBuiltIns(conn, receipt.poolId(), receipt.configurationRevision()));
+            }
+        }
+    }
+
+    /** The distinct built-ins of the workers bound to live reservations of a pool revision. */
+    private static List<Map<String, String>> connectedBuiltIns(Connection conn, String pool, long revision) throws SQLException {
+        try (var stmt = conn.prepareStatement("""
+                SELECT DISTINCT observed_capabilities_json FROM dist_worker_reservations
+                WHERE pool_id=? AND configuration_revision=? AND observed_capabilities_json IS NOT NULL
+                    AND registered_at IS NOT NULL AND terminated_at IS NULL AND cancel_requested_at IS NULL
+                """)) {
+            stmt.setString(1, pool);
+            stmt.setLong(2, revision);
+            try (var rows = stmt.executeQuery()) {
+                var runtimes = new ArrayList<Map<String, String>>();
+                while (rows.next()) {
+                    runtimes.add(DistributionJson.fromJson(rows.getString(1), REQUIREMENTS));
+                }
+                return runtimes;
             }
         }
     }
@@ -796,8 +841,11 @@ public final class JdbcWorkerReservationStore {
             var reported = CapabilityMatcher.builtIns(worker.capabilities());
             if (!reported.isEmpty()) {
                 // A worker that reports no built-ins must not reset the revision to skipping them.
+                String json = DistributionJson.toJson(new TreeMap<>(reported));
                 update(conn, "UPDATE dist_worker_pool_revisions SET observed_capabilities_json=? WHERE pool_id=? AND revision=?",
-                        DistributionJson.toJson(reported), pool, p.receipt().configurationRevision());
+                        json, pool, p.receipt().configurationRevision());
+                update(conn, "UPDATE dist_worker_reservations SET observed_capabilities_json=? WHERE reservation_id=?",
+                        json, worker.reservationId());
             }
             if (!acceptedDemandSatisfied(conn, placement(conn, worker.sessionId()))) {
                 // The image cannot run this build. Other builds on the revision may still fit it, so only this one fails.

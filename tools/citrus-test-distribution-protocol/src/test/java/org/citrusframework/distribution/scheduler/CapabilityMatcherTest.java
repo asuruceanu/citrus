@@ -173,6 +173,22 @@ class CapabilityMatcherTest {
     }
 
     @Test
+    void managedMatchingAcceptsWorkAnyObservedRuntimeCanRun() {
+        var declared = Map.of("os", "linux");
+        var rolling = List.of(Map.of("jdk", "21", "citrus.workspace.v1", "true"),
+                Map.of("jdk", "25", "citrus.workspace.v2", "true"));
+        assertThat(CapabilityMatcher.matchesManagedRuntimes(Map.of("os", "linux", "jdk", "25"), declared, rolling)).isTrue();
+        assertThat(CapabilityMatcher.matchesManagedRuntimes(Map.of("jdk", "21"), declared, rolling)).isTrue();
+        assertThat(CapabilityMatcher.matchesManagedRuntimes(Map.of("jdk", "17"), declared, rolling)).isFalse();
+        // One worker runs the work, so the built-ins must come from the same runtime.
+        assertThat(CapabilityMatcher.matchesManagedRuntimes(Map.of("jdk", "21", "citrus.workspace.v2", "true"),
+                declared, rolling)).isFalse();
+        assertThat(CapabilityMatcher.matchesManagedRuntimes(Map.of("os", "macos", "jdk", "25"), declared, rolling)).isFalse();
+        assertThat(CapabilityMatcher.matchesManagedRuntimes(Map.of("jdk", "17"), declared, null)).isTrue();
+        assertThat(CapabilityMatcher.matchesManagedRuntimes(Map.of("jdk", "17"), declared, List.of())).isFalse();
+    }
+
+    @Test
     void builtInsKeepOnlyWorkerReportedEntries() {
         assertThat(CapabilityMatcher.builtIns(Map.of("os", "linux", "jdk", "21", "team", "x")))
                 .isEqualTo(Map.of("jdk", "21"));

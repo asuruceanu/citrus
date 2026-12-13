@@ -17,7 +17,9 @@
 package org.citrusframework.distribution.scheduler;
 
 import java.lang.reflect.Method;
+import java.util.Collection;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -142,9 +144,20 @@ public final class CapabilityMatcher {
      */
     public static boolean matchesManaged(Map<String, String> required, Map<String, String> declared,
                                          Map<String, String> observedBuiltIns) {
+        return matchesManagedRuntimes(required, declared, observedBuiltIns == null ? null : List.of(observedBuiltIns));
+    }
+
+    /**
+     * Like {@link #matchesManaged(Map, Map, Map)}, for a revision whose workers report different built-ins, such as
+     * during a rolling update of the worker image. The undeclared built-in requirements must all be met by one of the
+     * observed runtimes, because one worker runs the work; {@code null} skips them while no worker has reported any.
+     */
+    public static boolean matchesManagedRuntimes(Map<String, String> required, Map<String, String> declared,
+                                                 Collection<Map<String, String>> observedRuntimes) {
         if (required == null || required.isEmpty()) {
             return true;
         }
+        Map<String, String> builtIns = new LinkedHashMap<>();
         for (Map.Entry<String, String> entry : required.entrySet()) {
             String key = entry.getKey();
             String declaredValue = declared == null ? null : declared.get(key);
@@ -153,15 +166,20 @@ public final class CapabilityMatcher {
                     return false;
                 }
             } else if (isWorkerReported(key)) {
-                if (observedBuiltIns != null
-                        && !matchesRequirement(key, entry.getValue(), observedBuiltIns.get(key))) {
-                    return false;
-                }
+                builtIns.put(key, entry.getValue());
             } else {
                 return false;
             }
         }
-        return true;
+        if (builtIns.isEmpty() || observedRuntimes == null) {
+            return true;
+        }
+        for (Map<String, String> runtime : observedRuntimes) {
+            if (matches(builtIns, runtime)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public static boolean matches(Map<String, String> requiredCapabilities, Map<String, String> workerCapabilities) {

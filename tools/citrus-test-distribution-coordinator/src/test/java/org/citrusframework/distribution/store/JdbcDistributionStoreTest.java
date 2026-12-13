@@ -496,6 +496,43 @@ class JdbcDistributionStoreTest {
         }
     }
 
+    @Test
+    void acceptsWorkAConnectedWorkerOfARollingUpdateCanRun() throws Exception {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:rolling_" + UUID.randomUUID(), "SA", "")) {
+            store.initialize();
+            var reservations = store.workerReservations();
+            store.upsertAgentPool(new AgentPoolRecord("pool", "On demand", Map.of(), 1, 1, 1));
+            long revision = reservations.configure("pool", 0, new JdbcWorkerReservationStore.Configuration(
+                    "fixture", Map.of("os", "linux"), Map.of(), 3, 600_000));
+            for (String id : List.of("upgraded", "older", "fresh")) {
+                store.saveSession(new BuildSessionRecord(id, id, "main", "abc", SessionStatus.RUNNING,
+                        1, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+                reservations.bindSession(id, "pool", revision, "launcher", "verifier", 1_000_000, 1);
+            }
+            // The image moves back and forth during the update: the last worker to register runs JDK 21.
+            assertThat(registerObserved(store, "upgraded", Map.of("os", "linux", "jdk", "25"), 3)).isNotNull();
+            assertThat(registerObserved(store, "older", Map.of("os", "linux", "jdk", "21"), 4)).isNotNull();
+            assertThat(reservations.placement("fresh").observedCapabilities()).isEqualTo(Map.of("jdk", "21"));
+
+            var partition = new PartitionRecord("needs-25", "fresh", null, PartitionState.PENDING, 0, 100, 0, 0,
+                    Map.of("os", "linux", "jdk", "25"), List.of());
+            store.saveWorkSubmission(new DistributionStore.RecoverableWork("fresh",
+                            new SubmitWorkRequest("tests", "module", List.of(), Map.of(), List.of(), 0, 0),
+                            new SubmitWorkResponse("tests", 1, List.of("needs-25"), 0, 0), 0), List.of(partition),
+                    new CoordinatorEvent(0, "work.submitted", "fresh", null, null, 5, Map.of()));
+            assertThat(reservations.demand(reservations.placement("fresh"), 5)).isNotEmpty();
+            assertThat(reservations.placement("fresh").closed()).isFalse();
+            assertThatThrownBy(() -> reservations.placement("fresh").requireCapabilities(
+                    List.of(Map.of("jdk", "17"))))
+                    .hasMessageContaining("UNSATISFIABLE_POOL_CAPABILITIES").hasMessageContaining("jdk=17 (advertises 21)");
+
+            // Once the last JDK 25 worker leaves, nothing the revision runs can take the work.
+            assertThat(reservations.requestRelease("r-upgraded", 6)).isTrue();
+            assertThat(reservations.demand(reservations.placement("fresh"), 7)).isEmpty();
+            assertThat(reservations.placement("fresh").receipt().failureReason()).isEqualTo("UNSATISFIABLE_POOL_CAPABILITIES");
+        }
+    }
+
     private static void onDemandPool(Connection conn, String poolId, int priority,
             JdbcWorkerReservationStore.Configuration configuration) throws Exception {
         JdbcAccountStore.update(conn, """
