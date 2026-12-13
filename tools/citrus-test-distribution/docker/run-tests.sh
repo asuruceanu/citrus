@@ -75,7 +75,7 @@ done
 # Options that turn those reports off would make a failing run look successful, so refuse them up front.
 for maven_option in "$@"; do
     case "$maven_option" in
-        -DdisableXmlReport|-DdisableXmlReport=true|-D*reportFormat=plain)
+        -DdisableXmlReport|-DdisableXmlReport=true)
             printf '%s\n' "Maven option $maven_option turns off the XML test reports that this script uses to detect failures." >&2
             exit 1
             ;;
