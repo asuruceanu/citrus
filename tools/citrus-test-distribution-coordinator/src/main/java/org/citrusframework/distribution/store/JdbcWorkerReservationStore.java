@@ -264,6 +264,19 @@ public final class JdbcWorkerReservationStore {
         return store.transact("save worker pool revision", conn -> configure(conn, poolId, expectedRevision, config));
     }
 
+    /**
+     * Saves a new revision of an on-demand pool and gives the pool the revision's capabilities in the same
+     * transaction, so the pool and its current revision never disagree about what the pool declares.
+     */
+    public long configurePool(String poolId, long expectedRevision, Configuration config, long now) {
+        return store.transact("save worker pool revision and capabilities", conn -> {
+            long revision = configure(conn, poolId, expectedRevision, config);
+            update(conn, "UPDATE dist_agent_pools SET capabilities_json=?,updated_at=? WHERE pool_id=?",
+                    DistributionJson.toJson(config.capabilities()), now, poolId);
+            return revision;
+        });
+    }
+
     static long configure(Connection conn, String poolId, long expectedRevision, Configuration config) throws SQLException {
             lockPool(conn, poolId);
             long revision = Long.parseLong(value(conn, """

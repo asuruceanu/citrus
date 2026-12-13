@@ -333,6 +333,28 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    void savesPoolCapabilitiesWithTheRevision() throws Exception {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:pool_revision_caps_" + UUID.randomUUID(), "SA", "")) {
+            store.initialize();
+            var reservations = store.workerReservations();
+            store.upsertAgentPool(new AgentPoolRecord("pool", "On demand", Map.of("os", "linux"), 1, 1, 1));
+            long revision = reservations.configurePool("pool", 0, new JdbcWorkerReservationStore.Configuration(
+                    "fixture", Map.of("os", "linux", "docker", "true"), Map.of(), 1, 600_000), 42);
+            var pool = store.findAgentPool("pool").orElseThrow();
+            assertThat(pool.provisioningRevision()).isEqualTo(revision);
+            assertThat(pool.capabilities()).isEqualTo(Map.of("os", "linux", "docker", "true"));
+            assertThat(pool.updatedAt()).isEqualTo(42);
+
+            // A rejected revision leaves the pool's capabilities as they were.
+            assertThatThrownBy(() -> reservations.configurePool("pool", 0, new JdbcWorkerReservationStore.Configuration(
+                    "fixture", Map.of("team", "payments"), Map.of(), 1, 600_000), 43))
+                    .isInstanceOf(JdbcAccountStore.Conflict.class);
+            assertThat(store.findAgentPool("pool").orElseThrow().capabilities())
+                    .isEqualTo(Map.of("os", "linux", "docker", "true"));
+        }
+    }
+
+    @Test
     void copiesOnDemandRevisionCapabilitiesToPoolsOnHsql() throws Exception {
         verifyRevisionCapabilitiesCopied("jdbc:hsqldb:mem:revision_caps_" + UUID.randomUUID(), "SA", "");
     }

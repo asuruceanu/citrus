@@ -1325,11 +1325,9 @@ public final class SessionCoordinator {
         if (pool.provisioningRevision() == null || !binding.providerId().equals(pool.providerId())) {
             throw new JdbcAccountStore.Conflict("Create a new pool to use a different worker source.");
         }
-        long revision = store.workerReservations().configure(id, expectedRevision, binding);
+        CapabilityMatcher.validateCapabilities(binding.capabilities());
+        long revision = store.workerReservations().configurePool(id, expectedRevision, binding, now());
         pools.reload();
-        var stored = pools.get(id);
-        pools.update(stored, stored.displayName(), binding.capabilities(), stored.splitAheadWorkers(),
-                stored.maxSlotsPerWorker(), now());
         poolUpdated(id);
         return revision;
     }
