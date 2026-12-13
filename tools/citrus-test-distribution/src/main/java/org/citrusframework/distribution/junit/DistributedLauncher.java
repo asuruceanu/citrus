@@ -154,9 +154,7 @@ public class DistributedLauncher implements Launcher {
         Map<String, String> moduleRequirements = DistributionSettings.parseRequires(
                 WorkspaceSettings.setting(DistributionSettings.REQUIRES_PROPERTY, DistributionSettings.REQUIRES_ENV));
         DiscoveredWorkExtractor.ExtractedWork discovered = moduleRequirements.isEmpty() ? extractedWork
-                : new DiscoveredWorkExtractor.ExtractedWork(extractedWork.localUnits(),
-                        extractedWork.remoteUnits().stream().map(unit -> requireCapabilities(unit, moduleRequirements)).toList(),
-                        extractedWork.hasRemoteOnlyUnits(), extractedWork.durationEligibleKeys());
+                : requireModuleCapabilities(extractedWork, moduleRequirements);
 
         if (discovered.remoteUnits().isEmpty() && discovered.localUnits().isEmpty()) {
             executeDelegateLocally(testPlan, callListeners);
@@ -886,6 +884,23 @@ public class DistributedLauncher implements Launcher {
     }
 
     /** Adds requirements the unit does not already declare, so a test's own {@code @AgentRequirement} wins. */
+    /**
+     * Adds the module's required capabilities to every remote unit. A unit that requires a capability can only run on a
+     * worker that offers it, so it also loses automatic duration-based local placement, the same as a class annotated
+     * with {@code @AgentRequirement}. Explicitly pinned local units are left unchanged.
+     */
+    private static DiscoveredWorkExtractor.ExtractedWork requireModuleCapabilities(
+            DiscoveredWorkExtractor.ExtractedWork work, Map<String, String> required) {
+        List<WorkUnitSpec> remote = work.remoteUnits().stream().map(unit -> requireCapabilities(unit, required)).toList();
+        Set<String> durationEligible = remote.stream()
+                .filter(unit -> unit.requiredCapabilities().isEmpty())
+                .map(WorkUnitSpec::key)
+                .filter(work.durationEligibleKeys()::contains)
+                .collect(Collectors.toUnmodifiableSet());
+        return new DiscoveredWorkExtractor.ExtractedWork(work.localUnits(), remote, work.hasRemoteOnlyUnits(),
+                durationEligible);
+    }
+
     private static WorkUnitSpec requireCapabilities(WorkUnitSpec unit, Map<String, String> required) {
         Map<String, String> capabilities = new LinkedHashMap<>(unit.requiredCapabilities());
         required.forEach(capabilities::putIfAbsent);
