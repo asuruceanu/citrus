@@ -549,7 +549,21 @@ public final class JdbcWorkerReservationStore {
         return units != null && !units.isBlank() && DistributionJson.fromJson(units, WORK_UNITS).stream().anyMatch(WorkUnitSpec::isolated);
     }
 
+    /**
+     * The worker demand of a session. Accepted work the pool revision can no longer run, because a worker reported
+     * built-ins that rule it out, fails the session with {@code UNSATISFIABLE_POOL_CAPABILITIES} rather than waiting
+     * for a worker that will never be started.
+     */
     public List<Demand> demand(Placement placement, long now) {
+        var unsatisfiable = new boolean[1];
+        var demands = readDemand(placement, now, unsatisfiable);
+        if (unsatisfiable[0] && failUnsatisfiable(placement.sessionId(), now)) {
+            return List.of();
+        }
+        return demands;
+    }
+
+    private List<Demand> readDemand(Placement placement, long now, boolean[] unsatisfiable) {
         return store.transact("read live worker demand", conn -> {
             String session = placement.sessionId();
             var demands = new ArrayList<Demand>();
@@ -601,6 +615,8 @@ public final class JdbcWorkerReservationStore {
                             if (placement.satisfies(g.requirements())) {
                                 demands.add(new Demand(session, operationId(session, "DEMAND", submission), rows.getString("state"),
                                         g.parallelBatches(), rows.getLong("created_at"), g.requirements(), isolatedCounts.getOrDefault(g.requirements(), 0)));
+                            } else if ("ACCEPTED".equals(rows.getString("state"))) {
+                                unsatisfiable[0] = true;
                             }
                         }
                     }
@@ -773,11 +789,7 @@ public final class JdbcWorkerReservationStore {
                     }
                 }
                 for (String session : affected) {
-                    update(conn, """
-                            UPDATE dist_session_placement SET admission_closed=TRUE,startup_state='FAILED',startup_changed_at=?,
-                            failure_reason='UNSATISFIABLE_POOL_CAPABILITIES' WHERE session_id=?
-                            """, now, session);
-                    startupEvent(conn, events, session, WorkerStartupState.FAILED, now);
+                    failUnsatisfiable(conn, events, session, now);
                 }
                 return null;
             }
@@ -794,11 +806,7 @@ public final class JdbcWorkerReservationStore {
                         UPDATE dist_worker_reservations SET cancel_requested_at=?,reconnect_verifier=NULL,registered_at=NULL
                         WHERE reservation_id=?
                         """, now, worker.reservationId());
-                update(conn, """
-                        UPDATE dist_session_placement SET admission_closed=TRUE,startup_state='FAILED',startup_changed_at=?,
-                        failure_reason='UNSATISFIABLE_POOL_CAPABILITIES' WHERE session_id=?
-                        """, now, worker.sessionId());
-                startupEvent(conn, events, worker.sessionId(), WorkerStartupState.FAILED, now);
+                failUnsatisfiable(conn, events, worker.sessionId(), now);
                 return null;
             }
             if (p.receipt().startupState() == WorkerStartupState.WAITING) {
@@ -809,6 +817,28 @@ public final class JdbcWorkerReservationStore {
             evidenceOnce(conn, operation, worker.reservationId(), JdbcProvisioningAuditStore.Step.REGISTERED, false, now);
             return admission(conn, p.config().providerId(), worker.reservationId(), generation, false);
         });
+    }
+
+    /** Fails the session's accepted demand if its pool revision still cannot run it. */
+    private boolean failUnsatisfiable(String session, long now) {
+        return withStartupEvents("fail unsatisfiable worker demand", (conn, events) -> {
+            lockSession(conn, session);
+            Placement current = placement(conn, session);
+            if (current == null || current.closed() || acceptedDemandSatisfied(conn, current)) {
+                return false;
+            }
+            failUnsatisfiable(conn, events, session, now);
+            return true;
+        });
+    }
+
+    private static void failUnsatisfiable(Connection conn, List<CoordinatorEvent> events, String session, long now)
+            throws SQLException {
+        update(conn, """
+                UPDATE dist_session_placement SET admission_closed=TRUE,startup_state='FAILED',startup_changed_at=?,
+                failure_reason='UNSATISFIABLE_POOL_CAPABILITIES' WHERE session_id=?
+                """, now, session);
+        startupEvent(conn, events, session, WorkerStartupState.FAILED, now);
     }
 
     private static boolean acceptedDemandSatisfied(Connection conn, Placement placement) throws SQLException {

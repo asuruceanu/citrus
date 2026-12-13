@@ -421,6 +421,38 @@ class JdbcDistributionStoreTest {
         }
     }
 
+    @Test
+    void failsAcceptedDemandThatAnotherSessionsWorkerRulesOut() throws Exception {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:ruled_out_" + UUID.randomUUID(), "SA", "")) {
+            store.initialize();
+            var reservations = store.workerReservations();
+            store.upsertAgentPool(new AgentPoolRecord("pool", "On demand", Map.of(), 1, 1, 1));
+            long revision = reservations.configure("pool", 0, new JdbcWorkerReservationStore.Configuration(
+                    "fixture", Map.of("os", "linux"), Map.of(), 3, 600_000));
+            for (String id : List.of("first", "waiting")) {
+                store.saveSession(new BuildSessionRecord(id, id, "main", "abc", SessionStatus.RUNNING,
+                        1, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+                reservations.bindSession(id, "pool", revision, "launcher", "verifier", 1_000_000, 1);
+            }
+            var partition = new PartitionRecord("needs-25", "waiting", null, PartitionState.PENDING, 0, 100, 0, 0,
+                    Map.of("os", "linux", "jdk", "25"), List.of());
+            store.saveWorkSubmission(new DistributionStore.RecoverableWork("waiting",
+                            new SubmitWorkRequest("tests", "module", List.of(), Map.of(), List.of(), 0, 0),
+                            new SubmitWorkResponse("tests", 1, List.of("needs-25"), 0, 0), 0), List.of(partition),
+                    new CoordinatorEvent(0, "work.submitted", "waiting", null, null, 2, Map.of()));
+            assertThat(reservations.demand(reservations.placement("waiting"), 3)).isNotEmpty();
+
+            // Another session's worker shows the revision runs JDK 21, so the accepted JDK 25 work cannot start.
+            assertThat(registerObserved(store, "first", Map.of("os", "linux", "jdk", "21"), 3)).isNotNull();
+            assertThat(reservations.demand(reservations.placement("waiting"), 4)).isEmpty();
+            var failed = reservations.placement("waiting");
+            assertThat(failed.closed()).isTrue();
+            assertThat(failed.receipt().startupState()).isEqualTo(org.citrusframework.distribution.model.WorkerStartupState.FAILED);
+            assertThat(failed.receipt().failureReason()).isEqualTo("UNSATISFIABLE_POOL_CAPABILITIES");
+            assertThat(reservations.placement("first").closed()).isFalse();
+        }
+    }
+
     private static void onDemandPool(Connection conn, String poolId, int priority,
             JdbcWorkerReservationStore.Configuration configuration) throws Exception {
         JdbcAccountStore.update(conn, """
