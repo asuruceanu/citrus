@@ -110,7 +110,8 @@ services:
       CITRUS_DIST_COMPOSE_WORKER: "true"
       CITRUS_DIST_COORDINATOR_URL: https://coordinator:8765
       CITRUS_DIST_CA_FILE: /tls/ca.pem
-      CITRUS_DIST_WORKER_CAPABILITIES: ${CITRUS_DIST_WORKER_CAPABILITIES:-docker=true}
+      # docker=true comes last: when a tag is repeated the last value wins, so extra tags cannot turn Docker off.
+      CITRUS_DIST_WORKER_CAPABILITIES: ${CITRUS_DIST_WORKER_EXTRA_CAPABILITIES:+${CITRUS_DIST_WORKER_EXTRA_CAPABILITIES},}docker=true
       TESTCONTAINERS_HOST_OVERRIDE: citrus-docker-host
       TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE: ${CITRUS_DIST_DOCKER_SOCKET:-/var/run/docker.sock}
     extra_hosts:
@@ -130,7 +131,7 @@ services:
         condition: service_healthy
       pool-init:
         condition: service_completed_successfully
-    scale: ${CITRUS_DIST_WORKERS:-8}
+    scale: ${CITRUS_DIST_WORKERS:-4}
     stop_grace_period: ${CITRUS_DIST_WORKER_DRAIN_TIMEOUT:-10m}
     init: true
     restart: on-failure

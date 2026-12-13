@@ -160,6 +160,7 @@ final class WorkerFileCache implements AutoCloseable {
     private final FileLock fileLock;
     private final AtomicBoolean closed = new AtomicBoolean();
     private WorkerWorkspaceRegistry workspaceRegistry;
+    private final Path forkTempDir;
 
     private final ReentrantLock evictionLock = new ReentrantLock();
     private final Set<DownloadStaging> activeDownloads = new HashSet<>(); // guarded by evictionLock
@@ -196,8 +197,10 @@ final class WorkerFileCache implements AutoCloseable {
     private volatile BlobIndex blobIndex;
 
     private WorkerFileCache(Path canonicalDir, boolean cacheCleanup, long freeSpaceBufferBytes, DiskSpaceProbe spaceProbe,
-                            Clock clock, FileChannel lockChannel, FileLock fileLock, BlobCacheDirectory store) {
+                            Clock clock, FileChannel lockChannel, FileLock fileLock, BlobCacheDirectory store,
+                            Path forkTempDir) {
         this.canonicalDir = canonicalDir;
+        this.forkTempDir = forkTempDir;
         this.cacheCleanup = cacheCleanup;
         this.freeSpaceBufferBytes = freeSpaceBufferBytes;
         this.spaceProbe = spaceProbe;
@@ -223,6 +226,15 @@ final class WorkerFileCache implements AutoCloseable {
     }
 
     /**
+     * @param forkTempDir directory for the temp directories of forked partition JVMs, or {@code null} for the short
+     *                    system temp directory
+     */
+    static WorkerFileCache open(Path cacheDir, boolean cacheCleanup, long freeSpaceBufferBytes, Path forkTempDir) {
+        return open(cacheDir, cacheCleanup, freeSpaceBufferBytes, null, Clock.systemUTC(), FileChannel::tryLock,
+                BlobCacheDirectory::new, forkTempDir);
+    }
+
+    /**
      * @param spaceProbe free space probe, or {@code null} for the cache volume's {@link FileStore}
      */
     static WorkerFileCache open(Path cacheDir, boolean cacheCleanup, long freeSpaceBufferBytes,
@@ -241,6 +253,12 @@ final class WorkerFileCache implements AutoCloseable {
     static WorkerFileCache open(Path cacheDir, boolean cacheCleanup, long freeSpaceBufferBytes,
                                 DiskSpaceProbe spaceProbe, Clock clock, LockAcquirer lockAcquirer,
                                 Function<Path, BlobCacheDirectory> storeFactory) {
+        return open(cacheDir, cacheCleanup, freeSpaceBufferBytes, spaceProbe, clock, lockAcquirer, storeFactory, null);
+    }
+
+    private static WorkerFileCache open(Path cacheDir, boolean cacheCleanup, long freeSpaceBufferBytes,
+                                        DiskSpaceProbe spaceProbe, Clock clock, LockAcquirer lockAcquirer,
+                                        Function<Path, BlobCacheDirectory> storeFactory, Path forkTempDir) {
         if (freeSpaceBufferBytes < 0) {
             throw new IllegalArgumentException("Worker cache free space buffer must not be negative: " + freeSpaceBufferBytes);
         }
@@ -276,7 +294,7 @@ final class WorkerFileCache implements AutoCloseable {
 
             DiskSpaceProbe probe = spaceProbe != null ? spaceProbe : fileStoreProbe(canonicalDir);
             WorkerFileCache cache = new WorkerFileCache(canonicalDir, cacheCleanup, freeSpaceBufferBytes, probe,
-                    clock, channel, lock, storeFactory.apply(canonicalDir));
+                    clock, channel, lock, storeFactory.apply(canonicalDir), forkTempDir);
             cache.initialize();
             return cache;
         } catch (Throwable t) {
@@ -343,7 +361,7 @@ final class WorkerFileCache implements AutoCloseable {
                 Optional.of(BlobCacheDirectory.recordOwnerIfAbsent(canonicalDir, BlobCacheDirectory.OWNER_WORKER)));
         Files.createDirectories(canonicalDir.resolve("blobs"));
         Files.createDirectories(canonicalDir.resolve("tmp"));
-        workspaceRegistry = new WorkerWorkspaceRegistry(canonicalDir);
+        workspaceRegistry = new WorkerWorkspaceRegistry(canonicalDir, forkTempDir);
         workspaceRegistry.recover();
         int sweptTemp = blobCache.sweepTempFiles();
         int sweptStaging = blobCache.sweepClasspathStaging();

@@ -41,6 +41,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.entry;
 
 class DistributionSettingsAndPathRewriterTest {
 
@@ -645,5 +646,15 @@ class DistributionSettingsAndPathRewriterTest {
                 System.setProperty(DistributionSettings.CACHE_DIR_PROPERTY, previous);
             }
         }
+    }
+
+    @Test
+    void parsesModuleRequirements() {
+        assertThat(DistributionSettings.parseRequires("docker, gpu=nvidia"))
+                .containsExactly(entry("docker", "true"), entry("gpu", "nvidia"));
+        assertThat(DistributionSettings.parseRequires(" ")).isEmpty();
+        assertThat(DistributionSettings.parseRequires("none")).isEmpty();
+        assertThatThrownBy(() -> DistributionSettings.parseRequires("do cker"))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 }

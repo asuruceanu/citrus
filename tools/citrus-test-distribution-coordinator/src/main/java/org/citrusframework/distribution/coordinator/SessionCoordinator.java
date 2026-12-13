@@ -17,6 +17,8 @@
 package org.citrusframework.distribution.coordinator;
 
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.HashMap;
@@ -28,6 +30,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -495,7 +498,7 @@ public final class SessionCoordinator {
         if (selectedPool != null) {
             var placement = store.workerReservations().placement(sessionId);
             config.poolUsePolicy().require(placement.receipt().poolId(), placement.launcherId());
-            placement.config().requireCapabilities(units.stream().map(WorkUnitSpec::requiredCapabilities).distinct().toList());
+            placement.requireCapabilities(units.stream().map(WorkUnitSpec::requiredCapabilities).distinct().toList());
             int runnerLimit = selectedPool.maxConcurrentWorkers();
             long slotLimit = (long) runnerLimit * placement.config().maxSlotsPerWorker();
             Set<Map<String, String>> isolatedGroups = new HashSet<>();
@@ -505,6 +508,8 @@ public final class SessionCoordinator {
                 }
             }
             capacity = caps -> isolatedGroups.contains(caps) ? runnerLimit : (int) Math.min(Integer.MAX_VALUE, slotLimit);
+        } else {
+            requireOfferingPool(units.stream().map(WorkUnitSpec::requiredCapabilities).distinct().toList());
         }
 
         // Validate shared workspace requirements before recording the submission.
@@ -1309,13 +1314,23 @@ public final class SessionCoordinator {
         return new CreatedAgentPool(summarize(pools.get(pool.poolId())), null);
     }
 
+    /**
+     * The capabilities the pool declares in the database, {@code null} for an unknown pool. A save that omits
+     * capabilities keeps these. They are read from committed state rather than the in-memory registry, which can lag
+     * behind a committed save whose refresh failed, so a retry cannot restore a superseded declaration.
+     */
+    synchronized Map<String, String> poolCapabilities(String id) {
+        return store.findAgentPool(id).map(AgentPoolRecord::capabilities).orElse(null);
+    }
+
     synchronized long configurePool(String id, long expectedRevision, org.citrusframework.distribution.store.JdbcWorkerReservationStore.Configuration binding) {
         var pool = pools.get(id);
         if (pool == null) throw new IllegalArgumentException("Unknown worker pool: " + id);
         if (pool.provisioningRevision() == null || !binding.providerId().equals(pool.providerId())) {
             throw new JdbcAccountStore.Conflict("Create a new pool to use a different worker source.");
         }
-        long revision = store.workerReservations().configure(id, expectedRevision, binding);
+        CapabilityMatcher.validateCapabilities(binding.capabilities());
+        long revision = store.workerReservations().configurePool(id, expectedRevision, binding, now());
         pools.reload();
         poolUpdated(id);
         return revision;
@@ -1370,6 +1385,10 @@ public final class SessionCoordinator {
             return Optional.empty();
         }
         long now = now();
+        if (previous.provisioningRevision() != null && capabilities != null
+                && !capabilities.equals(previous.capabilities())) {
+            throw new IllegalArgumentException("Edit an on-demand pool's capabilities in its provisioning settings");
+        }
         if (previous.provisioningRevision() != null && maxSlotsPerWorker != null) {
             throw new IllegalArgumentException("Set managed worker slots in the provisioning configuration");
         }
@@ -2725,6 +2744,42 @@ public final class SessionCoordinator {
             initialWidths.put(requirements, initial);
         }
         return planned;
+    }
+
+    /**
+     * Rejects work that no self-managed pool offers, so the build fails at once instead of waiting until it times out.
+     * A worker takes work only when its pool declares the requirements, so a worker reporting a capability its pool
+     * does not declare cannot help. A connected worker without a pool can. A coordinator with no pools keeps waiting,
+     * because a worker without a pool may still join.
+     */
+    private void requireOfferingPool(Collection<Map<String, String>> groups) {
+        var selfManaged = pools.ordered().stream().filter(pool -> pool.provisioningRevision() == null).toList();
+        if (selfManaged.isEmpty() && !config.requireAgentPool()) {
+            return;
+        }
+        for (var requirements : groups) {
+            var required = requirements == null ? Map.<String, String>of() : requirements;
+            boolean offered = selfManaged.stream().anyMatch(pool -> CapabilityMatcher.matchesPool(required, pool.capabilities()))
+                    || workers.values().stream().anyMatch(conn -> conn.pool == null && CapabilityMatcher.matches(required, conn.capabilities));
+            if (offered) {
+                continue;
+            }
+            var missing = new TreeSet<String>();
+            required.forEach((key, value) -> {
+                var single = Collections.singletonMap(key, value);
+                if (selfManaged.stream().noneMatch(pool -> CapabilityMatcher.matchesPool(single, pool.capabilities()))) {
+                    missing.add(key + "=" + value);
+                }
+            });
+            if (missing.isEmpty()) {
+                // Each requirement is offered by some pool, but no single pool offers all of them.
+                required.forEach((key, value) -> missing.add(key + "=" + value));
+                throw new IllegalArgumentException("UNSATISFIABLE_POOL_CAPABILITIES: no worker pool offers "
+                        + String.join(", ", missing) + " together");
+            }
+            throw new IllegalArgumentException("UNSATISFIABLE_POOL_CAPABILITIES: no worker pool offers "
+                    + String.join(", ", missing));
+        }
     }
 
     /** Workers that pools able to run these requirements may still add, as set by their split-ahead headroom. */

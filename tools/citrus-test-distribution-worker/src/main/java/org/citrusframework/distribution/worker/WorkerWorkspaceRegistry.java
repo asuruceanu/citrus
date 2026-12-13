@@ -31,6 +31,7 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileAttribute;
 import java.nio.file.attribute.FileTime;
+import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
 import java.security.MessageDigest;
@@ -59,6 +60,8 @@ final class WorkerWorkspaceRegistry {
     private static final Logger LOG = LoggerFactory.getLogger(WorkerWorkspaceRegistry.class);
     private static final Path SHORT_TEMP = Path.of("/tmp");
     private static final String OWNER_FILE = ".citrus-workspace-owner";
+    /** Mode of a forked JVM's temp directory in a configured, shared directory; see the constructor. */
+    static final String SHARED_FORK_TEMP = "rwxr-xr-x";
     private static final int MAX_RECORD_SIZE = 4096;
     private static final Pattern ID = Pattern.compile("[0-9a-f]{13}");
     private static final Pattern TOKEN = Pattern.compile("[0-9a-f]{32}");
@@ -69,6 +72,13 @@ final class WorkerWorkspaceRegistry {
     private final Path journal;
     private final Path tempBase;
     private final Path shortTempBase;
+    /**
+     * Whether forked JVMs' temp directories are in a configured directory shared with the worker's launcher, such as
+     * the partition work folder a hosted executor shares with the launcher's Docker.
+     */
+    private final boolean sharedForkTemp;
+    /** {@link #shortTempBase} as the child JVM sees it; the system temp directory keeps its short, unresolved name. */
+    private final Path childTempBase;
     private final String tempKey;
     private final String shortTempKey;
     private final String processScope;
@@ -76,6 +86,17 @@ final class WorkerWorkspaceRegistry {
     private final LinuxWorkspaceReferences.StartTicks linuxWorkerStart;
 
     WorkerWorkspaceRegistry(Path cacheRoot) throws IOException {
+        this(cacheRoot, null);
+    }
+
+    /**
+     * @param forkTempDir directory for the temp directories of forked JVMs, or {@code null} for the short system temp
+     *                    directory. Temp directories in a configured directory are readable, never writable, by other
+     *                    users, so services the launcher shares that directory with, such as a Docker engine running
+     *                    as another user, can read files a test bind-mounts from its {@code java.io.tmpdir}. Those in
+     *                    the system temp directory stay private to the worker's user.
+     */
+    WorkerWorkspaceRegistry(Path cacheRoot, Path forkTempDir) throws IOException {
         journal = cacheRoot.toRealPath().resolve(".workspaces");
         try {
             Files.createDirectory(journal, privatePermissions("rwx------"));
@@ -88,7 +109,9 @@ final class WorkerWorkspaceRegistry {
         }
         tempBase = Path.of(System.getProperty("java.io.tmpdir")).toRealPath();
         tempKey = digest(tempBase.toString());
-        shortTempBase = shortTempBase();
+        shortTempBase = forkTempDir == null ? shortTempBase() : forkTempDir.toRealPath();
+        sharedForkTemp = forkTempDir != null;
+        childTempBase = forkTempDir == null ? SHORT_TEMP : shortTempBase;
         shortTempKey = shortTempBase == null ? "" : digest(shortTempBase.toString());
         processScope = processScope();
         worker = ProcessIdentity.of(ProcessHandle.current());
@@ -143,6 +166,11 @@ final class WorkerWorkspaceRegistry {
                 if (!workspace.record.shortTempKey().isEmpty()) {
                     workspace.shortTempIdentity = DirectoryIdentity.of(shortTemp);
                     writeOwnerFile(shortTemp, workspace.record.token());
+                    if (sharedForkTemp && POSIX) {
+                        // Widened only once it is recorded as owned, so a failure removes it with the workspace.
+                        Files.getFileAttributeView(shortTemp, PosixFileAttributeView.class, LinkOption.NOFOLLOW_LINKS)
+                                .setPermissions(PosixFilePermissions.fromString(SHARED_FORK_TEMP));
+                    }
                 }
             }
             if (forked && workspace.record.shortTempKey().isEmpty()) {
@@ -493,7 +521,7 @@ final class WorkerWorkspaceRegistry {
             if (!forked) {
                 throw new IllegalStateException("This workspace has no child JVM");
             }
-            return record.shortTempKey().isEmpty() ? root().resolve("t") : SHORT_TEMP.resolve("cdtmp-" + id);
+            return record.shortTempKey().isEmpty() ? root().resolve("t") : childTempBase.resolve("cdtmp-" + id);
         }
 
         synchronized void markLaunching() throws IOException {

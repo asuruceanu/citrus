@@ -449,8 +449,10 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                     if (request.slotLimit() != null) {
                         throw new IllegalArgumentException("Set managed worker slots in the provisioning configuration");
                     }
-                    var binding = WorkerProvisioningRoutes.configuration(coordinator.providers, request.provisioning());
-                    return coordinator.createManagedPool(request.displayName(), request.capabilities(),
+                    var declared = request.provisioning().capabilities() != null
+                            ? request.provisioning().capabilities() : request.capabilities();
+                    var binding = WorkerProvisioningRoutes.configuration(coordinator.providers, request.provisioning(), declared);
+                    return coordinator.createManagedPool(request.displayName(), binding.capabilities(),
                             request.splitAheadWorkers() == null ? 0 : request.splitAheadWorkers(), binding);
                 }
                 if ("PROVISIONER".equals(caller.kind())) {
@@ -551,7 +553,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
 
     private void handleCreateSession(RoutingContext ctx) {
         unordered(() -> {
-            CreateSessionRequest req = DistributionJson.fromJson(ctx.body().asString(), CreateSessionRequest.class);
+            CreateSessionRequest req = RequestJson.parse(ctx.body().asString(), CreateSessionRequest.class);
             if (req.poolId() != null && !identity(ctx).machine()) throw new JdbcBrowserSessionStore.Forbidden();
             return coordinator.createSession(req, identity(ctx).owner(), ctx.request().getHeader("X-CTD-Owner"),
                     ctx.request().getHeader("X-CTD-Build"));
@@ -583,7 +585,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
     private void handleSubmitWork(RoutingContext ctx) {
         String sessionId = ctx.pathParam("sessionId");
         unordered(() -> {
-            SubmitWorkRequest req = DistributionJson.fromJson(ctx.body().asString(), SubmitWorkRequest.class);
+            SubmitWorkRequest req = RequestJson.parse(ctx.body().asString(), SubmitWorkRequest.class);
             var caller = identity(ctx);
             var inputs = new ArrayList<String>();
             if (req.classpathArtifacts() != null) req.classpathArtifacts().forEach(ref -> inputs.add(ref.sha256()));
@@ -604,7 +606,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         unordered(() -> {
             String raw = ctx.body().asString();
             CompleteSessionRequest req = (raw != null && !raw.isBlank())
-                    ? DistributionJson.fromJson(raw, CompleteSessionRequest.class)
+                    ? RequestJson.parse(raw, CompleteSessionRequest.class)
                     : new CompleteSessionRequest(0, 0, 0, 0L);
             synchronized (coordinator) {
                 verifyOwner(ctx);
@@ -619,7 +621,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         unordered(() -> {
             String raw = ctx.body().asString();
             ReportLocalTestsRequest req = (raw != null && !raw.isBlank())
-                    ? DistributionJson.fromJson(raw, ReportLocalTestsRequest.class)
+                    ? RequestJson.parse(raw, ReportLocalTestsRequest.class)
                     : new ReportLocalTestsRequest(null, List.of());
             if (req.batch() && ctx.body().length() > ReportLocalTestsRequest.MAX_BATCH_BYTES) {
                 throw new IllegalArgumentException("Local result batch exceeds the request size limit");
@@ -641,7 +643,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
             String reason = null;
             if (raw != null && !raw.isBlank()) {
                 @SuppressWarnings("unchecked")
-                Map<String, Object> body = DistributionJson.fromJson(raw, Map.class);
+                Map<String, Object> body = RequestJson.parse(raw, Map.class);
                 Object r = body != null ? body.get("reason") : null;
                 reason = r != null ? r.toString() : null;
             }
@@ -740,7 +742,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
 
     private void handleMissingDigests(RoutingContext ctx) {
         unordered(() -> {
-            MissingDigestsRequest req = DistributionJson.fromJson(ctx.body().asString(), MissingDigestsRequest.class);
+            MissingDigestsRequest req = RequestJson.parse(ctx.body().asString(), MissingDigestsRequest.class);
             if (ctx.pathParam("sessionId") != null) {
                 synchronized (coordinator) {
                     verifyOwner(ctx);

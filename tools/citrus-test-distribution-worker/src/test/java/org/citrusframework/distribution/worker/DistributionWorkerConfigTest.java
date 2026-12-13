@@ -23,7 +23,6 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Properties;
 
-import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.QuarkusWorkspace;
 import org.junit.jupiter.api.AfterEach;
@@ -112,15 +111,77 @@ class DistributionWorkerConfigTest {
     }
 
     @Test
-    void hostedWorkerAdvertisesQuarkusWithoutSupervisorCapabilities(@TempDir Path directory) throws Exception {
-        var hosted = new DistributionWorkerConfig.Hosted("reservation", "session", "registration", "reconnect",
-                "pool", "key", "secret", "image", directory);
-        var bootstrap = Files.writeString(directory.resolve("bootstrap.json"), DistributionJson.toJson(hosted));
+    void hostedWorkerDeclaresConfiguredCapabilities(@TempDir Path directory) throws Exception {
+        var bootstrap = Files.writeString(directory.resolve("bootstrap.json"), bootstrapJson(directory, ""));
         var config = new DistributionWorkerConfig.Builder(new Properties(), Map.of(
                 "CITRUS_DIST_HOSTED_BOOTSTRAP", bootstrap.toString(),
-                "TEST_DISTRIBUTION_AGENT_CAPABILITIES", "docker")).build();
-        assertThat(config.capabilities()).containsEntry(QuarkusWorkspace.CAPABILITY, "true")
-                .doesNotContainKey("docker");
+                "CITRUS_DIST_WORKER_CAPABILITIES", "docker,team=payments,memoryMb=99999,jdk=17,os=windows")).build();
+        var detected = DistributionSettings.detectHostCapabilities("");
+        assertThat(config.capabilities())
+                .containsEntry("docker", "true").containsEntry("team", "payments")
+                .containsEntry("memoryMb", "4096")
+                .containsEntry("jdk", String.valueOf(Runtime.version().feature()))
+                .containsEntry("os", detected.get("os")).containsEntry("arch", detected.get("arch"))
+                .containsEntry("cpuCores", detected.get("cpuCores"))
+                .containsEntry(DistributionSettings.WORKSPACE_CAPABILITY_KEY, "true")
+                .containsEntry(QuarkusWorkspace.CAPABILITY, "true");
+    }
+
+    @Test
+    void hostedCapabilitiesReportTheExecutorMemoryAndKeepWorkerReportedValues() {
+        var caps = DistributionWorkerConfig.hostedCapabilities(Map.of("cpuCores", "512", "arch", "sparc",
+                "citrus.workspace.v1", "false", "gpu", "true"), 8192);
+        var detected = DistributionSettings.detectHostCapabilities("");
+        assertThat(caps).containsEntry("memoryMb", "8192").containsEntry("gpu", "true")
+                .containsEntry("cpuCores", detected.get("cpuCores")).containsEntry("arch", detected.get("arch"))
+                .containsEntry(DistributionSettings.WORKSPACE_CAPABILITY_KEY, "true");
+    }
+
+    @Test
+    void hostedWorkerReportsTheConfiguredExecutorMemory(@TempDir Path directory) throws Exception {
+        var bootstrap = Files.writeString(directory.resolve("bootstrap.json"), bootstrapJson(directory, ""));
+        var config = new DistributionWorkerConfig.Builder(new Properties(), Map.of(
+                "CITRUS_DIST_HOSTED_BOOTSTRAP", bootstrap.toString(),
+                DistributionSettings.EXECUTOR_MEMORY_MB_ENV, "8192")).build();
+        assertThat(config.executorOptions().memoryMb()).isEqualTo(8192);
+        assertThat(config.capabilities()).containsEntry("memoryMb", "8192");
+    }
+
+    @Test
+    void hostedBootstrapWithoutSandboxOrLabelsIsRead(@TempDir Path directory) throws Exception {
+        var bootstrap = Files.writeString(directory.resolve("bootstrap.json"), bootstrapJson(directory, ""));
+        var config = new DistributionWorkerConfig.Builder(new Properties(), Map.of(
+                "CITRUS_DIST_HOSTED_BOOTSTRAP", bootstrap.toString())).build();
+        assertThat(config.hosted().poolId()).isEqualTo("pool");
+        assertThat(config.hosted().exchange()).isEqualTo(directory);
+        assertThat(config.workerId()).isEqualTo("worker-reservation");
+        assertThat(config.executorOptions()).isEqualTo(ExecutorOptions.DEFAULT);
+        assertThat(config.capabilities()).doesNotContainKey("docker").containsEntry("memoryMb", "4096");
+    }
+
+    @Test
+    void hostedWorkerRejectsInvalidExecutorOptions(@TempDir Path directory) throws Exception {
+        var bootstrap = Files.writeString(directory.resolve("bootstrap.json"), bootstrapJson(directory, ""));
+        assertThatThrownBy(() -> new DistributionWorkerConfig.Builder(new Properties(), Map.of(
+                "CITRUS_DIST_HOSTED_BOOTSTRAP", bootstrap.toString(),
+                DistributionSettings.EXECUTOR_NETWORK_ENV, "host")).build())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(DistributionSettings.EXECUTOR_NETWORK_ENV);
+    }
+
+    @Test
+    void independentWorkerIgnoresExecutorOptions() {
+        var config = new DistributionWorkerConfig.Builder(new Properties(), Map.of(
+                DistributionSettings.EXECUTOR_NETWORK_ENV, "host",
+                DistributionSettings.EXECUTOR_MEMORY_MB_ENV, "8192")).build();
+        assertThat(config.hosted()).isNull();
+        assertThat(config.executorOptions()).isNull();
+    }
+
+    private static String bootstrapJson(Path exchange, String extra) {
+        return "{\"reservationId\":\"reservation\",\"sessionId\":\"session\",\"registrationCredential\":\"registration\","
+                + "\"reconnectSecret\":\"reconnect\",\"poolId\":\"pool\",\"keyId\":\"key\",\"poolSecret\":\"secret\","
+                + "\"image\":\"image\",\"exchange\":\"" + exchange + "\",\"unknownField\":1" + extra + "}";
     }
 
     @Test

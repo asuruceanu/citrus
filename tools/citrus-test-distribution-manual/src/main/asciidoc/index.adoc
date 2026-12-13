@@ -109,7 +109,7 @@ This walk-through starts a coordinator and one worker on your machine, then runs
 projects on them. You need Java 21 or later, a Citrus checkout and a project that meets the
 <<tools-test-distribution-requirements,requirements>>. To try CTD without creating certificates yourself, use the
 local Docker stack in `tools/citrus-test-distribution/docker/README.md` instead. It starts a coordinator, PostgreSQL
-and eight workers and creates the first administrator for you.
+and four workers and creates the first administrator for you.
 
 The worker and the build connect to the coordinator over HTTPS by default, so this walk-through gives the coordinator
 a certificate even on one machine. To skip the certificate and the trust store on a machine or network you trust, see
@@ -513,13 +513,214 @@ In a module with both local and remote tests, the Maven test process starts the 
 prepares and submits remote partitions. Worker execution can continue alongside the local tests once a worker
 accepts a partition.
 
-The first accepted remote submission starts the pool's registration clock (ten minutes by default).
+The first accepted remote submission starts the pool's registration clock (ten minutes by default, the pool's registration timeout for its workers as a
+whole; it includes the time the launcher needs to start Docker for tests, <<tools-test-distribution-test-docker>>).
 A worker ready before submission can start work immediately. A worker admitted just before the deadline still receives the full execution allowance for that submission.
 If registration expires, Maven reports an infrastructure failure and preserves results already produced locally.
 The Maven extension renews the session lease during the build. The coordinator defaults to a 90-second lease and a five-minute abandonment grace period, configurable with `CITRUS_DIST_SESSION_LEASE_MS` and `CITRUS_DIST_SESSION_ABANDONMENT_GRACE_MS`.
 
 When a completed session has recorded partition and session end times, its waterfall labels the interval after the
 last partition as *Last partition end to session end*. The interval can include local tests or other Maven work.
+
+[[tools-test-distribution-on-demand-capabilities]]
+=== Capabilities of an on-demand pool
+
+An on-demand pool declares the capabilities its workers must have, in *Configure provisioning* under
+*Worker capabilities*. The coordinator saves them with each provisioning revision. A build's tests run on the pool
+only when it declares every capability they require. Declare them like those of an independently managed pool
+(<<pool-capabilities>>). A bare key means `true`.
+
+The coordinator does not make the workers have these capabilities. Whoever launches the workers declares them
+(<<tools-test-distribution-hosted-capabilities>>). When a worker registers without every capability its pool declares,
+the coordinator rejects it and suspends the pool's revision. New sessions then cannot use the revision until you save
+a corrected one.
+
+Capabilities are of two kinds:
+
+* *Built in.* `jdk` and `citrus.workspace.*` depend on the pinned worker image, so you do not declare them. The
+  save refuses them with `jdk and citrus.workspace.* are reported by the worker image; remove <key>`. Each revision
+  keeps the built-in capabilities of its most recently registered worker. When the coordinator checks a
+  submission, it compares them with the values of that worker. Without one, it uses the built-ins the revision
+  declares (only a revision saved before the upgrade does). With neither, it skips them, and a mismatch shows up
+  when the first worker registers. Once values exist, a build that needs a JDK the image lacks is rejected up front (<<tools-test-distribution-requires>>).
+* *Declared by the launcher.* Every other key, such as `docker` or `team=payments`, is declared by the workers'
+  launcher. No machine can prove a label, so the coordinator trusts what the launcher declares.
+
+The save and *Check configuration* run the same validation, and reject a declaration of a built-in capability.
+
+An existing pool keeps the capabilities of its current revision. They change only when you save a new revision. The
+dashboard's *Edit Pool* page shows the capabilities of an on-demand pool read-only, with a hint to edit them in the
+pool's provisioning settings (<<ctd-dashboard-guide>>).
+
+[[tools-test-distribution-hosted-capabilities]]
+=== Hosted workers declare their capabilities
+
+A hosted worker declares capabilities the same way as every other worker. It advertises, in this order:
+
+. the detected capabilities `os`, `arch`, `cpuCores`, `jdk` and `memoryMb`. `memoryMb` is the memory limit of the
+  executor (the locked container that runs the tests, `CITRUS_DIST_EXECUTOR_MEMORY_MB` below), because that is what a
+  test can use;
+. the `citrus.workspace.*` capabilities of the worker image;
+. everything in `CITRUS_DIST_WORKER_CAPABILITIES`, a comma-separated list where a bare key means `true`, for
+  example `docker,team=payments`.
+
+Detected capabilities win. If `CITRUS_DIST_WORKER_CAPABILITIES` declares a detected key with a different value, the
+worker ignores that entry and logs a warning. The worker image does not start, check or clean up any Docker engine and
+ships none; a capability such as `docker` is only a statement by whoever launches the worker.
+
+[[tools-test-distribution-executor-options]]
+=== Executor options for the launcher
+
+The supervisor of a hosted worker runs every test partition in a locked container, the executor. Whoever launches the
+worker can attach the executor to a network, pass it environment variables, share a work folder with it and size it.
+The settings are read from the environment first, then from the system property. The defaults keep the executor
+unconnected and unchanged.
+
+.Executor options
+[cols="3,3,2,4",options="header"]
+|===
+|Environment variable |System property (`citrus.test.distribution.worker.executor.` plus) |Default and range |Meaning
+
+|`CITRUS_DIST_EXECUTOR_NETWORK`
+|`network`
+|none (`--network=none`)
+|Name of an existing Docker network the executor joins. Must be a plain network name; `host`, `none` (which keeps the default) and modes such as `container:<id>` are refused.
+
+|`CITRUS_DIST_EXECUTOR_ENV`
+|`env`
+|empty
+|Comma-separated `NAME=value` pairs set in the executor, for example `DOCKER_HOST=tcp://test-docker:2375`. `HOME`, `TMPDIR`, `PATH`, `CLASSPATH`, `JAVA_HOME`, `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`, `_JAVA_OPTIONS` and every name starting with `CITRUS_DIST_` are refused. A value cannot contain a comma or a line break.
+
+|`CITRUS_DIST_EXECUTOR_WORK_DIR`
+|`workDir`
+|none (work folder on the executor's `/tmp`)
+|An existing host folder, absolute and at most 23 characters, without a comma. The supervisor creates one folder per partition in it and mounts only that folder into the executor at the identical path. The launcher can share the folder with its Docker so that bind mounts resolve on both sides. The forked test JVM's `java.io.tmpdir` is in the partition folder and is readable, but not writable, by other users, so a Docker engine running as another user can read files a test bind-mounts from it.
+
+|`CITRUS_DIST_EXECUTOR_MEMORY_MB`
+|`memoryMb`
+|`4096`; 512 to 65536
+|`--memory` of the executor. The worker advertises it as `memoryMb`.
+
+|`CITRUS_DIST_EXECUTOR_PIDS_LIMIT`
+|`pidsLimit`
+|`512`; 64 to 32768
+|`--pids-limit` of the executor.
+
+|`CITRUS_DIST_EXECUTOR_TMP_MB`
+|`tmpMb`
+|`3072`; 256 to 65536
+|Size of the executor's `/tmp`.
+|===
+
+An invalid value makes a hosted worker exit with status 1 before it registers, and names the setting. Both slots of a
+two-slot worker use the same options.
+
+*Safety floor.* No option weakens the way the worker starts the executor. It always runs with `--rm`, `--pull=never`,
+as user `10002:10002`, with `--cap-drop=ALL`, `--security-opt=no-new-privileges`, a read-only root file system,
+a process and a memory limit, `--log-driver=none` and a `/tmp` tmpfs. It is never started with `--privileged` or
+`--cap-add`, never publishes a port, and never receives a Docker socket or any file of the supervisor, such as
+`bootstrap.json`.
+
+[[tools-test-distribution-test-docker]]
+=== Providing Docker for tests
+
+The worker image ships no Docker engine and the product does not manage one. Tests that start containers, such as
+Testcontainers tests, need Docker that the workers' launcher provides and attaches to the executor. The launcher must:
+
+. provide a Docker engine the executor can reach, and put the engine and the executor on the same network
+  (`CITRUS_DIST_EXECUTOR_NETWORK`);
+. tell the tests where it is, for example with `CITRUS_DIST_EXECUTOR_ENV=DOCKER_HOST=tcp://test-docker:2375`;
+. share the work folder at the same path with the engine and the executor (`CITRUS_DIST_EXECUTOR_WORK_DIR`), so
+  that bind mounts and Compose files resolve for both;
+. declare `docker` in `CITRUS_DIST_WORKER_CAPABILITIES`, and list `docker` in the pool's capabilities, so that only
+  tests that require Docker (<<tools-test-distribution-requires>>) go to these workers.
+
+If the attached Docker fails, the tests that need it fail as ordinary test failures. The worker keeps serving, and
+the pool and its revision are not suspended.
+
+==== The GitHub Actions workflow as the example
+
+This repository's `.github/workflows/ctd-worker.yml` does this for the GitHub Actions provider. It is a deployment
+of the provider, not product code. Each pool has its own GitHub environment, `ctd-<pool>`, with two variables:
+
+[cols="2,5",options="header"]
+|===
+|Variable |Effect
+
+|`CTD_TEST_DOCKER`
+|`true` makes the workflow provide Docker for the pool's workers. Any other value, or none, runs workers without
+Docker.
+
+|`CTD_WORKER_CAPABILITIES`
+|Comma-separated capabilities the workflow declares for every worker of the pool, for example `team=payments`. They
+are passed to `CITRUS_DIST_WORKER_CAPABILITIES`. Add `docker` here when you set `CTD_TEST_DOCKER=true`, for example
+`docker,team=payments`.
+|===
+
+With `CTD_TEST_DOCKER=true`, the workflow creates the network `ctd-tests`, starts a rootless Docker container named
+`test-docker` on it, waits until that Docker answers, and only then exchanges the workflow identity for the worker's
+credentials. It starts the supervisor with the executor attached to the network, `DOCKER_HOST=tcp://test-docker:2375`,
+the Testcontainers socket override and the shared work folder `/ctd-work`. It removes the container, the network and
+the folder when the job ends. The service container mounts neither the runner's Docker socket nor any file of the supervisor, so test
+code controls only a non-root engine in its own user namespace.
+
+IMPORTANT: Only a worker image built from this version reads `CITRUS_DIST_EXECUTOR_*` and
+`CITRUS_DIST_WORKER_CAPABILITIES`. Publish the image and update `CTD_IMAGE` in the workflow before you set
+`CTD_TEST_DOCKER` or `CTD_WORKER_CAPABILITIES`; an older image starts workers without `docker`, so a pool that declares
+it rejects them.
+
+Add `docker` to the pool's capabilities in *Configure provisioning* whenever you set `CTD_TEST_DOCKER=true`. Without
+it, the pool never receives tests that require `docker`. A build that requires it fails with
+`UNSATISFIABLE_POOL_CAPABILITIES` (<<tools-test-distribution-requires>>).
+
+NOTE: Starting the Docker service counts against the reservation's registration timeout (up to 120 seconds
+for the Docker alone). Check *Registration timeout (minutes)* of a pool with Docker before you turn it on.
+
+NOTE: The workflow's rootless Docker refuses privileged containers, so tests must not need them. Testcontainers
+starts its clean-up container (Ryuk) privileged by default, so the workflow sets
+`TESTCONTAINERS_RYUK_CONTAINER_PRIVILEGED=false`. Set it the same way when you attach another rootless Docker.
+
+[[tools-test-distribution-requires]]
+=== Requiring capabilities for a module's tests
+
+A module can require capabilities for all its remote tests with the property `citrus.test.distribution.requires`, a
+comma-separated list where a bare key means `true`. The environment variable `CITRUS_DIST_REQUIRES` sets it too.
+`none` or an empty value means no requirement. The Citrus repository sets it in the modules whose tests start
+containers:
+
+[source,xml]
+----
+<properties>
+  <citrus.test.distribution.requires>docker</citrus.test.distribution.requires>
+</properties>
+----
+
+The root `pom.xml` passes the property to Surefire and Failsafe. A single class or method can require a capability
+with `@AgentRequirement(key = "docker")`; `value` defaults to `true` (<<tools-test-distribution-annotations>>).
+
+The coordinator schedules these tests only on pools that declare the capability. Tests with a requirement no longer run
+"cold" on the Maven host: without a recorded run time, the build host sends them to a worker instead of running them
+locally.
+
+When no pool can satisfy a requirement, the coordinator rejects the submission and Maven fails the module with, for
+example:
+
+----
+UNSATISFIABLE_POOL_CAPABILITIES: pool revision 7 cannot satisfy docker=true (missing)
+----
+
+A value that is declared but different appears as `(advertises <value>)` instead of `(missing)`. Declare `docker` on the pool
+(and have its launcher declare it, <<tools-test-distribution-test-docker>>), or select another pool. On independently managed pools, a requirement such as `docker` also needs
+the pool itself to declare it (<<pool-capabilities>>). Add `docker` to the pools whose workers have Docker. When no
+independently managed pool declares it, and no connected worker without a pool offers it, Maven fails the module at once
+with:
+
+----
+UNSATISFIABLE_POOL_CAPABILITIES: no worker pool offers docker=true
+----
+
+When each requirement is declared by some pool but no single pool declares all of them, the message ends with
+`together`. A coordinator with no pools at all keeps the tests waiting, because a worker without a pool may still join.
 
 [[tools-test-distribution-docker-images]]
 == Docker Images for Production Deployments
@@ -1461,7 +1662,7 @@ WARNING: Do not use `JAVA_TOOL_OPTIONS` for worker JVM options. The worker passe
 it forks, so the options would also apply to the tests. If an environment-wide JVM option loads a Java agent, use an absolute path to the agent JAR because each slot has its own working directory.
 
 The image sets `CITRUS_DIST_WORKER_CACHE_DIR=/var/lib/citrus/cache`. For the Compose stack with a coordinator,
-PostgreSQL and eight workers, including image-specific environment settings, see
+PostgreSQL and four workers, including image-specific environment settings, see
 `tools/citrus-test-distribution/docker/README.md`.
 
 [[tools-test-distribution-worker-configuration]]
@@ -1628,12 +1829,14 @@ The worker detects `os`, `arch`, `jdk` (Java feature version), `cpuCores` (avail
 (maximum JVM heap in MiB). It advertises workspace support by default with `citrus.workspace.v1`,
 `citrus.workspace.quarkus.v1`, `citrus.workspace.jvm-options.v1` and `citrus.workspace.jvm-layout.v1`, each set to `true`.
 The coordinator checks `jdk` and these workspace capabilities against the worker only, so the worker's pool does not
-need to declare them (<<pool-capabilities>>).
+need to declare them (<<pool-capabilities>>). An on-demand pool must not declare them at all
+(<<tools-test-distribution-on-demand-capabilities>>).
 
 Use `CITRUS_DIST_WORKER_CAPABILITIES` or its system property to add or override tags. A bare tag means `true`.
 The worker merges `-C` / `--capabilities` entries over the inherited tags. For example, with
 `CITRUS_DIST_WORKER_CAPABILITIES=zone=east,large-fixtures`, passing `-C zone=west` advertises `zone=west`
-and `large-fixtures=true`. The worker always reports its actual `jdk` and sets the protocol marker `citrus-worker=true`.
+and `large-fixtures=true`. The worker always reports its actual `jdk` and sets the protocol marker `citrus-worker=true`. Hosted workers
+also detect `os`, `arch`, `cpuCores` and `memoryMb` (<<tools-test-distribution-hosted-capabilities>>).
 
 === Local file cache
 
@@ -2070,6 +2273,8 @@ the build host runs it locally when `fallbackLocal` is `true`. Check the worker'
 or other sessions keep the workers busy. Compare the partition's required capabilities with the *Workers* view. A
 requirement other than `jdk` and `citrus.workspace.*`, such as `docker=true`, must also be declared on the worker's
 pool, not only advertised by the worker (<<pool-capabilities>>).
+When no pool declares a requirement at all, Maven fails the module at once with `UNSATISFIABLE_POOL_CAPABILITIES`
+instead of waiting (<<tools-test-distribution-requires>>).
 
 |Dependent modules are skipped after a test failure.
 |Deferred test failures need `--fail-at-end` and `verify` as the only goal
@@ -2184,17 +2389,16 @@ classes or their nested tests that share the same JVM user home, including local
 Quarkus tests require workers advertising `citrus.workspace.quarkus.v1=true`. The build host reads the model path
 supplied by Quarkus, transfers the generated model and its dependencies, and remaps their paths in the forked
 worker workspace. Quarkus versions with JSON model support can use either JSON or Java serialization on the build host.
-GitHub Actions runner profile `linux-jdk21` revision 2 advertises this capability. To update an existing managed
-pool, deploy the updated coordinator, pin the updated worker image in the trusted workflow, then save the
-pool's provisioning settings with `linux-jdk21` selected. New sessions use the saved capability profile.
+On an on-demand pool, the pinned worker image provides this capability. Pools do not declare it
+(<<tools-test-distribution-on-demand-capabilities>>). To update an existing managed pool, deploy the updated
+coordinator and pin the updated worker image in the trusted workflow. The coordinator learns the image's built-in
+capabilities from the next worker that registers, and new sessions use them.
 To roll back to a worker image without Quarkus support:
 
 . Pause builds that target this pool and let its active sessions finish.
-. Keep the revision 2 worker image pinned while restoring a coordinator release that provides revision 1 of `linux-jdk21`.
-. On that coordinator, open the pool's provisioning settings, select `linux-jdk21`, and save. Verify the saved
-  capabilities omit `citrus.workspace.quarkus.v1`. Saving the profile on the revision 2 coordinator would retain that capability.
-. Restore the earlier worker image digest in the trusted workflow, then resume builds.
-
+. Restore the earlier worker image digest in the trusted workflow.
+. Resume builds. The coordinator learns the earlier image's built-in capabilities from its next registered worker.
+  Until then, it still holds the values of the image you replaced.
 
 Custom Quarkus class output directories still need to be supported by the Quarkus test launcher, including
 `TEST_TO_MAIN_MAPPINGS` where applicable.

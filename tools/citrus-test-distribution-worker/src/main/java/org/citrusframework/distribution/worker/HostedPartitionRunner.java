@@ -17,13 +17,31 @@
 package org.citrusframework.distribution.worker;
 
 import java.io.IOException;
+import java.nio.file.DirectoryIteratorException;
+import java.nio.file.DirectoryStream;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.FileSystemException;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.SecureDirectoryStream;
+import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributeView;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.security.SecureRandom;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HexFormat;
 import java.util.List;
+import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
@@ -35,14 +53,47 @@ import org.citrusframework.distribution.model.*;
 import org.citrusframework.distribution.worker.IsolatedPartitionRunner.PartitionExecutionResult;
 import org.junit.platform.engine.CancellationToken;
 
-/** Trusted supervisor side of a file exchange with one credential-free, network-isolated test container. */
-class HostedPartitionRunner implements PartitionRunner {
+/**
+ * Trusted supervisor side of a file exchange with one credential-free test container, the executor. The executor is
+ * locked down whatever its {@link ExecutorOptions}: they only attach it to what the worker's launcher provides (a
+ * network, environment variables, a shared work folder) and size it.
+ */
+class HostedPartitionRunner implements PartitionRunner, AutoCloseable {
+    private static final System.Logger LOG = System.getLogger(HostedPartitionRunner.class.getName());
+    /** The executor's cache, on its private {@code /tmp}. */
+    private static final Path EXECUTOR_CACHE = Path.of("/tmp/ctd-cache");
+    /** Partition folders are shared with whatever the launcher attached, whose users may differ from the executor's. */
+    private static final Set<PosixFilePermission> SHARED_FOLDER = PosixFilePermissions.fromString("rwxrwxrwx");
+    private static final Set<PosixFilePermission> PRIVATE_FOLDER = PosixFilePermissions.fromString("rwxr-xr-x");
+    /**
+     * How long an executor spends emptying its partition folder before it exits. The supervisor waits for the exit to
+     * read the result, so a stalled shared file system must not hold it longer; the supervisor's own background
+     * removal takes whatever is left.
+     */
+    static final Duration EXECUTOR_CLEANUP_GRACE = Duration.ofSeconds(20);
+    /** Deeper partition folders are left in place rather than risk the supervisor's stack. */
+    private static final int MAX_REMOVAL_DEPTH = 256;
+    private static final SecureRandom RANDOM = new SecureRandom();
+
     private final Path exchange;
     private final String image;
     private final PartitionBlobs blobs;
     private final WorkerFileCache cache;
+    private final ExecutorOptions options;
+    private final PartitionWorkCleanup cleanup;
 
-    HostedPartitionRunner(Path exchange, String image, WorkerFileCache cache, PartitionBlobs blobs) {
+    HostedPartitionRunner(Path exchange, String image, WorkerFileCache cache, PartitionBlobs blobs,
+                          ExecutorOptions options) {
+        this(exchange, image, cache, blobs, options, HostedPartitionRunner::removePartitionWork,
+                PartitionWorkCleanup.REMOVAL_DEADLINE);
+    }
+
+    /**
+     * @param removal         removes one partition work folder, on the cleanup thread
+     * @param removalDeadline time after which a removal is abandoned
+     */
+    HostedPartitionRunner(Path exchange, String image, WorkerFileCache cache, PartitionBlobs blobs,
+                          ExecutorOptions options, Consumer<Path> removal, Duration removalDeadline) {
         if (image == null || !image.matches("ghcr\\.io/[a-z0-9_-]+/ctd-worker@sha256:[0-9a-f]{64}")) {
             throw new IllegalArgumentException("Hosted partition execution requires a pinned worker image");
         }
@@ -50,21 +101,267 @@ class HostedPartitionRunner implements PartitionRunner {
         this.image = image;
         this.blobs = blobs;
         this.cache = cache;
+        this.options = Objects.requireNonNull(options, "options");
+        this.cleanup = new PartitionWorkCleanup(removal, removalDeadline);
     }
 
-    static List<String> command(String name, String image, Path input, Path output) {
-        return List.of("docker", "run", "--rm", "--pull=never", "--name", name, "--network=none",
+    /**
+     * The executor command. {@code partitionWork} is the partition's folder directly below the options' work
+     * directory, mounted at the identical path; {@code null} without a work directory. Whatever the options, the
+     * executor runs as an unprivileged user without capabilities on a read-only root and never sees the runner's
+     * Docker socket or the worker bootstrap.
+     *
+     * @throws IllegalArgumentException if {@code partitionWork} does not match the options' work directory
+     */
+    static List<String> command(String name, String image, Path input, Path output, ExecutorOptions options,
+                                Path partitionWork) {
+        if (options.workDir() == null ? partitionWork != null
+                : partitionWork == null || !options.workDir().equals(partitionWork.getParent())) {
+            throw new IllegalArgumentException("A partition work folder is required exactly below the executor's "
+                    + "work directory");
+        }
+        String work = partitionWork == null ? null : mountSource(partitionWork);
+        List<String> command = new ArrayList<>(List.of("docker", "run", "--rm", "--pull=never", "--name", name,
+                "--network=" + (options.network() == null ? "none" : options.network()),
                 "--user=10002:10002", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-                "--read-only", "--pids-limit=512", "--memory=4g", "--log-driver=none",
-                "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=3g,mode=1777", "--workdir=/tmp",
-                "--env", "HOME=/tmp", "--mount", "type=bind,src=" + input + ",dst=/inputs,readonly",
-                "--mount", "type=bind,src=" + output + ",dst=/outputs", "--entrypoint=java", image, "-cp",
-                "/opt/citrus/worker/citrus-test-distribution-worker.jar:/opt/citrus/worker/lib/*",
-                HostedPartitionRunner.class.getName());
+                "--read-only", "--pids-limit=" + options.pidsLimit(), "--memory=" + size(options.memoryMb()),
+                "--log-driver=none", "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=" + size(options.tmpMb()) + ",mode=1777",
+                "--workdir=" + (work == null ? "/tmp" : work), "--env", "HOME=/tmp"));
+        if (work != null) {
+            // Forked test JVMs keep their temp files in the shared folder, so paths handed to the launcher's services
+            // resolve there too.
+            command.addAll(List.of("--env", "TMPDIR=" + work + "/tmp"));
+        }
+        options.environment().forEach((variable, value) -> command.addAll(List.of("--env", variable + "=" + value)));
+        command.addAll(List.of("--mount", "type=bind,src=" + mountSource(input) + ",dst=/inputs,readonly",
+                "--mount", "type=bind,src=" + mountSource(output) + ",dst=/outputs"));
+        if (work != null) {
+            command.addAll(List.of("--mount", "type=bind,src=" + work + ",dst=" + work));
+        }
+        command.addAll(List.of("--entrypoint=java", image, "-cp",
+                "/opt/citrus/worker/citrus-test-distribution-worker.jar:/opt/citrus/worker/lib/*"));
+        if (work != null) {
+            // One argument of its own, so a work folder with a space stays one path; JAVA_TOOL_OPTIONS would split it.
+            command.add("-Djava.io.tmpdir=" + work + "/tmp");
+        }
+        command.add(HostedPartitionRunner.class.getName());
+        return List.copyOf(command);
     }
 
-    Process startExecutor(String name, Path input, Path output) throws IOException {
-        return new ProcessBuilder(command(name, image, input, output))
+    /** Megabytes as a Docker size; whole gibibytes keep the {@code g} unit, so default limits read as before. */
+    private static String size(int megabytes) {
+        return megabytes % 1024 == 0 ? megabytes / 1024 + "g" : megabytes + "m";
+    }
+
+    /** A comma would end the mount source and start another mount option. */
+    private static String mountSource(Path path) {
+        String source = path.toString();
+        if (source.indexOf(',') >= 0) {
+            throw new IllegalArgumentException("Mount source must not contain a comma: " + source);
+        }
+        return source;
+    }
+
+    /**
+     * Creates a fresh, unpredictable folder for one partition directly below {@code workDir}, with a {@code tmp} folder
+     * inside; both end up writable for everyone, since the executor and whatever the launcher attached use them.
+     */
+    static Path createPartitionWork(Path workDir) throws IOException {
+        return createPartitionWork(workDir, folder -> { });
+    }
+
+    /**
+     * Creates the partition folder. {@code tmp} is created and shared while only this process can write the folder, so
+     * nothing can stand in for it; the folder itself is widened last. Modes are set without following links.
+     *
+     * @param beforeSharing called with the folder right before it is widened
+     */
+    static Path createPartitionWork(Path workDir, Consumer<Path> beforeSharing) throws IOException {
+        while (true) {
+            Path folder = workDir.resolve(HexFormat.of().toHexDigits(RANDOM.nextLong()));
+            try {
+                Files.createDirectory(folder, PosixFilePermissions.asFileAttribute(PRIVATE_FOLDER));
+            } catch (FileAlreadyExistsException taken) {
+                continue;
+            }
+            try {
+                shareWithoutFollowingLinks(Files.createDirectory(folder.resolve("tmp")));
+                beforeSharing.accept(folder);
+                shareWithoutFollowingLinks(folder);
+                return folder;
+            } catch (IOException | RuntimeException failure) {
+                removePartitionWork(folder);
+                throw failure;
+            }
+        }
+    }
+
+    /**
+     * Makes a folder writable for everyone; a link is refused, never followed. Linux refuses to change a link's mode
+     * without following it; the explicit check covers JDKs on other platforms that follow it anyway.
+     */
+    static void shareWithoutFollowingLinks(Path folder) throws IOException {
+        if (!Files.isDirectory(folder, LinkOption.NOFOLLOW_LINKS)) {
+            throw new FileSystemException(folder.toString(), null, "Not a directory; refusing to share it");
+        }
+        Files.getFileAttributeView(folder, PosixFileAttributeView.class, LinkOption.NOFOLLOW_LINKS)
+                .setPermissions(SHARED_FOLDER);
+    }
+
+    /**
+     * Removes a partition folder after its executor is gone. Others may still write the folder, so where the platform
+     * offers a {@link SecureDirectoryStream} its entries are deleted depth-first relative to open directories, never
+     * following links; elsewhere only the folder itself is deleted, which succeeds once the executor emptied it.
+     * Whatever is left is logged once; it never changes the partition's result.
+     */
+    static void removePartitionWork(Path folder) {
+        List<String> left = new ArrayList<>();
+        Path name = folder.getFileName();
+        try (DirectoryStream<Path> parent = Files.newDirectoryStream(folder.getParent())) {
+            if (parent instanceof SecureDirectoryStream<Path> secure) {
+                emptySecurely(secure, name, folder, 0, left);
+                try {
+                    secure.deleteDirectory(name);
+                } catch (IOException failure) {
+                    leave(left, folder, failure);
+                }
+            } else {
+                Files.delete(folder);
+            }
+        } catch (IOException failure) {
+            leave(left, folder, failure);
+        }
+        if (!left.isEmpty()) {
+            LOG.log(System.Logger.Level.WARNING, "Could not remove partition work folder " + folder + " completely; "
+                    + left.size() + " entries left, first: " + left.getFirst());
+        }
+    }
+
+    /**
+     * Deletes the entries of directory {@code name}, opened relative to {@code parent} without following links, and
+     * of its subdirectories depth-first. An entry swapped for a link is deleted as the link or left, never followed.
+     */
+    private static void emptySecurely(SecureDirectoryStream<Path> parent, Path name, Path shown, int depth,
+                                      List<String> left) {
+        if (depth >= MAX_REMOVAL_DEPTH) {
+            left.add(shown + " (nested too deeply)");
+            return;
+        }
+        try (SecureDirectoryStream<Path> directory = parent.newDirectoryStream(name, LinkOption.NOFOLLOW_LINKS)) {
+            List<Path> entries = new ArrayList<>();
+            directory.forEach(entry -> entries.add(entry.getFileName()));
+            for (Path entry : entries) {
+                try {
+                    boolean isDirectory = directory.getFileAttributeView(entry, BasicFileAttributeView.class,
+                            LinkOption.NOFOLLOW_LINKS).readAttributes().isDirectory();
+                    if (isDirectory) {
+                        emptySecurely(directory, entry, shown.resolve(entry), depth + 1, left);
+                        directory.deleteDirectory(entry);
+                    } else {
+                        directory.deleteFile(entry);
+                    }
+                } catch (IOException failure) {
+                    leave(left, shown.resolve(entry), failure);
+                }
+            }
+        } catch (IOException failure) {
+            leave(left, shown, failure);
+        } catch (DirectoryIteratorException failure) {
+            leave(left, shown, failure.getCause());
+        }
+    }
+
+    /** Records an entry that could not be deleted; one that vanished meanwhile counts as removed. */
+    private static void leave(List<String> left, Path path, IOException failure) {
+        if (!(failure instanceof NoSuchFileException)) {
+            left.add(path + " (" + failure.getClass().getSimpleName() + ")");
+        }
+    }
+
+    /**
+     * Executor side: empties its partition folder, bottom-up without following links, before the executor exits. The
+     * supervisor cannot delete what the executor's user created, so this leaves it only the folder itself and files of
+     * other users, such as those of the launcher's services. Best effort: whatever cannot be deleted stays.
+     */
+    static void emptyPartitionWork(Path folder) {
+        deleteEntries(folder);
+    }
+
+    /**
+     * Runs {@code emptying} of the executor's partition {@code folder} on a daemon thread and waits at most
+     * {@code grace} for it, so the executor exits on time even when the shared file system stalls. An unfinished
+     * emptying is logged and left to the supervisor's background removal; the daemon thread never keeps the executor
+     * alive.
+     *
+     * @return whether the emptying finished within {@code grace}
+     */
+    static boolean emptyPartitionWork(Path folder, Runnable emptying, Duration grace) {
+        Thread worker = Thread.ofPlatform().daemon().name("ctd-executor-work-cleanup").start(emptying);
+        boolean finished;
+        try {
+            finished = worker.join(grace);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            finished = false;
+        }
+        if (!finished) {
+            LOG.log(System.Logger.Level.WARNING, "Could not empty partition work folder " + folder + " within "
+                    + grace.toMillis() + " ms; leaving the rest to the worker");
+        }
+        return finished;
+    }
+
+    /**
+     * The executor's partition folder: the parent of {@code TMPDIR}, which the supervisor sets to the folder's
+     * {@code tmp} only when it mounts a work folder; {@code null} without one.
+     */
+    static Path executorPartitionWork(String tmpdir) {
+        if (tmpdir == null || tmpdir.isBlank()) {
+            return null;
+        }
+        Path tmp = Path.of(tmpdir);
+        return tmp.isAbsolute() && tmp.equals(tmp.normalize()) && tmp.getNameCount() > 1
+                && tmp.getFileName().toString().equals("tmp") ? tmp.getParent() : null;
+    }
+
+    /** Deletes {@code folder}'s entries bottom-up without following links; failures are skipped. */
+    private static void deleteEntries(Path folder) {
+        try {
+            Files.walkFileTree(folder, new SimpleFileVisitor<>() {
+                @Override
+                public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) {
+                    deleteQuietly(file);
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult visitFileFailed(Path file, IOException failure) {
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult postVisitDirectory(Path directory, IOException failure) {
+                    if (!directory.equals(folder)) {
+                        deleteQuietly(directory);
+                    }
+                    return FileVisitResult.CONTINUE;
+                }
+
+                private void deleteQuietly(Path path) {
+                    try {
+                        Files.delete(path);
+                    } catch (IOException ignored) {
+                        // Best effort: what is left belongs to someone else or is removed by the supervisor.
+                    }
+                }
+            });
+        } catch (IOException ignored) {
+            // Best effort, as above.
+        }
+    }
+
+    Process startExecutor(String name, Path input, Path output, Path partitionWork) throws IOException {
+        return new ProcessBuilder(command(name, image, input, output, options, partitionWork))
                 .redirectOutput(ProcessBuilder.Redirect.DISCARD).redirectError(ProcessBuilder.Redirect.DISCARD).start();
     }
 
@@ -73,6 +370,7 @@ class HostedPartitionRunner implements PartitionRunner {
                                             Consumer<WorkerTestEventPayload> sink, WorkerAttemptTiming timing) {
         String name = "ctd-partition-" + UUID.randomUUID();
         Path root = null;
+        Path partitionWork = null;
         Process process = null;
         try {
             timing.inputs.beginPreparation();
@@ -95,11 +393,14 @@ class HostedPartitionRunner implements PartitionRunner {
             Files.setPosixFilePermissions(Files.writeString(input.resolve("assignment.json"), DistributionJson.toJson(assignment)),
                     PosixFilePermissions.fromString("r--r--r--"));
             Files.createFile(input.resolve("measure-startup"));
+            if (options.workDir() != null) {
+                partitionWork = createPartitionWork(options.workDir());
+            }
             try (var events = new HostedEventStream(output.resolve("events.jsonl"), assignment, sink)) {
                 timing.inputs.finishPreparation();
                 timing.hostedFinished(null);
                 long launchStart = System.nanoTime();
-                process = startExecutor(name, input, output);
+                process = startExecutor(name, input, output, partitionWork);
                 boolean startupAcknowledged = false;
                 while (process.isAlive()) {
                     if (cancel.isCancellationRequested()) throw new IOException("Partition cancelled");
@@ -135,7 +436,7 @@ class HostedPartitionRunner implements PartitionRunner {
                     var logs = blobs.uploadTestLog(assignment.sessionId(), log);
                     return result.withTestOutput(logs, result.outputCapture());
                 } catch (IOException uploadFailure) {
-                    System.getLogger(HostedPartitionRunner.class.getName()).log(System.Logger.Level.WARNING,
+                    LOG.log(System.Logger.Level.WARNING,
                             "Could not upload test log for partition " + assignment.partitionId());
                     return result.withTestOutput(null, result.outputCapture());
                 }
@@ -145,24 +446,35 @@ class HostedPartitionRunner implements PartitionRunner {
             Thread.currentThread().interrupt();
             return new PartitionExecutionResult(false, "Hosted partition interrupted");
         } catch (Exception e) {
+            LOG.log(System.Logger.Level.WARNING, "Hosted partition " + assignment.partitionId() + " failed: " + e.getMessage());
             return new PartitionExecutionResult(false, "Hosted partition failed: " + e.getClass().getSimpleName());
         } finally {
             if (process != null && (process.isAlive() || process.exitValue() != 0)) {
                 process.destroyForcibly().onExit().join();
-                removeContainer(name);
+                removeExecutor(name);
+            }
+            if (partitionWork != null) {
+                // Only after the executor is gone; in the background, since others sharing the folder may block it.
+                cleanup.submit(partitionWork);
             }
             if (root != null) {
                 try (var paths = Files.walk(root)) {
                     for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(path);
                 } catch (IOException e) {
-                    System.getLogger(HostedPartitionRunner.class.getName()).log(System.Logger.Level.WARNING, "Could not remove partition exchange");
+                    LOG.log(System.Logger.Level.WARNING, "Could not remove partition exchange");
                 }
             }
         }
     }
 
-    // Keep the slot occupied until the engine acknowledges removal (also succeeds for an absent container).
-    private static void removeContainer(String name) {
+    /** Gives pending partition work removals a short grace; whatever still runs is left to its daemon thread. */
+    @Override
+    public void close() {
+        cleanup.close();
+    }
+
+    /** Keeps the slot occupied until the engine acknowledges removal (also succeeds for an absent container). */
+    void removeExecutor(String name) {
         boolean interrupted = Thread.interrupted();
         try {
             while (true) {
@@ -179,7 +491,7 @@ class HostedPartitionRunner implements PartitionRunner {
                 } finally {
                     if (removal != null && removal.isAlive()) removal.destroyForcibly().onExit().join();
                 }
-                System.getLogger(HostedPartitionRunner.class.getName()).log(System.Logger.Level.WARNING,
+                LOG.log(System.Logger.Level.WARNING,
                         "Could not confirm removal of " + name + ", retrying");
                 try {
                     TimeUnit.SECONDS.sleep(5);
@@ -238,6 +550,23 @@ class HostedPartitionRunner implements PartitionRunner {
         return data;
     }
 
+    /**
+     * The executor's worker settings. With a partition work folder, {@code TMPDIR} is that folder's {@code tmp}; forked
+     * test JVMs then keep their temp files in the folder the executor shares with what the launcher attached.
+     */
+    static DistributionWorkerConfig executorConfig(Path cacheDir, String tmpdir) {
+        var builder = DistributionWorkerConfig.builder().cacheDir(cacheDir);
+        if (tmpdir != null && !tmpdir.isBlank()) {
+            builder.forkTempDir(Path.of(tmpdir));
+        }
+        return builder.build();
+    }
+
+    /** The executor's cache, whose forked partitions get their temp directories in the configured place. */
+    static WorkerFileCache openExecutorCache(DistributionWorkerConfig config) {
+        return WorkerFileCache.open(config.cacheDir(), false, 0, config.forkTempDir());
+    }
+
     /** Inside the disposable workload container. Its cache and forked JVM are private to this attempt. */
     public static void main(String[] args) throws Exception {
         Path input = Path.of("/inputs");
@@ -253,8 +582,23 @@ class HostedPartitionRunner implements PartitionRunner {
             }
         }
         var assignment = DistributionJson.fromJson(Files.readString(input.resolve("assignment.json")), PartitionAssignPayload.class);
-        var config = DistributionWorkerConfig.builder().cacheDir(Path.of("/tmp/ctd-cache")).build();
-        try (var cache = WorkerFileCache.open(config.cacheDir(), false, 0);
+        String tmpdir = System.getenv("TMPDIR");
+        var config = executorConfig(EXECUTOR_CACHE, tmpdir);
+        try {
+            execute(input, output, assignment, config);
+        } finally {
+            // After the result and outputs are written to /outputs; the forked test JVM is gone by now.
+            Path partitionWork = executorPartitionWork(tmpdir);
+            if (partitionWork != null) {
+                emptyPartitionWork(partitionWork, () -> emptyPartitionWork(partitionWork), EXECUTOR_CLEANUP_GRACE);
+            }
+        }
+    }
+
+    /** Runs the assignment in a forked JVM and writes its events, result and timing to {@code output}. */
+    private static void execute(Path input, Path output, PartitionAssignPayload assignment,
+                                DistributionWorkerConfig config) throws IOException {
+        try (var cache = openExecutorCache(config);
              var events = Files.newBufferedWriter(output.resolve("events.jsonl"))) {
             PartitionBlobs files = new PartitionBlobs() {
                 public Path ensureCached(ArtifactRef artifact, WorkerInputMetrics metrics) throws IOException {

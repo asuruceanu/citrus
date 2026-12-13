@@ -21,9 +21,9 @@ import java.util.Map;
 
 import io.vertx.ext.web.Router;
 import io.vertx.ext.web.RoutingContext;
-import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.model.BuildSessionResponse;
 import org.citrusframework.distribution.model.SessionStatus;
+import org.citrusframework.distribution.scheduler.CapabilityMatcher;
 import org.citrusframework.distribution.model.WorkerDemandRequest;
 import org.citrusframework.distribution.store.JdbcAccountStore;
 import org.citrusframework.distribution.store.JdbcBrowserSessionStore;
@@ -31,12 +31,15 @@ import org.citrusframework.distribution.store.JdbcWorkerReservationStore.Configu
 
 record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoordinator coordinator,
                                 DistributionCoordinatorConfig config) {
-    record Binding(String providerId, String runnerProfile, Map<String, String> settings, int maxConcurrentWorkers,
+    record Binding(String providerId, Map<String, String> capabilities,
+                   Map<String, String> settings, int maxConcurrentWorkers,
                    Long registrationTimeoutMs, long expectedRevision, Integer maxSlotsPerWorker) {
         Binding {
             settings = settings == null ? Map.of() : Map.copyOf(settings);
+            capabilities = capabilities == null ? null : Map.copyOf(capabilities);
         }
 
+        /** Partitions one worker may run at once. */
         int slotLimit() {
             if (maxSlotsPerWorker != null && maxSlotsPerWorker != 1 && maxSlotsPerWorker != 2) {
                 throw new IllegalArgumentException("maxSlotsPerWorker must be 1 or 2");
@@ -51,7 +54,7 @@ record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoo
         router.get(sessions + "/placement").handler(ctx -> http.respond(ctx, 200,
                 () -> coordinator.provisioning.receipt(ctx.pathParam("sessionId"))));
         router.post(sessions + "/resume").handler(ctx -> http.respond(ctx, 200, () -> {
-            var request = DistributionJson.fromJson(ctx.body().asString(), Resume.class);
+            var request = RequestJson.parse(ctx.body().asString(), Resume.class);
             String session = ctx.pathParam("sessionId");
             synchronized (coordinator) {
                 var ledger = coordinator.store().workerReservations();
@@ -86,7 +89,7 @@ record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoo
             synchronized (coordinator) {
                 http.verifyOwner(ctx);
                 coordinator.provisioning.notice(ctx.pathParam("sessionId"), ctx.pathParam("submissionId"),
-                        DistributionJson.fromJson(ctx.body().asString(), WorkerDemandRequest.class));
+                        RequestJson.parse(ctx.body().asString(), WorkerDemandRequest.class));
                 return Map.of("received", true);
             }
         }));
@@ -108,29 +111,34 @@ record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoo
         router.get(pool).handler(ctx -> http.respond(ctx, 200, () -> {
             var stored = coordinator.store().findAgentPool(ctx.pathParam("poolId")).orElseThrow();
             if (stored.provisioningRevision() == null) return Map.of("mode", "independent");
-            var binding = coordinator.store().workerReservations().configuration(stored.poolId(), stored.provisioningRevision());
+            var binding = editable(stored.capabilities(),
+                    coordinator.store().workerReservations().configuration(stored.poolId(), stored.provisioningRevision()));
             var caller = http.identity(ctx);
             if (caller.grants().contains("providers.manage") && !caller.machine()) {
                 return Map.of("mode", "on-demand", "revision", stored.provisioningRevision(), "configuration", binding);
             }
             return Map.of("mode", "on-demand", "providerId", binding.providerId(), "maxConcurrentWorkers",
                     binding.maxConcurrentWorkers(), "maxSlotsPerWorker", binding.maxSlotsPerWorker(),
-                    "registrationTimeoutMs", binding.registrationTimeoutMs());
+                    "registrationTimeoutMs", binding.registrationTimeoutMs(),
+                    "capabilities", binding.capabilities());
         }));
         router.post(pool + "/validate").handler(ctx -> http.respond(ctx, 200, () -> validate(ctx)));
         router.post("/api/v1/provisioning/validate").handler(ctx -> http.respond(ctx, 200, () -> validate(ctx)));
         router.put(pool).handler(ctx -> http.respond(ctx, 200, () -> {
-            var binding = DistributionJson.fromJson(ctx.body().asString(), Binding.class);
-            Configuration validated = configuration(coordinator.providers, binding);
+            var binding = RequestJson.parse(ctx.body().asString(), Binding.class);
+            Configuration validated = configuration(coordinator.providers, binding,
+                    declaredCapabilities(ctx, binding));
             return coordinator.configurePool(ctx.pathParam("poolId"), binding.expectedRevision(), validated);
         }));
     }
 
     private Object validate(RoutingContext ctx) {
         if (http.identity(ctx).machine()) throw new JdbcBrowserSessionStore.Forbidden();
-        var binding = DistributionJson.fromJson(ctx.body().asString(), Binding.class);
+        var binding = RequestJson.parse(ctx.body().asString(), Binding.class);
         binding.slotLimit();
         var provider = coordinator.providers.require(binding.providerId());
+        var declared = declaredCapabilities(ctx, binding);
+        validatePoolCapabilities(declared);
         var audit = coordinator.store().provisioningAudit();
         String operation = audit.beginValidation(ctx.pathParam("poolId"), http.identity(ctx).owner(), now());
         var report = provider.checkConfiguration(binding.settings());
@@ -138,18 +146,49 @@ record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoo
         return "true".equals(ctx.request().getParam("details")) ? report : report.errors();
     }
 
-    static Configuration configuration(WorkerProvisionerRegistry providers, Binding binding) {
+    /**
+     * The capabilities a save would store: the binding's own, else the pool's current ones (none for a draft).
+     * An unknown pool is rejected here the way the save rejects it.
+     */
+    private Map<String, String> declaredCapabilities(RoutingContext ctx, Binding binding) {
+        String poolId = ctx.pathParam("poolId");
+        var current = poolId == null ? Map.<String, String>of() : coordinator.poolCapabilities(poolId);
+        if (current == null) throw new IllegalArgumentException("Unknown worker pool: " + poolId);
+        return binding.capabilities() != null ? binding.capabilities() : current;
+    }
+
+    /**
+     * The saved revision as an operator edits it, with the pool's capabilities. A revision saved before workers
+     * reported their built-ins (jdk, citrus.workspace.*) still declares them, and sending those back would be refused;
+     * the pool holds the same declaration without them.
+     */
+    static Configuration editable(Map<String, String> poolCapabilities, Configuration saved) {
+        return new Configuration(saved.providerId(), poolCapabilities, saved.settings(), saved.maxConcurrentWorkers(),
+                saved.registrationTimeoutMs());
+    }
+
+    static void validatePoolCapabilities(Map<String, String> declared) {
+        for (String key : declared.keySet()) {
+            if (CapabilityMatcher.isWorkerReported(key)) {
+                throw new IllegalArgumentException("jdk and citrus.workspace.* are reported by the worker image; remove " + key);
+            }
+        }
+        CapabilityMatcher.validateCapabilities(declared);
+    }
+
+    static Configuration configuration(WorkerProvisionerRegistry providers, Binding binding,
+                                       Map<String, String> capabilities) {
         int slots = binding.slotLimit();
         var provider = providers.require(binding.providerId());
         var descriptor = provider.descriptor();
-        var profile = descriptor.profiles().get(binding.runnerProfile());
-        if (profile == null) throw new IllegalArgumentException("Unknown runner profile");
+        var declared = capabilities == null ? Map.<String, String>of() : capabilities;
+        validatePoolCapabilities(declared);
         var errors = provider.validate(binding.settings());
         if (!errors.isEmpty()) throw new IllegalArgumentException("Invalid provider settings: " + errors);
         var settings = new HashMap<>(provider.snapshot(binding.settings()));
         settings.put("maxSlotsPerWorker", Integer.toString(slots));
-        return new Configuration(descriptor.id(), binding.runnerProfile(), profile.version(), profile.capabilities(),
-                settings, binding.maxConcurrentWorkers(), binding.registrationTimeoutMs() == null ? 600_000 : binding.registrationTimeoutMs());
+        return new Configuration(descriptor.id(), declared, settings, binding.maxConcurrentWorkers(),
+                binding.registrationTimeoutMs() == null ? 600_000 : binding.registrationTimeoutMs());
     }
 
     private long now() {

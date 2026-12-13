@@ -50,6 +50,10 @@ public final class DistributionSettings {
     public static final String ENABLED_PROPERTY = "citrus.test.distribution.enabled";
     public static final String ENABLED_ENV = "CITRUS_DIST_ENABLED";
 
+    /** Comma-separated capabilities a module's tests need from their worker; a bare key means {@code true}. */
+    public static final String REQUIRES_PROPERTY = "citrus.test.distribution.requires";
+    public static final String REQUIRES_ENV = "CITRUS_DIST_REQUIRES";
+
     public static final String ROLE_PROPERTY = "citrus.test.distribution.role";
     public static final String ROLE_WORKER = "worker";
     public static final String ROLE_COORDINATOR = "coordinator";
@@ -198,6 +202,18 @@ public final class DistributionSettings {
 
     public static final String WORKER_CAPABILITIES_PROPERTY = "citrus.test.distribution.worker.capabilities";
     public static final String WORKER_CAPABILITIES_ENV = "CITRUS_DIST_WORKER_CAPABILITIES";
+    public static final String EXECUTOR_NETWORK_PROPERTY = "citrus.test.distribution.worker.executor.network";
+    public static final String EXECUTOR_NETWORK_ENV = "CITRUS_DIST_EXECUTOR_NETWORK";
+    public static final String EXECUTOR_ENV_PROPERTY = "citrus.test.distribution.worker.executor.env";
+    public static final String EXECUTOR_ENV_ENV = "CITRUS_DIST_EXECUTOR_ENV";
+    public static final String EXECUTOR_WORK_DIR_PROPERTY = "citrus.test.distribution.worker.executor.workDir";
+    public static final String EXECUTOR_WORK_DIR_ENV = "CITRUS_DIST_EXECUTOR_WORK_DIR";
+    public static final String EXECUTOR_MEMORY_MB_PROPERTY = "citrus.test.distribution.worker.executor.memoryMb";
+    public static final String EXECUTOR_MEMORY_MB_ENV = "CITRUS_DIST_EXECUTOR_MEMORY_MB";
+    public static final String EXECUTOR_PIDS_LIMIT_PROPERTY = "citrus.test.distribution.worker.executor.pidsLimit";
+    public static final String EXECUTOR_PIDS_LIMIT_ENV = "CITRUS_DIST_EXECUTOR_PIDS_LIMIT";
+    public static final String EXECUTOR_TMP_MB_PROPERTY = "citrus.test.distribution.worker.executor.tmpMb";
+    public static final String EXECUTOR_TMP_MB_ENV = "CITRUS_DIST_EXECUTOR_TMP_MB";
     public static final String DEVELOCITY_AGENT_CAPABILITIES_ENV = "TEST_DISTRIBUTION_AGENT_CAPABILITIES";
 
     public static final String WORKER_CACHE_DIR_PROPERTY = "citrus.test.distribution.worker.cacheDir";
@@ -654,6 +670,12 @@ public final class DistributionSettings {
                 DEVELOCITY_AGENT_CAPABILITIES_ENV);
     }
 
+    /** Resolves a worker setting: environment variable first, then system property; blank counts as unset. */
+    public static String resolveSetting(Properties properties, Map<String, String> environment,
+                                        String propertyKey, String environmentKey) {
+        return resolveWorkerSetting(properties, environment, propertyKey, environmentKey, null);
+    }
+
     private static String resolveWorkerSetting(Properties properties, Map<String, String> environment,
                                                String propertyKey, String environmentKey, String aliasKey) {
         String value = environment.get(environmentKey);
@@ -934,5 +956,17 @@ public final class DistributionSettings {
             parsed.put(key, value);
         }
         return parsed;
+    }
+
+    /**
+     * Parses a module's capability requirements; blank or {@code none} means no requirements.
+     *
+     * @throws IllegalArgumentException if any entry has an invalid key or value
+     */
+    public static Map<String, String> parseRequires(String raw) {
+        if (raw == null || raw.isBlank() || "none".equals(raw.trim())) {
+            return Map.of();
+        }
+        return parseStrictCapabilitiesCsv(raw);
     }
 }

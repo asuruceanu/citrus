@@ -14,10 +14,11 @@ export function editable(provider) {
   return provider?.version === 1 && !provider.fields.some(f => f.required && !supported.has(f.control));
 }
 
-export function draftBinding(provider, stored = {}) {
+export function draftBinding(provider, stored = {}, capabilities = {}) {
   const config = stored.configuration || {};
   return {
-    providerId: provider?.id || config.providerId || '', runnerProfile: config.runnerProfile || Object.keys(provider?.profiles || {})[0] || '',
+    providerId: provider?.id || config.providerId || '',
+    capabilities: {...(config.capabilities || capabilities)},
     settings: Object.fromEntries((provider?.fields || []).map(f => [f.key, config.settings?.[f.key] ?? f.defaultValue ?? ''])),
     maxSlotsPerWorker: Number(config.settings?.maxSlotsPerWorker ?? 1),
     maxConcurrentWorkers: config.maxConcurrentWorkers ?? '', registrationTimeoutMs: config.registrationTimeoutMs ?? 600000,
@@ -25,7 +26,15 @@ export function draftBinding(provider, stored = {}) {
   };
 }
 
-export function editor(state, providers, redraw, check, submit, back, cancel) {
+const capabilityRejections = [/reported by the worker image/, /capability/i];
+
+// The field a coordinator rejection of a provisioning save belongs to, or null when it concerns the whole configuration.
+export function fieldError(message = '') {
+  if (/^maxSlotsPerWorker must be/.test(message)) return 'maxSlotsPerWorker';
+  return capabilityRejections.some(pattern => pattern.test(message)) ? 'capabilities' : null;
+}
+
+export function editor(state, providers, redraw, check, submit, back, cancel, renderCapabilities) {
   const binding = state.binding;
   const provider = providers.find(p => p.id === binding.providerId);
   const writable = editable(provider);
@@ -38,7 +47,7 @@ export function editor(state, providers, redraw, check, submit, back, cancel) {
     if (hadEvidence) queueMicrotask(redraw);
   };
   function control(key, label, description, render) {
-    const id = 'provisioning-' + key;
+    const id = 'provisioning-' + key.replace(/\./g, '-');
     const error = state.errors?.[key];
     const attrs = {id, name:key, class:'search-input', disabled:!writable, 'data-focus-id':id,
       'aria-invalid':error ? 'true' : undefined, 'aria-describedby':id + (error ? '-error' : '-help')};
@@ -77,16 +86,15 @@ export function editor(state, providers, redraw, check, submit, back, cancel) {
       ${editing ? html`<strong class="provider-identity">${originIcon(identity)} ${provider?.displayName || identity} · On demand</strong>` :
         control('providerId','Provider','Service that starts workers for this pool.',attrs => html`<div class="provider-select">
         ${originIcon(identity)}<select ...${attrs} disabled=${false} onChange=${e => {
-          reset(); state.binding = draftBinding(providers.find(p => p.id === e.target.value)); redraw(); }}>
+          reset(); state.binding = draftBinding(providers.find(p => p.id === e.target.value),
+            {configuration:{capabilities:binding.capabilities}}); redraw(); }}>
           ${providers.map(p => html`<option value=${p.id} selected=${p.id === binding.providerId}>${p.displayName}</option>`)}
         </select></div>`)}
       ${!writable ? html`<p role="status">This provider configuration requires a compatible dashboard.</p>` : null}
       <div class="pool-grid">
       ${initialFields.filter(f => f.control !== 'credential-reference').map(field)}
-      ${control('runnerProfile','Runner profile','Capabilities guaranteed by each worker.', attrs => html`<select ...${attrs}
-        required onChange=${e => { reset(); binding.runnerProfile = e.target.value; }}>
-        ${Object.keys(provider?.profiles || {}).map(p => html`<option selected=${p === binding.runnerProfile}>${p}</option>`)}
-      </select>`)}
+      ${control('capabilities','Worker capabilities','Every worker this pool starts must report these, for example os=linux or team=payments. ' +
+        'The worker image reports jdk and citrus.workspace.* itself. Declare docker when the workers\' launcher provides Docker.', attrs => renderCapabilities(binding, reset, attrs))}
       ${initialFields.filter(f => f.control === 'credential-reference').map(field)}
       </div>
       ${optionalFields.length ? html`<details class="pool-scheduling" open=${state.optionalOpen || optionalFields.some(f => state.errors?.[f.key])}

@@ -71,6 +71,17 @@ done
 [ -n "$mode" ] || usage_error
 [ -z "$shard_pool" ] || [ -z "$session_name" ] || usage_error
 
+# This script decides pass or fail from the XML test reports, because Maven is told to ignore test failures.
+# Options that turn those reports off would make a failing run look successful, so refuse them up front.
+for maven_option in "$@"; do
+    case "$maven_option" in
+        -DdisableXmlReport|-DdisableXmlReport=true)
+            printf '%s\n' "Maven option $maven_option turns off the XML test reports that this script uses to detect failures." >&2
+            exit 1
+            ;;
+    esac
+done
+
 script_dir=$(CDPATH= cd "$(dirname "$0")" && pwd -P)
 cd "$script_dir"
 project_name=${COMPOSE_PROJECT_NAME:-citrus-test-distribution}
@@ -92,7 +103,7 @@ maven() {
     maven_base=$1
     shift
     MAVEN_BASEDIR="$maven_base" ./mvnw -B -ntp \
-        "-Dmaven.repo.local=$local_repo" "-Dmaven.repo.local.tail=$HOME/.m2/repository" "$@"
+        "-Dmaven.repo.local=$local_repo" "$@"
 }
 
 version=$(maven "$repo_dir" -q -N help:evaluate -Dexpression=project.version -DforceStdout -Dstyle.color=never)
@@ -129,12 +140,44 @@ awk -v version="$version" -v artifact="$extension_id" '
     { print }
 ' .mvn/extensions.xml > "$settings_dir/.mvn/extensions.xml"
 
+# Test failures do not stop Maven, so a failing unit test no longer skips its module's integration tests.
+# The test reports written during this run decide whether a test failed. A crashed test JVM still fails Maven.
+run_started="$settings_dir/run-started"
+: > "$run_started"
+failed_test_reports() {
+    # Write the list to a file so that errors from find are not hidden inside a pipe.
+    report_list="$settings_dir/test-reports.list"
+    find "$repo_dir" -name node_modules -prune -o -type f \( -path '*/target/surefire-reports/TEST-*.xml' \
+        -o -path '*/target/failsafe-reports/TEST-*.xml' \) -newer "$run_started" -print > "$report_list" || return 2
+    while IFS= read -r report; do
+        if grep -qE '<testsuite [^>]*(failures|errors)="[1-9]' "$report"; then
+            printf '%s\n' "$report"
+        elif [ "$?" -ne 1 ]; then
+            return 2  # grep status 1 means "no failures"; any other status is a read error
+        fi
+    done < "$report_list"
+    return 0
+}
+report_test_failures() {
+    if ! failed=$(failed_test_reports); then
+        printf '%s\n' 'Could not read the test reports, so the test result is unknown.' >&2
+        return 1
+    fi
+    if [ -n "$failed" ]; then
+        printf '%s\n' 'Tests failed. See these reports:' "$failed" >&2
+        return 1
+    fi
+}
+
 if [ -n "$shard_pool" ]; then
+    status=0
     MAVEN_BASEDIR="$settings_dir" python3 .github/scripts/test-shards.py --launch-managed "$shard_pool" \
-        -B -ntp --fail-at-end verify "-Dmaven.repo.local=$local_repo" "-Dmaven.repo.local.tail=$HOME/.m2/repository" \
+        -B -ntp --fail-at-end verify "-Dmaven.repo.local=$local_repo" -Dmaven.source.skip=true -Dmaven.javadoc.skip=true \
+        -Dmaven.test.failure.ignore=true \
         "-Dcitrus.test.distribution.coordinatorUrl=$coordinator_url" -Dcitrus.test.distribution.fallbackLocal=false \
-        -Dcitrus.test.distribution.minRemoteDurationMs=0 -Dcitrus.test.distribution.minRemoteColdUnits=0 "$@"
-    exit $?
+        -Dcitrus.test.distribution.minRemoteDurationMs=0 -Dcitrus.test.distribution.minRemoteColdUnits=0 "$@" || status=$?
+    report_test_failures || exit 1
+    exit $status
 fi
 
 if [ -n "$selector" ]; then
@@ -148,12 +191,14 @@ fi
 # Maven's fail-never mode visits downstream projects, but suppresses its failure exit code.
 # Preserve both the live console output and the reactor outcome.
 verify_log="$settings_dir/verify.log"
-{ maven "$settings_dir" --fail-never -Dstyle.color=never verify \
+{ maven "$settings_dir" --fail-never -Dstyle.color=never verify -Dmaven.source.skip=true -Dmaven.javadoc.skip=true \
+    -Dmaven.test.failure.ignore=true \
     -Dcitrus.test.distribution.enabled=true \
     "-Dcitrus.test.distribution.coordinatorUrl=$coordinator_url" \
     -Dcitrus.test.distribution.fallbackLocal=false \
     -Dcitrus.test.distribution.minRemoteDurationMs=0 \
     -Dcitrus.test.distribution.minRemoteColdUnits=0 "$@" || echo failed > "$settings_dir/maven-failed"; } | tee "$verify_log"
+report_test_failures || exit 1
 if [ -f "$settings_dir/maven-failed" ] || grep -Fqx '[INFO] Build failures were ignored.' "$verify_log" ||
     grep -Fqx '[INFO] BUILD FAILURE' "$verify_log" || ! grep -Fqx '[INFO] BUILD SUCCESS' "$verify_log"; then
     exit 1

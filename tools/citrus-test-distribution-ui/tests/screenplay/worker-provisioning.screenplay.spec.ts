@@ -114,6 +114,9 @@ it('creates a pool on demand, preserves the draft across Back and checks both in
   await it.expect(page.getByRole('radio',{name:/Independently managed/})).toBeChecked();
   await it.expect(page.getByLabel('Split-ahead headroom')).toBeHidden();
   await page.getByRole('radio',{name:/On demand/}).check();
+  await page.getByText('Scheduling options',{exact:true}).click();
+  await it.expect(page.getByLabel('Split-ahead headroom')).toBeVisible();
+  await it.expect(page.getByRole('textbox',{name:'Mandatory capabilities'})).toHaveCount(0);
   await page.getByRole('button',{name:/Continue to provider/}).click();
   await page.getByRole('combobox',{name:'Provider',exact:true}).selectOption('github-actions');
   await it.expect(page.getByRole('textbox',{name:'Credential reference',exact:true})).toBeVisible();
@@ -149,11 +152,38 @@ it('creates a pool on demand, preserves the draft across Back and checks both in
   await page.getByRole('spinbutton',{name:'Maximum concurrent workers',exact:true}).fill('3');
   await page.getByRole('button',{name:'Check configuration'}).click();
   await it.expect(page.getByText('Configuration verified.')).toBeVisible();
+  const capabilities = page.getByRole('textbox',{name:'Worker capabilities',exact:true});
+  await capabilities.fill('docker');
+  await capabilities.press('Enter');
+  await it.expect(page.getByRole('combobox',{name:'Docker for tests',exact:true})).toHaveCount(0);
+  await it.expect(page.getByText('Test sandbox',{exact:true})).toHaveCount(0);
+  await it.expect(page.locator('#provisioning-capabilities-help')).toContainText("Declare docker when the workers' launcher provides Docker.");
+  await page.getByRole('button',{name:'Check configuration'}).click();
+  await it.expect(page.getByText('Configuration verified.')).toBeVisible();
+  await it.expect(page.locator('#provisioning-capabilities-error')).toHaveCount(0);
+  await capabilities.fill('jdk=21');
+  await capabilities.press('Enter');
+  await page.getByRole('button',{name:'Create pool',exact:true}).click();
+  await it.expect(page.locator('#provisioning-capabilities-error'))
+    .toHaveText('jdk and citrus.workspace.* are reported by the worker image; remove jdk');
+  await it.expect(capabilities).toHaveAttribute('aria-invalid','true');
+  await page.getByRole('button',{name:'Remove jdk=21'}).click();
   await page.getByRole('button',{name:'Create pool',exact:true}).click();
   const row = page.getByRole('row').filter({hasText:'Integration workers'});
   await it.expect(row).toBeVisible();
   await row.getByRole('button',{name:'Manage'}).click();
+  await it.expect(page.getByRole('list',{name:'Mandatory capabilities'}).getByText('docker=true')).toBeVisible();
+  await it.expect(page.getByText("Edit in the pool's provisioning settings.")).toBeVisible();
+  await page.getByLabel('Display name').fill('Integration workers renamed');
+  const renamed = page.waitForResponse(response => response.request().method() === 'PUT'
+    && /\/api\/v1\/agent-pools\/[^/]+$/.test(new URL(response.url()).pathname));
+  await page.getByRole('button',{name:'Save',exact:true}).click();
+  it.expect((await renamed).status()).toBe(200);
+  await page.reload();
+  await it.expect(page.getByLabel('Display name')).toHaveValue('Integration workers renamed');
+  await it.expect(page.getByRole('list',{name:'Mandatory capabilities'}).getByRole('listitem')).toHaveText(['docker=true']);
   await page.getByRole('button',{name:'Configure provisioning'}).click();
+  await it.expect(page.getByRole('combobox',{name:'Docker for tests',exact:true})).toHaveCount(0);
   await it.expect(page.getByRole('spinbutton',{name:'Maximum concurrent workers',exact:true})).toHaveValue('3');
   await it.expect(slots).toHaveValue('2');
   await it.expect(page.getByRole('combobox',{name:'Provider',exact:true})).toHaveCount(0);

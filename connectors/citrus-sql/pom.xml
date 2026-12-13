@@ -12,6 +12,11 @@
   <artifactId>citrus-sql</artifactId>
   <name>Citrus :: Connectors :: SQL</name>
 
+  <properties>
+    <!-- Citrus Test Distribution: the tests start a PostgreSQL container, so remote workers must offer Docker. -->
+    <citrus.test.distribution.requires>docker</citrus.test.distribution.requires>
+  </properties>
+
   <dependencies>
     <dependency>
       <groupId>org.citrusframework</groupId>

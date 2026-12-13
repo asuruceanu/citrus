@@ -162,7 +162,8 @@ public final class DistributionWorkerClient implements AutoCloseable {
         try {
             blobs = new CoordinatorBlobClient(config, cache);
             if (config.hosted() != null) {
-                hostedRunner = new HostedPartitionRunner(config.hosted().exchange(), config.hosted().image(), cache, blobs);
+                hostedRunner = new HostedPartitionRunner(config.hosted().exchange(), config.hosted().image(), cache, blobs,
+                        config.executorOptions());
             }
             inProcessRunner = new IsolatedPartitionRunner(config, cache, blobs);
             forkedRunner = new ForkedPartitionRunner(config, cache, blobs, (assignment, preparation) ->
@@ -297,7 +298,18 @@ public final class DistributionWorkerClient implements AutoCloseable {
                     forked.killActiveForks();
                 }
             } finally {
-                closeResources();
+                try {
+                    HostedPartitionRunner hosted;
+                    synchronized (this) {
+                        hosted = hostedRunner;
+                    }
+                    if (hosted != null) {
+                        // A short grace for pending partition work removals; they never hold the shutdown longer.
+                        hosted.close();
+                    }
+                } finally {
+                    closeResources();
+                }
             }
         }
     }

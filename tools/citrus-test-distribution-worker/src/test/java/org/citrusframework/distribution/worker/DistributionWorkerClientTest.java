@@ -37,6 +37,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
@@ -140,7 +141,7 @@ class DistributionWorkerClientTest {
 
     @Test
     void plainHttpRefusedByTheCoordinatorIsRetriedNotRejected() throws Exception {
-        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        var attempts = new AtomicInteger();
         var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/ws/v1/worker", exchange -> {
             attempts.incrementAndGet();
@@ -482,6 +483,31 @@ class DistributionWorkerClientTest {
                 assertThat(worker.acceptsTestOutput()).isTrue();
                 assertThat(DistributionWorkerClient.forCoordinator(List.of(failed), true))
                         .singleElement().satisfies(e -> assertThat(e.output()).isEqualTo(output));
+            }
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void hostedWorkerRegistersItsDeclaredCapabilities() throws Exception {
+        try (var peer = new WorkerPeer()) {
+            Path directory = Files.createDirectories(tempDir.resolve("hosted"));
+            var hosted = new DistributionWorkerConfig.Hosted("r-1", "session", "registration", "reconnect", "pool1",
+                    "key1", "test-key", "ghcr.io/fixture/ctd-worker@sha256:" + "0".repeat(64),
+                    directory.resolve("exchange"));
+            Path bootstrap = Files.writeString(directory.resolve("bootstrap.json"), DistributionJson.toJson(hosted));
+            var config = new DistributionWorkerConfig.Builder(new Properties(), Map.of(
+                    "CITRUS_DIST_HOSTED_BOOTSTRAP", bootstrap.toString(),
+                    "CITRUS_DIST_WORKER_CAPABILITIES", "docker,team=payments",
+                    "CITRUS_DIST_EXECUTOR_MEMORY_MB", "6144")).reconnectDelayMs(50).cacheDir(directory.resolve("cache"))
+                    .coordinatorUrl("https://127.0.0.1:" + peer.server.actualPort()).build();
+            try (var worker = new DistributionWorkerClient(config)) {
+                worker.start();
+                peer.nextSocket();
+                var register = peer.nextMessage(WorkerWsMessage.WORKER_REGISTER);
+                assertThat((Map<String, Object>) register.payload().get("capabilities"))
+                        .containsEntry("docker", "true").containsEntry("team", "payments")
+                        .containsEntry("memoryMb", "6144").containsEntry("citrus-worker", "true");
             }
         }
     }

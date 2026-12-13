@@ -20,6 +20,8 @@ import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.file.Paths;
 import java.util.List;
+import java.util.Map;
+import java.util.Properties;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -71,9 +73,17 @@ public final class DistributionWorkerMain {
     }
 
     static int run(String[] args, PrintStream out) {
+        return run(args, out, System.getProperties(), System.getenv());
+    }
+
+    /**
+     * Runs the worker with the given settings. An invalid option or setting, such as an invalid executor option of a
+     * hosted worker, stops it with status 1 before it connects to the coordinator.
+     */
+    static int run(String[] args, PrintStream out, Properties properties, Map<String, String> environment) {
         CommandLine commandLine;
         try {
-            commandLine = parse(args);
+            commandLine = parse(args, properties, environment);
         } catch (IllegalArgumentException e) {
             out.println("Invalid Citrus Test Distribution Worker options: " + e.getMessage());
             out.print(usage());
@@ -93,6 +103,10 @@ public final class DistributionWorkerMain {
      * @throws IllegalArgumentException on invalid options or an invalid resulting worker configuration
      */
     static CommandLine parse(String[] args) {
+        return parse(args, System.getProperties(), System.getenv());
+    }
+
+    private static CommandLine parse(String[] args, Properties properties, Map<String, String> environment) {
         WorkerCacheCliOptions.Result cache = WorkerCacheCliOptions.parse(List.of(args), OPTIONS.valueOptionTokens());
         CommandLineOptions.Parsed parsed = OPTIONS.parse(cache.remainingArgs());
         if (parsed.flag("help")) {
@@ -102,7 +116,7 @@ public final class DistributionWorkerMain {
         String coordinatorUrl = parsed.value("coordinator-url");
         String effectiveUrl = coordinatorUrl != null && !coordinatorUrl.isBlank()
                 ? coordinatorUrl : DistributionSettings.resolveCoordinatorUrl(DEFAULT_COORDINATOR_URL);
-        DistributionWorkerConfig.Builder builder = DistributionWorkerConfig.builder()
+        DistributionWorkerConfig.Builder builder = new DistributionWorkerConfig.Builder(properties, environment)
                 .coordinatorUrl(effectiveUrl)
                 .poolId(parsed.value("pool"))
                 .registrationKeyId(parsed.value("registration-key-id"))

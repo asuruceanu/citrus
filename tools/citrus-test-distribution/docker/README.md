@@ -61,6 +61,10 @@ Before rolling back to a coordinator that predates two-slot reservations, set th
 
 From a private operator client issue a registration key for this pool. Install its three fields in the protected environment secret `CTD_POOL_KEY` as a single JSON object with keys `poolId`, `keyId` and `secret`. Save only the expected key ID in the pool configuration. For rotation, stage the new key, update the environment secret and binding, then retire the prior key after its jobs drain. Keep old App aliases available until every reservation using their revisions is terminal. If a job's state cannot be verified, restore the original alias's access to the repository and workflow. The reservation occupies capacity until the coordinator can verify the outcome.
 
+## Docker for tests on hosted workers
+
+The worker image ships no Docker engine. A launcher that wants Docker for tests provides it and sets the `CITRUS_DIST_EXECUTOR_*` options for the executor (see the [manual](../../citrus-test-distribution-manual/src/main/asciidoc/index.adoc)).
+
 ## Coordinator
 
 The coordinator receives test submissions from host Maven builds, schedules partitions on the workers,
@@ -74,7 +78,7 @@ the coordinator's status. The `/api/v1/workers` endpoint lists registered worker
 
 ## Workers
 
-Compose registers the eight replicas in the **Local Docker** worker pool. A one-time service
+Compose registers the four replicas in the **Local Docker** worker pool. A one-time service
 runs before the workers start and reuses the pool and its active registration key on later
 starts. The key is stored in the project’s `pool-registration` volume, mounted read-only by
 the workers. The Overview summarizes pool capacity, and Workers lists each replica and its slots.
@@ -95,8 +99,8 @@ copies and starts its own test JVM. A different input set, such as the Failsafe 
 JARs still use the slot's cache. The waterfall shows one **Inputs** lane per worker and measures each partition's
 wait for shared inputs. **Other startup** estimates the remaining time before its first test.
 
-Compose uses the replica number as the registered ID (`worker-1` through `worker-8` by default). A replacement worker registers under the same ID and starts with a fresh cache. Use `CITRUS_DIST_WORKERS` to resize the pool and
-`CITRUS_DIST_WORKER_CAPABILITIES` to advertise tags required by your tests.
+Compose uses the replica number as the registered ID (`worker-1` through `worker-4` by default). A replacement worker registers under the same ID and starts with a fresh cache. Use `CITRUS_DIST_WORKERS` to resize the pool and
+`CITRUS_DIST_WORKER_EXTRA_CAPABILITIES` to advertise more tags required by your tests. Every worker always keeps `docker=true`, even if an extra tag sets `docker` to another value.
 
 ### Add a worker during a run
 
@@ -111,7 +115,7 @@ coordinator restart, extra batches restored from the database cannot be taken by
 restart until the initial batches of the submission have finished. Then add one worker by hand:
 
 ```sh
-docker compose -f tools/citrus-test-distribution/docker/compose.yaml up -d --no-recreate --scale worker=9 worker
+docker compose -f tools/citrus-test-distribution/docker/compose.yaml up -d --no-recreate --scale worker=5 worker
 ```
 
 `--no-recreate` keeps the running replicas untouched, and the new replica takes the next free number.
@@ -201,9 +205,9 @@ from that module. To let two independent modules build and submit tests concurre
 MAVEN_CONFIG='-T 2' ./tools/citrus-test-distribution/docker/run-tests.sh -all
 ```
 
-Verification attempts downstream modules after a test failure and the script exits with a failure if Maven reports a failed build. A missing prerequisite can still prevent a module from building. Individual tests retain their configured skip conditions.
+Verification attempts downstream modules after a test failure, and a failing unit test no longer skips its module's integration tests (`-Dmaven.test.failure.ignore=true`). The script exits with a failure, listing the test reports, if any test report written during the run shows a failure or error, or if Maven reports a failed build. A missing prerequisite can still prevent a module from building. Individual tests retain their configured skip conditions.
 
-Maven still waits for module dependencies. All eight local worker containers share the CPU and
+Maven still waits for module dependencies. All four local worker containers share the CPU and
 memory assigned to Rancher Desktop.
 
 The script builds the Maven distribution extension and prerequisites with tests skipped and uses a
@@ -244,14 +248,14 @@ stop, and cleanup when you select a project name.
 | `CITRUS_DIST_WORKER_HANDSHAKE_TIMEOUT_MS` | `90000` | Time allowed for a forked test JVM to connect to its worker during startup. |
 | `CITRUS_DIST_WORKER_JAVA_OPTS` | Empty | JVM options for the worker JVM, for example `-Xmx2g`. Split on whitespace; quoting is not supported. Applies to both slot JVMs. Only the primary receives command-line JDWP options. Forked test JVMs have separate options. |
 | `CITRUS_DIST_WORKER_MAX_SLOTS` | `1` | Fallback for independently managed pools using **Use worker setting**. Set to `2` to allow a second concurrent partition. |
-| `CITRUS_DIST_WORKERS` | `8` | Sets the number of worker replicas. |
+| `CITRUS_DIST_WORKERS` | `4` | Sets the number of worker replicas. |
 | `CITRUS_DIST_WORKER_DRAIN_TIMEOUT` | `10m` | How long a worker waits for its running batch after `SIGTERM` or a drain. Same duration format as `stop_grace_period` (`90s`, `1.5m`, `1h30m`). Use at least 2 minutes. Also the container stop grace period. |
 | `CITRUS_DIST_JDBC_PASSWORD` | `citrus` | Sets the initial PostgreSQL password and the coordinator's JDBC password. Configure it before creating the database volume. To change it later, update the PostgreSQL role as well. |
 | `CITRUS_DIST_AUDIT_RETENTION_DAYS` | 90 | Days to retain authentication and administration audit events. |
 | `CITRUS_DIST_ENCRYPTION_KEY` | Empty | Coordinator-only AES-256-GCM key for the saved GitHub client secret. |
 | `CITRUS_DIST_DOCKER_GID` | Detected by `start.sh` | Group that can access the Docker engine socket. |
 | `CITRUS_DIST_DOCKER_SOCKET` | `/var/run/docker.sock` | Absolute socket path on the engine host. For Rancher Desktop, use the path inside its Linux VM. |
-| `CITRUS_DIST_WORKER_CAPABILITIES` | `docker=true` | Sets comma-separated capability tags to each worker, for example `suite=local`. |
+| `CITRUS_DIST_WORKER_EXTRA_CAPABILITIES` | Empty | Comma-separated capability tags added to each worker next to the built-in `docker=true`, for example `suite=local`. |
 | `CITRUS_DIST_COORDINATOR_URL` | Published Compose address | Overrides the coordinator URL used by `run-tests.sh`. |
 
 For GitHub, generate 32 random bytes with `openssl rand -base64 32`, prefix the value with `base64:`,
@@ -322,13 +326,15 @@ The Dockerfile uses these flags while building the images.
 | Property | Effect |
 | --- | --- |
 | `-DskipTests` | Skips test execution during packaging. The test runner also uses this for prerequisites. |
-| `-Dmaven.source.skip=true` | Skips source JAR generation. |
-| `-Dmaven.javadoc.skip=true` | Skips Javadoc JAR generation. |
+| `-Dmaven.source.skip=true` | Skips source JAR generation. The test runner also skips it during test runs. |
+| `-Dmaven.javadoc.skip=true` | Skips Javadoc JAR generation. The test runner also skips it during test runs. |
 | `-DincludeScope=runtime` | In the `playwright-cli` stage, copies the runtime dependencies of `connectors/citrus-playwright`. |
 | `-DoutputDirectory=/opt/playwright-cli` | Places them where the worker stage runs the Playwright CLI to install Chromium. They are not copied into the image. |
 
-The runner uses `-Dmaven.repo.local=<directory>` for its checkout-local repository and
-`-Dmaven.repo.local.tail=<directory>` to reuse dependencies from the usual host Maven cache. It uses
+The runner uses `-Dmaven.repo.local=<directory>` for its checkout-local repository. Its test run does not
+fall back to the host Maven cache, because the build loads the Mockito agent from that repository, so the
+first run downloads the test dependencies into it. Installing the extension's prerequisites still uses
+`-Dmaven.repo.local.tail=<directory>` to reuse dependencies from the host Maven cache. The runner uses
 `-Dexpression=project.version`, `-DforceStdout`, and `-Dstyle.color=never` when reading the checkout's
 Maven version for the temporary extension descriptor.
 

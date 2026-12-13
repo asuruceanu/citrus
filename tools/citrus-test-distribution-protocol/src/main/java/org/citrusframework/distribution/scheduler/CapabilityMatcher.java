@@ -17,7 +17,9 @@
 package org.citrusframework.distribution.scheduler;
 
 import java.lang.reflect.Method;
+import java.util.Collection;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -116,11 +118,69 @@ public final class CapabilityMatcher {
     }
 
     /** Capabilities every worker reports about its own runtime, rather than ones a pool owner vouches for. */
-    static boolean isWorkerReported(String key) {
+    public static boolean isWorkerReported(String key) {
         return key != null && ("jdk".equals(key) || key.startsWith(WORKSPACE_CAPABILITY_PREFIX));
     }
 
     private static final String WORKSPACE_CAPABILITY_PREFIX = "citrus.workspace.";
+
+    /** The worker-reported entries of the given capabilities. */
+    public static Map<String, String> builtIns(Map<String, String> capabilities) {
+        Map<String, String> builtIns = new LinkedHashMap<>();
+        if (capabilities != null) {
+            capabilities.forEach((key, value) -> {
+                if (isWorkerReported(key)) {
+                    builtIns.put(key, value);
+                }
+            });
+        }
+        return builtIns;
+    }
+
+    /**
+     * Whether a managed pool may run work with these requirements. Declared keys are compared with the declaration;
+     * built-in keys that are not declared are skipped while no worker has reported them yet
+     * ({@code observedBuiltIns == null}) and compared with the observed values afterwards; anything else is unmet.
+     */
+    public static boolean matchesManaged(Map<String, String> required, Map<String, String> declared,
+                                         Map<String, String> observedBuiltIns) {
+        return matchesManagedRuntimes(required, declared, observedBuiltIns == null ? null : List.of(observedBuiltIns));
+    }
+
+    /**
+     * Like {@link #matchesManaged(Map, Map, Map)}, for a revision whose workers report different built-ins, such as
+     * during a rolling update of the worker image. The undeclared built-in requirements must all be met by one of the
+     * observed runtimes, because one worker runs the work; {@code null} skips them while no worker has reported any.
+     */
+    public static boolean matchesManagedRuntimes(Map<String, String> required, Map<String, String> declared,
+                                                 Collection<Map<String, String>> observedRuntimes) {
+        if (required == null || required.isEmpty()) {
+            return true;
+        }
+        Map<String, String> builtIns = new LinkedHashMap<>();
+        for (Map.Entry<String, String> entry : required.entrySet()) {
+            String key = entry.getKey();
+            String declaredValue = declared == null ? null : declared.get(key);
+            if (declaredValue != null) {
+                if (!matchesRequirement(key, entry.getValue(), declaredValue)) {
+                    return false;
+                }
+            } else if (isWorkerReported(key)) {
+                builtIns.put(key, entry.getValue());
+            } else {
+                return false;
+            }
+        }
+        if (builtIns.isEmpty() || observedRuntimes == null) {
+            return true;
+        }
+        for (Map<String, String> runtime : observedRuntimes) {
+            if (matches(builtIns, runtime)) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     public static boolean matches(Map<String, String> requiredCapabilities, Map<String, String> workerCapabilities) {
         if (requiredCapabilities == null || requiredCapabilities.isEmpty()) {

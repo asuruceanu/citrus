@@ -592,6 +592,8 @@ select:disabled { opacity: 0.65; cursor: not-allowed; }
 @supports (appearance: base-select) {
   @media (hover: hover) and (pointer: fine) and (forced-colors: none) {
     select, select::picker(select) { appearance: base-select; }
+    /* A base-select lays out as a row: centre the text with the arrow and keep the arrow at the end of wide fields. */
+    select { align-items: center; justify-content: space-between; }
     select::picker-icon {
       content: "";
       width: 6px;
@@ -1897,6 +1899,9 @@ tbody tr.clickable-row:hover {
 }
 
 form.dashboard-actions { align-items: end; }
+/* A text field in an action row gets room to type, as wide as the one-time key field. */
+form.dashboard-actions > .dashboard-label { flex: 0 1 33rem; }
+form.dashboard-actions > .dashboard-label > .search-input { width: 100%; }
 .capability-editor { width: min(24rem, 100%); }
 .capability-editor > .dashboard-actions { margin-top: 6px; }
 .capability-editor .search-input { flex: 1 1 14rem; }
@@ -2231,6 +2236,12 @@ a.brand { color: var(--nav-text); text-decoration: none; }
 .pool-scheduling .pool-grid { margin-top: 16px; }
 .pool-grid .dashboard-label { width: 100%; }
 .pool-grid input, .pool-grid select { max-width: 100%; }
+/* Form dropdowns fit their choices, like the dashboard's other dropdowns; text and number fields keep the column width. */
+.provisioning-fields select.search-input, .dashboard-label > select.search-input {
+  width: fit-content;
+  min-width: min(10rem, 100%);
+  justify-self: start;
+}
 
 .provisioning-fields > .provisioning-control { max-width: 380px; margin-bottom: 16px; }
 .provisioning-control { min-width: 0; }

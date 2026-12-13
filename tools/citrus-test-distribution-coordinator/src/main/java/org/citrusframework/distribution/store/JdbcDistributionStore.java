@@ -374,7 +374,8 @@ public class JdbcDistributionStore implements DistributionStore {
                 .validateOnMigrate(true)
                 .placeholders(Map.of("longTextType", resolveLongTextType(jdbcUrl),
                         "failureOutputType", resolveBinaryType(jdbcUrl),
-                        "postgresOnly", dialect == UpsertStatement.Dialect.POSTGRESQL ? "" : "-- "))
+                        "postgresOnly", dialect == UpsertStatement.Dialect.POSTGRESQL ? "" : "-- ",
+                        "hsqldbOnly", dialect == UpsertStatement.Dialect.HSQLDB ? "" : "-- "))
                 .load()
                 .migrate();
 

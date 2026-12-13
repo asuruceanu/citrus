@@ -2765,6 +2765,32 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void rejectsWorkThatNoSelfManagedPoolOffersInsteadOfWaiting() {
+        var pool = coordinator.createAgentPool("Local Docker", JDK, true, null);
+        var key = pool.generatedKey();
+        var reporting = new java.util.HashMap<>(JDK);
+        reporting.put("docker", "true");
+        var worker = new Worker("docker-worker");
+        coordinator.registerBoundWorker(worker.connectionId,
+                coordinator.verifyWorkerUpgrade(pool.pool().poolId(), key.metadata().keyId(), key.secretKey()).orElseThrow(),
+                new WorkerRegisterPayload("docker-worker", "host", reporting), worker.received::add, () -> {});
+        String session = newSession(1);
+
+        // The worker reports docker, but its pool does not offer it, so no worker may take the work.
+        assertThatThrownBy(() -> demand(session, "needs-docker", Map.of("docker", "true", "jdk", "21")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("UNSATISFIABLE_POOL_CAPABILITIES: no worker pool offers docker=true");
+        assertThat(store.listPartitions(session)).isEmpty();
+        assertThat(worker.assignments()).isEmpty();
+
+        var declared = new java.util.HashMap<>(JDK);
+        declared.put("docker", "true");
+        coordinator.updateAgentPool(pool.pool().poolId(), "Local Docker", declared);
+        demand(session, "needs-docker", Map.of("docker", "true", "jdk", "21"));
+        assertThat(worker.assignments()).hasSize(1);
+    }
+
+    @Test
     void connectionTransfersStayWithTheirAssignedRunAndStopAtGraceDeadline() {
         var now = useControlledClock(true);
         var pool = coordinator.createAgentPool("assigned", JDK, true, null);
@@ -2984,8 +3010,11 @@ class SessionCoordinatorTest {
         var worker = join("w", plain.pool().poolId(), plain.generatedKey().secretKey(),
                 Map.of("jdk", "25", "docker", "true", "citrus.workspace.v1", "true", "citrus.workspace.jvm-layout.v1", "true"));
         String session = newSession(1);
-        demand(session, "docker", Map.of("jdk", ">=21", "docker", "true"));
-        assertThat(worker.assignments()).as("docker is not declared by the pool").isEmpty();
+        assertThatThrownBy(() -> demand(session, "docker", Map.of("jdk", ">=21", "docker", "true")))
+                .as("docker is not declared by the pool")
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("UNSATISFIABLE_POOL_CAPABILITIES: no worker pool offers docker=true");
+        assertThat(worker.assignments()).isEmpty();
         demand(session, "forked", Map.of("jdk", ">=21", "citrus.workspace.jvm-layout.v1", "true"));
         assertThat(worker.lastAssignment().workUnits().getFirst().key()).isEqualTo("forked");
     }
@@ -3010,7 +3039,11 @@ class SessionCoordinatorTest {
         var next = join("y", low.pool().poolId(), low.generatedKey().secretKey(), JDK);
         var fallback = join("a", null, null, JDK);
         String session = newSession(1);
-        demand(session, "docker", DOCKER);
+        // The preferred worker reports docker, but no pool declares it, so the work is refused instead of waiting.
+        assertThatThrownBy(() -> demand(session, "docker", DOCKER))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("UNSATISFIABLE_POOL_CAPABILITIES: no worker pool offers docker=true");
+        assertThat(preferred.assignments()).isEmpty();
         demand(session, "first", JDK);
         assertThat(preferred.lastAssignment().workUnits().getFirst().key()).isEqualTo("first");
         demand(session, "second", JDK);
@@ -3018,7 +3051,7 @@ class SessionCoordinatorTest {
         demand(session, "third", JDK);
         assertThat(fallback.lastAssignment().workUnits().getFirst().key()).isEqualTo("third");
         var sample = coordinator.sampleUsageNow();
-        assertThat(sample.activeJobs()).hasSize(2).allSatisfy(j -> assertThat(j.activeSessionIds()).containsExactly(session));
+        assertThat(sample.activeJobs()).hasSize(1).allSatisfy(j -> assertThat(j.activeSessionIds()).containsExactly(session));
         assertThat(coordinator.queryHistoricalUsage("1h", "").series().getLast().activeJobs()).isOne();
         assertThat(coordinator.queryHistoricalUsage("1h", "docker").series().getLast().connected()).isZero();
     }
@@ -3585,9 +3618,18 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void readsRevisionStoredBeforeTheUpgrade() {
+        var stored = DistributionJson.fromJson("""
+                {"providerId":"github-actions","runnerProfile":"linux-jdk21","profileVersion":2,"capabilities":{"os":"linux","jdk":"21","citrus.workspace.v1":"true"},"settings":{"maxSlotsPerWorker":"2"},"maxConcurrentWorkers":3,"registrationTimeoutMs":600000,"testSandbox":{"docker":"isolated"}}
+                """, JdbcWorkerReservationStore.Configuration.class);
+        assertThat(stored.maxSlotsPerWorker()).isEqualTo(2);
+        assertThat(stored.capabilities()).containsEntry("jdk", "21");
+    }
+
+    @Test
     void managedLptPlansTwoSlotsPerRunnerAndKeepsIsolatedGroupsAtRunnerWidth() {
         store.insertAgentPool(new AgentPoolRecord("pool", "Managed", Map.of(), 1, 1, 1), null,
-                new JdbcWorkerReservationStore.Configuration("example-provider", "small", 1, Map.of(),
+                new JdbcWorkerReservationStore.Configuration("example-provider", Map.of(),
                         Map.of("maxSlotsPerWorker", "2"), 1, 600_000));
         String session = coordinator.createSession(new CreateSessionRequest("project", "main", "abc", List.of(), 0, 1)).sessionId();
         long now = fixtureClock.get();
@@ -3653,9 +3695,76 @@ class SessionCoordinatorTest {
         verifySiblingPlacement();
     }
 
+    /** Reports the sign-in token expiry the test sets, so the window cap can be exercised. */
+    public static final class ExpiringIdentityProvisioner extends FakeWorkerProvisioner {
+        static final AtomicLong TOKEN_EXPIRES_AT = new AtomicLong();
+
+        @Override
+        public java.util.Optional<Identity> verifyIdentity(WorkerReservation.Lookup lookup, String assertion) {
+            return super.verifyIdentity(lookup, assertion).map(identity -> new Identity(identity.handle(),
+                    identity.attempt(), Instant.ofEpochMilli(TOKEN_EXPIRES_AT.get())));
+        }
+    }
+
+    @Test
+    void identityReceiptCarriesOnlySessionCredentialAndSlots() throws Exception {
+        var receipt = exchangeIdentity(fixtureClock.get() + 600_000).receipt();
+        assertThat(receipt).containsOnlyKeys("sessionId", "registrationCredential", "maxSlotsPerWorker");
+        assertThat(receipt).containsEntry("maxSlotsPerWorker", "1");
+    }
+
+    @Test
+    void registrationCredentialLivesAMinuteOrUntilTheTokenExpires() throws Exception {
+        long now = fixtureClock.get();
+        assertThat(exchangeIdentity(now + 600_000).registrationExpiresAt()).isEqualTo(now + 60_000);
+        assertThat(exchangeIdentity(now + 30_000).registrationExpiresAt()).isEqualTo(now + 30_000);
+    }
+
+    private record Exchanged(Map<String, String> receipt, long registrationExpiresAt) {}
+
+    private Exchanged exchangeIdentity(long tokenExpiresAt) throws Exception {
+        String url = newDatabaseUrl();
+        var local = new JdbcDistributionStore(url, username(), password());
+        local.initialize();
+        var key = AgentPoolRegistry.issueKey("pool", "", 1);
+        local.insertAgentPool(new AgentPoolRecord("pool", "Hosted", Map.of(), 1, 1, 1), key.stored(),
+                new JdbcWorkerReservationStore.Configuration("fake", Map.of("os", "linux", "docker", "true", "team", "payments"),
+                        Map.of("registrationKeyId", key.stored().metadata().keyId()), 1, 600_000));
+        var services = java.nio.file.Files.createDirectories(tempDir.resolve("window-" + UUID.randomUUID()).resolve("META-INF/services"));
+        java.nio.file.Files.writeString(services.resolve("org.citrusframework.distribution.provisioning.WorkerProvisioner"),
+                ExpiringIdentityProvisioner.class.getName());
+        ExpiringIdentityProvisioner.TOKEN_EXPIRES_AT.set(tokenExpiresAt);
+        try (var loader = new java.net.URLClassLoader(new java.net.URL[]{services.getParent().getParent().toUri().toURL()},
+                getClass().getClassLoader())) {
+            var config = DistributionCoordinatorConfig.builder().clock(fixtureClock::get)
+                    .poolUseGrants(Map.of("pool", Set.of("launcher"))).build();
+            var exchanging = new SessionCoordinator(config, local, new CoordinatorEventStreamHub(local),
+                    WorkerProvisionerRegistry.load(loader));
+            createdCoordinators.add(exchanging);
+            createdStores.add(local);
+            String session = exchanging.createSession(new CreateSessionRequest("citrus", "main", "abc", List.of(), 1, 1)).sessionId();
+            long now = fixtureClock.get();
+            var ledger = local.workerReservations();
+            ledger.bindSession(session, "pool", 1, "launcher", "verifier", now + 60_000, now);
+            local.provisioningAudit().open("operation", "pool", session, "launcher", "DEMAND", now);
+            assertThat(ledger.reserve("r", session, "operation", "ACCEPTED", Map.of(), now)).isTrue();
+            assertThat(ledger.claimDispatch("r", now)).isTrue();
+            ledger.observe("r", "queued", new WorkerReservation.Result(WorkerReservation.State.QUEUED, "job", "",
+                    Instant.ofEpochMilli(now)));
+            var receipt = exchanging.exchangeWorkerIdentity(new SessionCoordinator.WorkerBinding("pool", key.stored().metadata().keyId()),
+                    "r", "test-identity-job");
+            try (var conn = java.sql.DriverManager.getConnection(url, username(), password());
+                 var stmt = conn.prepareStatement("SELECT registration_expires_at FROM dist_worker_reservations WHERE reservation_id='r'");
+                 var rows = stmt.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                return new Exchanged(receipt, rows.getLong(1));
+            }
+        }
+    }
+
     private SessionCoordinator.WorkerBinding configureShardPools(int slots) throws Exception {
         var key = AgentPoolRegistry.issueKey("pool", "", 1);
-        var configuration = new JdbcWorkerReservationStore.Configuration("fake", "small", 1, Map.of(), Map.of("maxSlotsPerWorker", Integer.toString(slots)), 1, 600_000);
+        var configuration = new JdbcWorkerReservationStore.Configuration("fake", Map.of(), Map.of("maxSlotsPerWorker", Integer.toString(slots)), 1, 600_000);
         store.insertAgentPool(new AgentPoolRecord("pool", "Workers", Map.of(), 1, 1, 1), key.stored(), configuration);
         store.insertAgentPool(new AgentPoolRecord("second", "Other workers", Map.of(), 1, 1, 1), null, configuration);
         startShardCoordinator();
@@ -3712,7 +3821,7 @@ class SessionCoordinatorTest {
         assertThat(worker.assignments()).isEmpty();
         assertThatThrownBy(() -> demand(camel, "incompatible", Map.of("gpu", "required")))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessage("UNSATISFIABLE_POOL_CAPABILITIES: runner profile small (revision 1) cannot satisfy gpu=required (missing)");
+                .hasMessage("UNSATISFIABLE_POOL_CAPABILITIES: pool revision 1 cannot satisfy gpu=required (missing)");
         assertThat(worker.assignments()).isEmpty();
         for (String history : List.of(endpoints, camel)) {
             var legacy = new CoordinatorEvent(0, "partition.assigned", history, "legacy-" + history, "runner", now,
@@ -3806,7 +3915,7 @@ class SessionCoordinatorTest {
     private SessionCoordinator.WorkerBinding reserveTwoSlotWorker(String session) {
         var key = AgentPoolRegistry.issueKey("pool", "", 1);
         store.insertAgentPool(new AgentPoolRecord("pool", "Managed", Map.of(), 1, 1, 1), key.stored(),
-                new JdbcWorkerReservationStore.Configuration("example-provider", "small", 1, Map.of(),
+                new JdbcWorkerReservationStore.Configuration("example-provider", Map.of(),
                         Map.of("maxSlotsPerWorker", "2"), 1, 600_000));
         long now = fixtureClock.get();
         var ledger = store.workerReservations();
@@ -4075,7 +4184,7 @@ class SessionCoordinatorTest {
         try (var gated = useGatedStore()) {
             var key = AgentPoolRegistry.issueKey("pool", "", 1);
             gated.insertAgentPool(new AgentPoolRecord("pool", "Hosted", Map.of(), 1, 1, 1), key.stored(),
-                    new JdbcWorkerReservationStore.Configuration("github-actions", "small", 1, Map.of(), Map.of(), 1, 600_000));
+                    new JdbcWorkerReservationStore.Configuration("github-actions", Map.of(), Map.of(), 1, 600_000));
             var clock = useControlledClock(false);
             long start = clock.get();
             String session = newSession(1);

@@ -136,6 +136,7 @@ class DistributedLauncherTest {
         System.clearProperty(DistributionSettings.MIN_REMOTE_COLD_UNITS_PROPERTY);
         System.clearProperty(DistributionSettings.OUTPUT_CAPTURE_PROPERTY);
         System.clearProperty("custom.data.dir");
+        System.clearProperty(DistributionSettings.REQUIRES_PROPERTY);
     }
 
     @Test
@@ -978,6 +979,79 @@ class DistributedLauncherTest {
                     .hasMessageContaining("Coordinator HTTP 400 during submitWork")
                     .hasMessageContaining(coordinator.submissionError)
                     .hasCauseInstanceOf(IOException.class);
+        }
+    }
+
+    @Test
+    void moduleRequirementIsAddedToEveryRemoteUnit() throws Exception {
+        try (LogStubCoordinator coordinator = LogStubCoordinator.start(false, null)) {
+            coordinator.configure(tempDir);
+            System.setProperty(DistributionSettings.REQUIRES_PROPERTY, "docker");
+
+            run(RemoteSampleFixture.class, CapabilityFixture.class);
+
+            assertThat(coordinator.submission.get().workUnits()).isNotEmpty()
+                    .allSatisfy(unit -> assertThat(unit.requiredCapabilities()).containsEntry("docker", "true"));
+        }
+    }
+
+    @Test
+    void moduleRequirementDisablesColdLocalPlacement() throws Exception {
+        try (LogStubCoordinator coordinator = LogStubCoordinator.start(false, null)) {
+            coordinator.configure(tempDir);
+            System.setProperty(DistributionSettings.MIN_REMOTE_COLD_UNITS_PROPERTY, "2");
+            RemoteSampleFixture.EXECUTED_ON_LAUNCHER_HOST.set(false);
+
+            // Without a module requirement the lone unit has no history, so it runs on the launcher host.
+            run(RemoteSampleFixture.class);
+            assertThat(RemoteSampleFixture.EXECUTED_ON_LAUNCHER_HOST.get()).isTrue();
+            assertThat(coordinator.submission.get()).isNull();
+
+            // With one it needs a Docker worker, so it is submitted remotely.
+            System.setProperty(DistributionSettings.REQUIRES_PROPERTY, "docker");
+            run(RemoteSampleFixture.class);
+            assertThat(coordinator.submission.get()).isNotNull();
+            assertThat(coordinator.submission.get().workUnits())
+                    .allSatisfy(unit -> assertThat(unit.requiredCapabilities()).containsEntry("docker", "true"));
+        }
+    }
+
+    @Test
+    void moduleRequirementDisablesWarmLocalPlacement() throws Exception {
+        try (LogStubCoordinator coordinator = LogStubCoordinator.start(false, null)) {
+            coordinator.configure(tempDir);
+            System.setProperty(DistributionSettings.MIN_REMOTE_DURATION_MS_PROPERTY, "5000");
+            coordinator.history = Map.of(RemoteSampleFixture.class.getName(), 1L);
+            RemoteSampleFixture.EXECUTED_ON_LAUNCHER_HOST.set(false);
+
+            // Without a module requirement the short recorded duration places the class on the launcher host.
+            run(RemoteSampleFixture.class);
+            assertThat(RemoteSampleFixture.EXECUTED_ON_LAUNCHER_HOST.get()).isTrue();
+            assertThat(coordinator.submission.get()).isNull();
+
+            // With one the same warm class needs a Docker worker, so it is submitted remotely.
+            RemoteSampleFixture.EXECUTED_ON_LAUNCHER_HOST.set(false);
+            System.setProperty(DistributionSettings.REQUIRES_PROPERTY, "docker");
+            run(RemoteSampleFixture.class);
+            assertThat(RemoteSampleFixture.EXECUTED_ON_LAUNCHER_HOST.get()).isFalse();
+            assertThat(coordinator.submission.get()).isNotNull();
+            assertThat(coordinator.submission.get().workUnits()).extracting(WorkUnitSpec::key)
+                    .containsExactly(RemoteSampleFixture.class.getName());
+            assertThat(coordinator.submission.get().workUnits())
+                    .allSatisfy(unit -> assertThat(unit.requiredCapabilities()).containsEntry("docker", "true"));
+        }
+    }
+
+    @Test
+    void unsatisfiableModuleRequirementFailsTheBuildWithTheCoordinatorMessage() throws Exception {
+        try (LogStubCoordinator coordinator = LogStubCoordinator.start(false, null)) {
+            coordinator.configure(tempDir);
+            System.setProperty(DistributionSettings.REQUIRES_PROPERTY, "docker");
+            coordinator.submissionError = "UNSATISFIABLE_POOL_CAPABILITIES: pool revision 3 cannot satisfy docker=true (missing)";
+
+            assertThatThrownBy(() -> run(RemoteSampleFixture.class))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("docker=true (missing)");
         }
     }
 

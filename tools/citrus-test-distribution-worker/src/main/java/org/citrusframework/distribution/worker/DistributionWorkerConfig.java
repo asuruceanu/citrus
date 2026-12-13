@@ -21,12 +21,14 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
+import java.util.Set;
 import java.util.UUID;
 
 import org.citrusframework.distribution.config.DistributionSettings;
@@ -34,6 +36,9 @@ import org.citrusframework.distribution.config.ForkedJvmOptions;
 import org.citrusframework.distribution.config.QuarkusWorkspace;
 import org.citrusframework.distribution.config.DistributionSettings.WorkerCwdCheckMode;
 import org.citrusframework.distribution.config.DistributionSettings.WorkerForkMode;
+import org.citrusframework.distribution.scheduler.CapabilityMatcher;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Configuration for a Citrus Test Distribution worker node.
@@ -41,6 +46,10 @@ import org.citrusframework.distribution.config.DistributionSettings.WorkerForkMo
 public final class DistributionWorkerConfig {
 
     private static final String DEFAULT_VERSION = resolveVersion();
+    private static final Logger LOG = LoggerFactory.getLogger(DistributionWorkerConfig.class);
+
+    /** Capabilities a hosted worker detects on its host; a declared value never overrides them. */
+    private static final Set<String> HOSTED_DETECTED_KEYS = Set.of("os", "arch", "cpuCores", "memoryMb");
 
     record Hosted(String reservationId, String sessionId, String registrationCredential, String reconnectSecret,
                   String poolId, String keyId, String poolSecret, String image, Path exchange) {
@@ -55,6 +64,8 @@ public final class DistributionWorkerConfig {
 
     private final Hosted hosted;
     Hosted hosted() { return hosted; }
+
+    private final ExecutorOptions executorOptions;
 
     private final String workerId;
     private final String hostName;
@@ -76,9 +87,11 @@ public final class DistributionWorkerConfig {
     private final Duration drainTimeout;
     private final List<String> forkJvmArgs;
     private final WorkerCwdCheckMode cwdCheckMode;
+    private final Path forkTempDir;
 
     private DistributionWorkerConfig(Builder builder) {
         this.hosted = builder.hosted;
+        this.executorOptions = builder.executorOptions;
         this.hostName = builder.hostName;
         this.coordinatorUrl = builder.coordinatorUrl;
         this.allowInsecureHttp = builder.allowInsecureHttp;
@@ -103,10 +116,8 @@ public final class DistributionWorkerConfig {
         caps.putIfAbsent(QuarkusWorkspace.CAPABILITY, "true");
         caps.putIfAbsent(ForkedJvmOptions.CAPABILITY, "true");
         caps.putIfAbsent(ForkedJvmOptions.LAYOUT_CAPABILITY, "true");
-        this.capabilities = hosted == null ? Collections.unmodifiableMap(caps) : Map.of("os", "linux", "jdk",
-                Integer.toString(Runtime.version().feature()), DistributionSettings.WORKSPACE_CAPABILITY_KEY, "true",
-                QuarkusWorkspace.CAPABILITY, "true", ForkedJvmOptions.CAPABILITY, "true",
-                ForkedJvmOptions.LAYOUT_CAPABILITY, "true");
+        this.capabilities = hosted == null ? Collections.unmodifiableMap(caps)
+                : hostedCapabilities(builder.capabilities, executorOptions.memoryMb());
         this.heartbeatIntervalMs = builder.heartbeatIntervalMs;
         this.reconnectDelayMs = builder.reconnectDelayMs;
         this.blobReadIdleTimeout = builder.blobReadIdleTimeout;
@@ -115,6 +126,44 @@ public final class DistributionWorkerConfig {
                 : DistributionSettings.getWorkerDrainTimeout();
         this.forkJvmArgs = List.copyOf(builder.forkJvmArgs);
         this.cwdCheckMode = builder.cwdCheckMode;
+        this.forkTempDir = builder.forkTempDir;
+    }
+
+    /**
+     * Capabilities of a hosted worker: {@code os}, {@code arch}, {@code cpuCores} and {@code jdk} as detected,
+     * {@code memoryMb} as the executor's memory limit, the workspace capabilities, then every declared capability.
+     * Declared values of detected or worker-reported keys are ignored and logged once.
+     *
+     * @param detectedAndDeclared the host detection with the declared capabilities applied on top
+     * @param executorMemoryMb    memory limit of the executor that runs the tests
+     */
+    static Map<String, String> hostedCapabilities(Map<String, String> detectedAndDeclared, int executorMemoryMb) {
+        Map<String, String> detected = DistributionSettings.detectHostCapabilities("");
+        Map<String, String> caps = new LinkedHashMap<>();
+        caps.put("os", detected.get("os"));
+        caps.put("arch", detected.get("arch"));
+        caps.put("cpuCores", detected.get("cpuCores"));
+        caps.put("jdk", Integer.toString(Runtime.version().feature()));
+        caps.put("memoryMb", Integer.toString(executorMemoryMb));
+        caps.put(DistributionSettings.WORKSPACE_CAPABILITY_KEY, "true");
+        caps.put(QuarkusWorkspace.CAPABILITY, "true");
+        caps.put(ForkedJvmOptions.CAPABILITY, "true");
+        caps.put(ForkedJvmOptions.LAYOUT_CAPABILITY, "true");
+        List<String> ignored = new ArrayList<>();
+        detectedAndDeclared.forEach((key, value) -> {
+            if (HOSTED_DETECTED_KEYS.contains(key) || CapabilityMatcher.isWorkerReported(key)) {
+                // The detection itself is in the map too; only a value that differs from it was declared.
+                if (!Objects.equals(value, detected.get(key)) && !Objects.equals(value, caps.get(key))) {
+                    ignored.add(key);
+                }
+            } else {
+                caps.put(key, value);
+            }
+        });
+        if (!ignored.isEmpty()) {
+            LOG.warn("Ignoring declared capabilities that a hosted worker detects or reports itself: {}", ignored);
+        }
+        return Collections.unmodifiableMap(caps);
     }
 
     private static String resolveVersion() {
@@ -257,8 +306,22 @@ public final class DistributionWorkerConfig {
         return cwdCheckMode;
     }
 
+    /**
+     * Directory in which forked partition JVMs get their {@code java.io.tmpdir}, or {@code null} for the short system
+     * temp directory. A hosted executor with a partition work folder uses that folder's {@code tmp}.
+     */
+    Path forkTempDir() {
+        return forkTempDir;
+    }
+
+    /** Options for the executor of a hosted worker's partitions; {@code null} for an independent worker. */
+    ExecutorOptions executorOptions() {
+        return executorOptions;
+    }
+
     public static final class Builder {
         private Hosted hosted;
+        private ExecutorOptions executorOptions;
         private String workerId;
         private String hostName = resolveHostName();
         private String coordinatorUrl = normalizeCoordinatorBaseUrl(DistributionSettings.getCoordinatorUrl());
@@ -282,6 +345,7 @@ public final class DistributionWorkerConfig {
                 DistributionSettings.WORKER_FORK_MODE_PROPERTY, DistributionSettings.WORKER_FORK_MODE_ENV, null));
         private List<String> forkJvmArgs = DistributionSettings.parseForkJvmArgs(DistributionSettings.getString(
                 DistributionSettings.WORKER_FORK_JVM_ARGS_PROPERTY, DistributionSettings.WORKER_FORK_JVM_ARGS_ENV, null));
+        private Path forkTempDir;
         private WorkerCwdCheckMode cwdCheckMode = DistributionSettings.parseWorkerCwdCheckMode(DistributionSettings.getString(
                 DistributionSettings.WORKER_CWD_CHECK_PROPERTY, DistributionSettings.WORKER_CWD_CHECK_ENV, null));
 
@@ -303,6 +367,8 @@ public final class DistributionWorkerConfig {
                 } catch (Exception invalid) {
                     throw new IllegalArgumentException("Cannot read hosted worker bootstrap");
                 }
+                // Only the supervisor of a hosted worker starts executors; an invalid option stops it here.
+                executorOptions = ExecutorOptions.resolve(properties, environment);
             }
             capabilities = DistributionSettings.detectHostCapabilities(
                     DistributionSettings.resolveWorkerCapabilitiesCsv(properties, environment));
@@ -467,6 +533,11 @@ public final class DistributionWorkerConfig {
             if (forkJvmArgs != null) {
                 this.forkJvmArgs = List.copyOf(forkJvmArgs);
             }
+            return this;
+        }
+
+        Builder forkTempDir(Path forkTempDir) {
+            this.forkTempDir = forkTempDir;
             return this;
         }
 

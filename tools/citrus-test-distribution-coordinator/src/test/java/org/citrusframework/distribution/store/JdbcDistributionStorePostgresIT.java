@@ -127,6 +127,19 @@ class JdbcDistributionStorePostgresIT {
     }
 
     @Test
+    void copiesOnDemandRevisionCapabilitiesToPoolsOnPostgres() throws Exception {
+        JdbcDistributionStoreTest.verifyRevisionCapabilitiesCopied(PostgresTestDatabase.newDatabaseUrl(),
+                PostgresTestDatabase.username(), PostgresTestDatabase.password());
+    }
+
+    @Test
+    void recordsObservedCapabilitiesOnPostgres() throws Exception {
+        try (var store = open(PostgresTestDatabase.newDatabaseUrl())) {
+            JdbcDistributionStoreTest.verifyObservedCapabilities(store);
+        }
+    }
+
+    @Test
     void savesFailureOutputAsByteaAndDeletesItWithTheSession() {
         String url = PostgresTestDatabase.newDatabaseUrl();
         try (var store = open(url)) {
