@@ -71,6 +71,17 @@ done
 [ -n "$mode" ] || usage_error
 [ -z "$shard_pool" ] || [ -z "$session_name" ] || usage_error
 
+# This script decides pass or fail from the XML test reports, because Maven is told to ignore test failures.
+# Options that turn those reports off would make a failing run look successful, so refuse them up front.
+for maven_option in "$@"; do
+    case "$maven_option" in
+        -DdisableXmlReport|-DdisableXmlReport=true|-D*reportFormat=plain)
+            printf '%s\n' "Maven option $maven_option turns off the XML test reports that this script uses to detect failures." >&2
+            exit 1
+            ;;
+    esac
+done
+
 script_dir=$(CDPATH= cd "$(dirname "$0")" && pwd -P)
 cd "$script_dir"
 project_name=${COMPOSE_PROJECT_NAME:-citrus-test-distribution}
@@ -134,12 +145,24 @@ awk -v version="$version" -v artifact="$extension_id" '
 run_started="$settings_dir/run-started"
 : > "$run_started"
 failed_test_reports() {
+    # Write the list to a file so that errors from find are not hidden inside a pipe.
+    report_list="$settings_dir/test-reports.list"
     find "$repo_dir" -name node_modules -prune -o -type f \( -path '*/target/surefire-reports/TEST-*.xml' \
-        -o -path '*/target/failsafe-reports/TEST-*.xml' \) -newer "$run_started" -print0 |
-        xargs -0 grep -lE '<testsuite [^>]*(failures|errors)="[1-9]' /dev/null
+        -o -path '*/target/failsafe-reports/TEST-*.xml' \) -newer "$run_started" -print > "$report_list" || return 2
+    while IFS= read -r report; do
+        if grep -qE '<testsuite [^>]*(failures|errors)="[1-9]' "$report"; then
+            printf '%s\n' "$report"
+        elif [ "$?" -ne 1 ]; then
+            return 2  # grep status 1 means "no failures"; any other status is a read error
+        fi
+    done < "$report_list"
+    return 0
 }
 report_test_failures() {
-    failed=$(failed_test_reports) || true  # grep reports "no match" as an error
+    if ! failed=$(failed_test_reports); then
+        printf '%s\n' 'Could not read the test reports, so the test result is unknown.' >&2
+        return 1
+    fi
     if [ -n "$failed" ]; then
         printf '%s\n' 'Tests failed. See these reports:' "$failed" >&2
         return 1
