@@ -124,8 +124,7 @@ class HostedPartitionRunner implements PartitionRunner, AutoCloseable {
         if (work != null) {
             // Forked test JVMs keep their temp files in the shared folder, so paths handed to the launcher's services
             // resolve there too.
-            command.addAll(List.of("--env", "TMPDIR=" + work + "/tmp",
-                    "--env", "JAVA_TOOL_OPTIONS=-Djava.io.tmpdir=" + work + "/tmp"));
+            command.addAll(List.of("--env", "TMPDIR=" + work + "/tmp"));
         }
         options.environment().forEach((variable, value) -> command.addAll(List.of("--env", variable + "=" + value)));
         command.addAll(List.of("--mount", "type=bind,src=" + mountSource(input) + ",dst=/inputs,readonly",
@@ -134,8 +133,12 @@ class HostedPartitionRunner implements PartitionRunner, AutoCloseable {
             command.addAll(List.of("--mount", "type=bind,src=" + work + ",dst=" + work));
         }
         command.addAll(List.of("--entrypoint=java", image, "-cp",
-                "/opt/citrus/worker/citrus-test-distribution-worker.jar:/opt/citrus/worker/lib/*",
-                HostedPartitionRunner.class.getName()));
+                "/opt/citrus/worker/citrus-test-distribution-worker.jar:/opt/citrus/worker/lib/*"));
+        if (work != null) {
+            // One argument of its own, so a work folder with a space stays one path; JAVA_TOOL_OPTIONS would split it.
+            command.add("-Djava.io.tmpdir=" + work + "/tmp");
+        }
+        command.add(HostedPartitionRunner.class.getName());
         return List.copyOf(command);
     }
 

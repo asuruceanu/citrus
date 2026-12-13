@@ -164,12 +164,25 @@ class HostedPartitionRunnerTest {
                 "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=4g,mode=1777", "--workdir=/ctd-work/0123456789abcdef",
                 "--env", "HOME=/tmp",
                 "--env", "TMPDIR=/ctd-work/0123456789abcdef/tmp",
-                "--env", "JAVA_TOOL_OPTIONS=-Djava.io.tmpdir=/ctd-work/0123456789abcdef/tmp",
                 "--env", "DOCKER_HOST=tcp://test-docker:2375",
                 "--mount", "type=bind,src=/x/in,dst=/inputs,readonly",
                 "--mount", "type=bind,src=/x/out,dst=/outputs",
                 "--mount", "type=bind,src=/ctd-work/0123456789abcdef,dst=/ctd-work/0123456789abcdef",
-                "--entrypoint=java", "img", "-cp", CLASS_PATH, HostedPartitionRunner.class.getName());
+                "--entrypoint=java", "img", "-cp", CLASS_PATH, "-Djava.io.tmpdir=/ctd-work/0123456789abcdef/tmp",
+                HostedPartitionRunner.class.getName());
+    }
+
+    @Test
+    void aWorkFolderWithASpaceStaysOneTempDirectoryArgument() {
+        Path workDir = Path.of("/ctd work");
+        Path partitionWork = workDir.resolve("0123456789abcdef");
+        var options = new ExecutorOptions(null, Map.of(), workDir, 4096, 512, 3072);
+        var command = HostedPartitionRunner.command("n", "img", IN, OUT, options, partitionWork);
+        // A JVM option of its own: JAVA_TOOL_OPTIONS splits at whitespace and the JVM would reject "work/.../tmp".
+        assertThat(command.subList(command.indexOf("img"), command.size())).containsExactly("img", "-cp", CLASS_PATH,
+                "-Djava.io.tmpdir=/ctd work/0123456789abcdef/tmp", HostedPartitionRunner.class.getName());
+        assertThat(command).containsSequence("--env", "TMPDIR=/ctd work/0123456789abcdef/tmp")
+                .noneMatch(arg -> arg.contains("JAVA_TOOL_OPTIONS"));
     }
 
     @Test
@@ -223,8 +236,12 @@ class HostedPartitionRunnerTest {
                         || arg.startsWith("--pid=") || arg.startsWith("--ipc") || arg.startsWith("--userns")
                         || arg.equals("--network=host"));
         assertThat(command.stream().filter("--mount"::equals)).hasSize(partitionWork == null ? 2 : 3);
-        assertThat(command.subList(command.indexOf("--entrypoint=java"), command.size()))
-                .containsExactly("--entrypoint=java", "img", "-cp", CLASS_PATH, HostedPartitionRunner.class.getName());
+        List<String> launch = new ArrayList<>(List.of("--entrypoint=java", "img", "-cp", CLASS_PATH));
+        if (partitionWork != null) {
+            launch.add("-Djava.io.tmpdir=" + partitionWork + "/tmp");
+        }
+        launch.add(HostedPartitionRunner.class.getName());
+        assertThat(command.subList(command.indexOf("--entrypoint=java"), command.size())).containsExactlyElementsOf(launch);
     }
 
     @Test
