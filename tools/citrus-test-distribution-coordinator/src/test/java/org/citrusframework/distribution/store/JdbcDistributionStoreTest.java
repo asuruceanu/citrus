@@ -533,6 +533,42 @@ class JdbcDistributionStoreTest {
         }
     }
 
+    @Test
+    void registrationChecksOnlyTheRequirementsOfUnfinishedWork() throws Exception {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:unfinished_" + UUID.randomUUID(), "SA", "")) {
+            store.initialize();
+            var reservations = store.workerReservations();
+            store.upsertAgentPool(new AgentPoolRecord("pool", "On demand", Map.of(), 1, 1, 1));
+            long revision = reservations.configure("pool", 0, new JdbcWorkerReservationStore.Configuration(
+                    "fixture", Map.of("os", "linux"), Map.of(), 3, 600_000));
+            for (String id : List.of("finished", "pending")) {
+                store.saveSession(new BuildSessionRecord(id, id, "main", "abc", SessionStatus.RUNNING,
+                        1, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+                reservations.bindSession(id, "pool", revision, "launcher", "verifier", 1_000_000, 1);
+                var needs25 = new PartitionRecord(id + "-needs-25", id, null, PartitionState.PENDING, 0, 100, 0, 0,
+                        Map.of("os", "linux", "jdk", "25"), List.of());
+                var anyJdk = new PartitionRecord(id + "-any", id, null, PartitionState.PENDING, 0, 100, 0, 0,
+                        Map.of("os", "linux"), List.of());
+                store.saveWorkSubmission(new DistributionStore.RecoverableWork(id,
+                                new SubmitWorkRequest("tests", "module", List.of(), Map.of(), List.of(), 0, 0),
+                                new SubmitWorkResponse("tests", 2, List.of(needs25.partitionId(), anyJdk.partitionId()), 0, 0), 0),
+                        List.of(needs25, anyJdk), new CoordinatorEvent(0, "work.submitted", id, null, null, 2, Map.of()));
+            }
+            // The JDK 25 work of one build already ran; only its unconstrained work is still waiting.
+            store.savePartition(new PartitionRecord("finished-needs-25", "finished", "earlier", PartitionState.COMPLETED,
+                    0, 100, 2, 3, Map.of("os", "linux", "jdk", "25"), List.of()));
+
+            assertThat(registerObserved(store, "finished", Map.of("os", "linux", "jdk", "21"), 4)).isNotNull();
+            assertThat(reservations.placement("finished").closed()).isFalse();
+            assertThat(reservations.placement("finished").receipt().startupState())
+                    .isNotEqualTo(org.citrusframework.distribution.model.WorkerStartupState.FAILED);
+
+            // Unfinished work that no runtime of the revision can run still fails its build.
+            assertThat(registerObserved(store, "pending", Map.of("os", "linux", "jdk", "21"), 5)).isNull();
+            assertThat(reservations.placement("pending").receipt().failureReason()).isEqualTo("UNSATISFIABLE_POOL_CAPABILITIES");
+        }
+    }
+
     private static void onDemandPool(Connection conn, String poolId, int priority,
             JdbcWorkerReservationStore.Configuration configuration) throws Exception {
         JdbcAccountStore.update(conn, """

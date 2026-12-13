@@ -27,6 +27,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.UUID;
@@ -612,27 +613,10 @@ public final class JdbcWorkerReservationStore {
         return store.transact("read live worker demand", conn -> {
             String session = placement.sessionId();
             var demands = new ArrayList<Demand>();
-            Map<String, Map<String, String>> runnable = new java.util.HashMap<>();
-            var isolated = new HashSet<String>();
             boolean sharing = placement.config().maxSlotsPerWorker() > 1;
-            try (var parts = conn.prepareStatement("""
-                    SELECT p.partition_id,p.required_caps_json%s FROM dist_partitions p
-                    WHERE p.session_id=? AND p.state IN ('PENDING','ASSIGNED','RUNNING')
-                    AND p.borrowed_reservation_id IS NULL
-                    AND (p.state='PENDING' OR NOT EXISTS (
-                        SELECT 1 FROM dist_worker_reservations r WHERE r.session_id=p.session_id
-                            AND r.worker_id=p.worker_id AND r.terminated_at IS NULL AND r.operator_draining))
-                    AND NOT EXISTS (SELECT 1 FROM dist_partitions newer WHERE newer.partition_id=p.partition_id AND newer.attempt>p.attempt)
-                    """.formatted(sharing ? ",p.work_units_json" : ""))) {
-                parts.setString(1, session);
-                try (var rows = parts.executeQuery()) {
-                    while (rows.next()) {
-                        String id = rows.getString(1);
-                        runnable.put(id, DistributionJson.fromJson(rows.getString(2), REQUIREMENTS));
-                        if (sharing && containsIsolatedWork(rows.getString(3))) isolated.add(id);
-                    }
-                }
-            }
+            var unfinished = unfinishedWork(conn, session, sharing);
+            var runnable = unfinished.requirements();
+            var isolated = unfinished.isolated();
             try (var stmt = conn.prepareStatement("""
                     SELECT d.*,w.response_json FROM dist_worker_demand d LEFT JOIN dist_work_submissions w
                     ON d.session_id=w.session_id AND d.submission_id=w.submission_id
@@ -676,6 +660,36 @@ public final class JdbcWorkerReservationStore {
             }
             return demands;
         });
+    }
+
+    /**
+     * The requirements of the latest attempt of each partition of a session that still needs a worker of the
+     * session's own pool, and which of them hold isolated work when {@code sharing}.
+     */
+    private record UnfinishedWork(Map<String, Map<String, String>> requirements, Set<String> isolated) {}
+
+    private static UnfinishedWork unfinishedWork(Connection conn, String session, boolean sharing) throws SQLException {
+        Map<String, Map<String, String>> requirements = new java.util.HashMap<>();
+        var isolated = new HashSet<String>();
+        try (var parts = conn.prepareStatement("""
+                SELECT p.partition_id,p.required_caps_json%s FROM dist_partitions p
+                WHERE p.session_id=? AND p.state IN ('PENDING','ASSIGNED','RUNNING')
+                AND p.borrowed_reservation_id IS NULL
+                AND (p.state='PENDING' OR NOT EXISTS (
+                    SELECT 1 FROM dist_worker_reservations r WHERE r.session_id=p.session_id
+                        AND r.worker_id=p.worker_id AND r.terminated_at IS NULL AND r.operator_draining))
+                AND NOT EXISTS (SELECT 1 FROM dist_partitions newer WHERE newer.partition_id=p.partition_id AND newer.attempt>p.attempt)
+                """.formatted(sharing ? ",p.work_units_json" : ""))) {
+            parts.setString(1, session);
+            try (var rows = parts.executeQuery()) {
+                while (rows.next()) {
+                    String id = rows.getString(1);
+                    requirements.put(id, DistributionJson.fromJson(rows.getString(2), REQUIREMENTS));
+                    if (sharing && containsIsolatedWork(rows.getString(3))) isolated.add(id);
+                }
+            }
+        }
+        return new UnfinishedWork(requirements, isolated);
     }
 
     public boolean reserve(String reservationId, String sessionId, String operationId, String tier,
@@ -889,15 +903,28 @@ public final class JdbcWorkerReservationStore {
         startupEvent(conn, events, session, WorkerStartupState.FAILED, now);
     }
 
+    /**
+     * Whether the placement's revision can run the session's accepted work that is still unfinished. Work that already
+     * completed, failed or was cancelled no longer needs a worker, so its requirements are not checked.
+     */
     private static boolean acceptedDemandSatisfied(Connection conn, Placement placement) throws SQLException {
+        var unfinished = unfinishedWork(conn, placement.sessionId(), false).requirements();
+        if (unfinished.isEmpty()) {
+            return true;
+        }
         try (var stmt = conn.prepareStatement("""
-                SELECT groups_json FROM dist_worker_demand WHERE session_id=? AND state='ACCEPTED'
+                SELECT w.response_json FROM dist_worker_demand d JOIN dist_work_submissions w
+                ON d.session_id=w.session_id AND d.submission_id=w.submission_id
+                WHERE d.session_id=? AND d.state='ACCEPTED'
                 """)) {
             stmt.setString(1, placement.sessionId());
             try (var rows = stmt.executeQuery()) {
                 while (rows.next()) {
-                    for (var group : DistributionJson.fromJson(rows.getString(1), WorkerDemandRequest.class).groups()) {
-                        if (!placement.satisfies(group.requirements())) {
+                    var response = DistributionJson.fromJson(rows.getString(1),
+                            org.citrusframework.distribution.model.SubmitWorkResponse.class);
+                    for (String id : response.partitionIds()) {
+                        var requirements = unfinished.get(id);
+                        if (requirements != null && !placement.satisfies(requirements)) {
                             return false;
                         }
                     }
