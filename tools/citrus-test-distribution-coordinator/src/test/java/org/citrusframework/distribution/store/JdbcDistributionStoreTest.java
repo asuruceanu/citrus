@@ -534,6 +534,37 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    void aResumedWorkerContributesItsBuiltInsToPlacement() throws Exception {
+        try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:resumed_" + UUID.randomUUID(), "SA", "")) {
+            store.initialize();
+            var reservations = store.workerReservations();
+            store.upsertAgentPool(new AgentPoolRecord("pool", "On demand", Map.of(), 1, 1, 1));
+            long revision = reservations.configure("pool", 0, new JdbcWorkerReservationStore.Configuration(
+                    "fixture", Map.of("os", "linux"), Map.of(), 3, 600_000));
+            for (String id : List.of("kept", "older", "fresh")) {
+                store.saveSession(new BuildSessionRecord(id, id, "main", "abc", SessionStatus.RUNNING,
+                        1, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+                reservations.bindSession(id, "pool", revision, "launcher", "verifier", 1_000_000, 1);
+            }
+            var jdk25 = Map.of("os", "linux", "jdk", "25");
+            assertThat(registerObserved(store, "kept", jdk25, 3)).isNotNull();
+            // The reservation was created before its worker's built-ins were recorded per reservation.
+            try (Connection conn = store.connection(); Statement stmt = conn.createStatement()) {
+                stmt.executeUpdate("UPDATE dist_worker_reservations SET observed_capabilities_json=NULL WHERE reservation_id='r-kept'");
+            }
+            assertThat(registerObserved(store, "older", Map.of("os", "linux", "jdk", "21"), 4)).isNotNull();
+            assertThatThrownBy(() -> reservations.placement("fresh").requireCapabilities(List.of(jdk25)))
+                    .hasMessageContaining("UNSATISFIABLE_POOL_CAPABILITIES");
+
+            var resumed = new org.citrusframework.distribution.model.WorkerRegisterPayload("worker-kept", "host", "1",
+                    "pool", null, jdk25, null, false, null, "r-kept", "kept", null, "a".repeat(64));
+            assertThat(reservations.reconnect("pool", resumed, "a".repeat(64), 5)).isNotNull();
+            assertThat(reservations.placement("fresh").connectedBuiltIns()).contains(Map.of("jdk", "25"));
+            reservations.placement("fresh").requireCapabilities(List.of(jdk25));
+        }
+    }
+
+    @Test
     void registrationChecksOnlyTheRequirementsOfUnfinishedWork() throws Exception {
         try (var store = new JdbcDistributionStore("jdbc:hsqldb:mem:unfinished_" + UUID.randomUUID(), "SA", "")) {
             store.initialize();

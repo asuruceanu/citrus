@@ -952,6 +952,13 @@ public final class JdbcWorkerReservationStore {
                     """.formatted(generation, generation, generation), worker.reservationId(), worker.sessionId(), pool,
                     worker.workerId(), verifier);
             if (changed == 0) return null;
+            // A reservation kept across a coordinator restart or upgrade may hold no built-ins yet (it predates
+            // recording them per reservation), so the resumed worker reports them as a registering worker does.
+            var reported = CapabilityMatcher.builtIns(worker.capabilities());
+            if (!reported.isEmpty()) {
+                update(conn, "UPDATE dist_worker_reservations SET observed_capabilities_json=? WHERE reservation_id=?",
+                        DistributionJson.toJson(new TreeMap<>(reported)), worker.reservationId());
+            }
             return admission(conn, p.config().providerId(), worker.reservationId(), generation, p.closed());
         });
     }
