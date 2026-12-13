@@ -230,6 +230,33 @@ class WorkerProvisioningRoutesIT extends AccountHttpFixture {
     }
 
     @Test
+    void aSaveWithoutCapabilitiesKeepsTheCommittedDeclarationWhenTheRegistryIsStale() throws Exception {
+        withFakeProvider(() -> {
+            try (var server = new DistributionCoordinatorServer(config())) {
+                server.start();
+                var admin = adminHeaders(server);
+                String poolId = createPool(admin, "{\"os\":\"linux\"}");
+                // A save committed, but refreshing the in-memory pool registry afterwards failed.
+                server.store().workerReservations().configurePool(poolId, revision(admin, poolId),
+                        new org.citrusframework.distribution.store.JdbcWorkerReservationStore.Configuration("fake",
+                                java.util.Map.of("os", "linux", "docker", "true"),
+                                java.util.Map.of("maxSlotsPerWorker", "1"), 1, 600_000), 1);
+
+                // A retry with the freshly read revision that leaves capabilities out keeps the committed ones.
+                String path = "/api/v1/agent-pools/" + poolId + "/provisioning";
+                var save = browser("PUT", path, admin[0], binding("null", revision(admin, poolId))
+                        .replace("\"maxConcurrentWorkers\":1", "\"maxConcurrentWorkers\":2"), json(admin));
+                assertThat(save.statusCode()).as(save.body()).isEqualTo(200);
+                var capabilities = DistributionJson.mapper().readTree(browser("GET", path, admin[0], "").body())
+                        .path("configuration").path("capabilities");
+                assertThat(capabilities.size()).isEqualTo(2);
+                assertThat(capabilities.path("docker").asString()).isEqualTo("true");
+            }
+            return null;
+        });
+    }
+
+    @Test
     void savesUnrelatedSettingsOfARevisionThatDeclaresBuiltIns() throws Exception {
         withFakeProvider(() -> {
             try (var server = new DistributionCoordinatorServer(config())) {

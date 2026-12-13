@@ -1314,9 +1314,13 @@ public final class SessionCoordinator {
         return new CreatedAgentPool(summarize(pools.get(pool.poolId())), null);
     }
 
+    /**
+     * The capabilities the pool declares in the database, {@code null} for an unknown pool. A save that omits
+     * capabilities keeps these. They are read from committed state rather than the in-memory registry, which can lag
+     * behind a committed save whose refresh failed, so a retry cannot restore a superseded declaration.
+     */
     synchronized Map<String, String> poolCapabilities(String id) {
-        var pool = pools.get(id);
-        return pool == null ? null : pool.capabilities();
+        return store.findAgentPool(id).map(AgentPoolRecord::capabilities).orElse(null);
     }
 
     synchronized long configurePool(String id, long expectedRevision, org.citrusframework.distribution.store.JdbcWorkerReservationStore.Configuration binding) {
