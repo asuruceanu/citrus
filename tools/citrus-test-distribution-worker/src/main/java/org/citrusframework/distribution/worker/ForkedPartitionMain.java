@@ -31,7 +31,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
 
-import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.DistributionSettings.OutputCaptureMode;
 import org.citrusframework.distribution.config.ForkedJvmOptions;
 import org.citrusframework.distribution.logs.TestLogWriter;
@@ -225,9 +224,12 @@ public final class ForkedPartitionMain {
         }
 
         static ChildCapture start(ForkRequest request) {
+            // Nothing before TestOutputCapture.install may start a logging framework: its console appender would
+            // keep the original System.out and every logged line would bypass the capture. So no DistributionSettings
+            // here, whose static logger starts SLF4J.
             OutputCaptureMode mode = OutputCaptureMode.ALL;
             try {
-                mode = DistributionSettings.parseOutputCaptureMode(request.outputCapture());
+                mode = OutputCaptureMode.parse(request.outputCapture());
             } catch (IllegalArgumentException e) {
                 System.err.println("Citrus test distribution: " + e.getMessage() + "; capturing all test output");
             }
