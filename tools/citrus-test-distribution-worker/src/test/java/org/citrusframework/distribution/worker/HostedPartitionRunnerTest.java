@@ -450,6 +450,48 @@ class HostedPartitionRunnerTest {
     }
 
     @Test
+    void aStalledExecutorCleanupIsAbandonedAfterItsGrace() throws Exception {
+        Path folder = HostedPartitionRunner.createPartitionWork(Files.createDirectory(work.resolve("root")));
+        Files.writeString(folder.resolve("top"), "x");
+        var release = new CountDownLatch(1);
+        var cleanupThread = new AtomicReference<Thread>();
+        Runnable stalled = () -> {
+            cleanupThread.set(Thread.currentThread());
+            // Like a delete on a shared file system that stopped answering.
+            try {
+                release.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        };
+        try (var warnings = new Warnings()) {
+            boolean finished = assertTimeoutPreemptively(Duration.ofSeconds(10),
+                    () -> HostedPartitionRunner.emptyPartitionWork(folder, stalled, Duration.ofMillis(200)));
+            assertThat(finished).isFalse();
+            assertThat(warnings.messages).singleElement().asString().contains(folder.toString());
+            // Never keeps the executor alive; the supervisor's removal takes what is left.
+            assertThat(cleanupThread.get().isDaemon()).isTrue();
+        } finally {
+            release.countDown();
+        }
+        assertThat(folder.resolve("top")).exists();
+        assertThat(HostedPartitionRunner.EXECUTOR_CLEANUP_GRACE)
+                .isLessThan(PartitionWorkCleanup.REMOVAL_DEADLINE).isPositive();
+    }
+
+    @Test
+    void aTimelyExecutorCleanupEmptiesTheFolder() throws IOException {
+        Path folder = HostedPartitionRunner.createPartitionWork(Files.createDirectory(work.resolve("root")));
+        Files.writeString(Files.createDirectories(folder.resolve("tmp/cdtmp-1")).resolve("file"), "x");
+        try (var warnings = new Warnings()) {
+            assertThat(HostedPartitionRunner.emptyPartitionWork(folder,
+                    () -> HostedPartitionRunner.emptyPartitionWork(folder), Duration.ofSeconds(10))).isTrue();
+            assertThat(warnings.messages).isEmpty();
+        }
+        assertThat(folder).isEmptyDirectory();
+    }
+
+    @Test
     void executorFindsItsPartitionFolderOnlyThroughTheSharedTempDirectory() {
         assertThat(HostedPartitionRunner.executorPartitionWork("/ctd-work/0123456789abcdef/tmp"))
                 .isEqualTo(PARTITION_WORK);

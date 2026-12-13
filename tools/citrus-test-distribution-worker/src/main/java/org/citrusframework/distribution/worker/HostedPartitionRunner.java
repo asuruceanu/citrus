@@ -65,6 +65,12 @@ class HostedPartitionRunner implements PartitionRunner, AutoCloseable {
     /** Partition folders are shared with whatever the launcher attached, whose users may differ from the executor's. */
     private static final Set<PosixFilePermission> SHARED_FOLDER = PosixFilePermissions.fromString("rwxrwxrwx");
     private static final Set<PosixFilePermission> PRIVATE_FOLDER = PosixFilePermissions.fromString("rwxr-xr-x");
+    /**
+     * How long an executor spends emptying its partition folder before it exits. The supervisor waits for the exit to
+     * read the result, so a stalled shared file system must not hold it longer; the supervisor's own background
+     * removal takes whatever is left.
+     */
+    static final Duration EXECUTOR_CLEANUP_GRACE = Duration.ofSeconds(20);
     /** Deeper partition folders are left in place rather than risk the supervisor's stack. */
     private static final int MAX_REMOVAL_DEPTH = 256;
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -279,6 +285,30 @@ class HostedPartitionRunner implements PartitionRunner, AutoCloseable {
      */
     static void emptyPartitionWork(Path folder) {
         deleteEntries(folder);
+    }
+
+    /**
+     * Runs {@code emptying} of the executor's partition {@code folder} on a daemon thread and waits at most
+     * {@code grace} for it, so the executor exits on time even when the shared file system stalls. An unfinished
+     * emptying is logged and left to the supervisor's background removal; the daemon thread never keeps the executor
+     * alive.
+     *
+     * @return whether the emptying finished within {@code grace}
+     */
+    static boolean emptyPartitionWork(Path folder, Runnable emptying, Duration grace) {
+        Thread worker = Thread.ofPlatform().daemon().name("ctd-executor-work-cleanup").start(emptying);
+        boolean finished;
+        try {
+            finished = worker.join(grace);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            finished = false;
+        }
+        if (!finished) {
+            LOG.log(System.Logger.Level.WARNING, "Could not empty partition work folder " + folder + " within "
+                    + grace.toMillis() + " ms; leaving the rest to the worker");
+        }
+        return finished;
     }
 
     /**
@@ -560,7 +590,7 @@ class HostedPartitionRunner implements PartitionRunner, AutoCloseable {
             // After the result and outputs are written to /outputs; the forked test JVM is gone by now.
             Path partitionWork = executorPartitionWork(tmpdir);
             if (partitionWork != null) {
-                emptyPartitionWork(partitionWork);
+                emptyPartitionWork(partitionWork, () -> emptyPartitionWork(partitionWork), EXECUTOR_CLEANUP_GRACE);
             }
         }
     }
