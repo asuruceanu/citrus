@@ -100,7 +100,7 @@ JARs still use the slot's cache. The waterfall shows one **Inputs** lane per wor
 wait for shared inputs. **Other startup** estimates the remaining time before its first test.
 
 Compose uses the replica number as the registered ID (`worker-1` through `worker-4` by default). A replacement worker registers under the same ID and starts with a fresh cache. Use `CITRUS_DIST_WORKERS` to resize the pool and
-`CITRUS_DIST_WORKER_CAPABILITIES` to advertise tags required by your tests.
+`CITRUS_DIST_WORKER_EXTRA_CAPABILITIES` to advertise more tags required by your tests. Every worker always keeps `docker=true`.
 
 ### Add a worker during a run
 
@@ -255,7 +255,7 @@ stop, and cleanup when you select a project name.
 | `CITRUS_DIST_ENCRYPTION_KEY` | Empty | Coordinator-only AES-256-GCM key for the saved GitHub client secret. |
 | `CITRUS_DIST_DOCKER_GID` | Detected by `start.sh` | Group that can access the Docker engine socket. |
 | `CITRUS_DIST_DOCKER_SOCKET` | `/var/run/docker.sock` | Absolute socket path on the engine host. For Rancher Desktop, use the path inside its Linux VM. |
-| `CITRUS_DIST_WORKER_CAPABILITIES` | `docker=true` | Sets comma-separated capability tags to each worker, for example `suite=local`. |
+| `CITRUS_DIST_WORKER_EXTRA_CAPABILITIES` | Empty | Comma-separated capability tags added to each worker next to the built-in `docker=true`, for example `suite=local`. |
 | `CITRUS_DIST_COORDINATOR_URL` | Published Compose address | Overrides the coordinator URL used by `run-tests.sh`. |
 
 For GitHub, generate 32 random bytes with `openssl rand -base64 32`, prefix the value with `base64:`,
