@@ -84,7 +84,20 @@ test('pool credential requires a label and pool access and catches a long reserv
   expectError('poolNames', /pool/i);
   correct('poolNames', 'x'.repeat(256));
   expectError('poolNames', /255/);
-  expect(ctx.api).toHaveBeenCalledTimes(2);
+  expect(ctx.api).toHaveBeenCalledTimes(3);
+});
+test('requires a pool for an autoscaler key', async () => {
+  const ctx = context();
+  ctx.api.mockResolvedValue([]);
+  await pools.mount(root(), ctx);
+  root().querySelector('#issue').click();
+  root().querySelector('[name=kind][value=autoscaler]').click();
+  value('name', 'Scaler');
+  await submit();
+  expectError('poolIds', /^Choose at least one pool\.$/);
+  expect(ctx.api).toHaveBeenCalledTimes(3);
+  root().querySelector('[name=kind][value=provisioner]').click();
+  expect(input('poolIds').hasAttribute('aria-invalid')).toBe(false);
 });
 test('enabling GitHub identifies missing credentials and a malformed allowlist at the fields', async () => {
   const ctx = context();

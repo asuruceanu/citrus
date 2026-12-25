@@ -185,11 +185,11 @@ export function segments(container, labels, count, change) {
 }
 
 // A revealed secret lives only in the open dialog. Escape and Done both clear it.
-export function revealCredential(dialog, issued, id, secret, button, status) {
+export function revealCredential(dialog, issued, id, secret, button, status, copied) {
   id.textContent = issued.clientId;
   secret.textContent = issued.clientSecret;
   status.textContent = '';
-  copy(button, () => secret.textContent, status);
+  copy(button, () => secret.textContent, status, copied);
   dialog.addEventListener(
     'close',
     () => {

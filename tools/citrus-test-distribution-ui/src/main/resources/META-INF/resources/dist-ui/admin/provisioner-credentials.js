@@ -2,9 +2,38 @@ import { credentialName } from '../auth/validation.js';
 import { html } from '../vendor/htm-mini.js';
 import { page, notice, segments, submit, revealCredential, keyIcon, runAction } from '../auth/page.js';
 
+// Text that applies to one type of credential only is marked with data-kind in the template.
+function showKind(container, kind) {
+  container.querySelectorAll('[data-kind]').forEach((element) => {
+    element.hidden = element.dataset.kind !== kind;
+  });
+}
+
 export async function mount(root, ctx) {
   const path = '/api/admin/provisioner-credentials';
-  const [pools, entries] = await Promise.all([ctx.api('/api/v1/agent-pools'), ctx.api(path)]);
+  const keyPath = '/api/admin/autoscaler-keys';
+  const [pools, provisioners, keys] = await Promise.all([
+    ctx.api('/api/v1/agent-pools'),
+    ctx.api(path),
+    ctx.api(keyPath),
+  ]);
+  const entries = [
+    ...provisioners.map((row) => ({
+      ...row,
+      kind: 'provisioner',
+      type: 'Provisioner',
+      ref: row.clientId,
+      revokePath: path + '/' + encodeURIComponent(row.clientId),
+    })),
+    ...keys.map((row) => ({
+      ...row,
+      kind: 'autoscaler',
+      type: 'Autoscaler key',
+      ref: row.keyPrefix,
+      poolNames: [],
+      revokePath: keyPath + '/' + encodeURIComponent(row.id),
+    })),
+  ].sort((first, second) => new Date(first.issuedAt) - new Date(second.issuedAt));
   const find = page(root, 'provisioners'),
     query = find('#query'),
     creator = find('#creator'),
@@ -15,7 +44,7 @@ export async function mount(root, ctx) {
   function render() {
     const needle = query.value.trim().toLowerCase();
     const visible = entries.filter(
-      (row) => (status === labels[0] || status === row.status) && row.clientId.toLowerCase().includes(needle),
+      (row) => (status === labels[0] || status === row.status) && row.ref.toLowerCase().includes(needle),
     );
     find('#rows').replaceChildren(
       ...visible.map(
@@ -23,7 +52,7 @@ export async function mount(root, ctx) {
           html`<article class="columns record">
             <div class="ident">
               <span class="portrait" aria-hidden="true">${keyIcon()}</span>
-              <div><strong>${row.name}</strong><code>${row.clientId}</code></div>
+              <div><strong>${row.name}</strong><code>${row.ref}</code><small class="kind">${row.type}</small></div>
             </div>
             <div class="grants">
               ${row.poolIds.map((id) => html`<span class="grant">${names.get(id) || id}</span>`)}
@@ -58,18 +87,39 @@ export async function mount(root, ctx) {
     query.value = '';
     reset();
   };
+  // Autoscaler keys work with independently managed pools only.
+  const onDemand = new Set(pools.filter((pool) => pool.provisioningRevision != null).map((pool) => pool.poolId));
   find('#choices').replaceChildren(
     ...(pools.length
       ? pools.map(
           (pool) =>
-            html`<label
+            html`<label class="choice"
               ><input type="checkbox" name="poolId" value=${pool.poolId} /> ${pool.displayName}</label
             >`,
         )
-      : ['No existing pools. Reserve a name below.']),
+      : [html`<span data-kind="provisioner">No existing pools. Reserve a name below.</span>`]),
+    ...(onDemand.size === pools.length
+      ? [html`<span data-kind="autoscaler">No independently managed pools yet.</span>`]
+      : []),
   );
+  const kind = () => editor.querySelector('[name=kind]:checked').value;
+  // Disabled controls are neither sent nor validated, so choices made for the other type stay behind.
+  function applyKind() {
+    const forKey = kind() === 'autoscaler';
+    showKind(creator, kind());
+    editor.querySelectorAll('[name=poolId]').forEach((input) => {
+      input.disabled = forKey && onDemand.has(input.value);
+      input.closest('label').hidden = input.disabled;
+    });
+    editor.querySelector('[name=poolNames]').disabled = forKey;
+    editor.querySelector('[name=name]').placeholder = forKey
+      ? 'e.g. Release autoscaler'
+      : 'e.g. Release provisioner';
+  }
+  editor.querySelectorAll('[name=kind]').forEach((input) => (input.onchange = applyKind));
   find('#issue').onclick = () => {
     editor.reset();
+    applyKind();
     find('#validation').hidden = true;
     creator.showModal();
   };
@@ -78,6 +128,10 @@ export async function mount(root, ctx) {
     root,
     {
       name: credentialName('label'),
+      poolIds: () =>
+        kind() === 'autoscaler' &&
+        !editor.querySelector('[name=poolId]:checked:enabled') &&
+        'Choose at least one pool.',
       poolNames: (value) => {
         if (!value.trim())
           return (
@@ -92,20 +146,29 @@ export async function mount(root, ctx) {
       },
     },
     async (data) => {
+      const issuedKind = kind();
+      const forKey = issuedKind === 'autoscaler';
+      const name = data.name.trim();
       const poolIds = new FormData(editor).getAll('poolId');
-      const poolNames = data.poolNames
-        .split(',')
-        .map((name) => name.trim())
-        .filter(Boolean);
       let issued;
-      try {
-        issued = await ctx.api(path, 'POST', { name: data.name.trim(), poolIds, poolNames });
-      } catch (error) {
-        if (error.status === 409) error.field = 'poolNames';
-        throw error;
+      if (forKey) {
+        const { keyPrefix, key } = await ctx.api(keyPath, 'POST', { name, poolIds });
+        issued = { clientId: keyPrefix, clientSecret: key };
+      } else {
+        const poolNames = data.poolNames
+          .split(',')
+          .map((poolName) => poolName.trim())
+          .filter(Boolean);
+        try {
+          issued = await ctx.api(path, 'POST', { name, poolIds, poolNames });
+        } catch (error) {
+          if (error.status === 409) error.field = 'poolNames';
+          throw error;
+        }
       }
       creator.close();
       const dialog = find('#reveal');
+      showKind(dialog, issuedKind);
       revealCredential(
         dialog,
         issued,
@@ -113,6 +176,7 @@ export async function mount(root, ctx) {
         find('#newSecret'),
         find('#copy'),
         find('#copyStatus'),
+        forKey ? 'Key copied' : undefined,
       );
       dialog.addEventListener('close', () => mount(root, ctx).catch((error) => notice(root, error.message)), {
         once: true,
@@ -123,12 +187,13 @@ export async function mount(root, ctx) {
     const dialog = find('#confirm');
     find('#target').replaceChildren(
       html`<strong>${row.name}</strong>`,
-      html`<code>${row.clientId}</code>`,
+      html`<code>${row.ref}</code>`,
       html`<small>${[...row.poolIds.map((id) => names.get(id) || id), ...row.poolNames].join(', ')}</small>`,
     );
+    showKind(dialog, row.kind);
     dialog.querySelector('.screen-feedback')?.remove();
     runAction(find('#revoke'), root, async () => {
-      await ctx.api(path + '/' + encodeURIComponent(row.clientId), 'DELETE');
+      await ctx.api(row.revokePath, 'DELETE');
       await mount(root, ctx);
     });
     dialog.showModal();

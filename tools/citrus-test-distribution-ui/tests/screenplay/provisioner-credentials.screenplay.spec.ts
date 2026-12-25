@@ -37,8 +37,8 @@ it('an administrator reserves a first pool and revokes its provisioner',async ({
     const reviewer = actorCalled('Second administrator').whoCan(BrowseTheWebWithPlaywright.usingPage(tab));
     await reviewer.attemptsTo(signIn(c.url,c.member),open(c.url,'provisioners'),
       Wait.until(screenTitle(),equals('Pool credentials')));
-    await it.expect(tab.getByRole('searchbox',{name:'Search by client ID'})).toBeVisible();
-    await tab.getByRole('searchbox',{name:'Search by client ID'}).fill(id,{timeout:5000});
+    await it.expect(tab.getByRole('searchbox',{name:'Search by client ID or key ID'})).toBeVisible();
+    await tab.getByRole('searchbox',{name:'Search by client ID or key ID'}).fill(id,{timeout:5000});
     await it.expect(tab.getByText(id,{exact:true})).toBeVisible();
     await reviewer.attemptsTo(Click.on(credentialAction(id,'Revoke')), Click.on(dialogButton('Revoke credential')));
     await it.expect.poll(async()=>(await exchange()).status()).toBe(401);
@@ -46,4 +46,31 @@ it('an administrator reserves a first pool and revokes its provisioner',async ({
     const keys = await (await page.request.get(c.url+'/api/v1/agent-pools/'+pool+'/keys')).json();
     it.expect(keys.find((entry:any)=>entry.keyId===key)?.revokedAt).toBeNull();
   } finally {await context.close();}
+});
+
+it('an administrator issues and revokes an autoscaler key',async ({coordinator:c,actorCalled,page,request})=>{
+  const actor=actorCalled(administrator);
+  await actor.attemptsTo(setup(c.url,c.admin),signIn(c.url,c.admin));
+  const csrf = {'X-CSRF-Token':(await (await page.request.get(c.url+'/api/account')).json()).csrfToken};
+  const pool = (await (await page.request.post(c.url+'/api/v1/agent-pools',
+    {headers:csrf,data:{displayName:'Scaled pool',minWorkers:1,maxWorkers:5}})).json()).pool.poolId;
+  await actor.attemptsTo(open(c.url,'provisioners'),Wait.until(screenTitle(),equals('Pool credentials')),
+    Click.on(button('Issue credential')));
+  await page.getByRole('radio',{name:/^Autoscaler key/}).check();
+  await page.getByRole('textbox',{name:'Credential label'}).fill('Release autoscaler');
+  await page.getByRole('checkbox',{name:'Scaled pool'}).check();
+  await actor.attemptsTo(Click.on(dialogButton('Issue credential')),Wait.until(dialogTitle(),equals('Credential issued')));
+  const [id,key]=await page.locator('#reveal[open] code').allTextContents();
+  const headers={Authorization:'Bearer '+key};
+  const demand=()=>request.get(c.url+'/api/v1/agent-pools/'+pool+'/demand',{headers});
+  it.expect((await demand()).status()).toBe(200);
+  it.expect((await request.get(c.url+'/api/v1/agent-pools',{headers})).status()).toBe(403);
+  await page.keyboard.press('Escape');
+  await it.expect(page.getByRole('dialog')).toHaveCount(0);
+  await it.expect(page.locator('article.record').filter({hasText:id})).toContainText('Autoscaler key');
+  it.expect(await page.content()).not.toContain(key);
+  it.expect(page.url()).not.toContain(key);
+  await page.getByRole('searchbox').fill(id);
+  await actor.attemptsTo(Click.on(credentialAction(id,'Revoke')), Click.on(dialogButton('Revoke credential')));
+  await it.expect.poll(async()=>(await demand()).status()).toBe(401);
 });

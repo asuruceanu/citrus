@@ -233,14 +233,14 @@ export const provisioners = `
     <button class="act primary" id="issue"><span aria-hidden="true">＋</span> Issue credential</button>
   </div>
   <ctd-navigation></ctd-navigation>
-  <section class="card" aria-label="Provisioner credentials">
+  <section class="card" aria-label="Pool credentials">
     <div class="cardhead">
       <div class="seg" role="group" aria-label="Filter credentials by status"></div>
       <label class="search">
         <svg class="ico" aria-hidden="true" viewBox="0 0 24 24">
           <path d="M17 17l4 4 M18 11a7 7 0 1 1-14 0 7 7 0 1 1 14 0"></path>
         </svg>
-        <input type="search" id="query" placeholder="Search by client ID" aria-label="Search by client ID"
+        <input type="search" id="query" placeholder="Search by ID" aria-label="Search by client ID or key ID"
       /></label>
     </div>
     <div class="columns cap" aria-hidden="true">
@@ -263,21 +263,32 @@ export const provisioners = `
     <header>
       <h2 id="createTitle">Issue pool credential</h2>
     </header>
-    <p>Choose the worker pools this provisioner can manage.</p>
+    <fieldset>
+      <legend>Credential type</legend>
+      <label class="choice">
+        <input type="radio" name="kind" value="provisioner" checked="" />
+        <span><b>Provisioner</b><span>Creates and edits its pools and issues worker keys.</span></span>
+      </label>
+      <label class="choice">
+        <input type="radio" name="kind" value="autoscaler" />
+        <span><b>Autoscaler key</b><span>Reads demand for its pools. Cannot change anything.</span></span>
+      </label>
+    </fieldset>
+    <p data-kind="provisioner">Choose the worker pools this provisioner can manage.</p>
     <label
       >Credential label<input name="name" placeholder="e.g. Release provisioner" required=""
     /></label>
-    <fieldset>
+    <fieldset name="poolIds" tabindex="-1">
       <legend>Existing worker pools</legend>
       <div id="choices"></div>
     </fieldset>
-    <label
+    <label data-kind="provisioner"
       >Reserve new pool names<input
         name="poolNames"
         placeholder="e.g. nightly-linux, nightly-macos"
         aria-describedby="nameHelp"
     /></label>
-    <small id="nameHelp"
+    <small id="nameHelp" data-kind="provisioner"
       >Separate exact names with commas. Each reservation allows the provisioner to create that pool.</small
     >
     <p role="alert" id="validation" hidden=""></p>
@@ -289,26 +300,30 @@ export const provisioners = `
 </dialog>
 <dialog id="reveal" aria-labelledby="revealTitle">
   <h2 id="revealTitle">Credential issued</h2>
-  <p>Save the client ID and secret for your provisioner. The secret is shown once.</p>
+  <p data-kind="provisioner">Save the client ID and secret for your provisioner. The secret is shown once.</p>
+  <p data-kind="autoscaler">Save this key for your autoscaler. It is shown once.</p>
   <div class="values">
-    <strong>Client ID</strong>
+    <strong><span data-kind="provisioner">Client ID</span><span data-kind="autoscaler">Key ID</span></strong>
     <code id="newId"></code>
-    <strong>Client secret</strong>
+    <strong><span data-kind="provisioner">Client secret</span><span data-kind="autoscaler">Key</span></strong>
     <code id="newSecret"></code>
   </div>
   <div role="status" id="copyStatus"></div>
   <footer>
-    <button class="act" id="copy">Copy secret</button>
+    <button class="act" id="copy">
+      <span data-kind="provisioner">Copy secret</span><span data-kind="autoscaler">Copy key</span>
+    </button>
     <button class="act primary" data-dismiss="">Done</button>
   </footer>
 </dialog>
 <dialog id="confirm" aria-labelledby="revokeTitle">
   <h2 id="revokeTitle">Revoke credential?</h2>
   <div class="values" id="target"></div>
-  <p>
+  <p data-kind="provisioner">
     Revoking ends this provisioner’s access immediately, including its issued tokens. Existing worker
     registration keys keep their access.
   </p>
+  <p data-kind="autoscaler">The autoscaler loses access immediately. Running workers are not affected.</p>
   <footer>
     <button class="act" data-dismiss="">Cancel</button>
     <button class="act destructive" id="revoke">Revoke credential</button>
