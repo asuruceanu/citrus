@@ -381,7 +381,7 @@ For a provisioner, enter a *Credential label* and select the pools the provision
 
 For an autoscaler key, enter a *Credential label* and choose at least one pool. Only independently managed pools are listed, and there are no reserved names. The dialog then shows the *Key ID* and the *Key*. Choose *Copy key* and save this key for your autoscaler. It is shown once. The pools of a key cannot be changed later.
 
-Any active administrator can review the bindings or revoke a credential here. *Search by ID* finds a client ID or key ID. When you revoke an autoscaler key, the autoscaler loses access immediately. Running workers are not affected.
+Any active administrator can review the *Pool access* of each credential or revoke it here. *Search by ID* finds a client ID or key ID. When you revoke an autoscaler key, the autoscaler loses access immediately. Running workers are not affected.
 
 .The *Pool access* column shows exactly which pools each credential covers.
 [.ctd-guide-shot]
