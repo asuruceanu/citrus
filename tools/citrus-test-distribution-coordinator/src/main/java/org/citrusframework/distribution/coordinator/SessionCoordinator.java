@@ -23,6 +23,7 @@ import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -1340,11 +1341,16 @@ public final class SessionCoordinator {
         var connectedWorkers = new TreeMap<>(connectionsByWorker).values();
         List<PoolDemandCalculator.Pool> independent = pools.ordered().stream()
                 .filter(pool -> pool.provisioningRevision() == null).map(pool -> demandInput(pool, connectedWorkers, now)).toList();
+        // The batches of one loan are held back from the same workers. Compare loans by identity: they hold long lists.
+        Map<Loan, Set<String>> heldBack = new IdentityHashMap<>();
         List<PoolDemandCalculator.Waiting> waiting = new ArrayList<>();
         for (PartitionRuntime partition : partitions.values()) {
             var session = sessions.get(partition.record.sessionId());
             if (partition.record.state() == PartitionState.PENDING && session != null && session.selectedPoolId == null) {
-                waiting.add(new PoolDemandCalculator.Waiting(partition.record.requiredCapabilities(), partition.isolated));
+                Set<String> heldBackFrom = partition.loan == null ? Set.of()
+                        : heldBack.computeIfAbsent(partition.loan, loan -> heldBackFrom(loan, connectedWorkers, now));
+                waiting.add(new PoolDemandCalculator.Waiting(partition.record.requiredCapabilities(), partition.isolated,
+                        heldBackFrom));
             }
         }
         return Optional.of(PoolDemandCalculator.calculate(independent, waiting).get(poolId));
@@ -1360,13 +1366,28 @@ public final class SessionCoordinator {
             }
             running += (int) connections.stream().filter(conn -> conn.activePartitionId != null).count();
             if (connections.stream().noneMatch(conn -> conn.state == WorkerState.DRAINING)) {
-                available.add(new PoolDemandCalculator.Worker(
+                available.add(new PoolDemandCalculator.Worker(connections.getFirst().workerId,
                         connections.stream().anyMatch(SessionCoordinator::slotOccupied), !allowsIsolatedWork(connections),
                         freeSlots(connections, now),
                         requirements -> connections.stream().anyMatch(conn -> eligible(conn, requirements, now))));
             }
         }
         return new PoolDemandCalculator.Pool(pool, reportedByPool.get(pool.poolId()), running, available);
+    }
+
+    /** IDs of workers that could take other work now, but not the batches of this loan. */
+    private Set<String> heldBackFrom(Loan loan, Collection<List<WorkerConnection>> connectedWorkers, long now) {
+        if (!loan.unfinished()) {
+            return Set.of();
+        }
+        Set<String> workerIds = new HashSet<>();
+        for (var connections : connectedWorkers) {
+            var free = connections.stream().filter(conn -> available(conn, Map.of(), now)).toList();
+            if (!free.isEmpty() && free.stream().noneMatch(conn -> loan.admits(conn, connections))) {
+                workerIds.add(free.getFirst().workerId);
+            }
+        }
+        return workerIds;
     }
 
     /** Slots of one worker that could take more work now, counting a reconnected slot once. */
@@ -2972,20 +2993,7 @@ public final class SessionCoordinator {
         if (partition.isolated && !allowsIsolatedWork(siblings)) {
             return false;
         }
-        // Initial batches have dispatch priority. Lend a compatible second slot on a worker that
-        // was already busy, while preserving idle workers reserved for other shards.
-        if (partition.loan != null && partition.loan.initial.stream().anyMatch(initial ->
-                initial.record.state() == PartitionState.PENDING || initial.record.state() == PartitionState.ASSIGNED
-                        || initial.record.state() == PartitionState.RUNNING)) {
-            if (siblings.stream().anyMatch(SessionCoordinator::slotOccupied)) {
-                return partition.loan.busyAtSubmission.contains(candidate.workerId);
-            }
-            return partition.loan.busyAtSubmission.contains(candidate.workerId)
-                        || candidate.lastAssignedAt > partition.loan.sequence
-                        || (partition.loan.connectedAtSubmission != null
-                            && !partition.loan.connectedAtSubmission.contains(candidate.workerId));
-        }
-        return true;
+        return partition.loan == null || !partition.loan.unfinished() || partition.loan.admits(candidate, siblings);
     }
 
     /**
@@ -2994,6 +3002,28 @@ public final class SessionCoordinator {
      */
     private record Loan(long sequence, Set<String> busyAtSubmission, Set<String> connectedAtSubmission,
                         List<PartitionRuntime> initial) {
+
+        /** Whether an initial batch is still to finish. Until then the loan restricts where its batches may run. */
+        private boolean unfinished() {
+            return initial.stream().anyMatch(batch -> batch.record.state() == PartitionState.PENDING
+                    || batch.record.state() == PartitionState.ASSIGNED || batch.record.state() == PartitionState.RUNNING);
+        }
+
+        /**
+         * Whether an unfinished loan lets its batches run on this connection. Initial batches have dispatch priority.
+         * Lend a compatible second slot on a worker that was already busy, while preserving idle workers reserved for
+         * other shards.
+         *
+         * @param siblings all connections of the candidate's worker
+         */
+        private boolean admits(WorkerConnection candidate, List<WorkerConnection> siblings) {
+            if (busyAtSubmission.contains(candidate.workerId)) {
+                return true;
+            }
+            return siblings.stream().noneMatch(SessionCoordinator::slotOccupied)
+                    && (candidate.lastAssignedAt > sequence
+                        || (connectedAtSubmission != null && !connectedAtSubmission.contains(candidate.workerId)));
+        }
 
         private DistributionStore.LendingPreference preference(PartitionRecord batch) {
             return new DistributionStore.LendingPreference(batch.partitionId(), batch.sessionId(),

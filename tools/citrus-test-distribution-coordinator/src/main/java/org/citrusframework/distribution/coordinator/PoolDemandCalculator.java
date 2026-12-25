@@ -22,7 +22,9 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.function.Predicate;
 
 import org.citrusframework.distribution.model.AgentPoolRecord;
@@ -39,9 +41,15 @@ final class PoolDemandCalculator {
     record Pool(AgentPoolRecord pool, Map<String, String> reported, int runningPartitions, List<Worker> workers) {}
 
     /** A connected worker that is not draining. {@code accepts} is the check that assigns work. */
-    record Worker(boolean busy, boolean runsIsolated, int freeSlots, Predicate<Map<String, String>> accepts) {}
+    record Worker(String id, boolean busy, boolean runsIsolated, int freeSlots, Predicate<Map<String, String>> accepts) {}
 
-    record Waiting(Map<String, String> requirements, boolean isolated) {}
+    /** @param heldBackFrom IDs of workers with a free slot that this work may not use yet, although they accept it */
+    record Waiting(Map<String, String> requirements, boolean isolated, Set<String> heldBackFrom) {}
+
+    /** Work with equal keys may go to the same places. */
+    private record PlacementKey(Map<String, String> requirements, Set<String> heldBackFrom) {}
+
+    private record Placement(boolean isolated, Options options) {}
 
     private PoolDemandCalculator() {
     }
@@ -49,14 +57,15 @@ final class PoolDemandCalculator {
     /** Pools in priority order. The result holds every pool that has limits, by pool ID. */
     static Map<String, PoolDemand> calculate(List<Pool> pools, List<Waiting> waiting) {
         List<Tally> tallies = pools.stream().map(Tally::new).toList();
-        // Many partitions share the same requirements, so match each distinct set only once.
-        Map<Map<String, String>, Options> options = new HashMap<>();
-        waiting.forEach(work -> options.computeIfAbsent(work.requirements(), required -> Options.of(required, tallies)));
+        // Many partitions may go to the same places, so work out each distinct set of places only once.
+        Map<PlacementKey, Options> options = new HashMap<>();
         waiting.stream()
-                .sorted(Comparator.comparingInt((Waiting work) -> options.get(work.requirements()).candidates())
-                        .thenComparing(work -> options.get(work.requirements()).sortKey())
-                        .thenComparing(work -> !work.isolated()))
-                .forEach(work -> options.get(work.requirements()).place(work.isolated()));
+                .map(work -> new Placement(work.isolated(), options.computeIfAbsent(
+                        new PlacementKey(work.requirements(), work.heldBackFrom()), key -> Options.of(key, tallies))))
+                .sorted(Comparator.comparing(Placement::options, Options.MOST_RESTRICTED_FIRST)
+                        .thenComparing(placement -> !placement.isolated())
+                        .thenComparing(placement -> placement.options().heldBackKey()))
+                .forEach(placement -> placement.options().place(placement.isolated()));
 
         Map<String, PoolDemand> demand = new LinkedHashMap<>();
         for (Tally tally : tallies) {
@@ -75,18 +84,19 @@ final class PoolDemandCalculator {
         private final List<Slots> workers;
         private final int slotsPerWorker;
         private final int busy;
-        private final int spare;
         private int waiting;
+        /** Waiting work placed on a free slot of a busy worker, which needs no new worker. */
+        private int shared;
         private int isolatedWaiting;
 
         private Tally(Pool source) {
             pool = source.pool();
             reported = source.reported();
             running = source.runningPartitions();
-            workers = source.workers().stream().map(worker -> new Slots(this, worker)).toList();
+            // Busy workers first: their free slots need no additional worker.
+            workers = source.workers().stream().sorted(Comparator.comparing(worker -> !worker.busy())).map(worker -> new Slots(this, worker)).toList();
             slotsPerWorker = pool.maxSlotsPerWorker() == null ? 1 : pool.maxSlotsPerWorker();
             busy = (int) source.workers().stream().filter(Worker::busy).count();
-            spare = source.workers().stream().filter(Worker::busy).mapToInt(Worker::freeSlots).sum();
         }
 
         private boolean hasLimits() {
@@ -102,6 +112,14 @@ final class PoolDemandCalculator {
             return hasLimits() && need(waiting + 1, isolatedWaiting + (isolated ? 1 : 0)) <= pool.maxWorkers();
         }
 
+        private void place(boolean isolated, Slots slots) {
+            slots.use(isolated);
+            if (slots.worker.busy()) {
+                shared++;
+            }
+            count(isolated);
+        }
+
         private void count(boolean isolated) {
             waiting++;
             if (isolated) {
@@ -111,7 +129,7 @@ final class PoolDemandCalculator {
 
         /** Workers needed before the limits apply. A worker runs at most one isolated partition at a time. */
         private int need(int waiting, int isolatedWaiting) {
-            return busy + Math.max(isolatedWaiting, Math.ceilDiv(Math.max(0, waiting - spare), slotsPerWorker));
+            return busy + Math.max(isolatedWaiting, Math.ceilDiv(waiting - shared, slotsPerWorker));
         }
 
         private PoolDemand demand() {
@@ -146,22 +164,32 @@ final class PoolDemandCalculator {
     }
 
     /**
-     * Where work with one set of requirements may go.
+     * Where work with the same requirements that is held back from the same workers may go.
      *
      * @param candidates how many pools declare the required capabilities
-     * @param accepting  workers of those pools that accept the work, in pool priority order
+     * @param heldBack   how many workers the work is held back from
+     * @param accepting  workers of those pools that may take the work, in pool priority order
      * @param growable   those pools whose new workers could run the work, in priority order
      */
-    private record Options(int candidates, String sortKey, List<Slots> accepting, List<Tally> growable) {
+    private record Options(int candidates, int heldBack, String requirementsKey, String heldBackKey,
+                           List<Slots> accepting, List<Tally> growable) {
 
-        private static Options of(Map<String, String> requirements, List<Tally> tallies) {
+        /** Work with fewer places to go is placed first, so that work which can go anywhere leaves room for it. */
+        private static final Comparator<Options> MOST_RESTRICTED_FIRST = Comparator.comparingInt(Options::candidates)
+                .thenComparing(Comparator.comparingInt(Options::heldBack).reversed())
+                .thenComparing(Options::requirementsKey);
+
+        private static Options of(PlacementKey key, List<Tally> tallies) {
+            Map<String, String> requirements = key.requirements();
             List<Tally> candidates = tallies.stream()
                     .filter(tally -> CapabilityMatcher.matchesPool(requirements, tally.pool.capabilities())).toList();
             List<Slots> accepting = new ArrayList<>();
             for (Tally tally : candidates) {
-                tally.workers.stream().filter(slots -> slots.worker.accepts().test(requirements)).forEach(accepting::add);
+                tally.workers.stream().filter(slots -> !key.heldBackFrom().contains(slots.worker.id())
+                        && slots.worker.accepts().test(requirements)).forEach(accepting::add);
             }
-            return new Options(candidates.size(), new TreeMap<>(requirements).toString(), accepting,
+            return new Options(candidates.size(), key.heldBackFrom().size(), new TreeMap<>(requirements).toString(),
+                    new TreeSet<>(key.heldBackFrom()).toString(), accepting,
                     candidates.stream().filter(tally -> tally.canGrowFor(requirements)).toList());
         }
 
@@ -169,8 +197,7 @@ final class PoolDemandCalculator {
         private void place(boolean isolated) {
             for (Slots slots : accepting) {
                 if (slots.fits(isolated)) {
-                    slots.use(isolated);
-                    slots.owner.count(isolated);
+                    slots.owner.place(isolated, slots);
                     return;
                 }
             }

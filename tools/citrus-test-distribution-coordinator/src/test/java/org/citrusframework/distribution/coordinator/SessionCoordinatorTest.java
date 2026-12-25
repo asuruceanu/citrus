@@ -4563,6 +4563,32 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void headroomBatchesAskForWorkersInsteadOfHeldBackSecondSlots() {
+        var pool = headroomPool(2, HEADROOM_UNITS, true);
+        String id = pool.pool().poolId();
+        coordinator.updateAgentPool(id, "Headroom", Map.of(), 2, true, 2, limits -> new WorkerLimits(0, 20));
+        Worker first = joinPool("w1", pool, Map.of());
+        connect("w1-overflow", "w1", pool, true);
+        joinPool("w2", pool, Map.of());
+        connect("w2-overflow", "w2", pool, true);
+        String session = coordinator.createSession(new CreateSessionRequest("loan", "main", "abc", List.of(), 0, 1)).sessionId();
+        coordinator.submitWork(session, new SubmitWorkRequest("phase", "phase", List.of(), Map.of(), headroomUnits(HEADROOM_UNITS), 0, 0));
+
+        // 2 busy + ceil(2 waiting / 2 slots): neither second slot may take a headroom batch yet.
+        assertThat(poolDemand(pool)).isEqualTo(new PoolDemand(id, 2, 2, 2, 2, 2, 3, 0, 20));
+
+        Worker third = joinPool("w3", pool, Map.of());
+        connect("w3-overflow", "w3", pool, true);
+        assertThat(third.assignments()).hasSize(1);
+        // 3 busy + ceil(1 / 2): the batch left over is held back from the third worker's second slot too.
+        assertThat(poolDemand(pool)).isEqualTo(new PoolDemand(id, 1, 3, 3, 3, 2, 4, 0, 20));
+
+        first.complete(first.lastAssignment(), 1, List.of());
+        assertThat(poolDemand(pool)).as("the first worker took the last batch")
+                .isEqualTo(new PoolDemand(id, 0, 3, 3, 3, 2, 3, 0, 20));
+    }
+
+    @Test
     void abortedBuildLeavesNoWaitingWork() {
         useControlledClock(false);
         var pool = scalingPool("A", 1, 1, 20);

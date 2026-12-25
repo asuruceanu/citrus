@@ -22,6 +22,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.function.Predicate;
 import java.util.stream.Stream;
 
@@ -61,7 +62,7 @@ class PoolDemandCalculatorTest {
     }
 
     private static void assertWanted(Situation row) {
-        var workers = Collections.nCopies(row.busy(), new Worker(true, false, row.freeSlots(), ANY));
+        var workers = Collections.nCopies(row.busy(), new Worker("busy", true, false, row.freeSlots(), ANY));
         var pool = new Pool(pool("A", row.slots(), row.min(), row.max()), Map.of(), row.busy(), workers);
         var waiting = Stream.concat(work(row.waiting(), Map.of()).stream(), isolated(row.isolated()).stream()).toList();
 
@@ -85,8 +86,8 @@ class PoolDemandCalculatorTest {
 
     @Test
     void isolatedWorkTakesOneSlotPerWorkerWithoutIsolatedWork() {
-        var running = new Worker(true, true, 1, ANY);
-        var idle = new Worker(false, false, 2, ANY);
+        var running = new Worker("running", true, true, 1, ANY);
+        var idle = new Worker("idle", false, false, 2, ANY);
         // Only the idle worker can take isolated work, and only one piece of it.
         assertWaiting(calculate(isolated(3), pool("A", 5), pool("B", 5, running, idle)), 2, 1);
         assertWaiting(calculate(work(4, Map.of()), pool("A", 5), pool("B", 5, running, idle)), 1, 3);
@@ -140,7 +141,7 @@ class PoolDemandCalculatorTest {
     void resultDoesNotDependOnInputOrder() {
         var docker = Map.of("docker", "true");
         var a = new Pool(new AgentPoolRecord("A", "A", docker, 0, 1, 1, 0, null, null, null, 2, 0, 4), JDK21, 1,
-                List.of(new Worker(true, false, 1, ANY), new Worker(false, false, 2, ANY)));
+                List.of(busy("busy"), new Worker("idle", false, false, 2, ANY)));
         var b = new Pool(pool("B", 1, 0, 3), JDK21, 0, List.of(idle(ANY)));
         var waiting = new ArrayList<Waiting>();
         waiting.addAll(work(4, docker));
@@ -159,6 +160,71 @@ class PoolDemandCalculatorTest {
         }
     }
 
+    @Test
+    void asksForWorkersWhenWaitingWorkIsHeldBackFromTheFreeSlots() {
+        var pool = twoSlots(busy("w1"), busy("w2"));
+        assertCount(calculate(heldBack(2, "w1", "w2"), pool), 2, 3);
+        assertCount(calculate(work(2, Map.of()), pool), 2, 2);
+    }
+
+    @Test
+    void placesHeldBackWorkBeforeWorkThatCanGoAnywhere() {
+        var pool = twoSlots(busy("w1"), busy("w2"));
+        // Held-back work fits only on w1, so work with the same requirements must leave that slot to it.
+        assertCount(calculate(concat(work(1, Map.of()), heldBack(1, "w2")), pool), 2, 2);
+        assertCount(calculate(concat(work(1, Map.of()), heldBack(2, "w2")), pool), 3, 3);
+        // Work held back from more workers goes first among held-back work.
+        var three = twoSlots(busy("w1"), busy("w2"), busy("w3"));
+        assertCount(calculate(concat(heldBack(1, "w3"), heldBack(1, "w2", "w3")), three), 2, 3);
+    }
+
+    @Test
+    void fillsBusyWorkersBeforeIdleOnes() {
+        assertCount(calculate(work(1, Map.of()), twoSlots(idle(ANY), busy("w1"))), 1, 1);
+    }
+
+    @Test
+    void heldBackWorkSpillsIntoTheNextPoolAtTheMaximum() {
+        var a = new Pool(pool("A", 2, 0, 3), null, 2, List.of(busy("w1"), busy("w2")));
+        assertWaiting(calculate(heldBack(4, "w1", "w2"), a, pool("B", 5)), 2, 2);
+    }
+
+    @Test
+    void heldBackWorkDoesNotDependOnInputOrder() {
+        var pool = twoSlots(busy("w1"), busy("w2"), busy("w3"));
+        var waiting = new ArrayList<>(concat(work(1, Map.of()), heldBack(1, "w1"), heldBack(2, "w2"), heldBack(1, "w3"),
+                heldBack(1, "w1", "w2")));
+        var expected = calculate(waiting, pool);
+        var random = new Random(7);
+        for (int i = 0; i < 50; i++) {
+            Collections.shuffle(waiting, random);
+            assertThat(calculate(waiting, pool)).isEqualTo(expected);
+        }
+    }
+
+    private static void assertCount(Map<String, PoolDemand> demand, int waiting, int wanted) {
+        assertThat(demand.get("A").waitingPartitions()).as("waiting").isEqualTo(waiting);
+        assertThat(demand.get("A").wantedWorkers()).as("wanted").isEqualTo(wanted);
+    }
+
+    /** A worker with one of its two slots busy. */
+    private static Worker busy(String id) {
+        return new Worker(id, true, false, 1, ANY);
+    }
+
+    private static Pool twoSlots(Worker... workers) {
+        return new Pool(pool("A", 2, 0, 20), null, 0, List.of(workers));
+    }
+
+    private static List<Waiting> heldBack(int count, String... workerIds) {
+        return Collections.nCopies(count, new Waiting(Map.of(), false, Set.of(workerIds)));
+    }
+
+    @SafeVarargs
+    private static List<Waiting> concat(List<Waiting>... parts) {
+        return Stream.of(parts).flatMap(List::stream).toList();
+    }
+
     private static Map<String, PoolDemand> calculate(List<Waiting> waiting, Pool... pools) {
         return PoolDemandCalculator.calculate(List.of(pools), waiting);
     }
@@ -169,7 +235,7 @@ class PoolDemandCalculatorTest {
     }
 
     private static Worker idle(Predicate<Map<String, String>> accepts) {
-        return new Worker(false, false, 1, accepts);
+        return new Worker("idle", false, false, 1, accepts);
     }
 
     private static Pool pool(String id, int max, Worker... workers) {
@@ -186,10 +252,10 @@ class PoolDemandCalculatorTest {
     }
 
     private static List<Waiting> work(int count, Map<String, String> requirements) {
-        return Collections.nCopies(count, new Waiting(requirements, false));
+        return Collections.nCopies(count, new Waiting(requirements, false, Set.of()));
     }
 
     private static List<Waiting> isolated(int count) {
-        return Collections.nCopies(count, new Waiting(Map.of(), true));
+        return Collections.nCopies(count, new Waiting(Map.of(), true, Set.of()));
     }
 }
