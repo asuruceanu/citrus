@@ -87,3 +87,25 @@ test('lists both kinds with their type and revokes through the matching route',a
   expect(ctx.api).toHaveBeenCalledWith('/api/admin/autoscaler-keys/key%2F1','DELETE');
   expect(root().querySelector('article .status').textContent).toBe('Revoked');
 });
+
+test('a refusal of the chosen pools goes when the pools or the type change',async () => {
+  const ctx=context();
+  ctx.api.mockResolvedValueOnce(pools).mockResolvedValueOnce([]).mockResolvedValueOnce([])
+    .mockRejectedValue(Object.assign(new Error('That pool was just removed.'),{field:'poolIds'}));
+  await mount(root(),ctx);
+  find('#issue').click();
+  value('name','Scaler');
+  const error=()=>[...root().querySelectorAll('[data-field-error]:not([hidden])')].map(el=>el.textContent);
+  const refuse=async () => {
+    await submit(); await Promise.resolve();
+    expect(error()).toEqual(['That pool was just removed.']);
+  };
+  find('[name=poolId][value=own]').click();
+  await refuse();
+  find('[name=poolId][value=cloud]').click();
+  expect(error()).toEqual([]);
+  expect(find('[name=poolIds]').hasAttribute('aria-invalid')).toBe(false);
+  await refuse();
+  kind('autoscaler');
+  expect(error()).toEqual([]);
+});

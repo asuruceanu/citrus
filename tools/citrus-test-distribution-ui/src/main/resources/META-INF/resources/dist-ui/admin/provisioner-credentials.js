@@ -116,7 +116,17 @@ export async function mount(root, ctx) {
       ? 'e.g. Release autoscaler'
       : 'e.g. Release provisioner';
   }
-  editor.querySelectorAll('[name=kind]').forEach((input) => (input.onchange = applyKind));
+  // The server refuses `poolIds` as a whole, but the boxes to change have other names.
+  const poolsChanged = () =>
+    editor.querySelector('[name=poolIds]').dispatchEvent(new Event('input', { bubbles: true }));
+  find('#choices').onchange = poolsChanged;
+  editor.querySelectorAll('[name=kind]').forEach(
+    (input) =>
+      (input.onchange = () => {
+        applyKind();
+        poolsChanged();
+      }),
+  );
   find('#issue').onclick = () => {
     editor.reset();
     applyKind();
