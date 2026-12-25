@@ -38,6 +38,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.IntStream;
 
+import org.citrusframework.distribution.config.ProtocolVersion;
 import org.citrusframework.distribution.auth.SessionService;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
@@ -2830,6 +2831,42 @@ class SessionCoordinatorTest {
         coordinator.handleWorkerDisconnect("second");
         assertThatThrownBy(() -> coordinator.workerTransfer(peerToken, "PUT", peerLog))
                 .isInstanceOf(org.citrusframework.distribution.store.JdbcBrowserSessionStore.Unauthorized.class);
+    }
+
+    @Test
+    void rejectsAWorkerThatSpeaksAnotherProtocol() {
+        for (Integer protocol : new Integer[] {null, ProtocolVersion.CURRENT + 1}) {
+            String id = "old-" + protocol;
+            var worker = new Worker(id);
+            coordinator.registerWorker(id, new WorkerRegisterPayload(id, "host", "5.2.0", null, null, JDK, null, false,
+                    null, null, null, null, null, protocol), worker.received::add, () -> worker.closed = true);
+
+            assertRejected(worker, ProtocolVersion.MISMATCH_CODE);
+            assertThat(worker.received.getFirst().payload().get("message").toString()).contains("version 5.2.0", "Upgrade the");
+        }
+        assertThat(coordinator.listWorkers()).isEmpty();
+    }
+
+    @Test
+    void refusalCannotForgeLogLines() {
+        var worker = new Worker("forger");
+        coordinator.registerWorker("forger", new WorkerRegisterPayload("forger", "host", "5.4.0\nINFO forged", null, null,
+                JDK, null, false, null, null, null, null, null, ProtocolVersion.CURRENT + 1), worker.received::add,
+                () -> worker.closed = true);
+
+        assertRejected(worker, ProtocolVersion.MISMATCH_CODE);
+        assertThat(worker.received.getFirst().payload().get("message").toString()).contains("5.4.0 INFO forged")
+                .doesNotContain("\n");
+    }
+
+    @Test
+    void tellsARegisteredWorkerItsProtocolNumber() {
+        var worker = new Worker("current");
+        coordinator.registerWorker("current", new WorkerRegisterPayload("current", "host", JDK), worker.received::add);
+
+        assertThat(worker.messagesOfType(WorkerWsMessage.WORKER_REGISTERED)).singleElement()
+                .satisfies(m -> assertThat(m.payload()).containsEntry("protocolVersion", ProtocolVersion.CURRENT)
+                        .containsEntry("version", ProtocolVersion.releaseVersion()));
     }
 
     private void assertRejected(Worker worker, String code) {

@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import io.vertx.core.Vertx;
 import org.apache.maven.MavenExecutionException;
+import org.citrusframework.distribution.config.ProtocolVersion;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.coordinator.AuthenticatedTestCluster;
@@ -59,7 +60,8 @@ class TestDistributionPrewarmIT {
                         } else if (request.path().endsWith("/complete")) {
                             generation.set(request.getHeader("X-CTD-Owner-Generation"));
                         }
-                        request.response().putHeader("Content-Type", "application/json").end(receipt.get());
+                        request.response().putHeader("Content-Type", "application/json")
+                                .putHeader(ProtocolVersion.PROTOCOL_HEADER, Integer.toString(ProtocolVersion.CURRENT)).end(receipt.get());
                     })).listen(0, "localhost").toCompletionStage().toCompletableFuture().get();
             var fixture = new TestDistributionMavenExtensionTest();
             fixture.tempDir = directory;

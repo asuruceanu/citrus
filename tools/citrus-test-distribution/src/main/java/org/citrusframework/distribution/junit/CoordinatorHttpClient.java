@@ -42,6 +42,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Predicate;
 
+import org.citrusframework.distribution.config.ProtocolVersion;
 import org.citrusframework.distribution.cache.ClasspathPackager;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.DistributionJson;
@@ -154,8 +155,25 @@ public class CoordinatorHttpClient {
         }
         var resp = httpClient.send(builder.POST(HttpRequest.BodyPublishers.ofString(DistributionJson.toJson(request))).build(),
                 HttpResponse.BodyHandlers.ofString());
+        rejectRefusal(resp);
         ensureSuccess(resp, "createSession");
-        return DistributionJson.fromJson(resp.body(), BuildSessionResponse.class);
+        BuildSessionResponse created = DistributionJson.fromJson(resp.body(), BuildSessionResponse.class);
+        try {
+            requireSameProtocol(resp);
+        } catch (ProtocolMismatchException mismatch) {
+            // An older coordinator created the session before this build could tell.
+            if (created.placement() != null) {
+                // Only the owner of a managed session may abort it.
+                ownerGeneration = created.placement().ownershipGeneration();
+            }
+            try {
+                abortSession(created.sessionId(), mismatch.getMessage());
+            } catch (IOException cleanup) {
+                mismatch.addSuppressed(cleanup);
+            }
+            throw mismatch;
+        }
+        return created;
     }
 
     public BuildSessionRecord getSession(String sessionId) throws IOException, InterruptedException {
@@ -232,7 +250,9 @@ public class CoordinatorHttpClient {
         String secret = System.getenv("CTD_SHARD_BUILD_SECRET");
         if (secret != null) builder.header("X-CTD-Build", secret);
         var response = sendBefore(builder.POST(HttpRequest.BodyPublishers.ofString(DistributionJson.toJson(body))).build(), deadline);
+        rejectRefusal(response);
         ensureSuccess(response, "claim managed session");
+        requireSameProtocol(response);
         return DistributionJson.fromJson(response.body(), BuildSessionResponse.class);
     }
 
@@ -410,7 +430,9 @@ public class CoordinatorHttpClient {
             // Both shared and managed sessions persist the receipt under this ID before dispatch.
             resp = sendJsonPostWithDeadline(path, request);
         }
+        rejectRefusal(resp);
         ensureSuccess(resp, "submitWork");
+        requireSameProtocol(resp);
         return DistributionJson.fromJson(resp.body(), SubmitWorkResponse.class);
     }
 
@@ -614,6 +636,8 @@ public class CoordinatorHttpClient {
 
     private HttpRequest.Builder requestBuilder(String path, long deadline) throws IOException, InterruptedException {
         HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(baseUrl + path));
+        builder.header(ProtocolVersion.PROTOCOL_HEADER, Integer.toString(ProtocolVersion.CURRENT));
+        builder.header(ProtocolVersion.VERSION_HEADER, ProtocolVersion.releaseVersion());
         if (ownerToken != null) builder.header("X-CTD-Owner", ownerToken);
         if (ownerGeneration > 0) builder.header("X-CTD-Owner-Generation", Long.toString(ownerGeneration));
         if (!exchangeLock.tryLock(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)) {
@@ -672,6 +696,21 @@ public class CoordinatorHttpClient {
             } catch (DateTimeParseException invalidDate) {
                 return 1000L;
             }
+        }
+    }
+
+    private static void rejectRefusal(HttpResponse<String> resp) throws ProtocolMismatchException {
+        if (resp.statusCode() == 409 && resp.body().contains(ProtocolVersion.MISMATCH_CODE)) {
+            throw new ProtocolMismatchException(DistributionJson.mapper().readTree(resp.body()).path("error").asString());
+        }
+    }
+
+    private static void requireSameProtocol(HttpResponse<?> resp) throws ProtocolMismatchException {
+        String protocol = resp.headers().firstValue(ProtocolVersion.PROTOCOL_HEADER).orElse(null);
+        if (!ProtocolVersion.matches(protocol)) {
+            throw new ProtocolMismatchException(ProtocolVersion.mismatch(protocol,
+                    resp.headers().firstValue(ProtocolVersion.VERSION_HEADER).orElse(null), "build",
+                    Integer.toString(ProtocolVersion.CURRENT), ProtocolVersion.releaseVersion()));
         }
     }
 

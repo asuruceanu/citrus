@@ -16,6 +16,7 @@
 
 package org.citrusframework.distribution.worker;
 
+import org.citrusframework.distribution.config.ProtocolVersion;
 import org.citrusframework.distribution.coordinator.AuthenticatedTestCluster;
 
 import java.io.ByteArrayOutputStream;
@@ -403,7 +404,7 @@ class DistributionWorkerMainTest {
     void shouldExitIndefiniteWorkerOnRenewalRejection() throws Exception {
         withFakeCoordinator((socket, type) -> {
             if (WorkerWsMessage.WORKER_REGISTER.equals(type)) {
-                socket.writeTextMessage(DistributionJson.toJson(new WorkerWsMessage(WorkerWsMessage.WORKER_REGISTERED, Map.of("poolId","pool1","connectionCredential","test-connection"))));
+                socket.writeTextMessage(DistributionJson.toJson(new WorkerWsMessage(WorkerWsMessage.WORKER_REGISTERED, Map.of("protocolVersion", ProtocolVersion.CURRENT, "poolId","pool1","connectionCredential","test-connection"))));
             } else if (WorkerWsMessage.WORKER_RENEW.equals(type)) {
                 socket.writeTextMessage(DistributionJson.toJson(new WorkerWsMessage(WorkerWsMessage.WORKER_REJECTED,
                         Map.of("code", "INVALID_REGISTRATION_KEY", "message", "Key revoked: test-secret"))));
@@ -422,7 +423,7 @@ class DistributionWorkerMainTest {
     void shouldExitZeroOnCoordinatorDrainRequest() throws Exception {
         withFakeCoordinator((socket, type) -> {
             if (WorkerWsMessage.WORKER_REGISTER.equals(type)) {
-                socket.writeTextMessage(DistributionJson.toJson(new WorkerWsMessage(WorkerWsMessage.WORKER_REGISTERED, Map.of("poolId","pool1","connectionCredential","test-connection"))));
+                socket.writeTextMessage(DistributionJson.toJson(new WorkerWsMessage(WorkerWsMessage.WORKER_REGISTERED, Map.of("protocolVersion", ProtocolVersion.CURRENT, "poolId","pool1","connectionCredential","test-connection"))));
                 socket.writeTextMessage(DistributionJson.toJson(new WorkerWsMessage(WorkerWsMessage.WORKER_DRAIN, Map.of())));
             }
         }, port -> {

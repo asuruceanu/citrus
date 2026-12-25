@@ -27,12 +27,14 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.UUID;
 
 import org.citrusframework.distribution.config.DistributionJson;
+import org.citrusframework.distribution.config.ProtocolVersion;
 import org.citrusframework.distribution.model.CoordinatorEvent;
 import org.citrusframework.distribution.model.ManagedSessionReceipt;
 import org.citrusframework.distribution.model.PartitionRecord;
@@ -878,6 +880,40 @@ public final class JdbcWorkerReservationStore {
             }
             evidenceOnce(conn, operation, worker.reservationId(), JdbcProvisioningAuditStore.Step.REGISTERED, false, now);
             return admission(conn, p.config().providerId(), worker.reservationId(), generation, false);
+        });
+    }
+
+    /**
+     * Releases the reservation of a worker that was refused because it speaks another protocol, and fails the build
+     * that waits for it: every worker of the pool revision runs the same image. A session without submitted work stays
+     * open, so that its submission reports the reason. Only a worker holding the reservation's credential has an effect.
+     */
+    public void refuseProtocol(String pool, org.citrusframework.distribution.model.WorkerRegisterPayload worker, long now) {
+        if (worker.sessionId() == null || worker.registrationCredential() == null) return;
+        withStartupEvents("refuse worker protocol", (conn, events) -> {
+            if (value(conn, "SELECT session_id FROM dist_sessions WHERE session_id=? FOR UPDATE", worker.sessionId()) == null) {
+                return null;
+            }
+            int released = update(conn, """
+                    UPDATE dist_worker_reservations SET cancel_requested_at=?,registration_verifier=NULL
+                    WHERE reservation_id=? AND session_id=? AND pool_id=? AND registration_verifier=?
+                        AND registration_expires_at>? AND registered_at IS NULL AND terminated_at IS NULL
+                        AND cancel_requested_at IS NULL
+                    """, now, worker.reservationId(), worker.sessionId(), pool,
+                    org.citrusframework.distribution.auth.SessionService.digest(worker.registrationCredential()), now);
+            if (released == 0) return null;
+            evidenceOnce(conn, lockReservation(conn, worker.reservationId()), worker.reservationId(),
+                    JdbcProvisioningAuditStore.Step.REGISTRATION_REJECTED, true, now);
+            // Without the release versions the text always fits the failure_reason column.
+            String reason = ProtocolVersion.mismatch(Integer.toString(ProtocolVersion.CURRENT), null, "worker",
+                    Objects.toString(worker.protocolVersion(), null), null);
+            if (update(conn, """
+                    UPDATE dist_session_placement SET admission_closed=TRUE,startup_state='FAILED',startup_changed_at=?,
+                        failure_reason=? WHERE session_id=? AND startup_state='WAITING' AND NOT admission_closed
+                    """, now, reason, worker.sessionId()) == 1) {
+                startupEvent(conn, events, worker.sessionId(), WorkerStartupState.FAILED, now);
+            }
+            return null;
         });
     }
 

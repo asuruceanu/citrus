@@ -16,7 +16,7 @@ it('first setup survives restart and remembered sessions require explicit resume
   const old=(await page.context().cookies()).find(x=>x.name==='CTD_SESSION')!;
   const account=()=>page.request.get(c.url+'/api/account');
   const identity = await (await account()).json();
-  const run = await page.request.post(c.url+'/api/v1/sessions',{headers:{'X-CSRF-Token':identity.csrfToken},data:{projectName:'Idle checks'}});
+  const run = await page.request.post(c.url+'/api/v1/sessions',{headers:{'X-CSRF-Token':identity.csrfToken,'X-CTD-Protocol':'1'},data:{projectName:'Idle checks'}});
   const runPath = '/api/v1/sessions/' + (await run.json()).sessionId;
   it.expect((await page.request.post(c.url+'/api/session/activity',{headers:{'X-CSRF-Token':identity.csrfToken}})).status()).toBeLessThan(300);
   await page.evaluate(async path => {

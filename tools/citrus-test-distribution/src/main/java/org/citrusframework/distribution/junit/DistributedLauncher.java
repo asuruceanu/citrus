@@ -245,6 +245,8 @@ public class DistributedLauncher implements Launcher {
                         System.getProperty(DistributionSettings.RUN_GROUP_PROPERTY)));
                 sessionId = created.sessionId();
             }
+        } catch (ProtocolMismatchException e) {
+            throw new IllegalStateException(e.getMessage(), e);
         } catch (Exception e) {
             if (extracted.hasRemoteOnlyUnits() || !fallbackLocal) {
                 throw new IllegalStateException(

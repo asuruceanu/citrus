@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.UnaryOperator;
 import java.util.concurrent.TimeUnit;
 
+import org.citrusframework.distribution.config.ProtocolVersion;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -150,18 +151,20 @@ class ApiCredentialsIT extends AccountHttpFixture {
                     {"name":"input.txt","sha256":"%s","sizeBytes":4,"kind":"REGULAR_FILE"}],
                     "workUnits":[{"key":"probe","className":"Probe","estimatedDurationMs":1}]}
                     """.formatted(digest);
-            var receipt = browser("POST", root+later+"/work", "", manifest, "Authorization", a, "Content-Type", "application/json");
+            var receipt = browser("POST", root+later+"/work", "", manifest, "Authorization", a, "Content-Type", "application/json",
+                    ProtocolVersion.PROTOCOL_HEADER, Integer.toString(ProtocolVersion.CURRENT));
             assertThat(receipt.statusCode()).isEqualTo(200);
             assertThat(browser("PUT",root+other+"/cache/blobs/"+digest,"","data","Authorization",b).statusCode()).isBetween(200,201);
             assertThat(browser("POST","/api/v1/cache/missing","",declared,"Authorization",a,"Content-Type","application/json").statusCode()).isEqualTo(403);
             java.nio.file.Files.delete(directory.resolve("cache/blobs").resolve(digest.substring(0,2)).resolve(digest));
             assertThat(browser("POST",root+later+"/cache/missing","",declared,"Authorization",a,"Content-Type","application/json").body()).contains(digest);
             assertThat(browser("POST", root+later+"/abort", "", "{}", "Authorization", a, "Content-Type", "application/json").statusCode()).isEqualTo(200);
-            var replay = browser("POST", root+later+"/work", "", manifest, "Authorization", a, "Content-Type", "application/json");
+            var replay = browser("POST", root+later+"/work", "", manifest, "Authorization", a, "Content-Type", "application/json",
+                    ProtocolVersion.PROTOCOL_HEADER, Integer.toString(ProtocolVersion.CURRENT));
             assertThat(replay.statusCode()).isEqualTo(200);
             assertThat(replay.body()).isEqualTo(receipt.body());
             assertThat(browser("POST", root+later+"/work", "", manifest.replace("staged", "new"), "Authorization", a,
-                    "Content-Type", "application/json").statusCode()).isEqualTo(409);
+                    "Content-Type", "application/json", ProtocolVersion.PROTOCOL_HEADER, Integer.toString(ProtocolVersion.CURRENT)).statusCode()).isEqualTo(409);
             assertThat(browser("GET","/api/v1/workers","","","Authorization","Bearer distribution-token").statusCode()).isEqualTo(401);
             assertThat(browser("GET","/api/v1/workers","","").statusCode()).isEqualTo(401);
             assertThat(browser("GET","/api/v1/workers",admin[0],"").statusCode()).isEqualTo(200);
@@ -322,7 +325,8 @@ class ApiCredentialsIT extends AccountHttpFixture {
     }
 
     private String createRun(String bearer) throws Exception {
-        var res = browser("POST","/api/v1/sessions","","{\"projectName\":\"example\"}","Authorization",bearer,"Content-Type","application/json");
+        var res = browser("POST","/api/v1/sessions","","{\"projectName\":\"example\"}","Authorization",bearer,"Content-Type","application/json",
+                ProtocolVersion.PROTOCOL_HEADER,Integer.toString(ProtocolVersion.CURRENT));
         assertThat(res.statusCode()).isEqualTo(201);
         return DistributionJson.mapper().readTree(res.body()).get("sessionId").asString();
     }

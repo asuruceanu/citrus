@@ -127,7 +127,8 @@ def main(directory):
         assert len(keys) == 1
         auth = {"Authorization":"Basic "+base64.b64encode((ci["clientId"]+":"+ci["clientSecret"]).encode()).decode(),
                 "Content-Type":"application/x-www-form-urlencoded"}
-        bearer = {"Authorization":"Bearer "+api("/token","POST",b"grant_type=client_credentials",auth)["access_token"]}
+        bearer = {"Authorization":"Bearer "+api("/token","POST",b"grant_type=client_credentials",auth)["access_token"],
+                  "X-CTD-Protocol":"1"}
         run = "/api/v1/sessions/" + api("/api/v1/sessions","POST",{"projectName":"Compose transfer"},bearer,201)["sessionId"]
         contents = secrets.token_bytes(100)
         digest = hashlib.sha256(contents).hexdigest()

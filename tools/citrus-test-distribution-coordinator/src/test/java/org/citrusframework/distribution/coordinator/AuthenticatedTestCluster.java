@@ -24,6 +24,7 @@ import java.security.cert.CertificateFactory;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import javax.net.ssl.*;
+import org.citrusframework.distribution.config.ProtocolVersion;
 import org.citrusframework.distribution.config.DistributionJson;
 
 /** Supplies real TLS, browser sessions and pool credentials to distribution transport tests. */
@@ -176,7 +177,8 @@ public final class AuthenticatedTestCluster {
     }
 
     public static HttpRequest.Builder ci(URI uri) {
-        return HttpRequest.newBuilder(uri).header("Authorization","Bearer "+forUri(uri).bearer);
+        return HttpRequest.newBuilder(uri).header("Authorization","Bearer "+forUri(uri).bearer)
+                .header(ProtocolVersion.PROTOCOL_HEADER, Integer.toString(ProtocolVersion.CURRENT));
     }
 
     public static org.citrusframework.distribution.model.ArtifactRef artifact(int size) {
@@ -195,7 +197,12 @@ public final class AuthenticatedTestCluster {
         return HttpRequest.newBuilder(uri).header("Cookie",cookie).header("X-CSRF-Token",csrf);
     }
 
-    public static HttpRequest.Builder request(URI uri) { return forUri(uri).admin(uri); }
+    public static HttpRequest.Builder request(URI uri) {
+        return withoutProtocol(uri).header(ProtocolVersion.PROTOCOL_HEADER, Integer.toString(ProtocolVersion.CURRENT));
+    }
+
+    /** An administrator's request that names no protocol, unlike a build's. */
+    static HttpRequest.Builder withoutProtocol(URI uri) { return forUri(uri).admin(uri); }
 
     public synchronized SessionCoordinator.CreatedAgentPool workerPool() {
         return workerPool(Map.of());

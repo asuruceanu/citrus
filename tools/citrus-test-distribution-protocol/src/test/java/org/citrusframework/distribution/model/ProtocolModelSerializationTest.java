@@ -112,10 +112,13 @@ class ProtocolModelSerializationTest {
         Map<String, String> capabilities = Map.of("docker", "true");
         var stats = new WorkerCacheStats(true, 1_000L, 2, 1_200L, 5_000L, 3L, false);
         var legacyRegistration = new WorkerRegisterPayload("w1", "host", capabilities);
-        assertThat(DistributionJson.mapper().readValue(
+        var readRegistration = DistributionJson.mapper().readValue(
                 """
                 {"workerId":"w1","host":"host","capabilities":{"docker":"true"}}
-                """, WorkerRegisterPayload.class)).isEqualTo(legacyRegistration);
+                """, WorkerRegisterPayload.class);
+        assertThat(readRegistration.protocolVersion()).isNull();
+        assertThat(readRegistration).usingRecursiveComparison().ignoringFields("protocolVersion")
+                .isEqualTo(legacyRegistration);
         assertThat(new WorkerRegisterPayload("w1", "host", capabilities, stats).cacheStats()).isEqualTo(stats);
 
         var legacyWorker = new WorkerRecord("w1", "host", capabilities, WorkerState.IDLE, null, 60L, 50L);

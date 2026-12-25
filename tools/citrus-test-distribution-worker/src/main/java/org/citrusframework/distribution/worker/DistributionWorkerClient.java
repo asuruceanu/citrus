@@ -25,6 +25,7 @@ import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -37,6 +38,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
+import org.citrusframework.distribution.config.ProtocolVersion;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.model.PartitionAssignPayload;
@@ -700,6 +702,15 @@ public final class DistributionWorkerClient implements AutoCloseable {
             var reason = DistributionJson.convert(message.payload(), WorkerRejectedPayload.class);
             return reason == null ? genericRejection() : new WorkerRejectedPayload(
                     sanitizeReason(reason.code()), sanitizeReason(reason.message()));
+        }
+        if (WorkerWsMessage.WORKER_REGISTERED.equals(message.type())) {
+            Map<String, Object> acknowledgement = message.payload() == null ? Map.of() : message.payload();
+            if (!ProtocolVersion.matches(acknowledgement.get("protocolVersion"))) {
+                return new WorkerRejectedPayload(ProtocolVersion.MISMATCH_CODE, sanitizeReason(ProtocolVersion.mismatch(
+                        Objects.toString(acknowledgement.get("protocolVersion"), null),
+                        Objects.toString(acknowledgement.get("version"), null),
+                        "worker", Integer.toString(ProtocolVersion.CURRENT), config.version())));
+            }
         }
         if (requiresPoolConfirmation()) {
             boolean unconfirmed = WorkerWsMessage.WORKER_REGISTERED.equals(message.type())

@@ -16,8 +16,6 @@
 
 package org.citrusframework.distribution.worker;
 
-import java.io.IOException;
-import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -31,6 +29,7 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
 
+import org.citrusframework.distribution.config.ProtocolVersion;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.ForkedJvmOptions;
 import org.citrusframework.distribution.config.QuarkusWorkspace;
@@ -45,7 +44,7 @@ import org.slf4j.LoggerFactory;
  */
 public final class DistributionWorkerConfig {
 
-    private static final String DEFAULT_VERSION = resolveVersion();
+    private static final String DEFAULT_VERSION = ProtocolVersion.releaseVersion();
     private static final Logger LOG = LoggerFactory.getLogger(DistributionWorkerConfig.class);
 
     /** Capabilities a hosted worker detects on its host; a declared value never overrides them. */
@@ -164,27 +163,6 @@ public final class DistributionWorkerConfig {
             LOG.warn("Ignoring declared capabilities that a hosted worker detects or reports itself: {}", ignored);
         }
         return Collections.unmodifiableMap(caps);
-    }
-
-    private static String resolveVersion() {
-        String implementationVersion = DistributionWorkerConfig.class.getPackage().getImplementationVersion();
-        if (implementationVersion != null && !implementationVersion.isBlank()) {
-            return implementationVersion;
-        }
-        try (InputStream resource = DistributionWorkerConfig.class.getResourceAsStream(
-                "/META-INF/maven/org.citrusframework/citrus-test-distribution-worker/pom.properties")) {
-            if (resource != null) {
-                Properties properties = new Properties();
-                properties.load(resource);
-                String mavenVersion = properties.getProperty("version");
-                if (mavenVersion != null && !mavenVersion.isBlank()) {
-                    return mavenVersion;
-                }
-            }
-        } catch (IOException ignored) {
-            // Development builds may have no readable Maven metadata.
-        }
-        return "dev";
     }
 
     public static Builder builder() {
