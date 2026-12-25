@@ -128,7 +128,8 @@ public final class SessionCoordinator {
     private final Map<String, List<WorkerConnection>> connectionsByWorker = new HashMap<>();
     /**
      * What the newest worker of each independent pool reported about its own runtime, by pool ID. Kept after the
-     * worker leaves, so the pool's demand stays the same when it scales to zero.
+     * worker leaves, so the pool's demand stays the same when it scales to zero. Saving the pool forgets workers that
+     * have left, because its next workers may run another Java version.
      */
     private final Map<String, Map<String, String>> reportedByPool = new HashMap<>();
     /** Finished sessions whose rows are being deleted outside the coordinator lock. */
@@ -253,7 +254,11 @@ public final class SessionCoordinator {
     synchronized void restorePendingWork() {
         // Ordered by registration time, so the newest worker of each pool is remembered.
         for (WorkerRecord worker : store.listWorkers()) {
-            rememberReported(worker.poolId() == null ? null : pools.get(worker.poolId()), worker.capabilities());
+            AgentPoolRecord pool = worker.poolId() == null ? null : pools.get(worker.poolId());
+            // Workers that registered before the pool was last changed are forgotten, as they were at that change.
+            if (pool != null && worker.registeredAt() >= pool.updatedAt()) {
+                rememberReported(pool, worker.capabilities());
+            }
             if (worker.state() != WorkerState.OFFLINE || worker.activePartitionId() != null
                     || worker.activeTestDisplay() != null || !worker.warnings().isEmpty()) {
                 resetPersistedWorker(worker, WorkerState.OFFLINE);
@@ -1407,6 +1412,14 @@ public final class SessionCoordinator {
         }
     }
 
+    /** Keeps only what the pool's newest staying worker reported; without one, a new worker is assumed to match. */
+    private void forgetDepartedWorkers(AgentPoolRecord pool) {
+        reportedByPool.remove(pool.poolId());
+        workersInPool(pool.poolId()).stream().filter(conn -> conn.state != WorkerState.DRAINING)
+                .max(Comparator.comparingLong(conn -> conn.connectedAt))
+                .ifPresent(conn -> rememberReported(pool, conn.capabilities));
+    }
+
     synchronized CreatedAgentPool createManagedPool(String name, Map<String, String> capabilities, int headroom,
             org.citrusframework.distribution.store.JdbcWorkerReservationStore.Configuration binding) {
         var pool = pools.newPool(name, capabilities, headroom, null, WorkerLimits.NONE, now());
@@ -1532,6 +1545,7 @@ public final class SessionCoordinator {
                 persistWorker(conn);
             }
         }
+        forgetDepartedWorkers(updated);
         poolUpdated(poolId);
         dispatchPendingPartitions();
         return Optional.of(summarize(updated));

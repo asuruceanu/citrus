@@ -4704,22 +4704,48 @@ class SessionCoordinatorTest {
     }
 
     @Test
-    void raisingTheMinimumLetsAnEmptyPoolLearnItsNewJavaVersion() {
-        useControlledClock(false);
+    void savingAnEmptyPoolForgetsItsLastWorker() {
         var pool = scalingPool("A", 1, 0, 20);
-        String id = pool.pool().poolId();
         joinPool("old-java", pool, Map.of("jdk", "17"));
         coordinator.handleWorkerDisconnect("old-java");
         demand(newSession(1), "work", JDK);
         assertThat(poolDemand(pool).wantedWorkers()).as("the last worker could not run the work").isZero();
 
-        coordinator.updateAgentPool(id, "A", Map.of(), 0, false, null, limits -> new WorkerLimits(1, 20));
+        fixtureClock.incrementAndGet();
+        save(pool);
         assertThat(poolDemand(pool).wantedWorkers()).isEqualTo(1);
-        joinPool("new-java", pool, Map.of("jdk", "21"));
-        coordinator.handleWorkerDisconnect("new-java");
-        coordinator.updateAgentPool(id, "A", Map.of(), 0, false, null, limits -> new WorkerLimits(0, 20));
+        restartOnFixtureClock();
+        assertThat(poolDemand(pool).wantedWorkers()).as("a restart does not bring the old worker back").isEqualTo(1);
 
-        assertThat(poolDemand(pool)).isEqualTo(new PoolDemand(id, 1, 0, 0, 0, 1, 1, 0, 20));
+        fixtureClock.incrementAndGet();
+        joinPool("still-old", pool, Map.of("jdk", "17"));
+        coordinator.handleWorkerDisconnect("still-old");
+        assertThat(poolDemand(pool).wantedWorkers()).as("a worker that joined after the save counts").isZero();
+        restartOnFixtureClock();
+        assertThat(poolDemand(pool).wantedWorkers()).isZero();
+    }
+
+    @Test
+    void savingAPoolKeepsWhatItsNewestConnectedWorkerReported() {
+        var pool = scalingPool("A", 1, 0, 20);
+        joinPool("new-java", pool, Map.of("jdk", "21"));
+        fixtureClock.incrementAndGet();
+        joinPool("old-java", pool, Map.of("jdk", "17"));
+        coordinator.handleWorkerDisconnect("new-java");
+        demand(newSession(1), "work", JDK);
+
+        save(pool);
+        assertThat(poolDemand(pool).waitingPartitions()).as("the connected worker cannot run the work").isZero();
+
+        fixtureClock.incrementAndGet();
+        joinPool("newer-java", pool, Map.of("jdk", "21"));
+        coordinator.handleWorkerDisconnect("newer-java");
+        save(pool);
+        assertThat(poolDemand(pool).waitingPartitions()).as("only the older worker is still connected").isZero();
+    }
+
+    private void save(SessionCoordinator.CreatedAgentPool pool) {
+        coordinator.updateAgentPool(pool.pool().poolId(), pool.pool().displayName(), Map.of());
     }
 
     @Test
@@ -4769,6 +4795,14 @@ class SessionCoordinatorTest {
     private void restart() {
         coordinator.flushWritesForTest();
         useControlledClock(false);
+        coordinator.restorePendingWork();
+    }
+
+    /** Like {@link #restart()}, but time goes on instead of starting again. */
+    private void restartOnFixtureClock() {
+        coordinator.flushWritesForTest();
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder().clock(fixtureClock::get)
+                .leaseTimeoutMs(LEASE_MS).build(), store, hub);
         coordinator.restorePendingWork();
     }
 

@@ -37,7 +37,7 @@ import org.citrusframework.distribution.scheduler.CapabilityMatcher;
  */
 final class PoolDemandCalculator {
 
-    /** @param reported built-ins of the pool's newest worker, or null if it never had one */
+    /** @param reported built-ins of the pool's newest worker, or null if none is known */
     record Pool(AgentPoolRecord pool, Map<String, String> reported, int runningPartitions, List<Worker> workers) {}
 
     /** A connected worker that is not draining. {@code accepts} is the check that assigns work. */
