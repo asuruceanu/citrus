@@ -1977,14 +1977,32 @@ ask for more workers than needed.
 . Give each Java version its own pool. CTD judges what a pool can run by the worker that registered with it last.
 . Create an _autoscaler key_ under *Administration → Pool credentials* (<<ctd-guide-pool-credentials>>). The key
 starts with `ctas_` and is shown once. It can read the demand of the pools you choose, and nothing else.
+Choose *Copy key* and keep it in a safe place, such as your password manager. You need it in the next steps.
 
 ==== What the autoscaler reads
+
+Try the call yourself first. In a terminal, put the autoscaler key you copied into a variable. CTD does not set this
+variable, and its name is only an example. The command waits for you to paste the key and press Enter. It does not show
+the key or keep it in the command history:
+
+[source,bash]
+----
+read -rs CTD_AUTOSCALER_KEY
+----
+
+Then ask for the demand in the same terminal. Replace `ctd.example.com` with the address of your coordinator, and
+`k3x9a2bq` with your pool ID, which the pool's page under *Manage* shows:
 
 [source,bash]
 ----
 curl --fail-with-body -H "Authorization: Bearer $CTD_AUTOSCALER_KEY" \
   https://ctd.example.com/api/v1/agent-pools/k3x9a2bq/demand
 ----
+
+The variable is only for this test and is gone when you close the terminal. Your autoscaler needs the key in its own
+settings. For KEDA, that is a Kubernetes Secret, as in the example below.
+
+The answer looks like this:
 
 [source,json]
 ----
@@ -2239,7 +2257,8 @@ This applies when the pool grows and when it shrinks.
 A cloud worker group cannot be expected to call the endpoint itself. Run a small script at a regular interval, for
 example every 30 seconds:
 
-. Call the endpoint with the autoscaler key.
+. Call the endpoint with the autoscaler key. Give the script the key from the secret store of your cloud, not in the
+script itself.
 . If the call succeeds, read `wantedWorkers` and set the size of the worker group to that number.
 . If the call fails, change nothing.
 
