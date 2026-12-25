@@ -410,6 +410,35 @@ class CoordinatorPoolExhaustionTest {
     }
 
     @Test
+    void demandAnswers503WithoutACountWhenNoConnectionIsFree() throws Exception {
+        var gate = new PoolGate();
+        try (var server = new DistributionCoordinatorServer(config("demand").build(), gate)) {
+            AuthenticatedTestCluster.start(server);
+            var pool = DistributionJson.mapper().readTree(postAsAdmin(server.baseUrl() + "/api/v1/agent-pools",
+                    "{\"displayName\":\"Scaled\",\"minWorkers\":1,\"maxWorkers\":20}")).get("pool").get("poolId").asString();
+            String key = DistributionJson.mapper().readTree(postAsAdmin(server.baseUrl() + "/api/admin/autoscaler-keys",
+                    "{\"name\":\"Cluster\",\"poolIds\":[\"" + pool + "\"]}")).get("key").asString();
+            var demand = HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/agent-pools/" + pool + "/demand"))
+                    .header("Authorization", "Bearer " + key).timeout(Duration.ofSeconds(BOUND_SECONDS)).GET().build();
+            try {
+                gate.hold();
+                HttpResponse<String> response = httpClient.send(demand, HttpResponse.BodyHandlers.ofString());
+                assertThat(response.statusCode()).isEqualTo(503);
+                assertThat(response.headers().firstValue("Retry-After")).isPresent();
+                assertThat(response.body()).doesNotContain("wantedWorkers");
+            } finally {
+                gate.release();
+            }
+            assertThat(httpClient.send(demand, HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(200);
+        }
+    }
+
+    private String postAsAdmin(String url, String body) throws Exception {
+        return httpClient.send(AuthenticatedTestCluster.request(URI.create(url)).header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString()).body();
+    }
+
+    @Test
     void shouldEndEventStreamsWhoseReplayCannotGetAConnection() throws Exception {
         var gate = new PoolGate();
         try (var server = new DistributionCoordinatorServer(config("sse").build(), gate)) {

@@ -512,6 +512,10 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
             String poolId = ctx.pathParam("poolId");
             return coordinator.deleteAgentPool(poolId) ? Map.of("deleted", true, "poolId", poolId) : null;
         }));
+        router.get(pool + "/demand").handler(ctx -> {
+            ctx.response().putHeader("Cache-Control", "no-store");
+            respond(ctx, 200, () -> coordinator.poolDemand(ctx.pathParam("poolId")).orElse(null));
+        });
         router.get(pool + "/keys").handler(ctx -> respond(ctx, 200, () ->
                 coordinator.listRegistrationKeys(ctx.pathParam("poolId")).orElse(null)));
         router.post(pool + "/keys").handler(ctx -> {

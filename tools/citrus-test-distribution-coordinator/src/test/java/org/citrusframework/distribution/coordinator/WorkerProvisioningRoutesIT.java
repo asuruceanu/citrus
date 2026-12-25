@@ -16,8 +16,6 @@
 
 package org.citrusframework.distribution.coordinator;
 
-import java.net.URLClassLoader;
-import java.nio.file.Files;
 import java.util.List;
 
 import org.citrusframework.distribution.config.DistributionJson;
@@ -93,19 +91,6 @@ class WorkerProvisioningRoutesIT extends AccountHttpFixture {
 
     private String[] json(String[] admin) {
         return new String[]{"Content-Type", "application/json", "X-CSRF-Token", admin[1]};
-    }
-
-    private <T> T withFakeProvider(java.util.concurrent.Callable<T> body) throws Exception {
-        var services = Files.createDirectories(directory.resolve("providers/META-INF/services"));
-        Files.writeString(services.resolve("org.citrusframework.distribution.provisioning.WorkerProvisioner"),
-                FakeWorkerProvisioner.class.getName());
-        ClassLoader parent = Thread.currentThread().getContextClassLoader();
-        try (var loader = new URLClassLoader(new java.net.URL[]{directory.resolve("providers").toUri().toURL()}, parent)) {
-            Thread.currentThread().setContextClassLoader(loader);
-            return body.call();
-        } finally {
-            Thread.currentThread().setContextClassLoader(parent);
-        }
     }
 
     private String createPool(String[] admin, String capabilities) throws Exception {
