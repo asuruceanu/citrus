@@ -58,6 +58,7 @@ const state = {
   poolDetail: null,
   poolDetailError: '',
   poolDraft: null,
+  poolDemand: null,
   providerCatalogue: [],
   provisioning: null,
   poolKeyDescription: '',
@@ -263,6 +264,7 @@ function changeView(view, poolId = null) {
     state.provisioning = null;
     state.poolDetail = null;
     state.poolDetailError = '';
+    state.poolDemand = null;
     state.poolDraft = null;
     state.poolKeyDescription = '';
     state.poolKeyTouched.clear();
@@ -2519,12 +2521,18 @@ function newPoolDraft(pool) {
     edited: false,
     splitAheadWorkers: String(pool?.splitAheadWorkers ?? 0),
     maxSlotsPerWorker: pool?.maxSlotsPerWorker ?? null,
+    minWorkers: String(pool?.minWorkers ?? ''),
+    maxWorkers: String(pool?.maxWorkers ?? ''),
     capabilities: { chips: { ...pool?.capabilities }, input: '' }
   };
 }
 
 function isCurrentPoolVisit(visit) {
   return visit === poolViewSeq && state.view === 'pools' && location.hash === buildHash();
+}
+
+function hasWorkerLimits(pool) {
+  return pool?.provisioningRevision == null && pool?.minWorkers != null && pool?.maxWorkers != null;
 }
 
 function showsPoolData() {
@@ -2567,10 +2575,20 @@ async function loadPools() {
         state.providerCatalogue = catalogue;
         state.provisioning = {saved, binding:draftBinding(catalogue.find(p => p.id === saved.configuration?.providerId), saved)};
       }
+      if (hasWorkerLimits(result.pool)) {
+        const demand = await apiGet(poolPath(poolId) + '/demand').catch(err => {
+          if (err.message === 'Unauthorized') throw err;
+          return { unavailable: true };
+        });
+        if (isCurrentDetail()) state.poolDemand = demand;
+      } else {
+        state.poolDemand = null;
+      }
     }).catch(err => {
       if (!isCurrentDetail() || err.message === 'Unauthorized') return;
       if (err.status === 404) {
         state.poolDetail = null;
+        state.poolDemand = null;
         state.poolSecret = null;
         state.poolDetailError = 'This worker pool is no longer available.';
       } else {
@@ -2742,7 +2760,12 @@ function saveAgentPool(e) {
   // An on-demand pool's capabilities change only with its provisioning settings.
   const capabilities = provisioned ? state.poolDetail.pool.capabilities : draft.capabilities.chips;
   const request = { displayName, capabilities, splitAheadWorkers: headroom };
-  if (state.poolDetail?.pool?.provisioningRevision == null) request.maxSlotsPerWorker = draft.maxSlotsPerWorker;
+  if (state.poolDetail?.pool?.provisioningRevision == null) {
+    request.maxSlotsPerWorker = draft.maxSlotsPerWorker;
+    // Sent even when empty: an update keeps the stored value of a limit that is left out.
+    request.minWorkers = draft.minWorkers === '' ? null : Number(draft.minWorkers);
+    request.maxWorkers = draft.maxWorkers === '' ? null : Number(draft.maxWorkers);
+  }
   runPoolMutation('save worker pool', async isCurrent => {
     if (!poolId) {
       await apiPost(AGENT_POOLS_API, request);
@@ -3000,6 +3023,46 @@ function cancelPoolCreation() {
   renderApp();
 }
 
+function renderWorkerLimits(draft, busy) {
+  const input = (name, label, min) => html`<label class="dashboard-label">${label}
+    <input class="search-input" data-focus-id=${'pool-' + name} type="number" name=${name}
+      min=${min} max="1000" step="1" value=${draft[name]} disabled=${busy} aria-describedby="pool-limits-help"
+      onInput=${e => { draft[name] = e.target.value; draft.edited = true; }} />
+  </label>`;
+  return html`<fieldset class="pool-limits">
+    <legend>Autoscaling limits</legend>
+    <div class="pool-grid">
+      ${input('minWorkers', 'Minimum workers', 0)}
+      ${input('maxWorkers', 'Maximum workers', 1)}
+    </div>
+    <small class="muted" id="pool-limits-help">Leave both empty if no autoscaler reads this pool. Set split-ahead headroom and execution slots too, so new workers find work.</small>
+  </fieldset>`;
+}
+
+/** Field rule for one worker limit; the two limits are filled in together or not at all. */
+function workerLimitRule(lowest, otherName) {
+  const range = `Enter a whole number from ${lowest} to 1000.`;
+  return (value, form, field) => {
+    if (field.validity.badInput) return range;
+    const other = form.elements.namedItem(otherName).value;
+    if (!value) return other !== '' && 'Enter both limits or leave both empty.';
+    const count = Number(value);
+    if (!Number.isInteger(count) || count < lowest || count > 1000) return range;
+    return otherName === 'maxWorkers' && other !== '' && count > Number(other)
+      && 'The minimum cannot be above the maximum.';
+  };
+}
+
+function renderPoolDemand(pool) {
+  const demand = state.poolDemand;
+  if (!hasWorkerLimits(pool) || !demand) return null;
+  const text = demand.unavailable ? 'Demand is unavailable right now.' :
+    `Demand now: ${demand.wantedWorkers} ${demand.wantedWorkers === 1 ? 'worker' : 'workers'} wanted ` +
+    `(${demand.waitingPartitions} waiting, ${demand.runningPartitions} running) · ` +
+    `Limits ${demand.minWorkers} to ${demand.maxWorkers}`;
+  return html`<p class="page-subtitle">${text}</p>`;
+}
+
 function renderAgentPoolForm() {
   const busy = state.poolMutationInFlight;
   const draft = state.poolDraft;
@@ -3028,6 +3091,7 @@ function renderAgentPoolForm() {
             ${[1, 2].map(n => html`<option value=${n} selected=${draft.maxSlotsPerWorker === n}>${n}</option>`)}
           </select>
         </label>` : null}
+        ${independent ? renderWorkerLimits(draft, busy) : null}
       </div>`;
   return html`
     <section class=${pool ? 'card' : 'card pool-wizard'}>
@@ -3171,6 +3235,7 @@ function renderAgentPools() {
           ${pool
             ? html`<p class="page-subtitle">${pool.connectedWorkers} connected · ${pool.busyWorkers} busy · ${pool.idleWorkers} idle</p>`
             : html`<p class="page-subtitle">Manage worker groups, scheduling priority, and registration keys.</p>`}
+          ${renderPoolDemand(pool)}
         </div>
         ${permissions().admin ? html`<a class="btn" href="#provisioners">Issue provisioner credential</a>` : null}
         ${poolId ? html`<button class="btn" onClick=${() => setView('pools')}>All Worker Pools</button>` : permissions().manage ? html`
@@ -4221,6 +4286,8 @@ export function renderApp() {
         value.trim().length > 255 && 'Use 255 characters or fewer for the display name.',
       splitAheadWorkers: (value, form, field) => (!value || !field.validity.valid || !Number.isInteger(Number(value)))
         && 'Enter a whole number from 0 to 100.',
+      minWorkers: workerLimitRule(0, 'maxWorkers'),
+      maxWorkers: workerLimitRule(1, 'minWorkers'),
       ...capabilityRules,
     }, state.poolDraft.touched);
   }
