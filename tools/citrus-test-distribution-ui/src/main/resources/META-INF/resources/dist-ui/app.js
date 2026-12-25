@@ -4297,6 +4297,25 @@ function applyPendingLogView(root) {
   }
 }
 
+/**
+ * A number input never tells where its cursor is, so the focused element itself moves into the new page,
+ * taking the attributes, value and listeners of the element rendered in its place.
+ */
+function keepNumberInput(input, rendered) {
+  if (input?.type !== 'number' || rendered?.type !== 'number') return;
+  for (const name of input.getAttributeNames()) {
+    if (!rendered.hasAttribute(name)) input.removeAttribute(name);
+  }
+  for (const name of rendered.getAttributeNames()) input.setAttribute(name, rendered.getAttribute(name));
+  input.disabled = rendered.disabled;
+  // Writing an unchanged number would move the cursor or erase a half-typed one.
+  if (!Object.is(input.valueAsNumber, rendered.valueAsNumber)) input.value = rendered.value;
+  for (const [type, listener] of input.templateListeners || []) input.removeEventListener(type, listener);
+  input.templateListeners = rendered.templateListeners;
+  for (const [type, listener] of input.templateListeners || []) input.addEventListener(type, listener);
+  rendered.replaceWith(input);
+}
+
 export function renderApp() {
   const root = document.getElementById('app');
   if (!dashboardActive || !root || state.draggedPoolId) return;
@@ -4343,6 +4362,8 @@ export function renderApp() {
     </div>
   `;
 
+  const focusSelector = samePage && focusId ? `[data-focus-id="${CSS.escape(focusId)}"]` : null;
+  if (focusSelector) keepNumberInput(active, tree.querySelector(focusSelector));
   root.replaceChildren(tree);
   const usageFilter = root.querySelector('#usage-filter-form');
   if (usageFilter) validateFields(usageFilter, capabilityRules, state.usageFilter.touched);
@@ -4362,8 +4383,8 @@ export function renderApp() {
     description: value => value.trim().length > 512 && 'Use 512 characters or fewer for the key description.',
   }, state.poolKeyTouched);
 
-  if (samePage && focusId) {
-    const nextInput = root.querySelector(`[data-focus-id="${CSS.escape(focusId)}"]`);
+  if (focusSelector) {
+    const nextInput = root.querySelector(focusSelector);
     if (nextInput) {
       nextInput.focus({ preventScroll: true });
       if (selStart !== null && typeof nextInput.setSelectionRange === 'function') {

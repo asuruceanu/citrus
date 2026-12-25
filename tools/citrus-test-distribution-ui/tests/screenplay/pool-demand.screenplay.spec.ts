@@ -242,6 +242,67 @@ it('a demand read that never answers is given up', async ({ coordinator: c, acto
   await it.expect(demandLine(page)).toHaveText(counted(1, '1 worker', '1 to 20'));
 });
 
+/** Makes another change to the pools and waits until the open page has redrawn for it. */
+async function redrawByLiveUpdate(page: Page, pool: (name: string, min: number, max: number) => Promise<string>,
+  name: string) {
+  const content = page.locator('.main-content');
+  await content.evaluate(element => element.setAttribute('data-before-update', ''));
+  await pool(name, 0, 1);
+  await it.expect(page.locator('.main-content[data-before-update]')).toHaveCount(0);
+}
+
+it('a live update leaves the cursor where it was in a number field', async ({ coordinator: c, actorCalled, page }) => {
+  await actorCalled(administrator).attemptsTo(setup(c.url, c.admin), signIn(c.url, c.admin));
+  const ctd = await signedIn(page, c.url);
+  const poolId = await ctd.pool('Scaled pool', 1, 20);
+  await ctd.openPool(poolId);
+
+  for (const label of ['Minimum workers', 'Maximum workers', 'Split-ahead headroom']) {
+    const field = page.getByRole('spinbutton', { name: label });
+    await field.fill('');
+    await field.pressSequentially('1');
+    await redrawByLiveUpdate(page, ctd.pool, label + ' end');
+    await it.expect(field).toBeFocused();
+    await field.pressSequentially('5');
+    await it.expect(field).toHaveValue('15');
+
+    await field.press('ArrowLeft');
+    await redrawByLiveUpdate(page, ctd.pool, label + ' middle');
+    await field.pressSequentially('0');
+    await it.expect(field).toHaveValue('105');
+  }
+});
+
+it('a number field kept over a live update still edits and validates the current pool', async ({
+  coordinator: c, actorCalled, page,
+}) => {
+  await actorCalled(administrator).attemptsTo(setup(c.url, c.admin), signIn(c.url, c.admin));
+  const ctd = await signedIn(page, c.url);
+  const poolId = await ctd.pool('Scaled pool', 1, 20);
+  await ctd.openPool(poolId);
+  const minimum = page.getByRole('spinbutton', { name: 'Minimum workers' });
+
+  // Nothing is typed yet, so the update replaces the unsaved copy of the pool under the focused field.
+  await minimum.focus();
+  await ctd.rename(poolId, 'Renamed elsewhere');
+  await it.expect(page.getByLabel('Display name')).toHaveValue('Renamed elsewhere');
+  await it.expect(minimum).toBeFocused();
+  await minimum.fill('30');
+  await page.getByRole('button', { name: 'Save', exact: true }).focus();
+  await page.getByRole('button', { name: 'Save', exact: true }).press('Enter');
+  await it.expect(page.getByRole('alert')).toHaveText('The minimum cannot be above the maximum.');
+
+  // The error stays with the field, and goes when the value is corrected.
+  await redrawByLiveUpdate(page, ctd.pool, 'With error');
+  await it.expect(minimum).toBeFocused();
+  await it.expect(minimum).toHaveAttribute('aria-invalid', 'true');
+  await minimum.fill('3');
+  await it.expect(minimum).not.toHaveAttribute('aria-invalid', 'true');
+  const sent = page.waitForRequest(request => request.method() === 'PUT');
+  await minimum.press('Enter');
+  it.expect((await sent).postDataJSON()).toMatchObject({ displayName: 'Renamed elsewhere', minWorkers: 3 });
+});
+
 it.describe('with a worker provider', () => {
   it.use({ workerProvisioning: true });
 
@@ -263,5 +324,30 @@ it.describe('with a worker provider', () => {
     it.expect(Object.keys(body)).not.toContain('minWorkers');
     it.expect(Object.keys(body)).not.toContain('maxWorkers');
     await it.expect(demandLine(page)).toHaveCount(0);
+  });
+
+  it('a live update leaves the cursor in a provisioning number field', async ({ coordinator: c, actorCalled, page }) => {
+    await actorCalled(administrator).attemptsTo(setup(c.url, c.admin), signIn(c.url, c.admin));
+    const ctd = await signedIn(page, c.url);
+    await ctd.openPool(await ctd.pool('Scaled pool', 1, 20));
+    await page.getByRole('button', { name: 'All Worker Pools' }).click();
+    await startPool(page, 'Hosted pool');
+    await page.getByRole('radio', { name: /On demand/ }).check();
+    await page.getByRole('button', { name: /Continue to provider/ }).click();
+    await page.getByRole('combobox', { name: 'Provider', exact: true }).selectOption('fake');
+
+    for (const label of ['Maximum concurrent workers', 'Registration timeout (minutes)']) {
+      const field = page.getByRole('spinbutton', { name: label, exact: true });
+      await field.fill('');
+      await field.pressSequentially('1');
+      await redrawByLiveUpdate(page, ctd.pool, label + ' end');
+      await field.pressSequentially('5');
+      await it.expect(field).toHaveValue('15');
+
+      await field.press('ArrowLeft');
+      await redrawByLiveUpdate(page, ctd.pool, label + ' middle');
+      await field.pressSequentially('0');
+      await it.expect(field).toHaveValue('105');
+    }
   });
 });
