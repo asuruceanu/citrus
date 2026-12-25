@@ -1,0 +1,93 @@
+protocol=1
+AgentPoolRecord(java.lang.String poolId, java.lang.String displayName, java.util.Map<java.lang.String, java.lang.String> capabilities, int priorityOrder, long createdAt, long updatedAt, int splitAheadWorkers, java.lang.Long provisioningRevision, java.lang.Integer maxConcurrentWorkers, java.lang.String providerId, java.lang.Integer maxSlotsPerWorker)
+AgentPoolSummary(java.lang.String poolId, java.lang.String displayName, java.util.Map<java.lang.String, java.lang.String> capabilities, int priorityOrder, int connectedWorkers, int busyWorkers, int idleWorkers, int activeKeyCount, long createdAt, long updatedAt, int splitAheadWorkers, java.lang.Long provisioningRevision, java.lang.Integer maxConcurrentWorkers, java.lang.String providerId, java.lang.Integer maxSlotsPerWorker)
+ArtifactKind{JAR, DIRECTORY_ZIP, REGULAR_FILE}
+ArtifactRef(java.lang.String name, java.lang.String sha256, ArtifactKind kind, long sizeBytes)
+BuildSessionRecord(java.lang.String sessionId, java.lang.String projectName, java.lang.String gitBranch, java.lang.String gitCommit, SessionStatus status, long startedAt, long finishedAt, int totalTests, int passedTests, int failedTests, int skippedTests, int totalBlobs, int cachedBlobs, long serialDurationMs, long wallDurationMs, java.lang.String failureReason, java.util.List<java.lang.String> modules, java.lang.String runGroup, BuildSessionRecord$ExecutionCounts executionCounts, java.lang.String submissionOrigin, MavenSubmission mavenSubmission)
+BuildSessionRecord$ExecutionCounts(long local, long workers)
+BuildSessionResponse(java.lang.String sessionId, SessionStatus status, ManagedSessionReceipt placement, java.lang.Long sessionLeaseMs)
+CompleteSessionRequest(int localPassedTests, int localFailedTests, int localSkippedTests, long localSerialDurationMs, boolean buildFailed, java.lang.String failureReason)
+CoordinatorEvent(long sequence, java.lang.String type, java.lang.String sessionId, java.lang.String partitionId, java.lang.String workerId, long timestamp, java.util.Map<java.lang.String, java.lang.Object> data)
+CoordinatorEvent.WORKER_STARTUP=worker.startup
+CreateSessionRequest(java.lang.String projectName, java.lang.String gitBranch, java.lang.String gitCommit, java.util.List<java.lang.String> changedFiles, int maxPartitionSize, int maxRetries, java.util.List<WorkspaceChange> workspaceChanges, java.lang.String projectKey, java.lang.String runGroup, java.lang.String poolId, java.lang.Boolean prewarm, java.lang.String submissionOrigin, MavenSubmission mavenSubmission)
+FailureOutput(TestOutputState state, java.util.List<OutputChunk> chunks, long totalBytes, long keptBytes, boolean truncated)
+GeneratedRegistrationKey(RegistrationKeyRecord metadata, java.lang.String secretKey)
+HistoricalDurationsRequest(java.util.List<java.lang.String> testKeys, int limit, java.lang.String historyScope)
+HistoricalDurationsResponse(java.util.Map<java.lang.String, java.lang.Long> durationsMs)
+HistoricalUsageResponse(java.lang.String window, long fromTimestamp, long toTimestamp, long bucketMs, java.util.Map<java.lang.String, java.lang.String> filter, java.util.List<UsagePoint> series, java.util.List<PoolUsageSeries> pools)
+InputPreparation(long startedAt, long readyAt, long waitMs)
+ManagedSessionReceipt(java.lang.String poolId, long configurationRevision, long ownershipGeneration, java.lang.String prewarmReservationId, WorkerStartupState startupState, long startupChangedAt, java.lang.Long registrationDeadline, java.lang.String failureReason, long eventHighWaterMark)
+MavenSubmission(java.util.Map<java.lang.String, java.lang.String> properties, java.lang.String projects, boolean noTransferProgress, boolean truncated, java.lang.String workSubmissionId)
+MissingDigestsRequest(java.util.List<java.lang.String> digests)
+MissingDigestsResponse(java.util.List<java.lang.String> missing)
+OutputChunk(java.lang.String stream, java.lang.String text, java.lang.Long droppedBytes)
+OutputChunk.ERR=ERR
+OutputChunk.GAP=GAP
+OutputChunk.OUT=OUT
+PartitionAssignPayload(java.lang.String partitionId, java.lang.String sessionId, int attempt, java.util.List<ArtifactRef> classpathArtifacts, java.util.Map<java.lang.String, java.lang.String> systemProperties, java.util.List<WorkUnitSpec> workUnits, java.util.List<WorkspaceFileSet> inputArtifacts, java.util.List<java.lang.String> outputPaths, boolean forkWorkspace, java.lang.String workingDirectory, java.lang.String moduleName)
+PartitionCompletedPayload(java.lang.String partitionId, java.lang.String sessionId, int attempt, boolean success, java.lang.String errorMessage, java.util.List<WorkspaceFileSet> outputArtifacts, InputPreparation inputPreparation, ArtifactRef testLogs, TestOutputState outputCapture, PartitionTiming timing)
+PartitionPolicy{LPT, AVAILABLE_WORKERS}
+PartitionRecord(java.lang.String partitionId, java.lang.String sessionId, java.lang.String workerId, PartitionState state, int attempt, long estimatedDurationMs, long startedAt, long finishedAt, java.util.Map<java.lang.String, java.lang.String> requiredCapabilities, java.util.List<WorkUnitSpec> workUnits, java.lang.String moduleName, boolean forkWorkspace, java.lang.String workingDirectory, java.util.List<java.lang.String> inputPaths, java.util.List<java.lang.String> outputPaths, java.util.List<java.lang.String> producedOutputs, java.lang.String errorMessage, InputPreparation inputPreparation, java.lang.String workerOrigin, PartitionTiming timing)
+PartitionState{PENDING, ASSIGNED, RUNNING, COMPLETED, FAILED, LOST}
+PartitionTiming(java.lang.Long downloadMs, java.lang.Long downloadBytes, java.lang.Long downloads, java.lang.Long cacheHits, java.lang.Long preparationMs, java.lang.Long executorStartupMs, java.lang.Long junitStartupMs, java.lang.Long executionMs, java.lang.Long testSumMs, java.lang.Long reportingMs, java.lang.Long overlapMs, java.lang.Boolean reusedJvm)
+PoolUsageSeries(java.lang.String poolId, java.lang.String displayName, java.util.Map<java.lang.String, java.lang.String> capabilities, java.util.List<UsagePoint> points)
+RegistrationKeyRecord(java.lang.String keyId, java.lang.String poolId, java.lang.String keyPrefix, java.lang.String description, long createdAt, java.lang.Long lastUsedAt, java.lang.String lastUsedBy, java.lang.Long revokedAt)
+ReportLocalTestsRequest(java.lang.String workerId, java.util.List<WorkerTestEventPayload> executions, java.lang.String deliveryId, java.util.List<ReportLocalTestsRequest$Delivery> deliveries)
+ReportLocalTestsRequest.BATCH_ACCEPTED=batchAccepted
+ReportLocalTestsRequest.BATCH_MARKER=local-result-batch-v1
+ReportLocalTestsRequest$Delivery(java.lang.String id, WorkerTestEventPayload execution)
+SessionDetailResponse(BuildSessionRecord session, java.util.List<java.lang.String> changedFiles, java.util.List<PartitionRecord> partitions, java.util.List<TestExecutionRecord> tests, java.util.List<WorkspaceChange> workspaceChanges, ManagedSessionReceipt placement, java.lang.Long firstSubmittedAt)
+SessionStatus{RUNNING, PASSED, FAILED, ABORTED}
+SessionSummary(int totalTests, int passedTests, int failedTests, int skippedTests, int totalBlobs, int cachedBlobs, long serialDurationMs, long wallDurationMs, java.lang.String startupFailureReason)
+SubmitWorkRequest(java.lang.String submissionId, java.lang.String moduleName, java.util.List<ArtifactRef> classpathArtifacts, java.util.Map<java.lang.String, java.lang.String> systemProperties, java.util.List<WorkUnitSpec> workUnits, int cachedBlobs, int uploadedBlobs, java.util.List<WorkspaceFileSet> inputArtifacts, java.util.List<java.lang.String> outputPaths, boolean forkWorkspace, PartitionPolicy partitionPolicy, java.lang.String workingDirectory, java.lang.String discoveryId)
+SubmitWorkResponse(java.lang.String submissionId, int partitionsCreated, java.util.List<java.lang.String> partitionIds, int cachedBlobs, int uploadedBlobs, java.lang.Long afterSequence, java.lang.Long acceptedAt)
+TestExecutionRecord(java.lang.String id, java.lang.String sessionId, java.lang.String partitionId, java.lang.String workerId, java.lang.String workUnitKey, java.lang.String className, java.lang.String testName, TestOutcomeStatus status, long durationMs, int attempt, boolean flaky, java.lang.String errorMessage, java.lang.String stackTrace, java.util.List<java.lang.String> endpoints, long recordedAt, java.lang.String uniqueId)
+TestFailureKind{ASSERTION, ERROR}
+TestHistoryRun(java.lang.String sessionId, java.lang.String gitBranch, java.lang.String gitCommit, java.lang.String moduleName, java.lang.String workerId, TestOutcomeStatus status, long durationMs, int attempt, boolean flaky, long recordedAt)
+TestHistorySummary(java.lang.String workUnitKey, java.lang.String className, java.lang.String testName, long avgDurationMs, long maxDurationMs, int totalRuns, int passedRuns, int failedRuns, int flakyRuns, TestOutcomeStatus lastStatus, java.lang.String projectScope, java.lang.String projectName)
+TestLogRecord(java.lang.String executionId, TestOutputState state, long totalBytes, long keptBytes, boolean truncated, java.lang.String reportFile, java.util.List<OutputChunk> chunks)
+TestOutcomeStatus{STARTED, PASSED, FAILED, SKIPPED}
+TestOutputState{CAPTURED, EMPTY, BUDGET_EXCEEDED, NOT_CAPTURED_IN_WORKER, DISABLED}
+UsagePoint(long timestamp, int activeJobs, int activePartitions, int utilized, int desired, int connected)
+UsageSampleRecord(long sampledAt, java.util.List<UsageSampleRecord$JobDemandBucket> activeJobs, java.util.List<UsageSampleRecord$PoolSampleBucket> pools, java.util.List<UsageSampleRecord$UnpooledWorkerBucket> unpooledWorkers)
+UsageSampleRecord$JobDemandBucket(java.util.Map<java.lang.String, java.lang.String> requiredCapabilities, int activeSessions, int activePartitions, int pendingPartitions, java.util.List<java.lang.String> activeSessionIds, java.lang.String selectedPoolId)
+UsageSampleRecord$PoolSampleBucket(java.lang.String poolId, java.lang.String displayName, int priorityOrder, java.util.Map<java.lang.String, java.lang.String> capabilities, int connected, int utilized, boolean deleted, java.lang.Boolean eligibleForUnbound)
+UsageSampleRecord$UnpooledWorkerBucket(java.util.Map<java.lang.String, java.lang.String> capabilities, int connected, int utilized)
+WorkUnitSpec(java.lang.String key, java.lang.String className, java.lang.String methodName, java.lang.String dynamicSourceName, java.util.Map<java.lang.String, java.lang.String> requiredCapabilities, long estimatedDurationMs, java.util.List<java.lang.String> enclosingClassNames, java.lang.Boolean isolated)
+WorkerCacheStats(boolean cleanupEnabled, long freeSpaceBufferBytes, int blobCount, long cachedBytes, long usableDiskBytes, long evictedBlobsTotal, boolean lowDiskSpace)
+WorkerDemandRequest(java.util.List<WorkerDemandRequest$Group> groups)
+WorkerDemandRequest$Group(java.util.Map<java.lang.String, java.lang.String> requirements, int parallelBatches)
+WorkerHeartbeatPayload(java.lang.String workerId, java.lang.String activePartitionId, WorkerCacheStats cacheStats)
+WorkerReconnectPayload(java.lang.String workerId, java.lang.String sessionId, java.lang.String reservationId, java.lang.String reconnectSecret)
+WorkerRecord(java.lang.String workerId, java.lang.String host, java.lang.String version, java.lang.String poolId, java.lang.String poolDisplayName, java.util.Map<java.lang.String, java.lang.String> capabilities, WorkerState state, java.lang.String activePartitionId, java.lang.String activeTestDisplay, long stateUpdatedAt, long lastHeartbeatAt, long registeredAt, WorkerCacheStats cacheStats, java.util.List<WorkerWarning> warnings, int connectedSlots, java.util.List<java.lang.String> activePartitionIds, java.lang.String origin, boolean reservationTerminated)
+WorkerRegisterPayload(java.lang.String workerId, java.lang.String host, java.lang.String version, java.lang.String poolId, java.lang.String registrationKey, java.util.Map<java.lang.String, java.lang.String> capabilities, WorkerCacheStats cacheStats, boolean overflowSlot, java.lang.String origin, java.lang.String reservationId, java.lang.String sessionId, java.lang.String registrationCredential, java.lang.String reconnectVerifier, java.lang.Integer protocolVersion)
+WorkerRejectedPayload(java.lang.String code, java.lang.String message)
+WorkerRenewPayload(java.lang.String workerId, java.lang.String poolId, java.lang.String registrationKey)
+WorkerStartupState{NOT_STARTED, WAITING, READY, FAILED}
+WorkerState{IDLE, BUSY, DRAINING, OFFLINE}
+WorkerTestEventPayload(java.lang.String partitionId, java.lang.String sessionId, int attempt, java.lang.String workUnitKey, java.lang.String className, java.lang.String testName, TestOutcomeStatus status, long durationMs, java.lang.String errorMessage, java.lang.String stackTrace, java.util.List<java.lang.String> endpoints, java.lang.String uniqueId, TestFailureKind failureKind, FailureOutput output)
+WorkerWarning(WorkerWarningCode code, java.lang.String message, long detectedAt, long disconnectAt)
+WorkerWarningCode{POOL_CAPABILITY_MISMATCH, POOL_DELETED, KEY_REVOKED}
+WorkerWsMessage(java.lang.String type, java.util.Map<java.lang.String, java.lang.Object> payload)
+WorkerWsMessage.DELIVERY_ID=deliveryId
+WorkerWsMessage.PARTITION_ASSIGN=partition.assign
+WorkerWsMessage.PARTITION_CANCEL=partition.cancel
+WorkerWsMessage.PARTITION_COMPLETED=partition.completed
+WorkerWsMessage.PARTITION_INPUTS_READY=partition.inputs.ready
+WorkerWsMessage.PARTITION_STARTED=partition.started
+WorkerWsMessage.RESULT_ACK=result.ack
+WorkerWsMessage.TEST_EVENT=test.event
+WorkerWsMessage.TEST_EVENTS=test.events
+WorkerWsMessage.TEST_OUTPUT=testOutput
+WorkerWsMessage.WORKER_DRAIN=worker.drain
+WorkerWsMessage.WORKER_DRAINING=worker.draining
+WorkerWsMessage.WORKER_HEARTBEAT=worker.heartbeat
+WorkerWsMessage.WORKER_RECONNECT=worker.reconnect
+WorkerWsMessage.WORKER_REGISTER=worker.register
+WorkerWsMessage.WORKER_REGISTERED=worker.registered
+WorkerWsMessage.WORKER_REJECTED=worker.rejected
+WorkerWsMessage.WORKER_RENEW=worker.renew
+WorkerWsMessage.WORKER_RENEWED=worker.renewed
+WorkspaceChange(java.lang.String path, WorkspaceChange$Kind kind, java.lang.String previousPath, java.lang.Integer additions, java.lang.Integer deletions, java.lang.String patch, boolean patchTruncated)
+WorkspaceChange$Kind{ADDED, MODIFIED, DELETED, RENAMED, COPIED, TYPE_CHANGED, CONFLICTED, UNKNOWN}
+WorkspaceFileSet(java.lang.String relativePath, ArtifactRef artifact)

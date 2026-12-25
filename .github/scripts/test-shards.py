@@ -23,8 +23,7 @@ after its top-level directory (endpoints/citrus-http -> endpoints). Two
 adjustments keep the shards comparable in size:
 
 - MERGED folds the small foundation directories into `core`.
-- SPLIT gives a module its own shard when it alone takes as long as the rest
-  of its directory.
+- SPLIT assigns selected modules to shards using measured reactor wall times.
 
 A new module is placed by the same rule, and a new top-level directory becomes
 a shard of its own. Aggregator (pom packaging) modules carry no tests and are
@@ -45,9 +44,13 @@ Prints a GitHub Actions matrix as JSON: {"include": [{"shard", "modules"}]}.
 Windows entries add "maven_args".
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import secrets
+import subprocess
 import sys
+import uuid
 import xml.etree.ElementTree as ET
 
 POM_NS = {"m": "http://maven.apache.org/POM/4.0.0"}
@@ -60,10 +63,16 @@ MERGED = {
     "catalog": "core",
 }
 
-# Camel's tests drive the Camel JBang CLI and take about as long as all other
-# endpoints together, so they get a runner of their own.
+# Camel occupies a shard by itself. Keep the Codegen reactor chain together
+# and move independent endpoint and connector modules into shorter shards.
 SPLIT = {
     "endpoints/citrus-camel": "camel",
+    "connectors/citrus-playwright": "runtime",
+    "endpoints/citrus-grpc": "runtime",
+    "endpoints/citrus-vertx": "core",
+    "tools/test-api-generator/citrus-openapi-codegen": "core",
+    "tools/test-api-generator/citrus-openapi-codegen-maven-plugin": "core",
+    "tools/test-api-generator/citrus-test-api-core": "core",
 }
 
 # Matrix order, from the foundation outwards; any other shard follows.
@@ -164,7 +173,41 @@ def write_windows_summary():
         out.write("\n".join(lines) + "\n")
 
 
+def shard_matrix(impacted_file):
+    shards = {}
+    for module in selected_modules(impacted_file):
+        shards.setdefault(shard_of(module), []).append(module)
+
+    return [
+        {"shard": shard, "modules": ",".join(sorted(shards[shard]))}
+        for shard in sorted(shards, key=layer_rank)
+    ]
+
+
+def launch_managed(pool, maven_args):
+    shards = shard_matrix(None)
+    group = f"citrus-shards-{uuid.uuid4()}"
+    env = dict(os.environ, CTD_SHARD_BUILD_SECRET=secrets.token_urlsafe(32))
+
+    def run_shard(entry):
+        args = ["./mvnw", *maven_args, "-pl", entry["modules"],
+                "-Dcitrus.test.distribution.enabled=true",
+                f"-Dcitrus.test.distribution.poolId={pool}",
+                f"-Dcitrus.test.distribution.runGroup={group}",
+                f"-Dcitrus.test.distribution.projectName={entry['shard']}"]
+        return subprocess.run(args, env=env, check=False).returncode
+
+    with ThreadPoolExecutor(max_workers=max(1, len(shards))) as workers:
+        statuses = list(workers.map(run_shard, shards))
+    return int(any(statuses))
+
+
 def main():
+    if sys.argv[1:2] == ["--launch-managed"]:
+        if len(sys.argv) < 3:
+            sys.exit("Usage: test-shards.py --launch-managed POOL [MAVEN_ARGS...]")
+        sys.exit(launch_managed(sys.argv[2], sys.argv[3:] or ["verify"]))
+
     args = sys.argv[1:]
     if "--windows" in args:
         if [arg for arg in args if arg != "--windows"]:
@@ -183,15 +226,7 @@ def main():
         print(json.dumps({"include": include}))
         return
 
-    impacted_file = args[0] if args else None
-    shards = {}
-    for module in selected_modules(impacted_file):
-        shards.setdefault(shard_of(module), []).append(module)
-
-    include = [
-        {"shard": shard, "modules": ",".join(sorted(shards[shard]))}
-        for shard in sorted(shards, key=layer_rank)
-    ]
+    include = shard_matrix(args[0] if args else None)
     for entry in include:
         print(f"{entry['shard']}: {entry['modules']}", file=sys.stderr)
     print(json.dumps({"include": include}))

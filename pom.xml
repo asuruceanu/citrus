@@ -153,9 +153,14 @@
     <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
     <project.docs.version>${project.version}</project.docs.version>
     <java.version>21</java.version>
-
-    <!-- Prevents "Could not find or load main class @{argLine}" when JaCoCo is disabled or absent -->
-    <argLine/>
+    <!-- Empty default so @{argLine} resolves when no coverage agent adds to it. -->
+    <argLine></argLine>
+    <!-- Load Mockito as an agent instead of letting it self-attach. Its inline mock maker appends to the boot
+         class path, which disables class data sharing for app classes, so turn sharing off to skip that JVM warning.
+         The jar path comes from the local repository because every module has mockito-core on its test class path,
+         so surefire and failsafe resolve it before forking, also when their goals run without the lifecycle. -->
+    <mockito.agent.jar>${settings.localRepository}/org/mockito/mockito-core/${mockito.version}/mockito-core-${mockito.version}.jar</mockito.agent.jar>
+    <test.jvm.args>"-javaagent:${mockito.agent.jar}" -Xshare:off</test.jvm.args>
 
     <!--
       gitflow-incremental-builder (registered in .mvn/extensions.xml) is off
@@ -163,6 +168,18 @@
       profile so that a build without -Pgib always covers the full reactor.
     -->
     <gib.disable>true</gib.disable>
+
+    <!--
+      Citrus Test Distribution workspace settings, set per module where needed (see the user manual). Empty means
+      unset: the CITRUS_DIST_* environment variables then apply. "none" clears an inherited path list explicitly
+      (-Dcitrus.test.distribution.inputs=none works with and without the Maven extension; an empty -D value clears
+      only when the extension resolves the settings).
+    -->
+    <citrus.test.distribution.inputs/>
+    <citrus.test.distribution.outputs/>
+    <citrus.test.distribution.fork/>
+    <citrus.test.distribution.requires/>
+    <citrus.test.distribution.partitionPolicy/>
 
     <maven.version>3.9.16</maven.version>
     <maven.compiler.version>3.16.0</maven.compiler.version>
@@ -314,6 +331,7 @@
     <surefire.provider>surefire-junit-platform</surefire.provider>
     <system-stubs.version>2.1.8</system-stubs.version>
     <testcontainers.version>2.0.5</testcontainers.version>
+    <testng.engine.version>1.1.0</testng.engine.version>
     <testng.version>7.12.0</testng.version>
     <!-- bound to https://mvnrepository.com/artifact/io.fabric8/kubernetes-httpclient-vertx/${k8s.client.version} -->
     <vertx.version>5.2.3</vertx.version>
@@ -637,6 +655,11 @@
         <groupId>org.testng</groupId>
         <artifactId>testng</artifactId>
         <version>${testng.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.junit.support</groupId>
+        <artifactId>testng-engine</artifactId>
+        <version>${testng.engine.version}</version>
       </dependency>
       <dependency>
         <!-- Required for the core module as the vintage engine does not provide a Junit4 compile scope -->
@@ -1702,11 +1725,21 @@
           <artifactId>maven-surefire-plugin</artifactId>
           <version>${maven.surefire.plugin.version}</version>
           <configuration>
-            <argLine>@{argLine} -Duser.language=en -Duser.country=US</argLine>
+            <argLine>@{argLine} -Duser.language=en -Duser.country=US ${test.jvm.args}</argLine>
             <failIfNoTests>false</failIfNoTests>
             <skipTests>${skip.unit.tests}</skipTests>
+            <excludes>
+              <exclude>**/*$*</exclude>
+              <exclude>**/*IT.java</exclude>
+            </excludes>
             <workingDirectory>${project.build.directory}</workingDirectory>
             <systemPropertyVariables>
+              <citrus.test.distribution.basedir>${project.basedir}</citrus.test.distribution.basedir>
+              <citrus.test.distribution.inputs>${citrus.test.distribution.inputs}</citrus.test.distribution.inputs>
+              <citrus.test.distribution.outputs>${citrus.test.distribution.outputs}</citrus.test.distribution.outputs>
+              <citrus.test.distribution.fork>${citrus.test.distribution.fork}</citrus.test.distribution.fork>
+              <citrus.test.distribution.requires>${citrus.test.distribution.requires}</citrus.test.distribution.requires>
+              <citrus.test.distribution.partitionPolicy>${citrus.test.distribution.partitionPolicy}</citrus.test.distribution.partitionPolicy>
               <citrus.jbang.app>${maven.multiModuleProjectDirectory}/tools/jbang/dist/CitrusJBang.java</citrus.jbang.app>
               <citrus.jbang.version>${project.version}</citrus.jbang.version>
             </systemPropertyVariables>
@@ -1724,6 +1757,17 @@
           <groupId>org.apache.maven.plugins</groupId>
           <artifactId>maven-failsafe-plugin</artifactId>
           <version>${maven.failsafe.plugin.version}</version>
+          <configuration>
+            <argLine>@{argLine} -Duser.language=en -Duser.country=US ${test.jvm.args}</argLine>
+            <systemPropertyVariables>
+              <citrus.test.distribution.basedir>${project.basedir}</citrus.test.distribution.basedir>
+              <citrus.test.distribution.inputs>${citrus.test.distribution.inputs}</citrus.test.distribution.inputs>
+              <citrus.test.distribution.outputs>${citrus.test.distribution.outputs}</citrus.test.distribution.outputs>
+              <citrus.test.distribution.fork>${citrus.test.distribution.fork}</citrus.test.distribution.fork>
+              <citrus.test.distribution.requires>${citrus.test.distribution.requires}</citrus.test.distribution.requires>
+              <citrus.test.distribution.partitionPolicy>${citrus.test.distribution.partitionPolicy}</citrus.test.distribution.partitionPolicy>
+            </systemPropertyVariables>
+          </configuration>
           <executions>
             <execution>
               <id>integration-tests</id>
@@ -1732,7 +1776,6 @@
                 <goal>verify</goal>
               </goals>
               <configuration>
-                <argLine>@{argLine} -Duser.language=en -Duser.country=US</argLine>
                 <failIfNoTests>false</failIfNoTests>
                 <skipTests>${skip.integration.tests}</skipTests>
               </configuration>
