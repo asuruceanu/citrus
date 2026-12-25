@@ -1969,7 +1969,7 @@ because CTD already starts their workers.
 
 Prepare the pool first:
 
-. Set the two worker limits of the pool: *Minimum workers* and *Maximum workers*, under *Scheduling options*
+. Set the two worker limits of the pool: *Minimum workers* and *Maximum workers*, under *Autoscaling limits*
 (`minWorkers` and `maxWorkers` in the REST API). Set both or neither. The minimum is 0 or more and not above the
 maximum. The maximum is 1 to 1000. The limits bound the number CTD asks for. They never stop a worker from joining.
 . Set *Execution slots per worker* to *1* or *2*. With *Use worker setting*, CTD counts one slot per worker and may

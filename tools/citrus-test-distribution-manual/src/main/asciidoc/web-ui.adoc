@@ -169,7 +169,7 @@ Each row of Workers (`#workers`) shows the worker ID, host, version, capabilitie
 [[tools-test-distribution-agent-pools]]
 === Worker Pools
 
-Pools group workers with common capabilities. Use the list to compare capacity and scheduling priority. A Maintainer or Administrator can choose *Create Pool*, give it a recognizable name and add requirements such as `jdk=21`. Open the pool name to inspect or edit it.
+Pools group workers with common capabilities. Use the list to compare capacity and scheduling priority. A Maintainer or Administrator can choose *Create Pool*, give it a recognizable name and add requirements such as `jdk=21`. Choose *Manage* beside a pool to inspect or edit it.
 
 .The pool list is the starting point for managing worker groups.
 [.ctd-guide-shot]
