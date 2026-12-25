@@ -168,12 +168,11 @@ class JdbcDistributionStorePostgresIT {
     @Test
     void reorderAndProvisionerIssueForTheSamePoolsBothSucceed() throws Exception {
         String url = PostgresTestDatabase.newDatabaseUrl();
-        // The reorder and the issue block each other's store calls, so each gets its own store, as two requests would.
-        try (var reordering = open(url); var issuing = open(url)) {
-            var admin = issuing.accounts().createFirstAdmin("admin@example.org", "test-password", "", "").orElseThrow();
-            reordering.insertAgentPool(new AgentPoolRecord("a", "A", Map.of(), 1, 1, 1), null);
-            reordering.insertAgentPool(new AgentPoolRecord("b", "B", Map.of(), 0, 1, 1), null);
-            var provisioners = new JdbcProvisionerStore(issuing, new JdbcCredentialStore(issuing, () -> 1000), () -> 1000);
+        try (var store = open(url)) {
+            var admin = store.accounts().createFirstAdmin("admin@example.org", "test-password", "", "").orElseThrow();
+            store.insertAgentPool(new AgentPoolRecord("a", "A", Map.of(), 1, 1, 1), null);
+            store.insertAgentPool(new AgentPoolRecord("b", "B", Map.of(), 0, 1, 1), null);
+            var provisioners = new JdbcProvisionerStore(store, new JdbcCredentialStore(store, () -> 1000), () -> 1000);
             var pools = new LinkedHashSet<>(List.of("b", "a"));
             CompletableFuture<JdbcAccountStore.Registration> issue;
             CompletableFuture<Void> reorder;
@@ -194,7 +193,7 @@ class JdbcDistributionStorePostgresIT {
                 issue = CompletableFuture.supplyAsync(() -> provisioners.issue(admin.accountId(), "Provisioner", pools, Set.of()));
                 awaitBlocked(observer, 1);
 
-                reorder = CompletableFuture.runAsync(() -> reordering.updateAgentPoolPriorities(List.of("a", "b"), 40));
+                reorder = CompletableFuture.runAsync(() -> store.updateAgentPoolPriorities(List.of("a", "b"), 40));
 
                 awaitBlocked(observer, 2);
                 holder.commit();
@@ -202,7 +201,7 @@ class JdbcDistributionStorePostgresIT {
             String client = issue.get(10, TimeUnit.SECONDS).clientId();
             reorder.get(10, TimeUnit.SECONDS);
             assertThat(provisioners.pools(client)).containsExactlyInAnyOrder("a", "b");
-            assertThat(reordering.listAgentPools()).extracting(AgentPoolRecord::poolId).containsExactly("a", "b");
+            assertThat(store.listAgentPools()).extracting(AgentPoolRecord::poolId).containsExactly("a", "b");
         }
     }
 

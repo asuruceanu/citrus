@@ -242,6 +242,44 @@ it('a demand read that never answers is given up', async ({ coordinator: c, acto
   await it.expect(demandLine(page)).toHaveText(counted(1, '1 worker', '1 to 20'));
 });
 
+it('a burst of partition changes reads demand about once a second and ends on the last count', async ({
+  coordinator: c, actorCalled, page,
+}) => {
+  await actorCalled(administrator).attemptsTo(setup(c.url, c.admin), signIn(c.url, c.admin));
+  const ctd = await signedIn(page, c.url);
+  const poolId = await ctd.pool('Scaled pool', 0, 20);
+  // Keep hold of the live stream: partition changes need running workers, so the test sends them itself.
+  await page.addInitScript(() => {
+    window.EventSource = class extends EventSource {
+      constructor(url: string | URL) {
+        super(url);
+        Object.assign(window, { liveStream: this });
+      }
+    };
+  });
+  let waiting = 0;
+  let reads = 0;
+  await page.route(demandRead(poolId), route => {
+    reads++;
+    return route.fulfill({ json: { wantedWorkers: waiting, waitingPartitions: waiting, runningPartitions: 0,
+      minWorkers: 0, maxWorkers: 20 } });
+  });
+  await ctd.openPool(poolId);
+  await it.expect(demandLine(page)).toHaveText(counted(0, '0 workers', '0 to 20'));
+
+  reads = 0;
+  const started = Date.now();
+  for (let change = 1; change <= 20; change++) {
+    waiting = change;
+    await page.evaluate(() => (window as unknown as { liveStream: EventSource }).liveStream.dispatchEvent(
+      new MessageEvent('dashboard.updated', { data: '["partition.completed"]' })));
+    await page.waitForTimeout(100);
+  }
+  await it.expect(demandLine(page)).toHaveText(counted(20, '20 workers', '0 to 20'));
+  it.expect(reads).toBeGreaterThan(1);
+  it.expect(reads).toBeLessThanOrEqual(Math.floor((Date.now() - started) / 1000) + 1);
+});
+
 /** Makes another change to the pools and waits until the open page has redrawn for it. */
 async function redrawByLiveUpdate(page: Page, pool: (name: string, min: number, max: number) => Promise<string>,
   name: string) {
