@@ -185,7 +185,7 @@ final class PoolDemandCalculator {
                     .filter(tally -> CapabilityMatcher.matchesPool(requirements, tally.pool.capabilities())).toList();
             List<Slots> accepting = new ArrayList<>();
             for (Tally tally : candidates) {
-                tally.workers.stream().filter(slots -> !key.heldBackFrom().contains(slots.worker.id())
+                tally.workers.stream().filter(slots -> slots.free > 0 && !key.heldBackFrom().contains(slots.worker.id())
                         && slots.worker.accepts().test(requirements)).forEach(accepting::add);
             }
             return new Options(candidates.size(), key.heldBackFrom().size(), new TreeMap<>(requirements).toString(),

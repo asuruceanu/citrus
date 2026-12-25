@@ -23,6 +23,8 @@ package org.citrusframework.distribution.coordinator;
 record WorkerLimits(Integer minWorkers, Integer maxWorkers) {
     static final int MAX_WORKERS = 1000;
     static final WorkerLimits NONE = new WorkerLimits(null, null);
+    static final String RANGE_MESSAGE = "Worker limits must satisfy 0 <= minWorkers <= maxWorkers and "
+            + "1 <= maxWorkers <= " + MAX_WORKERS;
 
     WorkerLimits {
         if ((minWorkers == null) != (maxWorkers == null)) {
@@ -30,8 +32,7 @@ record WorkerLimits(Integer minWorkers, Integer maxWorkers) {
         }
         if (minWorkers != null && (minWorkers < 0 || minWorkers > maxWorkers
                 || maxWorkers < 1 || maxWorkers > MAX_WORKERS)) {
-            throw new IllegalArgumentException("Worker limits must satisfy 0 <= minWorkers <= maxWorkers and "
-                    + "1 <= maxWorkers <= " + MAX_WORKERS);
+            throw new IllegalArgumentException(RANGE_MESSAGE);
         }
     }
 

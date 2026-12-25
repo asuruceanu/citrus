@@ -4589,6 +4589,68 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void heldBackHeadroomBatchesStayWaitingAfterARestart() {
+        var pool = headroomPool(2, HEADROOM_UNITS, true);
+        String id = pool.pool().poolId();
+        coordinator.updateAgentPool(id, "Headroom", Map.of(), 2, true, 2, limits -> new WorkerLimits(0, 20));
+        joinPool("w1", pool, Map.of());
+        joinPool("w2", pool, Map.of());
+        String session = coordinator.createSession(new CreateSessionRequest("loan", "main", "abc", List.of(), 0, 1)).sessionId();
+        coordinator.submitWork(session, new SubmitWorkRequest("phase", "phase", List.of(), Map.of(), headroomUnits(HEADROOM_UNITS), 0, 0));
+        restart();
+
+        // No worker is back yet: all four batches wait, two per worker.
+        assertThat(poolDemand(pool)).isEqualTo(new PoolDemand(id, 4, 0, 0, 0, 2, 2, 0, 20));
+
+        joinPool("w1", pool, Map.of());
+        joinPool("w2", pool, Map.of());
+        connect("w1-overflow", "w1", pool, true);
+        connect("w2-overflow", "w2", pool, true);
+
+        // The extra batches stay held back from the free second slots: 2 busy + ceil(2 waiting / 2 slots).
+        assertThat(poolDemand(pool)).isEqualTo(new PoolDemand(id, 2, 2, 2, 2, 2, 3, 0, 20));
+    }
+
+    @Test
+    void workHeldBackFromAnIdleWorkerCountsForTheFirstPoolThatCanGrow() {
+        var first = headroomPool(0, 6, true);
+        coordinator.updateAgentPool(first.pool().poolId(), "Headroom", Map.of(), 0, false, null,
+                limits -> new WorkerLimits(0, 20));
+        var second = scalingPool("B", 1, 0, 20);
+        String other = coordinator.createSession(new CreateSessionRequest("other", "main", "abc", List.of(), 0, 1)).sessionId();
+        joinPool("busy", second, Map.of());
+        coordinator.submitWork(other, new SubmitWorkRequest("other", "other", List.of(), Map.of(), List.of(unit("pkg.OtherIT")), 0, 0));
+        List<Worker> idle = IntStream.range(0, 3).mapToObj(i -> joinPool("idle-" + i, second, Map.of())).toList();
+
+        // The sibling shard keeps one idle worker reserved, so the phase starts on two and lends one more batch.
+        var request = new CreateSessionRequest("loan", "main", "abc", List.of(), 0, 1, List.of(), null, "shards");
+        String loaning = coordinator.createSession(request).sessionId();
+        coordinator.createSession(request);
+        coordinator.submitWork(loaning, new SubmitWorkRequest("phase", "phase", List.of(), Map.of(), headroomUnits(6), 0, 0));
+        assertThat(idle).filteredOn(worker -> worker.assignments().isEmpty()).hasSize(1);
+
+        assertThat(poolDemand(first)).isEqualTo(new PoolDemand(first.pool().poolId(), 1, 0, 0, 0, 1, 1, 0, 20));
+        assertThat(poolDemand(second)).isEqualTo(new PoolDemand(second.pool().poolId(), 0, 3, 4, 3, 1, 3, 0, 20));
+    }
+
+    @Test
+    void secondSlotStillStoppingACancelledPartitionIsNotSpare() {
+        useControlledClock(false);
+        var pool = scalingPool("A", 2, 0, 20);
+        joinPool("worker", pool, Map.of());
+        connect("overflow", "worker", pool, true);
+        String staying = newSession(1);
+        demand(staying, "first", Map.of());
+        String stopped = newSession(1);
+        demand(stopped, "second", Map.of());
+        coordinator.abortSession(stopped, "stop");
+        demand(staying, "waiting", Map.of());
+
+        // 1 busy + ceil(1 waiting / 2 slots): the second slot takes nothing until its partition has stopped.
+        assertThat(poolDemand(pool)).isEqualTo(new PoolDemand(pool.pool().poolId(), 1, 1, 1, 1, 2, 2, 0, 20));
+    }
+
+    @Test
     void abortedBuildLeavesNoWaitingWork() {
         useControlledClock(false);
         var pool = scalingPool("A", 1, 1, 20);

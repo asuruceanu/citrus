@@ -112,7 +112,10 @@ class AutoscalerKeysIT extends AccountHttpFixture {
             String path = "/api/v1/agent-pools/" + a + "/demand";
 
             var demand = withKey(key, "GET", path);
+            var otherInQuery = withKey(key, "GET", path + "?poolId=" + b);
 
+            assertThat(otherInQuery.statusCode()).isEqualTo(200);
+            assertThat(DistributionJson.mapper().readTree(otherInQuery.body()).get("poolId").asString()).isEqualTo(a);
             assertThat(demand.statusCode()).isEqualTo(200);
             assertThat(demand.headers().firstValue("Cache-Control")).hasValue("no-store");
             assertThat(DistributionJson.mapper().readTree(demand.body()).propertyNames()).containsExactly("poolId",
@@ -124,6 +127,7 @@ class AutoscalerKeysIT extends AccountHttpFixture {
                     "/api/v1/agent-pools", "/api/v1/agent-pools/" + a, "/api/v1/agent-pools/" + a + "/keys",
                     "/api/v1/sessions", "/api/v1/sessions/any/events", "/api/v1/workers", "/api/v1/usage",
                     "/api/v1/events/stream", "/api/v1/cache/blobs/" + "0".repeat(64),
+                    "/api/v1/agent-pools/" + a + "%2Fdemand", "/api/v1/agent-pools/" + a + "/DEMAND",
                     path + "/", path + "/x", path + "/%2e%2e/keys", "/api/v1/agent-pools/" + a + "/%2e%2e/" + b + "/demand");
             for (String method : List.of("POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS")) {
                 assertForbidden(key, method, path);
@@ -178,6 +182,7 @@ class AutoscalerKeysIT extends AccountHttpFixture {
                 var response = withKey(refused, "GET", path);
 
                 assertThat(response.statusCode()).isEqualTo(401);
+                assertThat(response.headers().firstValue("Cache-Control")).hasValue("no-store");
                 assertThat(response.body()).doesNotContain("wantedWorkers", refused);
             }
         }
@@ -248,6 +253,8 @@ class AutoscalerKeysIT extends AccountHttpFixture {
                 var hosted = browser("GET", "/api/v1/agent-pools/" + onDemand + "/demand", admin[0], "");
 
                 assertThat(hosted.statusCode()).isEqualTo(409);
+                assertThat(hosted.headers().firstValue("Cache-Control")).hasValue("no-store");
+                assertRefused("poolIds", issueKey(admin[0], headers, onDemand));
                 assertThat(hosted.body()).contains("On-demand pools").doesNotContain("wantedWorkers");
             }
             return null;
@@ -279,11 +286,14 @@ class AutoscalerKeysIT extends AccountHttpFixture {
             assertThat(seen.statusCode()).isEqualTo(200);
             assertThat(seen.headers().firstValue("Cache-Control")).hasValue("no-store");
             assertThat(seen.body()).contains("wantedWorkers");
-            assertThat(browser("GET", "/api/v1/agent-pools/unknown/demand", member, "").statusCode()).isEqualTo(404);
+            var unknown = browser("GET", "/api/v1/agent-pools/unknown/demand", member, "");
+            assertThat(unknown.statusCode()).isEqualTo(404);
+            assertThat(unknown.headers().firstValue("Cache-Control")).hasValue("no-store");
             for (String machine : List.of(accountToken, provisionerToken)) {
                 var refused = browser("GET", path, "", "", "Authorization", machine);
 
                 assertThat(refused.statusCode()).isEqualTo(403);
+                assertThat(refused.headers().firstValue("Cache-Control")).hasValue("no-store");
                 assertThat(refused.body()).doesNotContain("wantedWorkers");
             }
         }
@@ -317,6 +327,9 @@ class AutoscalerKeysIT extends AccountHttpFixture {
 
             assertThat(response.statusCode()).as(method + " " + path).isEqualTo(403);
             assertThat(response.body()).as(method + " " + path).doesNotContain("wantedWorkers", key);
+            if (path.endsWith("/demand")) {
+                assertThat(response.headers().firstValue("Cache-Control")).as(method + " " + path).hasValue("no-store");
+            }
         }
     }
 

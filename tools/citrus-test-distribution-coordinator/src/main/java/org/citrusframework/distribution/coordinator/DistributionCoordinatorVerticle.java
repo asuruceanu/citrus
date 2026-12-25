@@ -16,6 +16,7 @@
 
 package org.citrusframework.distribution.coordinator;
 
+import java.math.BigInteger;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
@@ -193,6 +194,12 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         if (accountRoutes != null) {
             accountRoutes.mount(router);
         }
+
+        // Set before the access check, so that its refusals are not cached either.
+        router.route("/api/v1/agent-pools/:poolId/demand").handler(ctx -> {
+            ctx.response().putHeader("Cache-Control", "no-store");
+            ctx.next();
+        });
 
         // Auth + BodyHandler on /api/*
         router.route("/api/*").handler(this::enforceAuth);
@@ -446,6 +453,10 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         private static Integer workerCount(String field, Object value) {
             if (value == null) return null;
             if (value instanceof Integer count) return count;
+            // A whole number too large for an int is out of range, not of the wrong type.
+            if (value instanceof Long || value instanceof BigInteger) {
+                throw new IllegalArgumentException(WorkerLimits.RANGE_MESSAGE);
+            }
             throw new IllegalArgumentException(field + " must be a whole number");
         }
     }
@@ -512,10 +523,8 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
             String poolId = ctx.pathParam("poolId");
             return coordinator.deleteAgentPool(poolId) ? Map.of("deleted", true, "poolId", poolId) : null;
         }));
-        router.get(pool + "/demand").handler(ctx -> {
-            ctx.response().putHeader("Cache-Control", "no-store");
-            respond(ctx, 200, () -> coordinator.poolDemand(ctx.pathParam("poolId")).orElse(null));
-        });
+        router.get(pool + "/demand").handler(ctx -> respond(ctx, 200, () ->
+                coordinator.poolDemand(ctx.pathParam("poolId")).orElse(null)));
         router.get(pool + "/keys").handler(ctx -> respond(ctx, 200, () ->
                 coordinator.listRegistrationKeys(ctx.pathParam("poolId")).orElse(null)));
         router.post(pool + "/keys").handler(ctx -> {

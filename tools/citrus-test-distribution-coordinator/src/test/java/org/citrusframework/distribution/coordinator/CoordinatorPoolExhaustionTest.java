@@ -424,6 +424,7 @@ class CoordinatorPoolExhaustionTest {
                 gate.hold();
                 HttpResponse<String> response = httpClient.send(demand, HttpResponse.BodyHandlers.ofString());
                 assertThat(response.statusCode()).isEqualTo(503);
+                assertThat(response.headers().firstValue("Cache-Control")).hasValue("no-store");
                 assertThat(response.headers().firstValue("Retry-After")).isPresent();
                 assertThat(response.body()).doesNotContain("wantedWorkers");
             } finally {

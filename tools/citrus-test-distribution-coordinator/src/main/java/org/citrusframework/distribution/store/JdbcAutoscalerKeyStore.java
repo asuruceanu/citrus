@@ -20,6 +20,7 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.NoSuchElementException;
@@ -60,7 +61,8 @@ public final class JdbcAutoscalerKeyStore {
             long now = clock.getAsLong();
             update(conn, "INSERT INTO dist_autoscaler_keys (key_id,name,key_prefix,key_hash,issued_by,issued_at) VALUES (?,?,?,?,?,?)",
                     id, name.strip(), keyPrefix, sha256Hex, actor, now);
-            for (String pool : poolIds) {
+            // Locked in ascending ID order, like every change of several pools, so that two cannot deadlock.
+            for (String pool : poolIds.stream().sorted(Comparator.nullsFirst(Comparator.naturalOrder())).toList()) {
                 // The row lock keeps the pool from being deleted or changed until the key is committed.
                 if (value(conn, "SELECT pool_id FROM dist_agent_pools WHERE pool_id=? FOR UPDATE", pool) == null) {
                     throw new NoSuchElementException();

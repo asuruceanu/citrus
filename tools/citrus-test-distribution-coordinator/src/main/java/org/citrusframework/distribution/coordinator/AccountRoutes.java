@@ -187,7 +187,7 @@ final class AccountRoutes {
 
     /** The only response that ever carries the key itself. */
     private Map<String, String> issueAutoscalerKey(String actor, AutoscalerKeyInput input) {
-        var secret = RegistrationKeyCrypto.generateSecret("ctas_");
+        var secret = RegistrationKeyCrypto.generateSecret(RegistrationKeyCrypto.AUTOSCALER_KEY_KIND);
         try {
             String id = autoscalerKeys.issue(actor, input.name(), input.poolIds() == null ? Set.of() : input.poolIds(),
                     secret.keyPrefix(), secret.sha256Hex());

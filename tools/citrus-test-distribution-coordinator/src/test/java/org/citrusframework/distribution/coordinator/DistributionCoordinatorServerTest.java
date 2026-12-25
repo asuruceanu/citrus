@@ -366,6 +366,13 @@ class DistributionCoordinatorServerTest {
                 request.put("displayName", "Local");
                 assertThat(api("POST", pools, request).statusCode()).as("%s", invalid).isEqualTo(400);
             }
+            var tooLarge = api("POST", pools, Map.of("displayName", "Local", "minWorkers", 1, "maxWorkers", 3_000_000_000L));
+            assertThat(tooLarge.statusCode()).isEqualTo(400);
+            assertThat(tooLarge.body()).contains("1 <= maxWorkers <= 1000");
+            var hugeUpdate = api("PUT", url, Map.of("displayName", "Local",
+                    "maxWorkers", new java.math.BigInteger("30000000000000000000")));
+            assertThat(hugeUpdate.statusCode()).isEqualTo(400);
+            assertThat(hugeUpdate.body()).contains("1 <= maxWorkers <= 1000");
         }
     }
 

@@ -26,7 +26,13 @@ final class RegistrationKeyCrypto {
     private static final String ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
     private static final SecureRandom RANDOM = new SecureRandom();
 
+    static final String AUTOSCALER_KEY_KIND = "ctas_";
+
     record GeneratedSecret(String keyPrefix, String secretKey, String sha256Hex) {
+        @Override
+        public String toString() {
+            return "GeneratedSecret[keyPrefix=" + keyPrefix + "]";
+        }
     }
 
     private RegistrationKeyCrypto() {

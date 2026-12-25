@@ -972,16 +972,20 @@ class JdbcDistributionStoreTest {
     void persistsWorkerLimitsOfAPool() {
         try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
             store.initialize();
-            store.insertAgentPool(limitedPool(1, 20), null);
-            assertThat(store.listAgentPools()).singleElement()
-                    .extracting(AgentPoolRecord::minWorkers, AgentPoolRecord::maxWorkers).containsExactly(1, 20);
-            store.upsertAgentPool(limitedPool(0, 5));
-            assertThat(store.findAgentPool("p1")).get()
-                    .extracting(AgentPoolRecord::minWorkers, AgentPoolRecord::maxWorkers).containsExactly(0, 5);
-            store.upsertAgentPool(limitedPool(null, null));
-            assertThat(store.findAgentPool("p1")).get()
-                    .extracting(AgentPoolRecord::minWorkers, AgentPoolRecord::maxWorkers).containsExactly(null, null);
+            verifyWorkerLimits(store);
         }
+    }
+
+    static void verifyWorkerLimits(JdbcDistributionStore store) {
+        store.insertAgentPool(limitedPool(1, 20), null);
+        assertThat(store.listAgentPools()).singleElement()
+                .extracting(AgentPoolRecord::minWorkers, AgentPoolRecord::maxWorkers).containsExactly(1, 20);
+        store.upsertAgentPool(limitedPool(0, 5));
+        assertThat(store.findAgentPool("p1")).get()
+                .extracting(AgentPoolRecord::minWorkers, AgentPoolRecord::maxWorkers).containsExactly(0, 5);
+        store.upsertAgentPool(limitedPool(null, null));
+        assertThat(store.findAgentPool("p1")).get()
+                .extracting(AgentPoolRecord::minWorkers, AgentPoolRecord::maxWorkers).containsExactly(null, null);
     }
 
     private static AgentPoolRecord limitedPool(Integer minWorkers, Integer maxWorkers) {

@@ -48,7 +48,7 @@ abstract class AccountStoreContract {
     abstract String username();
     abstract String password();
 
-    private JdbcDistributionStore open() {
+    JdbcDistributionStore open() {
         var store = new JdbcDistributionStore(url(), username(), password());
         store.initialize();
         return store;
@@ -447,7 +447,7 @@ abstract class AccountStoreContract {
         }
     }
 
-    private static void addPool(JdbcDistributionStore store, String id) {
+    static void addPool(JdbcDistributionStore store, String id) {
         store.insertAgentPool(new AgentPoolRecord(id, id, Map.of(), 1, 1, 1), null, null);
     }
 

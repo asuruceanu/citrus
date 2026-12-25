@@ -33,6 +33,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 import org.citrusframework.testsupport.PostgresTestDatabase;
+import org.citrusframework.distribution.model.AgentPoolRecord;
 import org.citrusframework.distribution.model.BuildSessionRecord;
 import org.citrusframework.distribution.model.CoordinatorEvent;
 import org.citrusframework.distribution.model.FailureOutput;
@@ -130,6 +131,54 @@ class JdbcDistributionStorePostgresIT {
     void copiesOnDemandRevisionCapabilitiesToPoolsOnPostgres() throws Exception {
         JdbcDistributionStoreTest.verifyRevisionCapabilitiesCopied(PostgresTestDatabase.newDatabaseUrl(),
                 PostgresTestDatabase.username(), PostgresTestDatabase.password());
+    }
+
+    @Test
+    void persistsWorkerLimitsOfAPoolOnPostgres() {
+        try (var store = open(PostgresTestDatabase.newDatabaseUrl())) {
+            JdbcDistributionStoreTest.verifyWorkerLimits(store);
+        }
+    }
+
+    @Test
+    void reordersPoolsByLockingThemInIdOrder() throws Exception {
+        String url = PostgresTestDatabase.newDatabaseUrl();
+        try (var store = open(url)) {
+            store.insertAgentPool(new AgentPoolRecord("a", "A", Map.of(), 0, 1, 1), null);
+            store.insertAgentPool(new AgentPoolRecord("b", "B", Map.of(), 1, 1, 1), null);
+
+            assertLocksPoolsInIdOrder(url, () -> store.updateAgentPoolPriorities(List.of("b", "a"), 40));
+
+            assertThat(store.listAgentPools()).extracting(AgentPoolRecord::poolId).containsExactly("b", "a");
+        }
+    }
+
+    /** Holds the lock on pool "a", starts the action, and checks that it waits there without having locked pool "b". */
+    static void assertLocksPoolsInIdOrder(String url, Runnable action) throws Exception {
+        String username = PostgresTestDatabase.username();
+        String password = PostgresTestDatabase.password();
+        CompletableFuture<Void> running;
+        try (Connection holder = DriverManager.getConnection(url, username, password);
+             Connection observer = DriverManager.getConnection(url, username, password);
+             Statement lock = holder.createStatement();
+             Statement waiting = observer.createStatement()) {
+            holder.setAutoCommit(false);
+            lock.executeQuery("SELECT pool_id FROM dist_agent_pools WHERE pool_id='a' FOR UPDATE").close();
+            running = CompletableFuture.runAsync(action);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            boolean blocked = false;
+            while (!blocked && System.nanoTime() < deadline) {
+                try (ResultSet rows = waiting.executeQuery("SELECT COUNT(*) FROM pg_stat_activity "
+                        + "WHERE datname=current_database() AND wait_event_type='Lock'")) {
+                    rows.next();
+                    blocked = rows.getInt(1) > 0;
+                }
+            }
+            assertThat(blocked).as("the action waits for pool a").isTrue();
+            lock.executeQuery("SELECT pool_id FROM dist_agent_pools WHERE pool_id='b' FOR UPDATE NOWAIT").close();
+            holder.commit();
+        }
+        running.get(10, TimeUnit.SECONDS);
     }
 
     @Test

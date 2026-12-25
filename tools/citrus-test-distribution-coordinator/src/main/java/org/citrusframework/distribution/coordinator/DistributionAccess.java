@@ -56,7 +56,7 @@ final class DistributionAccess {
         if (auth != null) {
             if (!auth.startsWith("Bearer ")) throw new JdbcBrowserSessionStore.Unauthorized();
             String token = auth.substring(7);
-            if (token.startsWith("ctas_")) return autoscaler(token, method, path);
+            if (token.startsWith(RegistrationKeyCrypto.AUTOSCALER_KEY_KIND)) return autoscaler(token, method, path);
             var identity = credentials.resolve(token);
             caller = new Caller(identity.clientId(), identity.kind(), identity.permissions(), SessionService.digest(token), identity.expiresAt());
         } else {

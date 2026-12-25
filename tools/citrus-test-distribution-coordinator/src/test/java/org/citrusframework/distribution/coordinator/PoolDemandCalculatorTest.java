@@ -85,6 +85,15 @@ class PoolDemandCalculatorTest {
     }
 
     @Test
+    void asksOnlyWorkersWithAFreeSlotWhetherTheyAcceptTheWork() {
+        var full = new Worker("full", true, false, 0, requirements -> {
+            throw new AssertionError("a worker without a free slot was asked");
+        });
+
+        assertThat(calculate(work(1, Map.of()), pool("A", 5, full)).get("A").waitingPartitions()).isEqualTo(1);
+    }
+
+    @Test
     void isolatedWorkTakesOneSlotPerWorkerWithoutIsolatedWork() {
         var running = new Worker("running", true, true, 1, ANY);
         var idle = new Worker("idle", false, false, 2, ANY);
