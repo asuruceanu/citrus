@@ -233,7 +233,7 @@ triggers:
 - **Startup time.** The build's session timeout (10 minutes by default) covers waiting and running
   together. New workers must join, and the work must finish, within it.
 - **Gaps between modules.** The count can drop briefly. Keep the autoscaler's scale-down delay at a few minutes.
-- **Large pools.** Kubernetes ignores changes within its tolerance, 10% by default. Going from 20 to 21
+- **Large pools.** Kubernetes ignores changes within its tolerance, 10% by default. Going from 15 to 16
   workers may not happen until more work waits.
 - **Other clouds.** Describe the loop: read `wantedWorkers`, set the group's size, and change nothing when
   the call fails. Do not claim that a cloud group can call the endpoint itself.
@@ -261,7 +261,7 @@ triggers:
 - **Two scale-downs can hit the same long partition.** Each one that outlasts the drain timeout uses a retry.
   With the default of one retry, the second interruption loses the partition; its tests then run on the
   build host, or fail if local fallback is off or they are remote-only. The chosen answer is guidance in the
-  manual, because a drain timeout above the longest partition avoids it. The alternative is a change to CTD
+  manual, because a drain timeout at least 20 seconds above the longest partition avoids it. The alternative is a change to CTD
   so that a scale-down does not use up a retry.
 - **After a coordinator restart,** split-ahead partitions wait until the submission's first partitions
   finish, even if new workers have joined. They count as waiting, so CTD may ask for workers too early.
