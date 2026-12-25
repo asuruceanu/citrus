@@ -64,6 +64,7 @@ The user chose the endpoint for independent pools, without a Kubernetes provider
 | `403` | The key is not for this pool, or the pool no longer exists. |
 | `404` | A signed-in user asks for a pool that does not exist. |
 | `409` | The pool is on-demand, or has no limits. The message says which. |
+| `503` | The database is unavailable; no count. |
 
 An error never carries a count, so a caller cannot mistake it for "zero workers". Responses are sent with
 `Cache-Control: no-store`.
@@ -220,15 +221,17 @@ triggers:
 
 - **Limits in both places.** KEDA has its own minimum and maximum. Set them to the same values as the pool.
 - **Stopping workers.** Kubernetes may pick a busy worker. Workers finish their partition on `SIGTERM`, so
-  set `terminationGracePeriodSeconds` to at least the drain timeout (10 minutes by default). Set that
-  timeout above the longest partition. Work that takes longer is interrupted, which uses one of the
-  partition's retries (`maxRetries`, 1 by default).
+  set `terminationGracePeriodSeconds` to at least the drain timeout (10 minutes by default). A stopping
+  worker waits for its partition for the drain timeout minus up to 20 seconds, so 9 minutes 40 seconds by
+  default. Set both at least 20 seconds longer than the longest partition. Work that takes longer is
+  interrupted, which uses one of the partition's retries (`maxRetries`, 1 by default).
 - **Starting from zero or few workers.** CTD splits a module by the workers it can see. With none, it may
   create a single partition and so ask for one worker. Set split-ahead headroom to the number of workers
   the autoscaler may add, up to its limit of 100, or keep a minimum above zero. Headroom has no effect on a
   module's first run, on builds with a fixed partition size, or with the `AVAILABLE_WORKERS` policy. It adds
   up across matching pools and across the shards of a run group.
-- **Startup time.** New workers must join before the build's session timeout (10 minutes by default).
+- **Startup time.** The build's session timeout (10 minutes by default) covers waiting and running
+  together. New workers must join, and the work must finish, within it.
 - **Gaps between modules.** The count can drop briefly. Keep the autoscaler's scale-down delay at a few minutes.
 - **Large pools.** Kubernetes ignores changes within its tolerance, 10% by default. Going from 20 to 21
   workers may not happen until more work waits.

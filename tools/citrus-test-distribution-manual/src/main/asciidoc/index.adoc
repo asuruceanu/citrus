@@ -2177,7 +2177,11 @@ stopping worker waits for its partition. The worker keeps the last 20 seconds of
 timeout if that is shorter). So with 10 minutes, a partition has 9 minutes and 40 seconds left to finish.
 * `terminationGracePeriodSeconds`, which must be at least the drain timeout.
 
-Set both longer than your longest partition. For example, if a partition can take 25 minutes, use `30m` and `1800`.
+Set both at least 20 seconds longer than your longest partition. For example, if a partition can take 25 minutes, use
+`30m` and `1800`.
+
+For long tests, raise `sessionTimeoutMs` (10 minutes by default) on the build host too. It covers the time a module
+waits and the time its partitions run together, including a rerun after an interruption.
 
 A partition that does not finish in time is interrupted. That uses one of its retries (`maxRetries`, 1 by
 default). With a retry left, another worker runs it again. Without one, the partition is lost. The build host then
@@ -2211,7 +2215,7 @@ scales down to the highest number it saw in the last 300 seconds.
 
 ==== Large pools
 
-Kubernetes ignores a change that is within its tolerance, 10% by default. With 20 pods, a change to 21 does nothing,
+Kubernetes ignores a change that is within its tolerance, 10% by default. With 15 pods, a change to 16 does nothing,
 until more work waits. The number of pods changes only when `wantedWorkers` differs from it by more than about 10%.
 This applies when the pool grows and when it shrinks.
 
