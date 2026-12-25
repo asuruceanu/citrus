@@ -37,6 +37,7 @@ import io.vertx.ext.web.RoutingContext;
 import io.vertx.ext.web.handler.BodyHandler;
 import io.vertx.ext.web.handler.CorsHandler;
 import io.vertx.ext.web.handler.StaticHandler;
+import org.citrusframework.distribution.config.ProtocolVersion;
 import org.citrusframework.distribution.cache.BlobCacheDirectory;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.model.BuildSessionRecord;
@@ -168,6 +169,12 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                 .allowedHeader("Last-Event-ID")
                 .exposedHeader(USAGE_INTERVAL_HEADER));
 
+        // Every reply names the protocol, so that a build can tell when the coordinator speaks another one.
+        router.route().handler(ctx -> {
+            ctx.response().putHeader(ProtocolVersion.PROTOCOL_HEADER, Integer.toString(ProtocolVersion.CURRENT));
+            ctx.next();
+        });
+
         router.get("/health").handler(ctx -> writeJson(ctx, 200, Map.of("status", "UP",
                 "sseSlowClientDisconnects", eventHub.slowClientDisconnects())));
         router.get("/").handler(ctx -> ctx.redirect("/ui/index.html"));
@@ -194,7 +201,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         router.post("/api/*").handler(BodyHandler.create().setBodyLimit(MAX_BODY_BYTES));
         router.put("/api/*").handler(BodyHandler.create().setBodyLimit(MAX_BODY_BYTES));
 
-        router.post("/api/v1/sessions").handler(this::handleCreateSession);
+        router.post("/api/v1/sessions").handler(DistributionCoordinatorVerticle::requireProtocol).handler(this::handleCreateSession);
         router.get("/api/v1/sessions").handler(this::handleListSessions);
         router.get("/api/v1/sessions/:sessionId").handler(this::handleGetSession);
         router.delete("/api/v1/sessions/:sessionId").handler(ctx -> deleteRecord(ctx,
@@ -218,7 +225,8 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                 }
             }).onFailure(err -> writeError(ctx, err));
         });
-        router.post("/api/v1/sessions/:sessionId/work").handler(this::handleSubmitWork);
+        router.post("/api/v1/sessions/:sessionId/work").handler(DistributionCoordinatorVerticle::requireProtocol)
+                .handler(this::handleSubmitWork);
         router.post("/api/v1/sessions/:sessionId/local-tests").handler(this::handleReportLocalTests);
         router.post("/api/v1/sessions/:sessionId/complete").handler(this::handleCompleteSession);
         router.post("/api/v1/sessions/:sessionId/abort").handler(this::handleAbortSession);
@@ -549,6 +557,24 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
             throw new JdbcBrowserSessionStore.Forbidden();
         }
         ledger.verifyOwner(session, identity(ctx).owner(), owner, generation, config.clock().getAsLong());
+    }
+
+    /**
+     * Refuses a build that speaks another protocol than this coordinator. Only these replies name the release version,
+     * because they come after authentication.
+     */
+    static void requireProtocol(RoutingContext ctx) {
+        ctx.response().putHeader(ProtocolVersion.VERSION_HEADER, ProtocolVersion.releaseVersion());
+        String protocol = ctx.request().getHeader(ProtocolVersion.PROTOCOL_HEADER);
+        if (ProtocolVersion.matches(protocol)) {
+            ctx.next();
+            return;
+        }
+        String message = ProtocolVersion.mismatch(Integer.toString(ProtocolVersion.CURRENT), ProtocolVersion.releaseVersion(),
+                "build", protocol, ctx.request().getHeader(ProtocolVersion.VERSION_HEADER));
+        LOG.warn("Refused a build: {}", message);
+        ctx.response().setStatusCode(409).putHeader("Content-Type", "application/json")
+                .end(DistributionJson.toJson(Map.of("error", message, "code", ProtocolVersion.MISMATCH_CODE)));
     }
 
     private void handleCreateSession(RoutingContext ctx) {

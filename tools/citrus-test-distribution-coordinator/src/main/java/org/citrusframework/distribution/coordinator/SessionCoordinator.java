@@ -37,6 +37,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.ToIntFunction;
 
+import org.citrusframework.distribution.config.ProtocolVersion;
 import org.citrusframework.distribution.TestExecutionIdentity;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
@@ -1569,6 +1570,18 @@ public final class SessionCoordinator {
             reject(workerId, sender, closer, RegistrationFailure.INVALID_WORKER_METADATA);
             return;
         }
+        if (!ProtocolVersion.matches(payload.protocolVersion())) {
+            // Checked first: nothing else in the message can be trusted from a part speaking another protocol.
+            String message = ProtocolVersion.mismatch(Integer.toString(ProtocolVersion.CURRENT), ProtocolVersion.releaseVersion(),
+                    "worker", Objects.toString(payload.protocolVersion(), null), payload.version());
+            LOG.warn("Refused worker {}: {}", workerId.replaceAll("[\\p{Cc}\\p{Zl}\\p{Zp}]", " "), message);
+            if (binding != null && payload.reservationId() != null) {
+                // The build waiting for this worker learns the reason now, not at its startup timeout.
+                store.workerReservations().refuseProtocol(binding.poolId(), payload, now());
+            }
+            reject(workerId, sender, closer, ProtocolVersion.MISMATCH_CODE, message);
+            return;
+        }
         String poolId = binding == null ? payload.poolId() : binding.poolId();
         AgentPoolRecord pool = null;
         StoredRegistrationKey key = null;
@@ -1667,6 +1680,9 @@ public final class SessionCoordinator {
             if (managed) acknowledgement.put("generation", conn.generation);
             acknowledgement.put("connectionCredential", "ctdw_" + connectionId + "." + secret.secretKey());
         }
+        acknowledgement = new LinkedHashMap<>(acknowledgement);
+        acknowledgement.put("protocolVersion", ProtocolVersion.CURRENT);
+        acknowledgement.put("version", ProtocolVersion.releaseVersion());
         sender.accept(new WorkerWsMessage(WorkerWsMessage.WORKER_REGISTERED, acknowledgement));
         if (managed && reconnect) {
             var cancelled = store.workerReservations().borrowedCancellation(conn.reservationId, conn.overflowSlot);
@@ -1797,7 +1813,11 @@ public final class SessionCoordinator {
     }
 
     private void reject(String workerId, Consumer<WorkerWsMessage> sender, Runnable closer, RegistrationFailure failure) {
-        Map<String, Object> data = Map.of("code", failure.name(), "message", failure.message);
+        reject(workerId, sender, closer, failure.name(), failure.message);
+    }
+
+    private void reject(String workerId, Consumer<WorkerWsMessage> sender, Runnable closer, String code, String message) {
+        Map<String, Object> data = Map.of("code", code, "message", message);
         try {
             sender.accept(new WorkerWsMessage(WorkerWsMessage.WORKER_REJECTED, data));
         } finally {

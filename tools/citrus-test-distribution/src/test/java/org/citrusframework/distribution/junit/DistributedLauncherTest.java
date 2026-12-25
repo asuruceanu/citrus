@@ -16,6 +16,7 @@
 
 package org.citrusframework.distribution.junit;
 
+import org.citrusframework.distribution.config.ProtocolVersion;
 import org.citrusframework.distribution.coordinator.AuthenticatedTestCluster;
 
 import java.io.File;
@@ -499,6 +500,31 @@ class DistributedLauncherTest {
     record Outcome(int passed, int failed) {
     }
 
+    @Test
+    void failsInsteadOfRunningLocallyWhenTheCoordinatorSpeaksAnotherProtocol() throws Exception {
+        HttpServer coordinator = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        coordinator.createContext("/api/v1/sessions", exchange -> {
+            try (exchange) {
+                byte[] body = "{\"sessionId\":\"sess-old\"}".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(201, body.length);
+                exchange.getResponseBody().write(body);
+            }
+        });
+        coordinator.start();
+        System.setProperty(DistributionSettings.COORDINATOR_URL_PROPERTY, "http://127.0.0.1:" + coordinator.getAddress().getPort());
+        System.setProperty(DistributionSettings.FALLBACK_LOCAL_PROPERTY, "true");
+        System.setProperty(DistributionSettings.BASEDIR_PROPERTY, tempDir.toString());
+        RemoteSampleFixture.EXECUTED_ON_LAUNCHER_HOST.set(false);
+        try {
+            assertThatThrownBy(() -> run(RemoteSampleFixture.class))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("Protocol mismatch");
+            assertThat(RemoteSampleFixture.EXECUTED_ON_LAUNCHER_HOST.get()).isFalse();
+        } finally {
+            coordinator.stop(0);
+        }
+    }
+
     static Outcome run(Class<?>... fixtures) {
         AtomicInteger passed = new AtomicInteger();
         AtomicInteger failed = new AtomicInteger();
@@ -813,6 +839,7 @@ class DistributedLauncherTest {
                             new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8),
                             SubmitWorkRequest.class));
                     byte[] body = "{\"partitionIds\":[]}".getBytes(StandardCharsets.UTF_8);
+                    exchange.getResponseHeaders().add(ProtocolVersion.PROTOCOL_HEADER, Integer.toString(ProtocolVersion.CURRENT));
                     exchange.sendResponseHeaders(200, body.length);
                     exchange.getResponseBody().write(body);
                 }
@@ -1269,6 +1296,7 @@ class DistributedLauncherTest {
         private static void respond(com.sun.net.httpserver.HttpExchange exchange, int status, String body)
                 throws IOException {
             byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add(ProtocolVersion.PROTOCOL_HEADER, Integer.toString(ProtocolVersion.CURRENT));
             exchange.sendResponseHeaders(status, bytes.length);
             exchange.getResponseBody().write(bytes);
         }
@@ -1310,7 +1338,8 @@ class DistributedLauncherTest {
                     }
                 } else if (req.path().equals("/api/v1/sessions") && "Bearer fixture".equals(req.getHeader("Authorization"))) {
                     sessionPosts.incrementAndGet();
-                    req.response().end("{\"sessionId\":\"sess-test\"}");
+                    req.response().putHeader(ProtocolVersion.PROTOCOL_HEADER, Integer.toString(ProtocolVersion.CURRENT))
+                            .end("{\"sessionId\":\"sess-test\"}");
                 } else {
                     req.response().setStatusCode(400).end();
                 }

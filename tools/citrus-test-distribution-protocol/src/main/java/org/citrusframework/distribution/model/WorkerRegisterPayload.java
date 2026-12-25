@@ -20,6 +20,8 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
+import org.citrusframework.distribution.config.ProtocolVersion;
+
 public record WorkerRegisterPayload(
         String workerId,
         String host,
@@ -33,13 +35,23 @@ public record WorkerRegisterPayload(
         String reservationId,
         String sessionId,
         String registrationCredential,
-        String reconnectVerifier
+        String reconnectVerifier,
+        Integer protocolVersion
 ) {
 
     public WorkerRegisterPayload(String workerId, String host, String version, String poolId, String registrationKey,
                                  Map<String, String> capabilities, WorkerCacheStats cacheStats, boolean overflowSlot) {
         this(workerId, host, version, poolId, registrationKey, capabilities, cacheStats, overflowSlot, null, null,
                 null, null, null);
+    }
+
+    /** A payload speaking the protocol of this installation. */
+    public WorkerRegisterPayload(String workerId, String host, String version, String poolId, String registrationKey,
+                                 Map<String, String> capabilities, WorkerCacheStats cacheStats, boolean overflowSlot,
+                                 String origin, String reservationId, String sessionId, String registrationCredential,
+                                 String reconnectVerifier) {
+        this(workerId, host, version, poolId, registrationKey, capabilities, cacheStats, overflowSlot, origin,
+                reservationId, sessionId, registrationCredential, reconnectVerifier, ProtocolVersion.CURRENT);
     }
 
     @Override

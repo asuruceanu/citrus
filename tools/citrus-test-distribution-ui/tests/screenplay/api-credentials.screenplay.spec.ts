@@ -15,7 +15,7 @@ it('rotation preserves issued bearers and revocation closes both generations',as
   const [id,secret]=await page.locator('#reveal[open] code').allTextContents();
   const exchange=(s:string)=>request.post(c.url+'/token',{headers:{Authorization:'Basic '+Buffer.from(id+':'+s).toString('base64')},form:{grant_type:'client_credentials'}});
   const token=(await (await exchange(secret)).json()).access_token;
-  const create=(t:string)=>request.post(c.url+'/api/v1/sessions',{headers:{Authorization:'Bearer '+t},data:{projectName:'Browser CI'}});
+  const create=(t:string)=>request.post(c.url+'/api/v1/sessions',{headers:{Authorization:'Bearer '+t,'X-CTD-Protocol':'1'},data:{projectName:'Browser CI'}});
   it.expect((await create(token)).status()).toBe(201);
   await actor.attemptsTo(Click.on(button('Done')));
   const row=page.locator('article').filter({has:page.getByText('CI',{exact:true})});
@@ -55,7 +55,7 @@ it('restricted credentials and both rotated bearers honor their parent expiry', 
   const initial = (await (await exchange(issued.clientSecret)).json()).access_token;
   const rotated = await (await page.request.post(path+'/'+issued.clientId+'/rotate',{headers})).json();
   const next = (await (await exchange(rotated.clientSecret)).json()).access_token;
-  const run = (token:string) => request.post(c.url+'/api/v1/sessions',{headers:{Authorization:'Bearer '+token},data:{projectName:'Expiry check'}});
+  const run = (token:string) => request.post(c.url+'/api/v1/sessions',{headers:{Authorization:'Bearer '+token,'X-CTD-Protocol':'1'},data:{projectName:'Expiry check'}});
   it.expect((await run(initial)).status()).toBe(201);
   it.expect((await run(next)).status()).toBe(201);
   await c.advance(120_000);

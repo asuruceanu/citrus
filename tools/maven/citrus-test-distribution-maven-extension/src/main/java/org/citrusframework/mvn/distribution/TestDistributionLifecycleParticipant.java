@@ -34,6 +34,7 @@ import org.apache.maven.MavenExecutionException;
 import org.apache.maven.execution.MavenExecutionRequest;
 import org.apache.maven.execution.MavenSession;
 import org.apache.maven.project.MavenProject;
+import org.citrusframework.distribution.junit.ProtocolMismatchException;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.junit.CoordinatorHttpClient;
@@ -211,6 +212,9 @@ public class TestDistributionLifecycleParticipant extends AbstractMavenLifecycle
                         e.addSuppressed(cleanup);
                     }
                 }
+            }
+            if (e instanceof ProtocolMismatchException) {
+                throw new MavenExecutionException(e.getMessage(), e);
             }
             if (pool != null || prewarm || !fallbackLocal || (resumeId != null && !resumeId.isBlank())) {
                 throw new MavenExecutionException(

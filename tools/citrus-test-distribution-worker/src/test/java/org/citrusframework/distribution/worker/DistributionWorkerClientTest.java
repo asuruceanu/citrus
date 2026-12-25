@@ -16,6 +16,7 @@
 
 package org.citrusframework.distribution.worker;
 
+import org.citrusframework.distribution.config.ProtocolVersion;
 import org.citrusframework.distribution.coordinator.AuthenticatedTestCluster;
 
 import java.net.URI;
@@ -241,8 +242,8 @@ class DistributionWorkerClientTest {
     @Test
     void rejectsPooledRegistrationsWithoutMatchingConfirmationAndClosesTheSocket() throws Exception {
         var responses = List.of(
-                new WorkerWsMessage(WorkerWsMessage.WORKER_REGISTERED, Map.of("workerId", "worker1")),
-                new WorkerWsMessage(WorkerWsMessage.WORKER_REGISTERED, Map.of("poolId", "unexpected-secret")),
+                new WorkerWsMessage(WorkerWsMessage.WORKER_REGISTERED, Map.of("protocolVersion", ProtocolVersion.CURRENT, "workerId", "worker1")),
+                new WorkerWsMessage(WorkerWsMessage.WORKER_REGISTERED, Map.of("protocolVersion", ProtocolVersion.CURRENT, "poolId", "unexpected-secret")),
                 new WorkerWsMessage(WorkerWsMessage.PARTITION_ASSIGN, Map.of()));
         for (WorkerWsMessage response : responses) {
             try (var peer = new WorkerPeer(); var worker = new DistributionWorkerClient(peer.config(tempDir))) {
@@ -268,6 +269,30 @@ class DistributionWorkerClientTest {
     }
 
     @Test
+    void stopsWhenTheCoordinatorSpeaksAnotherProtocol() throws Exception {
+        var acknowledgements = List.of(
+                Map.<String, Object>of("poolId", "pool1", "connectionCredential", "test-connection"),
+                Map.<String, Object>of("poolId", "pool1", "connectionCredential", "test-connection", "protocolVersion", 2,
+                        "version", "9.9.9"));
+        for (var acknowledgement : acknowledgements) {
+            try (var peer = new WorkerPeer(); var worker = new DistributionWorkerClient(peer.config(tempDir))) {
+                worker.start();
+                var socket = peer.nextSocket();
+                assertThat(peer.nextMessage(WorkerWsMessage.WORKER_REGISTER).payload())
+                        .containsEntry("protocolVersion", ProtocolVersion.CURRENT);
+                peer.write(socket, WorkerWsMessage.WORKER_REGISTERED, acknowledgement);
+                assertThat(worker.awaitRegistration(2, TimeUnit.SECONDS)).isFalse();
+                assertThat(worker.rejectionReason()).hasValueSatisfying(reason -> {
+                    assertThat(reason.code()).isEqualTo(ProtocolVersion.MISMATCH_CODE);
+                    assertThat(reason.message()).contains("Upgrade the");
+                    if (acknowledgement.containsKey("version")) assertThat(reason.message()).contains("(version 9.9.9)");
+                });
+                assertThat(peer.sockets.poll(200, TimeUnit.MILLISECONDS)).isNull();
+            }
+        }
+    }
+
+    @Test
     void rejectsWorkersWithoutAnUpgradeIdentityBeforeOpeningTheSocket() throws Exception {
         try (var peer = new WorkerPeer(); var worker = new DistributionWorkerClient(
                 new DistributionWorkerConfig.Builder(new Properties(), Map.of()).workerId("worker1")
@@ -287,7 +312,7 @@ class DistributionWorkerClientTest {
                 assertThat(register.payload()).containsEntry("poolId", "pool1").doesNotContainValue("test-key")
                         .containsEntry("version", "v1");
                 assertThat(peer.messages.poll(300, TimeUnit.MILLISECONDS)).isNull();
-                peer.write(socket, WorkerWsMessage.WORKER_REGISTERED, Map.of("poolId","pool1","connectionCredential","test-connection"));
+                peer.write(socket, WorkerWsMessage.WORKER_REGISTERED, Map.of("protocolVersion", ProtocolVersion.CURRENT, "poolId","pool1","connectionCredential","test-connection"));
                 assertThat(worker.awaitRegistration(2, TimeUnit.SECONDS)).isTrue();
                 for (int renewal = 0; renewal < 2; renewal++) {
                     var renew = peer.nextMessage(WorkerWsMessage.WORKER_RENEW);
@@ -315,7 +340,7 @@ class DistributionWorkerClientTest {
             worker.start();
             var socket = peer.nextSocket();
             peer.nextMessage(WorkerWsMessage.WORKER_REGISTER);
-            peer.write(socket, WorkerWsMessage.WORKER_REGISTERED, Map.of("poolId","pool1","connectionCredential","test-connection"));
+            peer.write(socket, WorkerWsMessage.WORKER_REGISTERED, Map.of("protocolVersion", ProtocolVersion.CURRENT, "poolId","pool1","connectionCredential","test-connection"));
             assertThat(worker.awaitRegistration(2, TimeUnit.SECONDS)).isTrue();
 
             peer.write(socket, WorkerWsMessage.WORKER_DRAIN, Map.of("workerId", "worker1"));
@@ -464,7 +489,7 @@ class DistributionWorkerClientTest {
                 var socket = peer.nextSocket();
                 peer.nextMessage(WorkerWsMessage.WORKER_REGISTER);
                 // An older coordinator: batches, but no test output.
-                peer.write(socket, WorkerWsMessage.WORKER_REGISTERED, Map.of("workerId", "worker1","poolId","pool1","connectionCredential","test-connection",
+                peer.write(socket, WorkerWsMessage.WORKER_REGISTERED, Map.of("protocolVersion", ProtocolVersion.CURRENT, "workerId", "worker1","poolId","pool1","connectionCredential","test-connection",
                         WorkerWsMessage.TEST_EVENTS, true));
                 assertThat(worker.awaitRegistration(2, TimeUnit.SECONDS)).isTrue();
                 var replayed = peer.nextMessage(WorkerWsMessage.TEST_EVENT);
@@ -476,7 +501,7 @@ class DistributionWorkerClientTest {
                 socket.close((short) 1012, "upgrade");
                 var upgraded = peer.nextSocket();
                 peer.nextMessage(WorkerWsMessage.WORKER_REGISTER);
-                peer.write(upgraded, WorkerWsMessage.WORKER_REGISTERED, Map.of("workerId", "worker1","poolId","pool1","connectionCredential","test-connection",
+                peer.write(upgraded, WorkerWsMessage.WORKER_REGISTERED, Map.of("protocolVersion", ProtocolVersion.CURRENT, "workerId", "worker1","poolId","pool1","connectionCredential","test-connection",
                         WorkerWsMessage.TEST_EVENTS, true, WorkerWsMessage.TEST_OUTPUT, true));
                 assertThat(worker.awaitRegistration(2, TimeUnit.SECONDS)).isTrue();
                 assertThat(peer.nextMessage(WorkerWsMessage.TEST_EVENT).payload()).containsKey("output");
@@ -857,7 +882,7 @@ class DistributionWorkerClientTest {
                     .webSocketHandler(socket -> socket.textMessageHandler(message -> {
                         if (WorkerWsMessage.WORKER_REGISTER.equals(DistributionJson.fromJson(message, WorkerWsMessage.class).type())) {
                             socket.writeTextMessage(DistributionJson.toJson(new WorkerWsMessage(WorkerWsMessage.WORKER_REGISTERED,
-                                    Map.of("poolId","pool1","connectionCredential","test-connection"))));
+                                    Map.of("protocolVersion", ProtocolVersion.CURRENT, "poolId","pool1","connectionCredential","test-connection"))));
                             socket.writeTextMessage(assignmentMessage);
                         }
                     }))

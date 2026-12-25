@@ -53,7 +53,7 @@ record WorkerProvisioningRoutes(DistributionCoordinatorVerticle http, SessionCoo
         String sessions = "/api/v1/sessions/:sessionId";
         router.get(sessions + "/placement").handler(ctx -> http.respond(ctx, 200,
                 () -> coordinator.provisioning.receipt(ctx.pathParam("sessionId"))));
-        router.post(sessions + "/resume").handler(ctx -> http.respond(ctx, 200, () -> {
+        router.post(sessions + "/resume").handler(DistributionCoordinatorVerticle::requireProtocol).handler(ctx -> http.respond(ctx, 200, () -> {
             var request = RequestJson.parse(ctx.body().asString(), Resume.class);
             String session = ctx.pathParam("sessionId");
             synchronized (coordinator) {

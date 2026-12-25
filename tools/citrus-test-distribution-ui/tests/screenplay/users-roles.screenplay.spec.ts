@@ -37,12 +37,12 @@ it('team roles share runs and logs while mutations follow the current role',asyn
     const user = await (await api.get(c.url+'/api/account')).json();
     const headers = {'X-CSRF-Token':user.csrfToken};
     const runs = c.url+'/api/v1/sessions';
-    const ownerRun = (await (await admin.post(runs,{headers:adminHeaders,data:{projectName:'Other user'}})).json()).sessionId;
+    const ownerRun = (await (await admin.post(runs,{headers:{...adminHeaders,'X-CTD-Protocol':'1'},data:{projectName:'Other user'}})).json()).sessionId;
     const run = runs+'/'+ownerRun;
     it.expect((await api.get(run)).status()).toBe(200);
     it.expect((await api.get(run+'/test-logs')).status()).toBe(200);
     it.expect((await api.get(c.url+'/api/v1/tests/history')).status()).toBe(200);
-    it.expect((await api.post(runs,{headers,data:{projectName:'Member run'}})).status()).toBe(201);
+    it.expect((await api.post(runs,{headers:{...headers,'X-CTD-Protocol':'1'},data:{projectName:'Member run'}})).status()).toBe(201);
     const abort = () => api.post(run+'/abort',{headers,data:{}});
     const drain = () => api.post(c.url+'/api/v1/workers/absent/drain',{headers,data:{}});
     it.expect((await abort()).status()).toBe(403);

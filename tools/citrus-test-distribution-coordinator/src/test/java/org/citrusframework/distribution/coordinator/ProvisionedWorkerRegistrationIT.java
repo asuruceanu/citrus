@@ -36,6 +36,7 @@ import java.util.concurrent.TimeUnit;
 
 import org.citrusframework.distribution.cache.ClasspathPackager;
 import org.citrusframework.distribution.config.DistributionJson;
+import org.citrusframework.distribution.config.ProtocolVersion;
 import org.citrusframework.distribution.model.*;
 import org.citrusframework.distribution.provisioning.ProviderDescriptor;
 import org.citrusframework.distribution.store.JdbcDistributionStore;
@@ -161,6 +162,58 @@ class ProvisionedWorkerRegistrationIT {
                     .isEmpty();
             assertRegistrationRefused(registered);
         });
+    }
+
+    @Test
+    void workerWithAnotherProtocolFailsItsWaitingSessionAtOnce() throws Exception {
+        onNewRevision(Map.of("os", "linux"), Map.of("os", "linux"), provisioned -> {
+            var ledger = provisioned.server().store().workerReservations();
+            assertThat(ledger.placement(provisioned.session()).receipt().startupState()).isEqualTo(WorkerStartupState.WAITING);
+
+            // Without the credential of this reservation a refused worker must not touch the build.
+            var stranger = refusedFrame(provisioned, "wrong-credential");
+            assertThat(stranger.payload()).containsEntry("code", ProtocolVersion.MISMATCH_CODE);
+            assertThat(ledger.placement(provisioned.session()).closed()).isFalse();
+
+            var reply = refusedFrame(provisioned, provisioned.credential());
+            assertThat(reply.type()).isEqualTo(WorkerWsMessage.WORKER_REJECTED);
+            assertThat(reply.payload()).containsEntry("code", ProtocolVersion.MISMATCH_CODE);
+            var placement = ledger.placement(provisioned.session());
+            assertThat(placement.closed()).isTrue();
+            assertThat(placement.receipt().startupState()).isEqualTo(WorkerStartupState.FAILED);
+            assertThat(placement.receipt().failureReason()).startsWith("Protocol mismatch")
+                    .contains("Upgrade the coordinator");
+            assertThat(ledger.placement(provisioned.bystander()).closed()).isFalse();
+            assertThat(awaitEvent(provisioned.server(), provisioned.session(), CoordinatorEvent.WORKER_STARTUP).data())
+                    .containsKey("startupState");
+            assertThat(ledger.outstanding())
+                    .filteredOn(slot -> slot.reservation().reservationId().equals(provisioned.reservationId()))
+                    .singleElement().satisfies(slot -> assertThat(slot.releaseRequested()).isTrue());
+            assertThat(provisioned.server().store().provisioningAudit().events(provisioned.operationId(), 0, 100))
+                    .extracting(e -> e.step().name()).contains("REGISTRATION_REJECTED").doesNotContain("REGISTERED");
+        });
+    }
+
+    @Test
+    void workerWithAnotherProtocolIsReleasedBeforeWorkIsSubmitted() throws Exception {
+        onNewRevision(Map.of("os", "linux"), null, provisioned -> {
+            var ledger = provisioned.server().store().workerReservations();
+
+            refusedFrame(provisioned, provisioned.credential());
+
+            // Admission stays open: the submission that follows reports the mismatch through its own worker.
+            assertThat(ledger.placement(provisioned.session()).closed()).isFalse();
+            assertThat(ledger.outstanding())
+                    .filteredOn(slot -> slot.reservation().reservationId().equals(provisioned.reservationId()))
+                    .singleElement().satisfies(slot -> assertThat(slot.releaseRequested()).isTrue());
+        });
+    }
+
+    private WorkerWsMessage refusedFrame(Provisioned provisioned, String credential) throws Exception {
+        var registration = new WorkerRegisterPayload("w", "host", "9.9.9", "pool", null, Map.of("os", "linux"), null, false,
+                "local", provisioned.reservationId(), provisioned.session(), credential,
+                RegistrationKeyCrypto.generateSecret().sha256Hex(), ProtocolVersion.CURRENT + 1);
+        return frame(provisioned.server(), provisioned.key(), WorkerWsMessage.WORKER_REGISTER, registration);
     }
 
     private static void assertRegistrationRefused(Registered registered) {

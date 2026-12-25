@@ -600,7 +600,8 @@ class BlobCacheDirectoryTest {
                 "{\"workerId\":\"w1\",\"host\":\"h\",\"capabilities\":{\"docker\":\"true\"}}",
                 WorkerRegisterPayload.class);
         assertThat(legacyRegister.cacheStats()).isNull();
-        assertThat(legacyRegister).isEqualTo(new WorkerRegisterPayload("w1", "h", caps));
+        assertThat(legacyRegister).usingRecursiveComparison().ignoringFields("protocolVersion")
+                .isEqualTo(new WorkerRegisterPayload("w1", "h", caps));
         WorkerHeartbeatPayload legacyHeartbeat = DistributionJson.fromJson(
                 "{\"workerId\":\"w1\",\"activePartitionId\":\"p1\"}", WorkerHeartbeatPayload.class);
         assertThat(legacyHeartbeat.cacheStats()).isNull();

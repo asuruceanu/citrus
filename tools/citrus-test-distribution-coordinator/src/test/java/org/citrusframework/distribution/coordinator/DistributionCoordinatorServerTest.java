@@ -41,6 +41,7 @@ import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
+import org.citrusframework.distribution.config.ProtocolVersion;
 import org.citrusframework.testsupport.PostgresTestDatabase;
 import org.citrusframework.distribution.cache.BlobCacheDirectory;
 import org.citrusframework.distribution.cache.ClasspathPackager;
@@ -418,6 +419,55 @@ class DistributionCoordinatorServerTest {
             assertThatThrownBy(() -> httpClient.newWebSocketBuilder().buildAsync(URI.create(server.wsUrl()), new WsCollector()).join())
                     .cause().isInstanceOfSatisfying(java.net.http.WebSocketHandshakeException.class,
                             e -> assertThat(e.getResponse().statusCode()).isEqualTo(401));
+        }
+    }
+
+    @Test
+    void refusesBuildsThatSpeakAnotherProtocol() throws Exception {
+        try (var server = new DistributionCoordinatorServer(poolConfig().build())) {
+            AuthenticatedTestCluster.start(server);
+            var uri = URI.create(server.baseUrl() + "/api/v1/sessions");
+            var body = DistributionJson.toJson(new CreateSessionRequest("protocol", "main", "abc", List.of(), 1, 0));
+            for (String protocol : new String[] {null, "2", "abc"}) {
+                var request = AuthenticatedTestCluster.withoutProtocol(uri).header("Content-Type", "application/json");
+                if (protocol != null) request.header(ProtocolVersion.PROTOCOL_HEADER, protocol);
+                var response = httpClient.send(request.POST(HttpRequest.BodyPublishers.ofString(body)).build(),
+                        HttpResponse.BodyHandlers.ofString());
+                assertThat(response.statusCode()).isEqualTo(409);
+                assertThat(response.body()).contains(ProtocolVersion.MISMATCH_CODE,
+                        "2".equals(protocol) ? "Upgrade the coordinator" : "Upgrade the build");
+                assertThat(response.headers().firstValue(ProtocolVersion.PROTOCOL_HEADER)).hasValue("1");
+            }
+            assertThat(server.coordinator().listSessions(10)).isEmpty();
+
+            var created = httpClient.send(AuthenticatedTestCluster.request(uri).header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
+            assertThat(created.statusCode()).isEqualTo(201);
+        }
+    }
+
+    @Test
+    void namesItsVersionOnlyToAuthenticatedBuilds() throws Exception {
+        try (var server = new DistributionCoordinatorServer(poolConfig().build())) {
+            AuthenticatedTestCluster.start(server);
+            var sessions = URI.create(server.baseUrl() + "/api/v1/sessions");
+            var body = DistributionJson.toJson(new CreateSessionRequest("protocol", "main", "abc", List.of(), 1, 0));
+
+            var health = httpClient.send(HttpRequest.newBuilder(URI.create(server.baseUrl() + "/health")).build(),
+                    HttpResponse.BodyHandlers.ofString());
+            var unauthenticated = httpClient.send(HttpRequest.newBuilder(sessions).header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
+            assertThat(health.statusCode()).isEqualTo(200);
+            assertThat(unauthenticated.statusCode()).isEqualTo(401);
+            for (var response : List.of(health, unauthenticated)) {
+                assertThat(response.headers().firstValue(ProtocolVersion.PROTOCOL_HEADER)).isPresent();
+                assertThat(response.headers().firstValue(ProtocolVersion.VERSION_HEADER)).isEmpty();
+            }
+
+            var created = httpClient.send(AuthenticatedTestCluster.request(sessions).header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
+            assertThat(created.statusCode()).isEqualTo(201);
+            assertThat(created.headers().firstValue(ProtocolVersion.VERSION_HEADER)).hasValue(ProtocolVersion.releaseVersion());
         }
     }
 

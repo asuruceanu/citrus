@@ -37,12 +37,14 @@ import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsServer;
 
 import org.citrusframework.testsupport.PostgresTestDatabase;
+import org.apache.maven.MavenExecutionException;
 import org.apache.maven.execution.DefaultMavenExecutionResult;
 import org.apache.maven.execution.MavenExecutionResult;
 import org.apache.maven.execution.MavenSession;
 import org.apache.maven.model.Build;
 import org.apache.maven.model.Plugin;
 import org.apache.maven.project.MavenProject;
+import org.citrusframework.distribution.config.ProtocolVersion;
 import org.citrusframework.distribution.coordinator.DistributionCoordinatorConfig;
 import org.citrusframework.distribution.coordinator.DistributionCoordinatorServer;
 import org.citrusframework.distribution.config.DistributionJson;
@@ -66,6 +68,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.AfterAll;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.when;
 
 class TestDistributionMavenExtensionTest {
@@ -196,6 +199,7 @@ class TestDistributionMavenExtensionTest {
                             new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8),
                             CreateSessionRequest.class));
                     byte[] body = "{\"sessionId\":\"test-session\"}".getBytes(StandardCharsets.UTF_8);
+                    exchange.getResponseHeaders().add(ProtocolVersion.PROTOCOL_HEADER, Integer.toString(ProtocolVersion.CURRENT));
                     exchange.sendResponseHeaders(200, body.length);
                     exchange.getResponseBody().write(body);
                     return;
@@ -328,6 +332,33 @@ class TestDistributionMavenExtensionTest {
         }
     }
 
+    @Test
+    @ResourceLock(Resources.SYSTEM_PROPERTIES)
+    void shouldFailTheBuildForACoordinatorWithAnotherProtocolDespiteLocalFallback() throws Exception {
+        Properties props = new Properties();
+        var coordinator = coordinatorStub(props);
+        coordinator.createContext("/api/v1/sessions", exchange -> {
+            try (exchange) {
+                byte[] body = "{\"sessionId\":\"sess-old\"}".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                exchange.getResponseBody().write(body);
+            }
+        });
+        coordinator.start();
+        props.setProperty(DistributionSettings.ENABLED_PROPERTY, "true");
+        props.setProperty(DistributionSettings.FALLBACK_LOCAL_PROPERTY, "true");
+        var session = mockSession(List.of(createSampleProject("module", tempDir)), props);
+        var participant = new TestDistributionLifecycleParticipant();
+        try {
+            assertThatThrownBy(() -> participant.afterProjectsRead(session))
+                    .isInstanceOf(MavenExecutionException.class)
+                    .hasMessageContaining("Protocol mismatch");
+        } finally {
+            participant.afterSessionEnd(session);
+            coordinator.stop(0);
+        }
+    }
+
     private static HttpsServer coordinatorStub(Properties clientProperties) throws Exception {
         var server = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.setHttpsConfigurator(new HttpsConfigurator(AuthenticatedTestCluster.serverTlsContext));
@@ -425,6 +456,7 @@ class TestDistributionMavenExtensionTest {
                     owner.set(exchange.getRequestHeaders().getFirst("X-CTD-Owner"));
                 }
                 byte[] body = receipt.getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().add(ProtocolVersion.PROTOCOL_HEADER, Integer.toString(ProtocolVersion.CURRENT));
                 exchange.sendResponseHeaders(200, body.length);
                 exchange.getResponseBody().write(body);
             }

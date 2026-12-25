@@ -792,12 +792,6 @@ running an isolated partition.
 * A partition is fixed once a worker takes it. An idle worker can take another queued partition, but not the tests a
 running partition has not started yet.
 
-Compatibility with mixed versions, for example while an upgrade is in progress:
-
-* `AVAILABLE_WORKERS` requires a coordinator of the same version as the build host. An older coordinator rejects the
-submission because it does not know the value.
-* A coordinator of this version reads `SINGLE` from an older build host as `LPT`.
-
 Adaptive sizing applies to LPT submissions that do not declare workspace outputs and leave `maxPartitionSize` unset.
 For a matching set of work units previously run in one partition, LPT uses the median of up to three recent successful
 first-attempt wall times to choose how many eligible workers to use at submission. The lookup checks the latest 128
@@ -873,8 +867,19 @@ The coordinator manages its database schema with Flyway, in the history table `d
 pending migrations at startup. It refuses to start when a migration fails or when a migration already applied to the
 database differs from the one it ships. Back up the database before an upgrade and try the upgrade on a copy first.
 Migrations that add columns to large tables such as `dist_events` make the first startup slower.
-Use the same Citrus version on the coordinator, the workers and the build hosts. They do not compare versions with
-each other, so a mixed installation can fail in unexpected ways. Upgrade everything in one maintenance window:
+The coordinator, the workers and the build hosts each speak a numbered protocol, and all must use the same number.
+Releases with the same number work together, for example patch releases. A worker or build with another number is
+refused with a message that names both numbers, both release versions and the part to upgrade:
+
+* A worker stops with the rejection code `PROTOCOL_MISMATCH`.
+* A build fails. It does not fall back to running the tests locally. A build from a release without protocol numbers
+  is refused too, but it only warns and runs its tests locally, unless it requires remote execution.
+
+A script that creates sessions or submits work through the REST API sends the number in the `X-CTD-Protocol` header.
+It is `1` in this release, and every reply of the coordinator carries it in the same header.
+
+When a release raises the number, or when you upgrade from a release without numbers, upgrade everything in one
+maintenance window:
 
 . Wait until *Build Sessions* shows no `RUNNING` session, or tell the team to pause builds.
 . Drain the workers: use *Drain* in the *Workers* view or send them `SIGTERM`. They finish their running partitions
@@ -2256,6 +2261,9 @@ ID, key ID and secret if it already has the setting (<<tools-test-distribution-p
 |A worker keeps logging connection warnings and never appears in the *Workers* view.
 |The worker cannot reach the coordinator or does not trust its certificate. Check the URL and pass a trust store with
 the issuing CA (<<tools-test-distribution-workers>>).
+
+|A build fails, or a worker stops, with `Protocol mismatch`.
+|Upgrade the part that the message names (<<tools-test-distribution-upgrade>>).
 
 |A worker exits with code `1` and a registration rejection such as `INVALID_REGISTRATION_KEY`.
 |See the rejection table in <<tools-test-distribution-workers>>.
