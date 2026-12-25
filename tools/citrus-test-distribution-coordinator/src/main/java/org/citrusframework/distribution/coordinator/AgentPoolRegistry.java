@@ -53,7 +53,8 @@ final class AgentPoolRegistry {
         return pools.get(id);
     }
 
-    AgentPoolRecord newPool(String name, Map<String, String> capabilities, int splitAheadWorkers, Integer maxSlotsPerWorker, long now) {
+    AgentPoolRecord newPool(String name, Map<String, String> capabilities, int splitAheadWorkers, Integer maxSlotsPerWorker,
+                            WorkerLimits limits, long now) {
         validate(name, capabilities);
         validateSplitAhead(splitAheadWorkers);
         String id;
@@ -61,7 +62,8 @@ final class AgentPoolRegistry {
             id = RegistrationKeyCrypto.generatePoolId();
         } while (pools.containsKey(id));
         int priority = pools.values().stream().mapToInt(AgentPoolRecord::priorityOrder).max().orElse(-1) + 1;
-        return new AgentPoolRecord(id, name.trim(), capabilities, priority, now, now, splitAheadWorkers, null, null, null, maxSlotsPerWorker);
+        return new AgentPoolRecord(id, name.trim(), capabilities, priority, now, now, splitAheadWorkers, null, null, null, maxSlotsPerWorker,
+                limits.minWorkers(), limits.maxWorkers());
     }
 
     void insert(AgentPoolRecord pool, IssuedKey key) {
@@ -70,12 +72,13 @@ final class AgentPoolRegistry {
     }
 
     AgentPoolRecord update(AgentPoolRecord previous, String name, Map<String, String> capabilities,
-                           Integer splitAheadWorkers, Integer maxSlotsPerWorker, long now) {
+                           Integer splitAheadWorkers, Integer maxSlotsPerWorker, WorkerLimits limits, long now) {
         validate(name, capabilities);
         int headroom = splitAheadWorkers == null ? previous.splitAheadWorkers() : splitAheadWorkers;
         validateSplitAhead(headroom);
         var updated = new AgentPoolRecord(previous.poolId(), name.trim(), capabilities, previous.priorityOrder(),
-                previous.createdAt(), now, headroom, previous.provisioningRevision(), previous.maxConcurrentWorkers(), previous.providerId(), maxSlotsPerWorker);
+                previous.createdAt(), now, headroom, previous.provisioningRevision(), previous.maxConcurrentWorkers(), previous.providerId(), maxSlotsPerWorker,
+                limits.minWorkers(), limits.maxWorkers());
         store.upsertAgentPool(updated);
         pools.put(updated.poolId(), updated);
         return updated;

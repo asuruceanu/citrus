@@ -325,6 +325,33 @@ class WorkerProvisioningRoutesIT extends AccountHttpFixture {
     }
 
     @Test
+    void onDemandPoolRefusesWorkerLimits() throws Exception {
+        String refusal = "Worker limits apply to independently managed pools";
+        withFakeProvider(() -> {
+            try (var server = new DistributionCoordinatorServer(config())) {
+                server.start();
+                var admin = adminHeaders(server);
+                String poolId = createPool(admin, "{\"os\":\"linux\"}");
+                String path = "/api/v1/agent-pools/" + poolId;
+                var limited = browser("PUT", path, admin[0],
+                        "{\"displayName\":\"Hosted\",\"minWorkers\":1,\"maxWorkers\":5}", json(admin));
+                assertThat(limited.statusCode()).isEqualTo(400);
+                assertThat(limited.body()).contains(refusal);
+                var created = browser("POST", "/api/v1/agent-pools", admin[0], """
+                        {"displayName":"Limited","minWorkers":1,"maxWorkers":5,
+                         "provisioning":{"providerId":"fake","capabilities":{},"settings":{},"maxConcurrentWorkers":1}}
+                        """, json(admin));
+                assertThat(created.statusCode()).isEqualTo(400);
+                assertThat(created.body()).contains(refusal);
+                assertThat(browser("GET", "/api/v1/agent-pools", admin[0], "").body()).doesNotContain("Limited");
+                var renamed = browser("PUT", path, admin[0], "{\"displayName\":\"Renamed\"}", json(admin));
+                assertThat(renamed.statusCode()).as(renamed.body()).isEqualTo(200);
+            }
+            return null;
+        });
+    }
+
+    @Test
     void providerCatalogueHasNoRunnerProfiles() throws Exception {
         try (var server = new DistributionCoordinatorServer(config())) {
             server.start();

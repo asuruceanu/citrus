@@ -330,6 +330,52 @@ class DistributionCoordinatorServerTest {
     }
 
     @Test
+    void workerLimitsCanBeSetPreservedAndCleared() throws Exception {
+        try (var server = new DistributionCoordinatorServer(poolConfig().build())) {
+            AuthenticatedTestCluster.start(server);
+            String pools = server.baseUrl() + "/api/v1/agent-pools";
+            var created = api("POST", pools, Map.of("displayName", "Local", "minWorkers", 1, "maxWorkers", 20));
+            assertThat(created.statusCode()).isEqualTo(201);
+            var pool = DistributionJson.fromJson(created.body(), SessionCoordinator.CreatedAgentPool.class).pool();
+            assertThat(pool).extracting(AgentPoolSummary::minWorkers, AgentPoolSummary::maxWorkers).containsExactly(1, 20);
+            String url = pools + "/" + pool.poolId();
+
+            var renamed = api("PUT", url, Map.of("displayName", "Renamed"));
+            assertThat(renamed.statusCode()).isEqualTo(200);
+            assertWorkerLimits(renamed.body(), 1, 20);
+            var lowered = api("PUT", url, Map.of("displayName", "Local", "maxWorkers", 5));
+            assertThat(lowered.statusCode()).isEqualTo(200);
+            assertWorkerLimits(lowered.body(), 1, 5);
+            var cleared = new java.util.HashMap<String, Object>();
+            cleared.put("displayName", "Local");
+            cleared.put("minWorkers", null);
+            assertThat(api("PUT", url, cleared).statusCode()).isEqualTo(400);
+            var detail = DistributionJson.fromJson(api("GET", url, null).body(), SessionCoordinator.AgentPoolDetail.class);
+            assertThat(detail.pool()).extracting(AgentPoolSummary::minWorkers, AgentPoolSummary::maxWorkers)
+                    .containsExactly(1, 5);
+            cleared.put("maxWorkers", null);
+            var both = api("PUT", url, cleared);
+            assertThat(both.statusCode()).isEqualTo(200);
+            assertWorkerLimits(both.body(), null, null);
+
+            for (var invalid : List.<Map<String, Object>>of(Map.of("minWorkers", -1, "maxWorkers", 5),
+                    Map.of("minWorkers", 6, "maxWorkers", 5), Map.of("minWorkers", 0, "maxWorkers", 0),
+                    Map.of("minWorkers", 0, "maxWorkers", 1001), Map.of("minWorkers", 1),
+                    Map.of("minWorkers", "1", "maxWorkers", 5), Map.of("minWorkers", 1.5, "maxWorkers", 5))) {
+                var request = new java.util.HashMap<String, Object>(invalid);
+                request.put("displayName", "Local");
+                assertThat(api("POST", pools, request).statusCode()).as("%s", invalid).isEqualTo(400);
+            }
+        }
+    }
+
+    private static void assertWorkerLimits(String body, Integer minWorkers, Integer maxWorkers) {
+        assertThat(DistributionJson.fromJson(body, AgentPoolSummary.class))
+                .extracting(AgentPoolSummary::minWorkers, AgentPoolSummary::maxWorkers)
+                .containsExactly(minWorkers, maxWorkers);
+    }
+
+    @Test
     void updatesSplitAheadWorkersOfAPoolWithoutChangingOtherFields() throws Exception {
         try (var server = new DistributionCoordinatorServer(poolConfig().build())) {
             AuthenticatedTestCluster.start(server);

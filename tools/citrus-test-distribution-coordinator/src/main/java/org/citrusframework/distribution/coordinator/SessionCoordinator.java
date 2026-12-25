@@ -36,6 +36,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.ToIntFunction;
+import java.util.function.UnaryOperator;
 
 import org.citrusframework.distribution.config.ProtocolVersion;
 import org.citrusframework.distribution.TestExecutionIdentity;
@@ -1277,7 +1278,8 @@ public final class SessionCoordinator {
         int activeKeys = (int) keys.stream().filter(k -> k.revokedAt() == null).count();
         var summary = new AgentPoolSummary(live.poolId(), live.displayName(), live.capabilities(), live.priorityOrder(),
                 live.connectedWorkers(), live.busyWorkers(), live.idleWorkers(), activeKeys, live.createdAt(), live.updatedAt(),
-                live.splitAheadWorkers(), live.provisioningRevision(), live.maxConcurrentWorkers(), live.providerId(), live.maxSlotsPerWorker());
+                live.splitAheadWorkers(), live.provisioningRevision(), live.maxConcurrentWorkers(), live.providerId(), live.maxSlotsPerWorker(),
+                live.minWorkers(), live.maxWorkers());
         return Optional.of(new AgentPoolDetail(summary, keys));
     }
 
@@ -1303,12 +1305,13 @@ public final class SessionCoordinator {
         }
         int activeKeys = (int) keys.stream().filter(k -> k.revokedAt() == null).count();
         return new AgentPoolSummary(pool.poolId(), pool.displayName(), pool.capabilities(), pool.priorityOrder(),
-                connected, busy, idle, activeKeys, pool.createdAt(), pool.updatedAt(), pool.splitAheadWorkers(), pool.provisioningRevision(), pool.maxConcurrentWorkers(), pool.providerId(), pool.maxSlotsPerWorker());
+                connected, busy, idle, activeKeys, pool.createdAt(), pool.updatedAt(), pool.splitAheadWorkers(), pool.provisioningRevision(), pool.maxConcurrentWorkers(), pool.providerId(), pool.maxSlotsPerWorker(),
+                pool.minWorkers(), pool.maxWorkers());
     }
 
     synchronized CreatedAgentPool createManagedPool(String name, Map<String, String> capabilities, int headroom,
             org.citrusframework.distribution.store.JdbcWorkerReservationStore.Configuration binding) {
-        var pool = pools.newPool(name, capabilities, headroom, null, now());
+        var pool = pools.newPool(name, capabilities, headroom, null, WorkerLimits.NONE, now());
         store.insertAgentPool(pool, null, binding);
         pools.reload();
         poolUpdated(pool.poolId());
@@ -1351,8 +1354,15 @@ public final class SessionCoordinator {
     synchronized CreatedAgentPool createAgentPool(String displayName, Map<String, String> capabilities,
                                                   int splitAheadWorkers, Integer maxSlotsPerWorker,
                                                   boolean generateKey, String keyDescription) {
+        return createAgentPool(displayName, capabilities, splitAheadWorkers, maxSlotsPerWorker, WorkerLimits.NONE,
+                generateKey, keyDescription);
+    }
+
+    synchronized CreatedAgentPool createAgentPool(String displayName, Map<String, String> capabilities,
+                                                  int splitAheadWorkers, Integer maxSlotsPerWorker, WorkerLimits limits,
+                                                  boolean generateKey, String keyDescription) {
         long now = now();
-        AgentPoolRecord pool = pools.newPool(displayName, capabilities, splitAheadWorkers, maxSlotsPerWorker, now);
+        AgentPoolRecord pool = pools.newPool(displayName, capabilities, splitAheadWorkers, maxSlotsPerWorker, limits, now);
         var key = generateKey ? AgentPoolRegistry.issueKey(pool.poolId(), keyDescription, now) : null;
         pools.insert(pool, key);
         poolUpdated(pool.poolId());
@@ -1360,8 +1370,8 @@ public final class SessionCoordinator {
     }
 
     synchronized CreatedAgentPool createDelegatedPool(String name, Map<String,String> capabilities, int headroom,
-                                                      Integer maxSlotsPerWorker, String bearer, org.citrusframework.distribution.store.JdbcProvisionerStore grants) {
-        var proposed = pools.newPool(name,capabilities,headroom,maxSlotsPerWorker,now());
+                                                      Integer maxSlotsPerWorker, WorkerLimits limits, String bearer, org.citrusframework.distribution.store.JdbcProvisionerStore grants) {
+        var proposed = pools.newPool(name,capabilities,headroom,maxSlotsPerWorker,limits,now());
         String id = grants.bind(bearer,proposed);
         pools.reload();
         poolUpdated(id);
@@ -1381,6 +1391,13 @@ public final class SessionCoordinator {
 
     synchronized Optional<AgentPoolSummary> updateAgentPool(String poolId, String displayName,
             Map<String, String> capabilities, Integer splitAheadWorkers, boolean setSlots, Integer maxSlotsPerWorker) {
+        return updateAgentPool(poolId, displayName, capabilities, splitAheadWorkers, setSlots, maxSlotsPerWorker,
+                UnaryOperator.identity());
+    }
+
+    synchronized Optional<AgentPoolSummary> updateAgentPool(String poolId, String displayName,
+            Map<String, String> capabilities, Integer splitAheadWorkers, boolean setSlots, Integer maxSlotsPerWorker,
+            UnaryOperator<WorkerLimits> limits) {
         AgentPoolRecord previous = pools.get(poolId);
         if (previous == null) {
             return Optional.empty();
@@ -1393,8 +1410,13 @@ public final class SessionCoordinator {
         if (previous.provisioningRevision() != null && maxSlotsPerWorker != null) {
             throw new IllegalArgumentException("Set managed worker slots in the provisioning configuration");
         }
+        // Applied to the current values here, under the lock, so concurrent edits cannot combine into one limit.
+        WorkerLimits updatedLimits = limits.apply(new WorkerLimits(previous.minWorkers(), previous.maxWorkers()));
+        if (previous.provisioningRevision() != null) {
+            updatedLimits.requireNoneForOnDemandPool();
+        }
         AgentPoolRecord updated = pools.update(previous, displayName, capabilities, splitAheadWorkers,
-                setSlots ? maxSlotsPerWorker : previous.maxSlotsPerWorker(), now);
+                setSlots ? maxSlotsPerWorker : previous.maxSlotsPerWorker(), updatedLimits, now);
         var affected = workersInPool(poolId);
         for (WorkerConnection conn : affected) {
             if (conn.expiredWarning(now) == null) {

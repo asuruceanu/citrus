@@ -346,11 +346,14 @@ class ApiCredentialsIT extends AccountHttpFixture {
             String token = "Bearer " + field(exchange(id,field(issued,"clientSecret")),"access_token");
             String[] machine = {"Content-Type","application/json","Authorization",token};
             assertThat(browser("GET",pools,"","",machine).body()).isEqualTo("[]");
-            String request = "{\"displayName\":\"Local Docker\",\"capabilities\":{}}";
+            String request = "{\"displayName\":\"Local Docker\",\"capabilities\":{},\"minWorkers\":0,\"maxWorkers\":3}";
             assertThat(browser("PUT", pools+"/"+unrelated, admin[0], request, ui).statusCode()).isEqualTo(409);
             var pool = browser("POST",pools,"",request,machine);
             assertThat(pool.statusCode()).isEqualTo(201);
-            String bound = DistributionJson.mapper().readTree(pool.body()).get("pool").get("poolId").asString();
+            var createdPool = DistributionJson.mapper().readTree(pool.body()).get("pool");
+            assertThat(createdPool.get("minWorkers").asInt()).isZero();
+            assertThat(createdPool.get("maxWorkers").asInt()).isEqualTo(3);
+            String bound = createdPool.get("poolId").asString();
             assertThat(browser("POST",pools,"",request,machine).body()).contains(bound);
             assertThat(browser("GET",pools,"","",machine).body()).contains(bound).doesNotContain(unrelated);
             assertThat(browser("GET",pools+"/"+unrelated,"","",machine).statusCode()).isEqualTo(403);

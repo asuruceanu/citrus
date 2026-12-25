@@ -112,7 +112,7 @@ public class JdbcDistributionStore implements DistributionStore {
     /** Largest compressed failure output kept; the HSQLDB column holds exactly this much. */
     static final int MAX_OUTPUT_GZ_BYTES = 4 * 1024 * 1024;
 
-    private static final String POOL_COLUMNS = "display_name, capabilities_json, priority_order, created_at, updated_at, split_ahead_workers, max_slots_per_worker, pool_id";
+    private static final String POOL_COLUMNS = "display_name, capabilities_json, priority_order, created_at, updated_at, split_ahead_workers, max_slots_per_worker, min_workers, max_workers, pool_id";
     private static final String SELECT_POOLS = "SELECT " + POOL_COLUMNS + """
             , provisioning_revision, max_concurrent_workers,
               (SELECT r.provider_id FROM dist_worker_pool_revisions r
@@ -203,7 +203,8 @@ public class JdbcDistributionStore implements DistributionStore {
         this.upsertAgentPoolSql = UpsertStatement.sql(dialect, "dist_agent_pools", List.of(col("pool_id", "VARCHAR(64)")),
                 List.of(col("display_name", "VARCHAR(255)"), col("capabilities_json", longText),
                         col("priority_order", "INT"), col("created_at", "BIGINT"), col("updated_at", "BIGINT"),
-                        col("split_ahead_workers", "INT"), col("max_slots_per_worker", "INT")));
+                        col("split_ahead_workers", "INT"), col("max_slots_per_worker", "INT"),
+                        col("min_workers", "INT"), col("max_workers", "INT")));
         this.upsertUsageSampleSql = UpsertStatement.sql(dialect, "dist_usage_samples",
                 List.of(col("sampled_at", "BIGINT")), List.of(col("payload_json", longText)));
         this.upsertWorkerSql = UpsertStatement.sql(dialect, "dist_workers", List.of(col("worker_id", "VARCHAR(128)")),
@@ -901,6 +902,8 @@ public class JdbcDistributionStore implements DistributionStore {
                 ps.setLong(6, pool.updatedAt());
                 ps.setInt(7, pool.splitAheadWorkers());
                 ps.setObject(8, pool.maxSlotsPerWorker(), java.sql.Types.INTEGER);
+                ps.setObject(9, pool.minWorkers(), java.sql.Types.INTEGER);
+                ps.setObject(10, pool.maxWorkers(), java.sql.Types.INTEGER);
                 ps.executeUpdate();
             }
         });
@@ -925,7 +928,7 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     static void insertPool(Connection conn, AgentPoolRecord pool) throws SQLException {
-        writePool(conn, "INSERT INTO dist_agent_pools (" + POOL_COLUMNS + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)", pool);
+        writePool(conn, "INSERT INTO dist_agent_pools (" + POOL_COLUMNS + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", pool);
     }
 
     private static int writePool(Connection conn, String sql, AgentPoolRecord pool) throws SQLException {
@@ -937,7 +940,9 @@ public class JdbcDistributionStore implements DistributionStore {
             ps.setLong(5, pool.updatedAt());
             ps.setInt(6, pool.splitAheadWorkers());
             ps.setObject(7, pool.maxSlotsPerWorker(), java.sql.Types.INTEGER);
-            ps.setString(8, pool.poolId());
+            ps.setObject(8, pool.minWorkers(), java.sql.Types.INTEGER);
+            ps.setObject(9, pool.maxWorkers(), java.sql.Types.INTEGER);
+            ps.setString(10, pool.poolId());
             return ps.executeUpdate();
         }
     }
@@ -976,7 +981,8 @@ public class JdbcDistributionStore implements DistributionStore {
                 rs.getInt("priority_order"), rs.getLong("created_at"), rs.getLong("updated_at"),
                 rs.getInt("split_ahead_workers"), (Long) rs.getObject("provisioning_revision"),
                 (Integer) rs.getObject("max_concurrent_workers"), rs.getString("provider_id"),
-                (Integer) rs.getObject("max_slots_per_worker"));
+                (Integer) rs.getObject("max_slots_per_worker"),
+                (Integer) rs.getObject("min_workers"), (Integer) rs.getObject("max_workers"));
     }
 
     @Override
