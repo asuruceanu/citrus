@@ -2151,7 +2151,8 @@ documentation describes.
 |The coordinator's database is busy. Try again after the time in the `Retry-After` header.
 
 |`500`
-|Something else failed in the coordinator, for example because its database is down. See the coordinator's log.
+|Something else failed in the coordinator, for example because its database is down. The `error` field of the answer
+says what failed.
 |===
 
 An error never carries a number. *Change nothing when the call fails*, whether the answer is an error or there is no
