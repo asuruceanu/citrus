@@ -36,6 +36,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import java.util.stream.IntStream;
 
 import org.citrusframework.distribution.config.ProtocolVersion;
@@ -4742,6 +4743,69 @@ class SessionCoordinatorTest {
         coordinator.handleWorkerDisconnect("newer-java");
         save(pool);
         assertThat(poolDemand(pool).waitingPartitions()).as("only the older worker is still connected").isZero();
+    }
+
+    @Test
+    void savingAPoolForgetsAConnectedWorkerThatNoLongerMeetsItsCapabilities() {
+        var pool = coordinator.createAgentPool("A", Map.of("jdk", "17"), 0, 1, new WorkerLimits(0, 20), true, "");
+        joinPool("old-java", pool, Map.of("jdk", "17"));
+        demand(newSession(1), "work", JDK);
+        assertThat(poolDemand(pool).wantedWorkers()).isZero();
+
+        fixtureClock.incrementAndGet();
+        coordinator.updateAgentPool(pool.pool().poolId(), "A", JDK);
+        assertThat(poolDemand(pool).wantedWorkers()).as("no new worker can run Java 17").isEqualTo(1);
+
+        coordinator.handleWorkerDisconnect("old-java");
+        assertThat(poolDemand(pool).wantedWorkers()).as("the old worker has left").isEqualTo(1);
+        restartOnFixtureClock();
+        assertThat(poolDemand(pool).wantedWorkers()).isEqualTo(1);
+    }
+
+    @Test
+    void forgetsAnOldWorkerThatReconnectedLastWhenItDisconnects() {
+        assertNewerWorkerIsRememberedAfter(old -> coordinator.handleWorkerDisconnect("old-java"));
+    }
+
+    @Test
+    void forgetsAnOldWorkerThatReconnectedLastWhenItStartsDraining() {
+        assertNewerWorkerIsRememberedAfter(old -> old.send(WorkerWsMessage.WORKER_DRAINING, Map.of()));
+    }
+
+    @Test
+    void forgetsAnOldWorkerThatReconnectedLastWhenAnOperatorDrainsIt() {
+        assertNewerWorkerIsRememberedAfter(old -> coordinator.drainWorker("old-java"));
+    }
+
+    private void assertNewerWorkerIsRememberedAfter(Consumer<Worker> departure) {
+        var pool = scalingPool("A", 1, 0, 20);
+        joinPool("new-java", pool, JDK);
+        fixtureClock.incrementAndGet();
+        Worker old = joinPool("old-java", pool, Map.of("jdk", "17"));
+        String session = newSession(1);
+        demand(session, "running", JDK);
+        demand(session, "waiting", JDK);
+
+        fixtureClock.incrementAndGet();
+        departure.accept(old);
+        assertThat(poolDemand(pool).wantedWorkers()).as("one busy, one more for the waiting work").isEqualTo(2);
+
+        coordinator.handleWorkerDisconnect("old-java");
+        coordinator.handleWorkerDisconnect("new-java");
+        assertThat(poolDemand(pool).wantedWorkers()).as("the last worker to stay ran the right version").isEqualTo(2);
+    }
+
+    @Test
+    void workersOfADeletedPoolLeaveWithoutError() {
+        var pool = scalingPool("A", 1, 0, 20);
+        joinPool("first", pool, JDK);
+        joinPool("second", pool, JDK);
+
+        coordinator.deleteAgentPool(pool.pool().poolId());
+        coordinator.handleWorkerDisconnect("first");
+        coordinator.handleWorkerDisconnect("second");
+
+        assertThat(coordinator.poolDemand(pool.pool().poolId())).isEmpty();
     }
 
     private void save(SessionCoordinator.CreatedAgentPool pool) {

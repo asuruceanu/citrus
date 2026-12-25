@@ -127,9 +127,10 @@ public final class SessionCoordinator {
     private final Map<String, WorkerConnection> workers = new ConcurrentHashMap<>();
     private final Map<String, List<WorkerConnection>> connectionsByWorker = new HashMap<>();
     /**
-     * What the newest worker of each independent pool reported about its own runtime, by pool ID. Kept after the
-     * worker leaves, so the pool's demand stays the same when it scales to zero. Saving the pool forgets workers that
-     * have left, because its next workers may run another Java version.
+     * What the newest worker of each independent pool reported about its own runtime, by pool ID. When that worker
+     * leaves, the newest one that stays takes its place. The last one is kept after it leaves, so the pool's demand
+     * stays the same when it scales to zero. Saving the pool forgets workers that have left or no longer meet its
+     * capabilities, because its next workers may run another Java version.
      */
     private final Map<String, Map<String, String>> reportedByPool = new HashMap<>();
     /** Finished sessions whose rows are being deleted outside the coordinator lock. */
@@ -1121,15 +1122,20 @@ public final class SessionCoordinator {
                 conn.drainDeliveryPending = false;
                 markDraining(conn);
             } catch (RuntimeException e) {
-                conn.state = WorkerState.DRAINING;
+                startDraining(conn);
                 if (failure == null) failure = e;
             }
         }
         if (failure != null) throw failure;
     }
 
-    private void markDraining(WorkerConnection conn) {
+    private void startDraining(WorkerConnection conn) {
         conn.state = WorkerState.DRAINING;
+        rememberNewestStayingWorker(conn.poolId());
+    }
+
+    private void markDraining(WorkerConnection conn) {
+        startDraining(conn);
         persistWorker(conn);
         eventHub.publish("worker.draining", null, conn.activePartitionId, conn.workerId, Map.of());
     }
@@ -1415,7 +1421,21 @@ public final class SessionCoordinator {
     /** Keeps only what the pool's newest staying worker reported; without one, a new worker is assumed to match. */
     private void forgetDepartedWorkers(AgentPoolRecord pool) {
         reportedByPool.remove(pool.poolId());
-        workersInPool(pool.poolId()).stream().filter(conn -> conn.state != WorkerState.DRAINING)
+        rememberNewestStayingWorker(pool.poolId());
+    }
+
+    /**
+     * Remembers the pool's newest worker that is neither draining nor short of a capability the pool declares, since
+     * no new worker could join like that one. Without such a worker, what is remembered stays as it is.
+     */
+    private void rememberNewestStayingWorker(String poolId) {
+        AgentPoolRecord pool = poolId == null ? null : pools.get(poolId);
+        if (pool == null) {
+            return;
+        }
+        workersInPool(poolId).stream()
+                .filter(conn -> conn.state != WorkerState.DRAINING
+                        && CapabilityMatcher.matches(pool.capabilities(), conn.capabilities))
                 .max(Comparator.comparingLong(conn -> conn.connectedAt))
                 .ifPresent(conn -> rememberReported(pool, conn.capabilities));
     }
@@ -2458,6 +2478,7 @@ public final class SessionCoordinator {
         if (remaining.isEmpty()) {
             connectionsByWorker.remove(conn.workerId);
         }
+        rememberNewestStayingWorker(conn.poolId());
         conn.state = WorkerState.OFFLINE;
         conn.warnings.clear();
         String inFlightPartitionId = conn.activePartitionId;

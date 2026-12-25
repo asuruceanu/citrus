@@ -91,7 +91,8 @@ partition of a build that did not select an on-demand pool. Each waiting partiti
 versions; workers report them. A pool whose workers run the wrong Java version must not be asked to grow. So in
 steps 3 and 4, also compare the work with what the pool's most recently registered worker reported. The
 coordinator already stores this, including for workers that have left, so the answer stays the same when the
-pool scales to zero. A pool with no known worker is assumed to match. If no pool passes this check, the
+pool scales to zero. When that worker drains or leaves while others stay, the newest of those counts instead:
+an old worker may have reconnected last during an upgrade. A pool with no known worker is assumed to match. If no pool passes this check, the
 work counts for no pool, because no new worker could run it.
 
 Place the partitions with the fewest matching pools first, then those CTD holds back from some workers, then sort by requirements, so the result does
@@ -267,13 +268,15 @@ triggers:
 - **After a coordinator restart,** split-ahead partitions wait until the submission's first partitions
   finish, even if new workers have joined. They count as waiting, so CTD may ask for workers too early.
 - **Mixed Java versions in one pool** are judged by the newest worker only. Give each version its own pool.
+  After a restart with no worker connected, CTD goes by the worker that registered last, even if a newer version
+  stayed longer. Saving the pool corrects this too.
 - **Idle workers that cannot take work** (for example with a revoked key) still fill a place in the
   autoscaler's count. The dashboard already shows their warnings.
 - **Isolated work with free second slots** can ask for slightly too many workers. They go idle and are
   scaled down.
 - **A pool at zero remembers its last worker.** After its Java version or worker image changes, CTD may keep
-  asking for zero workers. Saving the pool makes CTD forget workers that have left, also after a restart, and
-  the manual tells the operator to do so. After a restart, changing the pool order counts as a save too. At
+  asking for zero workers. Saving the pool makes CTD forget workers that have left, and connected ones that no
+  longer meet its capabilities, also after a restart. The manual tells the operator to do so. After a restart, changing the pool order counts as a save too. At
   worst, a pool then starts a worker that cannot run the waiting work, and CTD learns from it.
 - **KEDA was tried with one small pool.** `docs/superpowers/research/2026-12-25-pool-demand-keda-check.md` lists
   the results and what was not tried.
