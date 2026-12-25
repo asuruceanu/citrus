@@ -19,7 +19,12 @@ package org.citrusframework.distribution.store;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.time.Duration;
+import java.time.Instant;
+import java.util.Arrays;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CyclicBarrier;
@@ -27,8 +32,11 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.citrusframework.distribution.auth.AccountService;
+import org.citrusframework.distribution.auth.InvalidAccountField;
 import org.citrusframework.distribution.auth.SessionService;
+import org.citrusframework.distribution.model.AgentPoolRecord;
 import org.junit.jupiter.api.Test;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 
@@ -343,6 +351,109 @@ abstract class AccountStoreContract {
             assertThatThrownBy(() -> service.login("member@example.org", "test-password", false, null, null))
                     .isInstanceOf(JdbcBrowserSessionStore.Unauthorized.class);
         }
+    }
+
+    @Test
+    void autoscalerKeyResolvesToItsPoolsUntilRevoked() throws Exception {
+        var clock = new AtomicLong(1000);
+        try (var store = open()) {
+            var admin = store.accounts().createFirstAdmin("admin@example.org", "test-password", "", "").orElseThrow();
+            addPool(store, "first");
+            addPool(store, "second");
+            var keys = new JdbcAutoscalerKeyStore(store, clock::get);
+            String id = keys.issue(admin.accountId(), " Cluster ", Set.of("first", "second"), "ctas_abcdefgh", "a".repeat(64));
+
+            assertThat(keys.resolve("a".repeat(64)))
+                    .isEqualTo(new JdbcAutoscalerKeyStore.Identity(id, Set.of("first", "second")));
+            assertThatThrownBy(() -> keys.resolve("b".repeat(64))).isInstanceOf(JdbcBrowserSessionStore.Unauthorized.class);
+            assertThat(keys.list(admin.accountId())).containsExactly(new JdbcAutoscalerKeyStore.Metadata(id, "Cluster",
+                    "ctas_abcdefgh", admin.accountId(), Instant.ofEpochMilli(1000), null, "Active", Set.of("first", "second")));
+
+            clock.set(2000);
+            keys.revoke(admin.accountId(), id);
+            assertThatThrownBy(() -> keys.resolve("a".repeat(64))).isInstanceOf(JdbcBrowserSessionStore.Unauthorized.class);
+            clock.set(3000);
+            keys.revoke(admin.accountId(), id);
+            assertThat(keys.list(admin.accountId())).singleElement().satisfies(key -> {
+                assertThat(key.status()).isEqualTo("Revoked");
+                assertThat(key.revokedAt()).isEqualTo(Instant.ofEpochMilli(2000));
+            });
+            assertThatThrownBy(() -> keys.revoke(admin.accountId(), "unknown")).isInstanceOf(NoSuchElementException.class);
+            assertThat(count("SELECT COUNT(*) FROM dist_auth_audit WHERE action_name = 'AUTOSCALER_KEY_ISSUED'")).isOne();
+            assertThat(count("SELECT COUNT(*) FROM dist_auth_audit WHERE action_name = 'AUTOSCALER_KEY_REVOKED'")).isOne();
+        }
+    }
+
+    @Test
+    void autoscalerKeySurvivesItsIssuer() throws Exception {
+        try (var store = open()) {
+            var accounts = store.accounts();
+            var issuer = accounts.createFirstAdmin("issuer@example.org", "test-password", "", "").orElseThrow();
+            var other = accounts.registerMember("other@example.org", "test-password", "", "").orElseThrow();
+            accounts.updateAccess(issuer.accountId(), other.accountId(), JdbcAccountStore.Role.ADMIN, true);
+            addPool(store, "pool");
+            var keys = new JdbcAutoscalerKeyStore(store, () -> 1000);
+            String id = keys.issue(issuer.accountId(), "Cluster", Set.of("pool"), "ctas_abcdefgh", "a".repeat(64));
+
+            accounts.updateAccess(other.accountId(), issuer.accountId(), JdbcAccountStore.Role.ADMIN, false);
+
+            assertThat(keys.resolve("a".repeat(64))).isEqualTo(new JdbcAutoscalerKeyStore.Identity(id, Set.of("pool")));
+        }
+    }
+
+    @Test
+    void deletingAPoolRemovesItFromAutoscalerKeys() throws Exception {
+        try (var store = open()) {
+            var admin = store.accounts().createFirstAdmin("admin@example.org", "test-password", "", "").orElseThrow();
+            addPool(store, "first");
+            addPool(store, "second");
+            var keys = new JdbcAutoscalerKeyStore(store, () -> 1000);
+            String id = keys.issue(admin.accountId(), "Cluster", Set.of("first", "second"), "ctas_abcdefgh", "a".repeat(64));
+
+            assertThat(store.deleteAgentPool("first")).isTrue();
+
+            assertThat(keys.resolve("a".repeat(64))).isEqualTo(new JdbcAutoscalerKeyStore.Identity(id, Set.of("second")));
+        }
+    }
+
+    @Test
+    void autoscalerKeyNeedsAnAdministratorAndIndependentPools() throws Exception {
+        try (var store = open()) {
+            var admin = store.accounts().createFirstAdmin("admin@example.org", "test-password", "", "").orElseThrow();
+            var member = store.accounts().registerMember("member@example.org", "test-password", "", "").orElseThrow();
+            addPool(store, "independent");
+            addPool(store, "managed");
+            execute("UPDATE dist_agent_pools SET provisioning_revision = 1 WHERE pool_id = 'managed'");
+            var keys = new JdbcAutoscalerKeyStore(store, () -> 1000);
+            var pools = Set.of("independent");
+
+            assertThatThrownBy(() -> keys.issue(member.accountId(), "Cluster", pools, "ctas_abcdefgh", "a".repeat(64)))
+                    .isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> keys.list(member.accountId())).isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> keys.revoke(member.accountId(), "any")).isInstanceOf(SecurityException.class);
+            for (Set<String> refused : List.of(Set.<String>of(), Set.of("managed"))) {
+                assertInvalidField("poolIds", () -> keys.issue(admin.accountId(), "Cluster", refused, "ctas_abcdefgh", "a".repeat(64)));
+            }
+            for (String name : Arrays.asList(null, " ", "n".repeat(256))) {
+                assertInvalidField("name", () -> keys.issue(admin.accountId(), name, pools, "ctas_abcdefgh", "a".repeat(64)));
+            }
+            var oneUnknown = new LinkedHashSet<>(List.of("independent", "unknown"));
+            assertThatThrownBy(() -> keys.issue(admin.accountId(), "Cluster", oneUnknown, "ctas_abcdefgh", "a".repeat(64)))
+                    .isInstanceOf(NoSuchElementException.class);
+            for (String table : List.of("dist_autoscaler_keys", "dist_autoscaler_key_pools")) {
+                assertThat(count("SELECT COUNT(*) FROM " + table)).as(table).isZero();
+            }
+            assertThat(count("SELECT COUNT(*) FROM dist_auth_audit WHERE action_name = 'AUTOSCALER_KEY_ISSUED'")).isZero();
+        }
+    }
+
+    private static void addPool(JdbcDistributionStore store, String id) {
+        store.insertAgentPool(new AgentPoolRecord(id, id, Map.of(), 1, 1, 1), null, null);
+    }
+
+    private static void assertInvalidField(String field, ThrowingCallable action) {
+        assertThatThrownBy(action).isInstanceOfSatisfying(InvalidAccountField.class,
+                invalid -> assertThat(invalid.field()).isEqualTo(field));
     }
 
     private int count(String query) throws SQLException {

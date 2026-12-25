@@ -37,9 +37,17 @@ final class RegistrationKeyCrypto {
     }
 
     static GeneratedSecret generateSecret() {
-        String prefix = "ctrk_" + randomString(8);
+        return generateSecret("ctrk_");
+    }
+
+    static GeneratedSecret generateSecret(String kind) {
+        String prefix = kind + randomString(8);
         String secret = prefix + "_" + randomString(32);
-        return new GeneratedSecret(prefix, secret, HexFormat.of().formatHex(digest(secret)));
+        return new GeneratedSecret(prefix, secret, sha256Hex(secret));
+    }
+
+    static String sha256Hex(String secret) {
+        return HexFormat.of().formatHex(digest(secret));
     }
 
     static boolean verifySecret(String candidateSecret, String expectedSha256Hex) {

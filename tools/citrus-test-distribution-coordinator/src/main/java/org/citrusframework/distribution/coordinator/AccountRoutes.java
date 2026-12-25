@@ -51,14 +51,16 @@ final class AccountRoutes {
     private final ProviderSettingsService providers;
     private final GitHubLoginService github;
     private final org.citrusframework.distribution.store.JdbcProvisionerStore provisioners;
+    private final org.citrusframework.distribution.store.JdbcAutoscalerKeyStore autoscalerKeys;
     private final Semaphore registrationSlots = new Semaphore(2);
     private final Semaphore exchangeSlots;
 
     AccountRoutes(AccountService accounts, BrowserSessionRoutes browserSessions, ApiCredentialService credentials,
                   ProviderSettingsService providers, GitHubLoginService github, org.citrusframework.distribution.store.JdbcProvisionerStore provisioners,
-                  int maxConcurrentTokenExchanges) {
+                  org.citrusframework.distribution.store.JdbcAutoscalerKeyStore autoscalerKeys, int maxConcurrentTokenExchanges) {
         this.exchangeSlots = new Semaphore(maxConcurrentTokenExchanges);
         this.provisioners = provisioners;
+        this.autoscalerKeys = autoscalerKeys;
         this.providers = providers;
         this.github = github;
         this.credentials = credentials;
@@ -71,6 +73,7 @@ final class AccountRoutes {
         mountUserManagement(router);
         mountCredentials(router);
         mountProvisioners(router);
+        mountAutoscalerKeys(router);
         mountProviders(router);
         router.get("/internal/setup-ready").handler(ctx -> ctx.vertx().executeBlocking(accounts::isSetup, false)
                 .onSuccess(initialized -> ctx.response().setStatusCode(initialized ? 204 : 503).end())
@@ -165,6 +168,33 @@ final class AccountRoutes {
             provisioners.revoke(caller(ctx).id(),ctx.pathParam("id"));
             return null;
         },204));
+    }
+
+    private record AutoscalerKeyInput(String name, Set<String> poolIds) { }
+
+    private void mountAutoscalerKeys(Router router) {
+        String path = "/api/admin/autoscaler-keys";
+        router.get(path).handler(ctx -> browserSessions.authorize(ctx, true, false))
+                .handler(ctx -> respond(ctx, () -> autoscalerKeys.list(caller(ctx).id())));
+        router.post(path).handler(ctx -> browserSessions.authorize(ctx, true, true)).handler(AccountRoutes::requireJson);
+        jsonBody(router.post(path)).handler(ctx -> respond(ctx, () -> issueAutoscalerKey(caller(ctx).id(),
+                parse(ctx.body().asString(), AutoscalerKeyInput.class))));
+        router.delete(path + "/:id").handler(ctx -> browserSessions.authorize(ctx, true, true)).handler(ctx -> respond(ctx, () -> {
+            autoscalerKeys.revoke(caller(ctx).id(), ctx.pathParam("id"));
+            return null;
+        }, 204));
+    }
+
+    /** The only response that ever carries the key itself. */
+    private Map<String, String> issueAutoscalerKey(String actor, AutoscalerKeyInput input) {
+        var secret = RegistrationKeyCrypto.generateSecret("ctas_");
+        try {
+            String id = autoscalerKeys.issue(actor, input.name(), input.poolIds() == null ? Set.of() : input.poolIds(),
+                    secret.keyPrefix(), secret.sha256Hex());
+            return Map.of("id", id, "keyPrefix", secret.keyPrefix(), "key", secret.secretKey());
+        } catch (NoSuchElementException unknownPool) {
+            throw new InvalidAccountField("poolIds", "A selected pool no longer exists.");
+        }
     }
 
     private record CredentialInput(String name, String scopeMode, Set<String> permissions, Instant expiresAt) { }
