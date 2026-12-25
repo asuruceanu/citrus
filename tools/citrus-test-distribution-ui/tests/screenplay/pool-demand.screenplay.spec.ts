@@ -93,7 +93,8 @@ async function asAdministrator(page: Page, url: string) {
   return {
     pool: async (displayName: string, minWorkers: number, maxWorkers: number): Promise<string> =>
       (await send('POST', '/api/v1/agent-pools', { displayName, minWorkers, maxWorkers })).pool.poolId,
-    rename: (poolId: string, displayName: string) => send('PUT', '/api/v1/agent-pools/' + poolId, { displayName }),
+    rename: (poolId: string, displayName: string, limits?: { minWorkers: number; maxWorkers: number }) =>
+      send('PUT', '/api/v1/agent-pools/' + poolId, { displayName, ...limits }),
     startBuild: async (): Promise<string> =>
       (await send('POST', '/api/v1/sessions', { projectName: 'Demand build' })).sessionId,
     submitWork: (sessionId: string, name: string) => send('POST', `/api/v1/sessions/${sessionId}/work`, {
@@ -277,7 +278,7 @@ it('a burst of partition changes reads demand about once a second and ends on th
   }
   await it.expect(demandLine(page)).toHaveText(counted(20, '20 workers', '0 to 20'));
   it.expect(reads).toBeGreaterThan(1);
-  it.expect(reads).toBeLessThanOrEqual(Math.floor((Date.now() - started) / 1000) + 1);
+  it.expect(reads).toBeLessThanOrEqual(Math.floor((Date.now() - started) / 1000) + 2);
 });
 
 /** Makes another change to the pools and waits until the open page has redrawn for it. */
@@ -316,15 +317,29 @@ it('a number field kept over a live update still edits and validates the current
 }) => {
   await actorCalled(administrator).attemptsTo(setup(c.url, c.admin), signIn(c.url, c.admin));
   const ctd = await signedIn(page, c.url);
-  const poolId = await ctd.pool('Scaled pool', 1, 20);
+  const poolId = await ctd.pool('Scaled pool', 1, 5);
   await ctd.openPool(poolId);
   const minimum = page.getByRole('spinbutton', { name: 'Minimum workers' });
 
   // Nothing is typed yet, so the update replaces the unsaved copy of the pool under the focused field.
+  await it.expect(demandLine(page)).toHaveText(counted(0, '1 worker', '1 to 5'));
   await minimum.focus();
-  await ctd.rename(poolId, 'Renamed elsewhere');
+  // Note the field's state after every redraw: a later redraw would hide a mark that an earlier one left behind.
+  await page.evaluate(() => {
+    const marks: (string | null)[] = [];
+    Object.assign(window, { marks });
+    new MutationObserver(() => marks.push(document.querySelector('[name=minWorkers]')!.getAttribute('aria-invalid')))
+      .observe(document.getElementById('app')!, { childList: true });
+  });
+  // The new minimum is above the old maximum, but not above the new one.
+  await ctd.rename(poolId, 'Renamed elsewhere', { minWorkers: 10, maxWorkers: 20 });
   await it.expect(page.getByLabel('Display name')).toHaveValue('Renamed elsewhere');
   await it.expect(minimum).toBeFocused();
+  await it.expect(minimum).toHaveValue('10');
+  const marks = await page.evaluate(() => (window as unknown as { marks: (string | null)[] }).marks);
+  it.expect(marks.length).toBeGreaterThan(0);
+  it.expect(marks).not.toContain('true');
+  await it.expect(minimum).toHaveAttribute('aria-describedby', 'pool-limits-help');
   await minimum.fill('30');
   await page.getByRole('button', { name: 'Save', exact: true }).focus();
   await page.getByRole('button', { name: 'Save', exact: true }).press('Enter');

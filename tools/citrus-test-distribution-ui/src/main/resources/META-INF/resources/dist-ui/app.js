@@ -4303,6 +4303,8 @@ function applyPendingLogView(root) {
  */
 function keepNumberInput(input, rendered) {
   if (input?.type !== 'number' || rendered?.type !== 'number') return;
+  // Moved before it changes: leaving the old form fires focusout, whose validator must see the old value.
+  rendered.replaceWith(input);
   for (const name of input.getAttributeNames()) {
     if (!rendered.hasAttribute(name)) input.removeAttribute(name);
   }
@@ -4313,7 +4315,6 @@ function keepNumberInput(input, rendered) {
   for (const [type, listener] of input.templateListeners || []) input.removeEventListener(type, listener);
   input.templateListeners = rendered.templateListeners;
   for (const [type, listener] of input.templateListeners || []) input.addEventListener(type, listener);
-  rendered.replaceWith(input);
 }
 
 export function renderApp() {
