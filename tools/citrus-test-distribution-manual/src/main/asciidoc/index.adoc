@@ -2065,6 +2065,8 @@ spec:
     spec:
       # At least the drain timeout below, in seconds.
       terminationGracePeriodSeconds: 600
+      # Lets a pod that has only just started react to a stop signal.
+      shareProcessNamespace: true
       containers:
         - name: worker
           image: registry.example.com/citrus-dist-worker:1.0
@@ -2169,8 +2171,12 @@ by default). It starts pods again when `wantedWorkers` is above 0. It checks eve
 
 When Kubernetes removes a pod, it may pick a busy one. It sends the worker a `SIGTERM` signal and waits
 `terminationGracePeriodSeconds` (30 seconds by default) before it kills the pod. A worker that receives `SIGTERM`
-takes no new work and finishes its running partitions (<<tools-test-distribution-worker-stopping>>). Two settings
-give it the time:
+takes no new work and finishes its running partitions (<<tools-test-distribution-worker-stopping>>).
+
+Keep `shareProcessNamespace: true` in the pod. It does what `--init` does for `docker run`. Without it, a worker that
+is told to stop in its first moments can miss the signal. It then keeps taking work until Kubernetes kills it.
+
+Two settings give a stopping worker the time it needs:
 
 * The worker's _drain timeout_, `CITRUS_DIST_WORKER_DRAIN_TIMEOUT` (10 minutes by default). It is how long a
 stopping worker waits for its partition. The worker keeps the last 20 seconds of it to close down (a quarter of the

@@ -3,7 +3,7 @@
 **Date** 2026-12-25\
 **Checked** the KEDA example in the manual (`tools-test-distribution-autoscaling`) with the code at `2fa423459f`\
 **Result** All six planned cases pass. One problem was found beside them: a worker pod that is told to stop in the
-first moments of its life ignores it. It is not fixed.
+first moments of its life ignores it. The manual's example now sets `shareProcessNamespace: true`, which prevents it.
 
 ## Setup
 
@@ -87,6 +87,10 @@ series of 12, none did. All pods stopped 5 seconds after the start stopped at on
 
 **Not observed.** In the later scale-ups and scale-downs of the trial no pod hung. A failed build because of this was
 not seen either: it would need a partition without retries left.
+
+**Fix.** The manual already tells Docker users to start the worker with `--init`. The example now has the Kubernetes
+counterpart, `shareProcessNamespace: true`. It was added after the trial: the six cases ran without it, and only the
+stop at start was tried with it.
 
 **When it matters.** A pod must be told to stop within moments of its start: when the example is applied with a minimum
 of 0, or when demand drops just as new pods start.
