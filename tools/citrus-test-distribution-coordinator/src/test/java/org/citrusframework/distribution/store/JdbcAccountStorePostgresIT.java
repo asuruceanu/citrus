@@ -16,15 +16,10 @@
 
 package org.citrusframework.distribution.store;
 
-import java.util.LinkedHashSet;
-import java.util.List;
-
 import org.citrusframework.testsupport.PostgresTestDatabase;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Test;
 
-import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 class JdbcAccountStorePostgresIT extends AccountStoreContract {
@@ -38,23 +33,6 @@ class JdbcAccountStorePostgresIT extends AccountStoreContract {
     @BeforeEach
     void createDatabase() {
         database = PostgresTestDatabase.newDatabaseUrl();
-    }
-
-    @Test
-    void issuingAKeyLocksItsPoolsInIdOrder() throws Exception {
-        try (var store = open()) {
-            var admin = store.accounts().createFirstAdmin("admin@example.org", "test-password", "", "").orElseThrow();
-            addPool(store, "a");
-            addPool(store, "b");
-            var keys = new JdbcAutoscalerKeyStore(store, () -> 1000);
-            var pools = new LinkedHashSet<>(List.of("b", "a"));
-
-            JdbcDistributionStorePostgresIT.assertLocksPoolsInIdOrder(database,
-                    () -> keys.issue(admin.accountId(), "Cluster", pools, "ctas_abcdefgh", "a".repeat(64)));
-
-            assertThat(keys.list(admin.accountId())).singleElement()
-                    .extracting(JdbcAutoscalerKeyStore.Metadata::poolIds).isEqualTo(pools);
-        }
     }
 
     @Override

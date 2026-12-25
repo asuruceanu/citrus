@@ -261,8 +261,8 @@ triggers:
 - **Two scale-downs can hit the same long partition.** Each one that outlasts the drain timeout uses a retry.
   With the default of one retry, the second interruption loses the partition; its tests then run on the
   build host, or fail if local fallback is off or they are remote-only. The chosen answer is guidance in the
-  manual, because a drain timeout at least 20 seconds above the longest partition avoids it. The alternative is a change to CTD
-  so that a scale-down does not use up a retry.
+  manual, because a drain timeout at least 20 seconds above the longest partition avoids it. The
+  alternative is a change to CTD so that a scale-down does not use up a retry.
 - **After a coordinator restart,** split-ahead partitions wait until the submission's first partitions
   finish, even if new workers have joined. They count as waiting, so CTD may ask for workers too early.
 - **Mixed Java versions in one pool** are judged by the newest worker only. Give each version its own pool.

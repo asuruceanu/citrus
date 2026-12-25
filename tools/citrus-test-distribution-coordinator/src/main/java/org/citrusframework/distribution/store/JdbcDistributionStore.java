@@ -1008,17 +1008,13 @@ public class JdbcDistributionStore implements DistributionStore {
             throw new IllegalArgumentException("Duplicate pool IDs in priority order");
         }
         inTransaction("update agent pool priorities", conn -> {
+            // Held by everything that locks several pools, so a reorder and a credential issue cannot deadlock.
+            JdbcAccountStore.flag(conn, "SELECT completed FROM dist_auth_setup WHERE singleton_id=1 FOR UPDATE");
             try (Statement stmt = conn.createStatement();
                  ResultSet count = stmt.executeQuery("SELECT COUNT(*) FROM dist_agent_pools")) {
                 count.next();
                 if (orderedPoolIds.size() != count.getLong(1)) {
                     throw new IllegalArgumentException("Priority order must include every agent pool");
-                }
-            }
-            // Locked in ascending ID order, like every change of several pools, so that two cannot deadlock.
-            for (String id : orderedPoolIds.stream().sorted(Comparator.nullsFirst(Comparator.naturalOrder())).toList()) {
-                if (JdbcBrowserSessionStore.value(conn, "SELECT pool_id FROM dist_agent_pools WHERE pool_id=? FOR UPDATE", id) == null) {
-                    throw new IllegalArgumentException("Unknown agent pool " + id);
                 }
             }
             String sql = "UPDATE dist_agent_pools SET priority_order=?, updated_at=? WHERE pool_id=?";
