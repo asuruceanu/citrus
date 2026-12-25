@@ -24,6 +24,7 @@ import io.vertx.ext.web.RoutingContext;
 import org.citrusframework.distribution.auth.ApiCredentialService;
 import org.citrusframework.distribution.auth.PermissionPolicy;
 import org.citrusframework.distribution.auth.SessionService;
+import org.citrusframework.distribution.store.JdbcAutoscalerKeyStore;
 import org.citrusframework.distribution.store.JdbcBrowserSessionStore;
 import org.citrusframework.distribution.store.JdbcStagingStore;
 
@@ -34,10 +35,13 @@ final class DistributionAccess {
     }
     private final SessionService sessions;
     private final ApiCredentialService credentials;
+    private final JdbcAutoscalerKeyStore autoscalerKeys;
     final JdbcStagingStore staging;
     final org.citrusframework.distribution.store.JdbcProvisionerStore provisioners;
 
-    DistributionAccess(SessionService sessions, ApiCredentialService credentials, JdbcStagingStore staging, org.citrusframework.distribution.store.JdbcProvisionerStore provisioners) {
+    DistributionAccess(SessionService sessions, ApiCredentialService credentials, JdbcStagingStore staging,
+            org.citrusframework.distribution.store.JdbcProvisionerStore provisioners, JdbcAutoscalerKeyStore autoscalerKeys) {
+        this.autoscalerKeys = autoscalerKeys;
         this.provisioners = provisioners;
         this.sessions = sessions;
         this.credentials = credentials;
@@ -52,6 +56,7 @@ final class DistributionAccess {
         if (auth != null) {
             if (!auth.startsWith("Bearer ")) throw new JdbcBrowserSessionStore.Unauthorized();
             String token = auth.substring(7);
+            if (token.startsWith(RegistrationKeyCrypto.AUTOSCALER_KEY_KIND)) return autoscaler(token, method, path);
             var identity = credentials.resolve(token);
             caller = new Caller(identity.clientId(), identity.kind(), identity.permissions(), SessionService.digest(token), identity.expiresAt());
         } else {
@@ -109,6 +114,17 @@ final class DistributionAccess {
             }
         }
         return caller;
+    }
+
+    /** An autoscaler key reads the demand of its own pools. Everything else is refused here, so it holds no grants. */
+    private Caller autoscaler(String key, String method, String path) {
+        var identity = autoscalerKeys.resolve(RegistrationKeyCrypto.sha256Hex(key));
+        if (!method.equals("GET") || identity.poolIds().stream()
+                .noneMatch(pool -> path.equals("/api/v1/agent-pools/" + pool + "/demand"))) {
+            throw new JdbcBrowserSessionStore.Forbidden();
+        }
+        // The key does not expire; revoking it is what ends it.
+        return new Caller("autoscaler:" + identity.id(), "AUTOSCALER", Set.of(), null, Long.MAX_VALUE);
     }
 
     private static String browserGrant(String method, String path) {

@@ -969,6 +969,49 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    void persistsWorkerLimitsOfAPool() {
+        try (var store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
+            store.initialize();
+            verifyWorkerLimits(store);
+        }
+    }
+
+    static void verifyWorkerLimits(JdbcDistributionStore store) {
+        store.insertAgentPool(limitedPool(1, 20), null);
+        assertThat(store.listAgentPools()).singleElement()
+                .extracting(AgentPoolRecord::minWorkers, AgentPoolRecord::maxWorkers).containsExactly(1, 20);
+        store.upsertAgentPool(limitedPool(0, 5));
+        assertThat(store.findAgentPool("p1")).get()
+                .extracting(AgentPoolRecord::minWorkers, AgentPoolRecord::maxWorkers).containsExactly(0, 5);
+        store.upsertAgentPool(limitedPool(null, null));
+        assertThat(store.findAgentPool("p1")).get()
+                .extracting(AgentPoolRecord::minWorkers, AgentPoolRecord::maxWorkers).containsExactly(null, null);
+    }
+
+    private static AgentPoolRecord limitedPool(Integer minWorkers, Integer maxWorkers) {
+        return new AgentPoolRecord("p1", "Local", Map.of(), 0, 1, 1, 0, null, null, null, null, minWorkers, maxWorkers);
+    }
+
+    @Test
+    void poolDemandMigrationKeepsExistingPoolsWithoutLimitsOnHsql() throws Exception {
+        String url = "jdbc:hsqldb:mem:pool_demand_" + UUID.randomUUID();
+        try (var store = new JdbcDistributionStore(url, "SA", "")) {
+            migrateTo(store, url, "23");
+            try (Connection conn = store.connection()) {
+                JdbcAccountStore.update(conn, """
+                        INSERT INTO dist_agent_pools(pool_id,display_name,capabilities_json,priority_order,created_at,updated_at)
+                        VALUES ('existing','Existing','{}',1,1,1)
+                        """);
+            }
+
+            store.initialize();
+
+            assertThat(store.findAgentPool("existing")).get()
+                    .extracting(AgentPoolRecord::minWorkers, AgentPoolRecord::maxWorkers).containsExactly(null, null);
+        }
+    }
+
+    @Test
     void savesFailureOutputCompressedAndDeletesWithSession() throws Exception {
         String url = newDatabaseUrl();
         try (var store = new JdbcDistributionStore(url, username(), password())) {

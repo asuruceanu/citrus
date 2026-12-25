@@ -26,7 +26,13 @@ final class RegistrationKeyCrypto {
     private static final String ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
     private static final SecureRandom RANDOM = new SecureRandom();
 
+    static final String AUTOSCALER_KEY_KIND = "ctas_";
+
     record GeneratedSecret(String keyPrefix, String secretKey, String sha256Hex) {
+        @Override
+        public String toString() {
+            return "GeneratedSecret[keyPrefix=" + keyPrefix + "]";
+        }
     }
 
     private RegistrationKeyCrypto() {
@@ -37,9 +43,17 @@ final class RegistrationKeyCrypto {
     }
 
     static GeneratedSecret generateSecret() {
-        String prefix = "ctrk_" + randomString(8);
+        return generateSecret("ctrk_");
+    }
+
+    static GeneratedSecret generateSecret(String kind) {
+        String prefix = kind + randomString(8);
         String secret = prefix + "_" + randomString(32);
-        return new GeneratedSecret(prefix, secret, HexFormat.of().formatHex(digest(secret)));
+        return new GeneratedSecret(prefix, secret, sha256Hex(secret));
+    }
+
+    static String sha256Hex(String secret) {
+        return HexFormat.of().formatHex(digest(secret));
     }
 
     static boolean verifySecret(String candidateSecret, String expectedSha256Hex) {

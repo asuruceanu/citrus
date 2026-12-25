@@ -16,8 +16,6 @@
 
 package org.citrusframework.distribution.coordinator;
 
-import java.net.URLClassLoader;
-import java.nio.file.Files;
 import java.util.List;
 
 import org.citrusframework.distribution.config.DistributionJson;
@@ -93,19 +91,6 @@ class WorkerProvisioningRoutesIT extends AccountHttpFixture {
 
     private String[] json(String[] admin) {
         return new String[]{"Content-Type", "application/json", "X-CSRF-Token", admin[1]};
-    }
-
-    private <T> T withFakeProvider(java.util.concurrent.Callable<T> body) throws Exception {
-        var services = Files.createDirectories(directory.resolve("providers/META-INF/services"));
-        Files.writeString(services.resolve("org.citrusframework.distribution.provisioning.WorkerProvisioner"),
-                FakeWorkerProvisioner.class.getName());
-        ClassLoader parent = Thread.currentThread().getContextClassLoader();
-        try (var loader = new URLClassLoader(new java.net.URL[]{directory.resolve("providers").toUri().toURL()}, parent)) {
-            Thread.currentThread().setContextClassLoader(loader);
-            return body.call();
-        } finally {
-            Thread.currentThread().setContextClassLoader(parent);
-        }
     }
 
     private String createPool(String[] admin, String capabilities) throws Exception {
@@ -318,6 +303,33 @@ class WorkerProvisioningRoutesIT extends AccountHttpFixture {
                 assertThat(changed.body()).contains("Edit an on-demand pool's capabilities in its provisioning settings");
                 var renamed = browser("PUT", path, admin[0],
                         "{\"displayName\":\"Renamed\",\"capabilities\":{\"os\":\"linux\"}}", json(admin));
+                assertThat(renamed.statusCode()).as(renamed.body()).isEqualTo(200);
+            }
+            return null;
+        });
+    }
+
+    @Test
+    void onDemandPoolRefusesWorkerLimits() throws Exception {
+        String refusal = "Worker limits apply to independently managed pools";
+        withFakeProvider(() -> {
+            try (var server = new DistributionCoordinatorServer(config())) {
+                server.start();
+                var admin = adminHeaders(server);
+                String poolId = createPool(admin, "{\"os\":\"linux\"}");
+                String path = "/api/v1/agent-pools/" + poolId;
+                var limited = browser("PUT", path, admin[0],
+                        "{\"displayName\":\"Hosted\",\"minWorkers\":1,\"maxWorkers\":5}", json(admin));
+                assertThat(limited.statusCode()).isEqualTo(400);
+                assertThat(limited.body()).contains(refusal);
+                var created = browser("POST", "/api/v1/agent-pools", admin[0], """
+                        {"displayName":"Limited","minWorkers":1,"maxWorkers":5,
+                         "provisioning":{"providerId":"fake","capabilities":{},"settings":{},"maxConcurrentWorkers":1}}
+                        """, json(admin));
+                assertThat(created.statusCode()).isEqualTo(400);
+                assertThat(created.body()).contains(refusal);
+                assertThat(browser("GET", "/api/v1/agent-pools", admin[0], "").body()).doesNotContain("Limited");
+                var renamed = browser("PUT", path, admin[0], "{\"displayName\":\"Renamed\"}", json(admin));
                 assertThat(renamed.statusCode()).as(renamed.body()).isEqualTo(200);
             }
             return null;

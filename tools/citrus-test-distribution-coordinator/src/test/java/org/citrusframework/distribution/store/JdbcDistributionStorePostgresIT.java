@@ -23,9 +23,11 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -33,6 +35,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 import org.citrusframework.testsupport.PostgresTestDatabase;
+import org.citrusframework.distribution.model.AgentPoolRecord;
 import org.citrusframework.distribution.model.BuildSessionRecord;
 import org.citrusframework.distribution.model.CoordinatorEvent;
 import org.citrusframework.distribution.model.FailureOutput;
@@ -130,6 +133,98 @@ class JdbcDistributionStorePostgresIT {
     void copiesOnDemandRevisionCapabilitiesToPoolsOnPostgres() throws Exception {
         JdbcDistributionStoreTest.verifyRevisionCapabilitiesCopied(PostgresTestDatabase.newDatabaseUrl(),
                 PostgresTestDatabase.username(), PostgresTestDatabase.password());
+    }
+
+    @Test
+    void persistsWorkerLimitsOfAPoolOnPostgres() {
+        try (var store = open(PostgresTestDatabase.newDatabaseUrl())) {
+            JdbcDistributionStoreTest.verifyWorkerLimits(store);
+        }
+    }
+
+    @Test
+    void reorderWaitsForTheSharedSetupLock() throws Exception {
+        String url = PostgresTestDatabase.newDatabaseUrl();
+        try (var store = open(url)) {
+            store.insertAgentPool(new AgentPoolRecord("a", "A", Map.of(), 0, 1, 1), null);
+            store.insertAgentPool(new AgentPoolRecord("b", "B", Map.of(), 1, 1, 1), null);
+            CompletableFuture<Void> reorder;
+            try (Connection holder = connect(url); Connection observer = connect(url);
+                 Statement lock = holder.createStatement()) {
+                holder.setAutoCommit(false);
+                lock.executeQuery("SELECT completed FROM dist_auth_setup WHERE singleton_id=1 FOR UPDATE").close();
+
+                reorder = CompletableFuture.runAsync(() -> store.updateAgentPoolPriorities(List.of("b", "a"), 40));
+
+                awaitBlocked(observer, 1);
+                assertThat(reorder).isNotDone();
+                holder.commit();
+            }
+            reorder.get(10, TimeUnit.SECONDS);
+            assertThat(store.listAgentPools()).extracting(AgentPoolRecord::poolId).containsExactly("b", "a");
+        }
+    }
+
+    @Test
+    void reorderAndProvisionerIssueForTheSamePoolsBothSucceed() throws Exception {
+        String url = PostgresTestDatabase.newDatabaseUrl();
+        try (var store = open(url)) {
+            var admin = store.accounts().createFirstAdmin("admin@example.org", "test-password", "", "").orElseThrow();
+            store.insertAgentPool(new AgentPoolRecord("a", "A", Map.of(), 1, 1, 1), null);
+            store.insertAgentPool(new AgentPoolRecord("b", "B", Map.of(), 0, 1, 1), null);
+            var provisioners = new JdbcProvisionerStore(store, new JdbcCredentialStore(store, () -> 1000), () -> 1000);
+            var pools = new LinkedHashSet<>(List.of("b", "a"));
+            CompletableFuture<JdbcAccountStore.Registration> issue;
+            CompletableFuture<Void> reorder;
+            try (Connection holder = connect(url); Connection observer = connect(url);
+                 Statement statement = holder.createStatement()) {
+                // Stops the issue after it has inserted the grant for "b" and before it inserts the one for "a".
+                statement.execute("""
+                        CREATE FUNCTION pause_before_a() RETURNS trigger LANGUAGE plpgsql AS $$
+                        BEGIN
+                            IF NEW.pool_id = 'a' THEN PERFORM pg_advisory_xact_lock(42); END IF;
+                            RETURN NEW;
+                        END $$
+                        """);
+                statement.execute("CREATE TRIGGER pause_before_a BEFORE INSERT ON dist_provisioner_pools "
+                        + "FOR EACH ROW EXECUTE FUNCTION pause_before_a()");
+                holder.setAutoCommit(false);
+                statement.executeQuery("SELECT pg_advisory_xact_lock(42)").close();
+                issue = CompletableFuture.supplyAsync(() -> provisioners.issue(admin.accountId(), "Provisioner", pools, Set.of()));
+                awaitBlocked(observer, 1);
+
+                reorder = CompletableFuture.runAsync(() -> store.updateAgentPoolPriorities(List.of("a", "b"), 40));
+
+                awaitBlocked(observer, 2);
+                holder.commit();
+            }
+            String client = issue.get(10, TimeUnit.SECONDS).clientId();
+            reorder.get(10, TimeUnit.SECONDS);
+            assertThat(provisioners.pools(client)).containsExactlyInAnyOrder("a", "b");
+            assertThat(store.listAgentPools()).extracting(AgentPoolRecord::poolId).containsExactly("a", "b");
+        }
+    }
+
+    private static Connection connect(String url) throws SQLException {
+        return DriverManager.getConnection(url, PostgresTestDatabase.username(), PostgresTestDatabase.password());
+    }
+
+    /** Waits until this many connections to the database are waiting for a lock. */
+    private static void awaitBlocked(Connection observer, int count) throws SQLException, InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        try (Statement statement = observer.createStatement()) {
+            while (System.nanoTime() < deadline) {
+                try (ResultSet rows = statement.executeQuery("SELECT COUNT(*) FROM pg_stat_activity "
+                        + "WHERE datname=current_database() AND wait_event_type='Lock'")) {
+                    rows.next();
+                    if (rows.getInt(1) >= count) {
+                        return;
+                    }
+                }
+                Thread.sleep(10);
+            }
+        }
+        throw new AssertionError(count + " connections did not start to wait for a lock");
     }
 
     @Test

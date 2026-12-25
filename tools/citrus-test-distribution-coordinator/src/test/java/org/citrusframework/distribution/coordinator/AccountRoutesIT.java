@@ -61,7 +61,7 @@ class AccountRoutesIT extends AccountHttpFixture {
         var vertx = Vertx.vertx();
         try {
             var router = Router.router(vertx);
-            new AccountRoutes(null, mock(BrowserSessionRoutes.class), credentials, null, null, null, limit).mount(router);
+            new AccountRoutes(null, mock(BrowserSessionRoutes.class), credentials, null, null, null, null, limit).mount(router);
             var server = vertx.createHttpServer().requestHandler(router).listen(0, "127.0.0.1")
                     .toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
             var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + server.actualPort() + "/token"))
@@ -97,7 +97,7 @@ class AccountRoutesIT extends AccountHttpFixture {
         var vertx = Vertx.vertx();
         try {
             var router = Router.router(vertx);
-            new AccountRoutes(accounts, mock(BrowserSessionRoutes.class), null, null, null, null, 4).mount(router);
+            new AccountRoutes(accounts, mock(BrowserSessionRoutes.class), null, null, null, null, null, 4).mount(router);
             var server = vertx.createHttpServer().requestHandler(router).listen(0, "127.0.0.1")
                     .toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
             var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + server.actualPort() + "/api/register"))

@@ -17,6 +17,8 @@
 
 package org.citrusframework.distribution.coordinator;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -89,5 +91,48 @@ class SerialBlockingQueueTest {
 
         assertThat(second.toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS)).isEqualTo("ok");
         assertThat(first.failed()).isTrue();
+    }
+
+    @Test
+    void finishesALongQueueWhoseTasksEndAtOnce() throws Exception {
+        var release = new CountDownLatch(1);
+        var queue = new SerialBlockingQueue(finishingEachTaskAtOnce(release));
+        List<Future<?>> futures = new ArrayList<>();
+        futures.add(queue.submit(() -> release.await(10, TimeUnit.SECONDS)));
+        for (int i = 0; i < 10_000; i++) {
+            futures.add(queue.submit(() -> null));
+        }
+
+        release.countDown();
+
+        Future.all(futures).toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void failsATaskSubmittedAfterVertxHasClosed() throws Exception {
+        var queue = new SerialBlockingQueue(vertx);
+        vertx.close().toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
+
+        Future<String> late = queue.submit(() -> "late");
+
+        assertThat(late.toCompletionStage().toCompletableFuture()).failsWithin(5, TimeUnit.SECONDS);
+    }
+
+    /** Once released, every task has ended before its caller can listen for the result, as can happen on a busy machine. */
+    private Vertx finishingEachTaskAtOnce(CountDownLatch released) {
+        return (Vertx) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] {Vertx.class}, (proxy, method, args) -> {
+            Object result;
+            try {
+                result = method.invoke(vertx, args);
+            } catch (InvocationTargetException e) {
+                throw e.getCause();
+            }
+            if (method.getName().equals("executeBlocking") && released.getCount() == 0) {
+                while (!((Future<?>) result).isComplete()) {
+                    Thread.onSpinWait();
+                }
+            }
+            return result;
+        });
     }
 }

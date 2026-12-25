@@ -2234,6 +2234,9 @@ a.brand { color: var(--nav-text); text-decoration: none; }
 .pool-scheduling, .pool-footer, .provisioning-fields + .provisioning-fields { border-top: 1px solid var(--border-color); padding-top: 16px; }
 .pool-scheduling summary { cursor: pointer; font-weight: 600; }
 .pool-scheduling .pool-grid { margin-top: 16px; }
+.pool-limits { grid-column: 1 / -1; min-width: 0; margin: 0; padding: 0; border: 0; }
+.pool-limits legend { padding: 0; margin-bottom: 8px; font-weight: 600; }
+.pool-limits .pool-grid { margin: 0 0 6px; }
 .pool-grid .dashboard-label { width: 100%; }
 .pool-grid input, .pool-grid select { max-width: 100%; }
 /* Form dropdowns fit their choices, like the dashboard's other dropdowns; text and number fields keep the column width. */

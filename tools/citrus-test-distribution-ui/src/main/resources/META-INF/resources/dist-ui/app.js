@@ -58,6 +58,7 @@ const state = {
   poolDetail: null,
   poolDetailError: '',
   poolDraft: null,
+  poolDemand: null,
   providerCatalogue: [],
   provisioning: null,
   poolKeyDescription: '',
@@ -127,6 +128,14 @@ let poolRefreshInFlight = false;
 let poolRefreshPending = false;
 let poolViewSeq = 0;
 let poolRefreshTimer = null;
+let demandTimer = null;
+// The demand read under way; leaving the pool aborts it.
+let demandRequest = null;
+let demandPending = false;
+let lastDemandReadAt = 0;
+// Each demand read takes the coordinator lock, and busy builds send many events.
+const DEMAND_MIN_INTERVAL_MS = 1000;
+const DEMAND_TIMEOUT_MS = 10000;
 let usageRefreshTimer = null;
 let usageRequest = null;
 let usageRefreshIntervalMs = DEFAULT_USAGE_REFRESH_INTERVAL_MS;
@@ -259,10 +268,12 @@ function changeView(view, poolId = null) {
   }
   if (state.view === 'pools' || view === 'pools') {
     poolViewSeq++;
+    stopDemandRefresh();
     state.selectedPoolId = poolId;
     state.provisioning = null;
     state.poolDetail = null;
     state.poolDetailError = '';
+    state.poolDemand = null;
     state.poolDraft = null;
     state.poolKeyDescription = '';
     state.poolKeyTouched.clear();
@@ -600,6 +611,11 @@ function connectSse() {
     if ((showsPoolData() && changes.some(type => type.startsWith('pool.')))
         || (state.view === 'pools' && changes.some(type => type.startsWith('worker.')))) {
       schedulePoolRefresh();
+    }
+    // Builds change demand without changing the pool: read the count again, not the whole page.
+    if (state.view === 'pools' && changes.some(type => type === 'work.submitted'
+        || type.startsWith('session.') || type.startsWith('partition.'))) {
+      refreshDemand();
     }
   });
 }
@@ -2519,12 +2535,18 @@ function newPoolDraft(pool) {
     edited: false,
     splitAheadWorkers: String(pool?.splitAheadWorkers ?? 0),
     maxSlotsPerWorker: pool?.maxSlotsPerWorker ?? null,
+    minWorkers: String(pool?.minWorkers ?? ''),
+    maxWorkers: String(pool?.maxWorkers ?? ''),
     capabilities: { chips: { ...pool?.capabilities }, input: '' }
   };
 }
 
 function isCurrentPoolVisit(visit) {
   return visit === poolViewSeq && state.view === 'pools' && location.hash === buildHash();
+}
+
+function hasWorkerLimits(pool) {
+  return pool?.provisioningRevision == null && pool?.minWorkers != null && pool?.maxWorkers != null;
 }
 
 function showsPoolData() {
@@ -2567,10 +2589,20 @@ async function loadPools() {
         state.providerCatalogue = catalogue;
         state.provisioning = {saved, binding:draftBinding(catalogue.find(p => p.id === saved.configuration?.providerId), saved)};
       }
+      if (hasWorkerLimits(result.pool)) {
+        refreshDemand(); // independent: a slow demand read must not hold back the page
+      } else {
+        stopDemandRefresh();
+        state.poolDemand = null;
+      }
     }).catch(err => {
       if (!isCurrentDetail() || err.message === 'Unauthorized') return;
+      stopDemandRefresh();
+      // A count from an earlier read must not stand beside the error.
+      if (hasWorkerLimits(state.poolDetail?.pool)) state.poolDemand = { unavailable: true };
       if (err.status === 404) {
         state.poolDetail = null;
+        state.poolDemand = null;
         state.poolSecret = null;
         state.poolDetailError = 'This worker pool is no longer available.';
       } else {
@@ -2591,6 +2623,56 @@ function schedulePoolRefresh() {
     poolRefreshTimer = null;
     loadPools();
   }, 140);
+}
+
+/** Reads the open pool's demand soon: one read at a time, and another one after changes that arrive during it. */
+function refreshDemand() {
+  if (!hasWorkerLimits(state.poolDetail?.pool)) return;
+  if (demandRequest) {
+    demandPending = true;
+    return;
+  }
+  if (demandTimer) return;
+  demandTimer = setTimeout(readDemand, Math.max(0, lastDemandReadAt + DEMAND_MIN_INTERVAL_MS - Date.now()));
+}
+
+async function readDemand() {
+  demandTimer = null;
+  const visit = poolViewSeq;
+  const revision = poolDataRevision;
+  const request = new AbortController();
+  demandRequest = request;
+  lastDemandReadAt = Date.now();
+  const timeout = setTimeout(() => request.abort(), DEMAND_TIMEOUT_MS);
+  let demand;
+  try {
+    demand = await apiGet(poolPath(state.selectedPoolId) + '/demand', request.signal);
+  } catch (err) {
+    demand = err.message === 'Unauthorized' ? null : { unavailable: true };
+  } finally {
+    clearTimeout(timeout);
+  }
+  if (demandRequest !== request) return;
+  demandRequest = null;
+  if (!demand) return;
+  // An answer from before a save is out of date; the reload after the save reads again.
+  if (revision === poolDataRevision && !state.poolMutationInFlight && isCurrentPoolVisit(visit)) {
+    state.poolDemand = demand;
+    renderApp();
+  }
+  if (demandPending) {
+    demandPending = false;
+    refreshDemand();
+  }
+}
+
+function stopDemandRefresh() {
+  clearTimeout(demandTimer);
+  demandTimer = null;
+  demandRequest?.abort();
+  demandRequest = null;
+  demandPending = false;
+  lastDemandReadAt = 0;
 }
 
 const capabilityHint = 'Enter a key or key=value using letters, numbers, periods, underscores, or hyphens.';
@@ -2742,7 +2824,12 @@ function saveAgentPool(e) {
   // An on-demand pool's capabilities change only with its provisioning settings.
   const capabilities = provisioned ? state.poolDetail.pool.capabilities : draft.capabilities.chips;
   const request = { displayName, capabilities, splitAheadWorkers: headroom };
-  if (state.poolDetail?.pool?.provisioningRevision == null) request.maxSlotsPerWorker = draft.maxSlotsPerWorker;
+  if (state.poolDetail?.pool?.provisioningRevision == null) {
+    request.maxSlotsPerWorker = draft.maxSlotsPerWorker;
+    // Sent even when empty: an update keeps the stored value of a limit that is left out.
+    request.minWorkers = draft.minWorkers === '' ? null : Number(draft.minWorkers);
+    request.maxWorkers = draft.maxWorkers === '' ? null : Number(draft.maxWorkers);
+  }
   runPoolMutation('save worker pool', async isCurrent => {
     if (!poolId) {
       await apiPost(AGENT_POOLS_API, request);
@@ -2753,7 +2840,10 @@ function saveAgentPool(e) {
       return;
     }
     const updated = await apiPut(poolPath(poolId), request);
-    if (isCurrent()) state.poolDraft = newPoolDraft(updated);
+    if (isCurrent()) {
+      state.poolDraft = newPoolDraft(updated);
+      state.poolDemand = null; // counted for the limits before this save
+    }
     if (generate) {
       try {
         const key = await apiPost(`${poolPath(poolId)}/keys`);
@@ -3000,6 +3090,46 @@ function cancelPoolCreation() {
   renderApp();
 }
 
+function renderWorkerLimits(draft, busy) {
+  const input = (name, label, min) => html`<label class="dashboard-label">${label}
+    <input class="search-input" data-focus-id=${'pool-' + name} type="number" name=${name}
+      min=${min} max="1000" step="1" value=${draft[name]} disabled=${busy} aria-describedby="pool-limits-help"
+      onInput=${e => { draft[name] = e.target.value; draft.edited = true; }} />
+  </label>`;
+  return html`<fieldset class="pool-limits">
+    <legend>Autoscaling limits</legend>
+    <div class="pool-grid">
+      ${input('minWorkers', 'Minimum workers', 0)}
+      ${input('maxWorkers', 'Maximum workers', 1)}
+    </div>
+    <small class="muted" id="pool-limits-help">Leave both empty if no autoscaler reads this pool. Set split-ahead headroom and execution slots too, so new workers find work.</small>
+  </fieldset>`;
+}
+
+/** Field rule for one worker limit; the two limits are filled in together or not at all. */
+function workerLimitRule(lowest, otherName) {
+  const range = `Enter a whole number from ${lowest} to 1000.`;
+  return (value, form, field) => {
+    if (field.validity.badInput) return range;
+    const other = form.elements.namedItem(otherName).value;
+    if (!value) return other !== '' && 'Enter both limits or leave both empty.';
+    const count = Number(value);
+    if (!Number.isInteger(count) || count < lowest || count > 1000) return range;
+    return otherName === 'maxWorkers' && other !== '' && count > Number(other)
+      && 'The minimum cannot be above the maximum.';
+  };
+}
+
+function renderPoolDemand(pool) {
+  const demand = state.poolDemand;
+  if (!hasWorkerLimits(pool) || !demand) return null;
+  const text = demand.unavailable ? 'Demand is unavailable right now.' :
+    `Demand now: ${demand.wantedWorkers} ${demand.wantedWorkers === 1 ? 'worker' : 'workers'} wanted ` +
+    `(${demand.waitingPartitions} waiting, ${demand.runningPartitions} running) · ` +
+    `Limits ${demand.minWorkers} to ${demand.maxWorkers}`;
+  return html`<p class="page-subtitle">${text}</p>`;
+}
+
 function renderAgentPoolForm() {
   const busy = state.poolMutationInFlight;
   const draft = state.poolDraft;
@@ -3028,6 +3158,7 @@ function renderAgentPoolForm() {
             ${[1, 2].map(n => html`<option value=${n} selected=${draft.maxSlotsPerWorker === n}>${n}</option>`)}
           </select>
         </label>` : null}
+        ${independent ? renderWorkerLimits(draft, busy) : null}
       </div>`;
   return html`
     <section class=${pool ? 'card' : 'card pool-wizard'}>
@@ -3171,6 +3302,7 @@ function renderAgentPools() {
           ${pool
             ? html`<p class="page-subtitle">${pool.connectedWorkers} connected · ${pool.busyWorkers} busy · ${pool.idleWorkers} idle</p>`
             : html`<p class="page-subtitle">Manage worker groups, scheduling priority, and registration keys.</p>`}
+          ${renderPoolDemand(pool)}
         </div>
         ${permissions().admin ? html`<a class="btn" href="#provisioners">Issue provisioner credential</a>` : null}
         ${poolId ? html`<button class="btn" onClick=${() => setView('pools')}>All Worker Pools</button>` : permissions().manage ? html`
@@ -4165,6 +4297,26 @@ function applyPendingLogView(root) {
   }
 }
 
+/**
+ * A number input never tells where its cursor is, so the focused element itself moves into the new page,
+ * taking the attributes, value and listeners of the element rendered in its place.
+ */
+function keepNumberInput(input, rendered) {
+  if (input?.type !== 'number' || rendered?.type !== 'number') return;
+  // Moved before it changes: leaving the old form fires focusout, whose validator must see the old value.
+  rendered.replaceWith(input);
+  for (const name of input.getAttributeNames()) {
+    if (!rendered.hasAttribute(name)) input.removeAttribute(name);
+  }
+  for (const name of rendered.getAttributeNames()) input.setAttribute(name, rendered.getAttribute(name));
+  input.disabled = rendered.disabled;
+  // Writing an unchanged number would move the cursor or erase a half-typed one.
+  if (!Object.is(input.valueAsNumber, rendered.valueAsNumber)) input.value = rendered.value;
+  for (const [type, listener] of input.templateListeners || []) input.removeEventListener(type, listener);
+  input.templateListeners = rendered.templateListeners;
+  for (const [type, listener] of input.templateListeners || []) input.addEventListener(type, listener);
+}
+
 export function renderApp() {
   const root = document.getElementById('app');
   if (!dashboardActive || !root || state.draggedPoolId) return;
@@ -4211,6 +4363,8 @@ export function renderApp() {
     </div>
   `;
 
+  const focusSelector = samePage && focusId ? `[data-focus-id="${CSS.escape(focusId)}"]` : null;
+  if (focusSelector) keepNumberInput(active, tree.querySelector(focusSelector));
   root.replaceChildren(tree);
   const usageFilter = root.querySelector('#usage-filter-form');
   if (usageFilter) validateFields(usageFilter, capabilityRules, state.usageFilter.touched);
@@ -4221,6 +4375,8 @@ export function renderApp() {
         value.trim().length > 255 && 'Use 255 characters or fewer for the display name.',
       splitAheadWorkers: (value, form, field) => (!value || !field.validity.valid || !Number.isInteger(Number(value)))
         && 'Enter a whole number from 0 to 100.',
+      minWorkers: workerLimitRule(0, 'maxWorkers'),
+      maxWorkers: workerLimitRule(1, 'minWorkers'),
       ...capabilityRules,
     }, state.poolDraft.touched);
   }
@@ -4228,8 +4384,8 @@ export function renderApp() {
     description: value => value.trim().length > 512 && 'Use 512 characters or fewer for the key description.',
   }, state.poolKeyTouched);
 
-  if (samePage && focusId) {
-    const nextInput = root.querySelector(`[data-focus-id="${CSS.escape(focusId)}"]`);
+  if (focusSelector) {
+    const nextInput = root.querySelector(focusSelector);
     if (nextInput) {
       nextInput.focus({ preventScroll: true });
       if (selStart !== null && typeof nextInput.setSelectionRange === 'function') {
@@ -4334,6 +4490,7 @@ function stopDashboard() {
   clearTimeout(detailTimer);
   clearTimeout(poolRefreshTimer);
   poolRefreshTimer = null;
+  stopDemandRefresh();
   stopUsageRefresh();
   detailRequestSeq++;
   poolViewSeq++;

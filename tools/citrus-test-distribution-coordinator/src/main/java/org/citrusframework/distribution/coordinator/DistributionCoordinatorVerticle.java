@@ -16,6 +16,7 @@
 
 package org.citrusframework.distribution.coordinator;
 
+import java.math.BigInteger;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
@@ -24,6 +25,7 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.UnaryOperator;
 
 import io.vertx.core.AbstractVerticle;
 import io.vertx.core.Future;
@@ -32,6 +34,7 @@ import io.vertx.core.http.HttpMethod;
 import io.vertx.core.http.HttpServer;
 import io.vertx.core.http.HttpServerOptions;
 import io.vertx.core.http.ServerWebSocket;
+import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.Router;
 import io.vertx.ext.web.RoutingContext;
 import io.vertx.ext.web.handler.BodyHandler;
@@ -191,6 +194,12 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
         if (accountRoutes != null) {
             accountRoutes.mount(router);
         }
+
+        // Set before the access check, so that its refusals are not cached either.
+        router.route("/api/v1/agent-pools/:poolId/demand").handler(ctx -> {
+            ctx.response().putHeader("Cache-Control", "no-store");
+            ctx.next();
+        });
 
         // Auth + BodyHandler on /api/*
         router.route("/api/*").handler(this::enforceAuth);
@@ -422,11 +431,33 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
 
     private record PoolRequest(String displayName, Map<String, String> capabilities, Boolean generateRegistrationKey,
                                String keyDescription, Integer splitAheadWorkers, Object maxSlotsPerWorker,
-                               WorkerProvisioningRoutes.Binding provisioning) {
+                               Object minWorkers, Object maxWorkers, WorkerProvisioningRoutes.Binding provisioning) {
         Integer slotLimit() {
             if (maxSlotsPerWorker == null) return null;
             if (maxSlotsPerWorker instanceof Integer slots && (slots == 1 || slots == 2)) return slots;
             throw new IllegalArgumentException("maxSlotsPerWorker must be 1 or 2");
+        }
+
+        WorkerLimits workerLimits() {
+            return new WorkerLimits(workerCount("minWorkers", minWorkers), workerCount("maxWorkers", maxWorkers));
+        }
+
+        /** The stored limits with each field the request body carries, even as null, replaced. */
+        UnaryOperator<WorkerLimits> workerLimitsUpdate(JsonObject body) {
+            Integer minimum = workerCount("minWorkers", minWorkers);
+            Integer maximum = workerCount("maxWorkers", maxWorkers);
+            return previous -> new WorkerLimits(body.containsKey("minWorkers") ? minimum : previous.minWorkers(),
+                    body.containsKey("maxWorkers") ? maximum : previous.maxWorkers());
+        }
+
+        private static Integer workerCount(String field, Object value) {
+            if (value == null) return null;
+            if (value instanceof Integer count) return count;
+            // A whole number too large for an int is out of range, not of the wrong type.
+            if (value instanceof Long || value instanceof BigInteger) {
+                throw new IllegalArgumentException(WorkerLimits.RANGE_MESSAGE);
+            }
+            throw new IllegalArgumentException(field + " must be a whole number");
         }
     }
 
@@ -450,6 +481,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
             respond(ctx, 201, () -> {
                 var request = readPoolRequest(ctx, PoolRequest.class);
                 var caller = identity(ctx);
+                var limits = request.workerLimits();
                 if (Boolean.TRUE.equals(request.generateRegistrationKey())) DistributionAccess.require(caller,"pools.keys");
                 if (request.provisioning() != null) {
                     DistributionAccess.require(caller, "providers.manage");
@@ -457,6 +489,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                     if (request.slotLimit() != null) {
                         throw new IllegalArgumentException("Set managed worker slots in the provisioning configuration");
                     }
+                    limits.requireNoneForOnDemandPool();
                     var declared = request.provisioning().capabilities() != null
                             ? request.provisioning().capabilities() : request.capabilities();
                     var binding = WorkerProvisioningRoutes.configuration(coordinator.providers, request.provisioning(), declared);
@@ -466,10 +499,11 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
                 if ("PROVISIONER".equals(caller.kind())) {
                     if (Boolean.TRUE.equals(request.generateRegistrationKey())) throw new IllegalArgumentException("Issue keys from the bound pool");
                     return coordinator.createDelegatedPool(request.displayName(),request.capabilities(),
-                            request.splitAheadWorkers()==null ? 0 : request.splitAheadWorkers(),request.slotLimit(),caller.bearerHash(),access.provisioners);
+                            request.splitAheadWorkers()==null ? 0 : request.splitAheadWorkers(),request.slotLimit(),
+                            limits,caller.bearerHash(),access.provisioners);
                 }
                 return coordinator.createAgentPool(request.displayName(), request.capabilities(),
-                        request.splitAheadWorkers() == null ? 0 : request.splitAheadWorkers(), request.slotLimit(),
+                        request.splitAheadWorkers() == null ? 0 : request.splitAheadWorkers(), request.slotLimit(), limits,
                         Boolean.TRUE.equals(request.generateRegistrationKey()), request.keyDescription());
             });
         });
@@ -483,12 +517,14 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
             var request = readPoolRequest(ctx, PoolRequest.class);
             return coordinator.updateAgentPool(ctx.pathParam("poolId"), request.displayName(), request.capabilities(),
                             request.splitAheadWorkers(), ctx.body().asJsonObject().containsKey("maxSlotsPerWorker"),
-                            request.slotLimit()).orElse(null);
+                            request.slotLimit(), request.workerLimitsUpdate(ctx.body().asJsonObject())).orElse(null);
         }));
         router.delete(pool).handler(ctx -> respond(ctx, 200, () -> {
             String poolId = ctx.pathParam("poolId");
             return coordinator.deleteAgentPool(poolId) ? Map.of("deleted", true, "poolId", poolId) : null;
         }));
+        router.get(pool + "/demand").handler(ctx -> respond(ctx, 200, () ->
+                coordinator.poolDemand(ctx.pathParam("poolId")).orElse(null)));
         router.get(pool + "/keys").handler(ctx -> respond(ctx, 200, () ->
                 coordinator.listRegistrationKeys(ctx.pathParam("poolId")).orElse(null)));
         router.post(pool + "/keys").handler(ctx -> {

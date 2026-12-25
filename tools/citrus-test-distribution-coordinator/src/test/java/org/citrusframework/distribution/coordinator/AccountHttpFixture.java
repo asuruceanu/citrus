@@ -17,13 +17,16 @@
 package org.citrusframework.distribution.coordinator;
 
 import java.net.URI;
+import java.net.URLClassLoader;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.UnaryOperator;
 import java.util.concurrent.TimeUnit;
@@ -44,6 +47,20 @@ abstract class AccountHttpFixture {
     protected DistributionCoordinatorConfig config() {
         return DistributionCoordinatorConfig.builder().port(0).cacheDir(directory.resolve("cache"))
                 .jdbcUrl("jdbc:hsqldb:file:" + directory.resolve("db") + ";shutdown=true").build();
+    }
+
+    /** Runs the body with the fake on-demand worker provider installed. */
+    protected <T> T withFakeProvider(Callable<T> body) throws Exception {
+        var services = Files.createDirectories(directory.resolve("providers/META-INF/services"));
+        Files.writeString(services.resolve("org.citrusframework.distribution.provisioning.WorkerProvisioner"),
+                FakeWorkerProvisioner.class.getName());
+        ClassLoader parent = Thread.currentThread().getContextClassLoader();
+        try (var loader = new URLClassLoader(new java.net.URL[]{directory.resolve("providers").toUri().toURL()}, parent)) {
+            Thread.currentThread().setContextClassLoader(loader);
+            return body.call();
+        } finally {
+            Thread.currentThread().setContextClassLoader(parent);
+        }
     }
 
     protected HttpRequest registration(DistributionCoordinatorServer server, String body) {

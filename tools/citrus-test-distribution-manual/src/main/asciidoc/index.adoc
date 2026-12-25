@@ -1340,7 +1340,7 @@ offers explicit resume for up to 30 days. Use *Account → Sign out* to end both
 
 All active users share the dashboard, logs, history and events. Members can submit runs. Maintainers
 and administrators can also stop runs, manage workers, and create and edit pools. Administrators also manage accounts, roles,
-authentication settings, worker and pool deletion, registration keys and provisioner credentials.
+authentication settings, worker and pool deletion, registration keys, provisioner credentials and autoscaler keys.
 
 GitHub starts disabled. Configure a stable public origin and a coordinator-only 32-byte AES key in
 `CITRUS_DIST_ENCRYPTION_KEY` with the `base64:` prefix (JVM override `citrus.test.distribution.encryptionKey`).
@@ -1364,6 +1364,10 @@ When either limit is reached, retry after the interval in the HTTP 503 `Retry-Af
 The audit records successful sign-ins, sign-outs, and changes to accounts, providers and credentials.
 
 Each provisioner has a separate pool-bound credential issued and revoked by an administrator from *Worker pools*.
+An autoscaler key only reads the worker demand of chosen independent pools. An administrator issues and revokes it
+under *Administration → Pool credentials*. The coordinator stores only its hash and records both actions in the
+audit log. The key does not expire and keeps working if its issuer's account is deactivated. To replace it, issue a
+new key, switch the autoscaler, then revoke the old one.
 Each worker supplies its pool ID, registration key ID and key secret in the WebSocket upgrade headers.
 After registration it receives an assignment-bound transfer credential for that connection. Revoking the pool key
 stops new registrations and assignments. Existing assignments may finish within one hour of the revocation.
@@ -1375,12 +1379,15 @@ The health probe and static dashboard assets are public.
 [[tools-test-distribution-rest-token]]
 ==== Calling the REST API
 
-The health probe needs no token. Every other call needs either a browser session or a bearer token from an API
-credential. A token carries its credential's permissions, but the coordinator lets an API credential's token use only these
+The health probe needs no token. Every other call needs a browser session, a bearer token from an API
+credential, or, for reading pool demand only, an autoscaler key. A token carries its credential's permissions, but the coordinator lets an API credential's token use only these
 routes: opening build sessions, and reading or working on the sessions created with the same credential. Lists of
 sessions, workers, pools and history, and administration, need a browser session. Pool credentials (provisioner
 credentials, <<tools-test-distribution-ui>>) are the exception: their tokens can also list and create pools, read and update
 the pools they are bound to, and issue registration keys for those pools.
+
+An autoscaler key (<<tools-test-distribution-autoscaling>>) is not exchanged for a token. Send it as it is, as
+`Authorization: Bearer ctas_...`. It can only `GET` the demand of its own pools.
 
 Exchange the credential's client ID and secret for a token, then send it as a bearer token:
 
@@ -1487,11 +1494,27 @@ Use `afterSeq` or `Last-Event-ID` to resume. A launcher supplies the accepted `s
 
 |`/api/v1/agent-pools`
 |`GET` / `POST`
-|List pools in priority order or create a pool. Set `generateRegistrationKey` to `true` to receive its first key. The optional `splitAheadWorkers` (0 to 100, default 0) sets the pool's split-ahead headroom. For an independently managed pool, set `maxSlotsPerWorker` to `1` or `2` to override the worker environment.
+|List pools in priority order or create a pool. Set `generateRegistrationKey` to `true` to receive its first key. The optional `splitAheadWorkers` (0 to 100, default 0) sets the pool's split-ahead headroom. For an independently managed pool, set `maxSlotsPerWorker` to `1` or `2` to override the worker environment. An independently managed pool also
+accepts `minWorkers` and `maxWorkers` (<<tools-test-distribution-autoscaling>>).
 
 |`/api/v1/agent-pools/:poolId`
 |`GET` / `PUT` / `DELETE`
-|Read the pool and its key metadata, replace its display name, capability map, and `splitAheadWorkers`, or delete it. On PUT, omit `maxSlotsPerWorker` to preserve the independent pool's current setting or send `null` to restore the worker fallback.
+|Read the pool and its key metadata, replace its display name, capability map, and `splitAheadWorkers`, or delete it. On PUT, omit `maxSlotsPerWorker` to preserve the independent pool's current setting or send `null` to restore the worker fallback. `minWorkers` and `maxWorkers` work the same way: omit a field to
+keep it, or send `null` for both to remove the limits. Set both or neither.
+
+|`/api/v1/agent-pools/:poolId/demand`
+|`GET`
+|Read how many workers an independently managed pool with limits needs now. Accepts an autoscaler key of that pool or
+a signed-in user. See <<tools-test-distribution-autoscaling>> for the answers.
+
+|`/api/admin/autoscaler-keys`
+|`GET` / `POST`
+|Administrators only, in a browser session. List autoscaler keys without their value, or issue one with
+`{"name":"...","poolIds":["..."]}`. Only the creation response contains the key.
+
+|`/api/admin/autoscaler-keys/:id`
+|`DELETE`
+|Administrators only, in a browser session. Revoke a key. The next call with it gets `401`.
 
 |`/api/v1/agent-pools/priority`
 |`PUT`
@@ -1936,6 +1959,504 @@ timeout) and exits with code 0 without reconnecting. A worker with two slots
 registers both slots under one worker ID, so the drain reaches both, and the process
 exits once both slots have finished. A drain cannot be undone.
 
+[[tools-test-distribution-autoscaling]]
+=== Autoscaling an independently managed pool
+
+An _autoscaler_ is a tool that adds and removes workers for you, for example https://keda.sh[KEDA] on Kubernetes. It
+asks CTD how many workers a pool needs right now, and then starts or stops workers to match. CTD only answers the
+question. It does not start or stop these workers itself.
+
+You need this section if you start the workers of a pool yourself and want their number to follow the builds. Skip it if:
+
+* your number of workers is fixed, or
+* the pool is on-demand. CTD already starts the workers of such a pool.
+
+The steps below use KEDA. For anything else, do steps 1 to 3 and continue with <<tools-test-distribution-autoscaling-other>>.
+
+==== Before you start
+
+You need:
+
+* a CTD administrator account, to create keys
+* the `https://` address of your coordinator, reachable from where the workers run
+
+For KEDA, you also need:
+
+* a Kubernetes cluster with https://keda.sh/docs/latest/deploy/[KEDA installed]
+* a worker image in a registry that your cluster can read. Build it as shown in <<tools-test-distribution-worker-docker>>,
+then give it the name of your registry and push it:
++
+[source,bash]
+----
+docker tag citrus-dist-worker registry.example.com/citrus-dist-worker:1.0
+docker push registry.example.com/citrus-dist-worker:1.0
+----
+
+==== Step 1: Set up the pool
+
+In the Web UI, open *Worker Pools*. Choose *Manage* beside an independently managed pool, or *Create Pool* for a new one
+(there, the settings are under *Scheduling options*). Set these fields and save:
+
+[cols="1,1,3",options="header"]
+|===
+|Field |Example |Meaning
+
+|*Minimum workers*
+|`1`
+|CTD never asks for fewer workers than this. `0` is allowed.
+
+|*Maximum workers*
+|`20`
+|CTD never asks for more workers than this, up to 1000.
+
+|*Execution slots per worker*
+|`1`
+|How many partitions one worker runs at the same time. Choose *1* or *2*. With *Use worker setting*, CTD counts one slot
+and may ask for too many workers.
+
+|*Split-ahead headroom*
+|`19`
+|How many workers the autoscaler may add: maximum minus minimum, up to 100. CTD then splits the tests into enough
+partitions for the new workers (<<split-ahead-headroom>>).
+|===
+
+Use one Java version per pool. CTD assumes that a new worker is like the last one that joined.
+
+*Check:* the pool's page shows a line such as `Demand now: 1 worker wanted (0 waiting, 0 running) · Limits 1 to 20`.
+
+==== Step 2: Collect the pool ID and two keys
+
+The two keys are different. Do not mix them up.
+
+[cols="1,2,2",options="header"]
+|===
+|Value |Where to get it |Who uses it
+
+|Pool ID, such as `k3x9a2bq`
+|The pool's page under *Manage*
+|The workers and the autoscaler
+
+|Registration key (`ctrk_...`) and its key ID
+|The pool's page, *Registration Keys → Generate key*. The *Key ID* is in the same list.
+|The workers, to join the pool
+
+|Autoscaler key (`ctas_...`)
+|*Administration → Pool credentials → Issue credential*, type *Autoscaler key* (<<ctd-guide-pool-credentials>>). Select
+your pool. You do not need the key ID shown with it.
+|The autoscaler, to read the demand. The key can do nothing else.
+|===
+
+CTD shows each key only once. Copy it straight away and keep it in a safe place, such as your password manager.
+
+==== Step 3: Try the autoscaler key
+
+In a terminal, put the autoscaler key into a variable. CTD does not set this variable, and its name is only an example:
+
+[source,bash]
+----
+read -rs CTD_AUTOSCALER_KEY
+----
+
+Paste the key and press Enter. Nothing appears while you paste, so that the key stays off the screen and out of the
+command history.
+
+Then ask for the demand in the same terminal. Replace `ctd.example.com` with the address of your coordinator and
+`k3x9a2bq` with your pool ID. If the coordinator's certificate comes from a private CA, add `--cacert ca.crt` with the
+path to the CA certificate:
+
+[source,bash]
+----
+curl --fail-with-body -H "Authorization: Bearer $CTD_AUTOSCALER_KEY" \
+  https://ctd.example.com/api/v1/agent-pools/k3x9a2bq/demand
+----
+
+*Check:* the answer has the fields below. Your numbers differ: a new pool with a minimum of 1 shows `wantedWorkers` 1, and
+0 for partitions and workers. If you get an error or no answer, see <<tools-test-distribution-autoscaling-errors>>.
+
+[source,json]
+----
+{
+  "poolId": "k3x9a2bq",
+  "waitingPartitions": 12,
+  "runningPartitions": 4,
+  "connectedWorkers": 4,
+  "busyWorkers": 4,
+  "slotsPerWorker": 1,
+  "wantedWorkers": 16,
+  "minWorkers": 1,
+  "maxWorkers": 20
+}
+----
+
+[cols="1,3",options="header"]
+|===
+|Field |Meaning
+
+|`wantedWorkers`
+|*The number to scale to.* It is the total number of workers, not the number to add. The autoscaler needs only this field.
+
+|`waitingPartitions`
+|Partitions counted for this pool that no worker has started. A partition is a group of tests that one worker runs in
+one go.
+
+|`runningPartitions`
+|Partitions that run now.
+
+|`connectedWorkers`, `busyWorkers`
+|Workers that are connected, and those of them that have work. Workers that are stopping are left out.
+
+|`slotsPerWorker`, `minWorkers`, `maxWorkers`
+|The pool settings from step 1.
+|===
+
+In this example, 4 workers are busy and 12 more are needed for the waiting partitions, so CTD asks for 16.
+
+The variable is only for this test and is gone when you close the terminal. KEDA gets the key from a Kubernetes Secret
+in the next step.
+
+==== Step 4: Create the workers and connect KEDA
+
+Save the following example as `ctd-worker.yaml`. It has five parts: a Secret for the workers, a Secret for KEDA, a
+`TriggerAuthentication` that tells KEDA where its key is, a Deployment that runs the workers, and a `ScaledObject` that
+tells KEDA which address to ask and which number to read.
+
+Replace these values:
+
+[cols="2,3",options="header"]
+|===
+|Value in the example |Replace with
+
+|`k3x9a2bq` (in two places: the first Secret and `url`)
+|Your pool ID
+
+|`<registration key ID>` and `<registration key>`
+|The registration key from step 2 and its key ID
+
+|`<autoscaler key>`
+|The autoscaler key from step 2
+
+|`ctd.example.com` (in two places: `CITRUS_DIST_COORDINATOR_URL` and `url`)
+|The address of your coordinator
+
+|`registry.example.com/citrus-dist-worker:1.0`
+|Your worker image
+
+|`minReplicaCount: 1` and `maxReplicaCount: 20`
+|The minimum and maximum workers of the pool. Always change them together with the pool.
+|===
+
+The file then holds both keys. Do not commit it to Git.
+
+[source,yaml]
+----
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ctd-worker-registration
+stringData:
+  pool: "k3x9a2bq"
+  key-id: "<registration key ID>"
+  key: "<registration key>"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ctd-autoscaler-key
+stringData:
+  token: "<autoscaler key>"
+---
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: ctd-autoscaler-key
+spec:
+  secretTargetRef:
+    - parameter: token
+      name: ctd-autoscaler-key
+      key: token
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ctd-worker
+spec:
+  # No "replicas" field: KEDA sets the number of pods.
+  selector:
+    matchLabels:
+      app: ctd-worker
+  template:
+    metadata:
+      labels:
+        app: ctd-worker
+    spec:
+      # At least the drain timeout below, in seconds.
+      terminationGracePeriodSeconds: 600
+      # Keep this line. Without it, a pod that has only just started may ignore a stop signal.
+      shareProcessNamespace: true
+      containers:
+        - name: worker
+          image: registry.example.com/citrus-dist-worker:1.0
+          env:
+            - name: CITRUS_DIST_COORDINATOR_URL
+              value: "https://ctd.example.com"
+            - name: CITRUS_DIST_WORKER_DRAIN_TIMEOUT
+              value: "10m"
+            - name: CITRUS_DIST_WORKER_POOL
+              valueFrom:
+                secretKeyRef:
+                  name: ctd-worker-registration
+                  key: pool
+            - name: CITRUS_DIST_WORKER_REGISTRATION_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: ctd-worker-registration
+                  key: key-id
+            - name: CITRUS_DIST_WORKER_REGISTRATION_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: ctd-worker-registration
+                  key: key
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: ctd-worker
+spec:
+  scaleTargetRef:
+    name: ctd-worker
+  minReplicaCount: 1
+  maxReplicaCount: 20
+  cooldownPeriod: 300
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleDown:
+          stabilizationWindowSeconds: 300
+  triggers:
+    - type: metrics-api
+      metricType: AverageValue
+      metadata:
+        url: "https://ctd.example.com/api/v1/agent-pools/k3x9a2bq/demand"
+        valueLocation: "wantedWorkers"
+        targetValue: "1"
+        authMode: "bearer"
+      authenticationRef:
+        name: ctd-autoscaler-key
+----
+
+Keep `metricType: AverageValue` and `targetValue: "1"` as they are. Together they give exactly `wantedWorkers` pods. Do
+not add a `fallback` section, because it changes the number of pods when CTD cannot be reached.
+
+If the coordinator's certificate comes from a private CA, both sides must trust that CA:
+
+* *Workers:* mount the CA certificate into the container and set `CITRUS_DIST_CA_FILE` to its path
+(<<tools-test-distribution-worker-docker>>).
+* *KEDA:* mount the CA certificate into the KEDA operator, in the directory `/custom/ca`. See
+https://keda.sh/docs/latest/operate/security/[Register your own CA] in the KEDA documentation.
+
+Create everything in the namespace where the workers should run:
+
+[source,bash]
+----
+kubectl apply -n <namespace> -f ctd-worker.yaml
+----
+
+==== Step 5: Check that it works
+
+. KEDA can read the number. The column `READY` must show `True`:
++
+[source,bash]
+----
+kubectl get scaledobject ctd-worker -n <namespace>
+----
++
+If it does not, the end of this output says why:
++
+[source,bash]
+----
+kubectl describe scaledobject ctd-worker -n <namespace>
+----
+. The workers join. With a minimum of 1 or more, they appear in the *Workers* view of the Web UI. If they do not, read
+their log. <<tools-test-distribution-troubleshooting>> explains the messages:
++
+[source,bash]
+----
+kubectl logs deployment/ctd-worker -n <namespace>
+----
+. The number follows a build. Use a module that CTD has run before, because the first run of a module is not split and
+asks for one worker only. Start the build and watch the pods. KEDA asks every 30 seconds by default, so allow a minute
+or two:
++
+[source,bash]
+----
+kubectl get pods -l app=ctd-worker -n <namespace> --watch
+----
+
+==== When the number of workers looks wrong
+
+Compare the *Demand now* line on the pool's page with the number of pods.
+
+[cols="2,2,3",options="header"]
+|===
+|What you see |Likely cause |What to do
+
+|Builds wait, but the page shows `0 waiting`
+|The pool is empty, and its last worker had an older Java version or other reported capabilities.
+|Open the pool under *Manage* and choose *Save* (<<tools-test-distribution-autoscaling-java>>).
+
+|Builds wait, but the page shows `0 waiting`
+|Another pool gets the work. Each partition counts for one pool only, in <<pool-priority,priority order>>. Or the tests
+need a capability that this pool does not declare.
+|Look at the demand of the other pools. Compare the pool's *Mandatory capabilities* with what the tests need.
+
+|Only one worker is wanted for a whole module
+|The module runs for the first time, or the headroom is 0.
+|Set the headroom from step 1 and run the module again. If it still does not help, see
+<<split-ahead-headroom,when headroom applies>>, or raise the minimum, because CTD also splits the tests for the workers
+that are already connected.
+
+|The page wants more workers than there are pods
+|KEDA cannot read the number, its `maxReplicaCount` is lower, or the cluster has no room for more pods.
+|Check the `ScaledObject` as in step 5. Look for pods in the state `Pending`.
+
+|There are more pods than the page wants
+|Kubernetes waits before it removes pods, 5 minutes in the example. Or KEDA's `minReplicaCount` is higher than the
+pool's minimum.
+|Wait, or make the limits equal.
+
+|The numbers differ by one or two in a large pool
+|Kubernetes ignores differences of up to 10%.
+|Nothing. This is normal.
+
+|The page says `Demand is unavailable right now.`
+|The Web UI could not read the demand.
+|Reload the page. If the message stays, check the coordinator.
+|===
+
+Do not use *Drain* in the Web UI on workers that an autoscaler manages. CTD stops counting a draining worker, but
+Kubernetes still does, and may remove a different pod.
+
+==== Common changes
+
+[[tools-test-distribution-autoscaling-java]]
+===== Change the Java version or the worker image
+
+Do this when no build runs. A new image makes Kubernetes replace all pods, also busy ones.
+
+. Put the new image into the Deployment and apply it.
+. If the pool has `jdk` among its *Mandatory capabilities*, change it to the new version straight away. Until then, the
+pool refuses the new workers.
+. If the pool has no workers at that moment, open it under *Manage* and choose *Save*, even if you changed nothing there.
+
+The last step matters because CTD judges an empty pool by its last worker. Saving makes it forget that worker. Otherwise
+CTD may keep asking for zero workers, and the builds wait until they time out.
+
+===== Run long tests
+
+When Kubernetes removes a pod, it may choose a busy one. The worker then takes no new work and finishes its partition,
+but only for a limited time. Set that time to more than your longest partition takes, plus at least 20 seconds. The
+three settings below are an example for partitions of up to 25 minutes:
+
+[cols="2,1,3",options="header"]
+|===
+|Setting |Example |Where
+
+|`CITRUS_DIST_WORKER_DRAIN_TIMEOUT`
+|`30m`
+|Deployment. How long a stopping worker may still work (default `10m`).
+
+|`terminationGracePeriodSeconds`
+|`1800`
+|Deployment, in seconds. Never lower than the drain timeout, or Kubernetes kills the worker first.
+
+|`CITRUS_DIST_SESSION_TIMEOUT_MS`
+|`3600000`
+|The computer that runs the build, in milliseconds (default 10 minutes). How long a module waits for all its partitions.
+|===
+
+The last setting must cover the whole module: the start of new pods, all partitions that run one after another, and one
+repeated partition. For one partition of 25 minutes per worker, that is 2 × 25 minutes plus 10 minutes to spare.
+
+A partition that does not finish in time is interrupted, and another worker runs it again. By default, a partition is
+repeated once (`maxRetries`). After a second interruption, the build host runs the tests itself. The build fails if local fallback is
+off (`fallbackLocal=false`) or the module has `@RemoteOnly` tests.
+
+[[tools-test-distribution-autoscaling-replace-key]]
+===== Replace or revoke the autoscaler key
+
+The key does not expire. To replace it without a break:
+
+. Issue a new autoscaler key for the same pool.
+. Put it into the `ctd-autoscaler-key` Secret and apply the file. KEDA does not need a restart.
+. Check that `kubectl get scaledobject` still shows `READY` as `True`.
+. Revoke the old key under *Administration → Pool credentials*.
+
+If you revoke a key without replacing it, the number of pods stays as it is until you set a new key.
+
+[[tools-test-distribution-autoscaling-errors]]
+==== Answers and errors
+
+*When the call fails, keep the current number of workers.* A failed call never means "zero workers". KEDA follows this
+rule by itself.
+
+[cols="1,3,3",options="header"]
+|===
+|Status |Meaning |What to do
+
+|`200`
+|The answer holds the demand.
+|Nothing.
+
+|`401`
+|The key is missing, unknown or revoked.
+|Check that you use the autoscaler key and not the registration key. If needed,
+<<tools-test-distribution-autoscaling-replace-key,issue a new one>>.
+
+|`403`
+|The key does not cover this pool, or the pool was deleted. Build and provisioner credentials always get this answer.
+|Check the pool ID. The pools of a key cannot be changed, so issue a new key for another pool.
+
+|`404`
+|A signed-in user asked for a pool that does not exist.
+|Check the pool ID.
+
+|`409`
+|The pool has no worker limits, or it is on-demand. The message says which.
+|Set the limits as in step 1. On-demand pools need no autoscaler.
+
+|`500`
+|Something failed in the coordinator, for example because its database is down.
+|Read the `error` field of the answer and check the coordinator.
+
+|`503`
+|The coordinator's database is busy.
+|Try again after the number of seconds in the `Retry-After` header. KEDA asks again by itself.
+
+|No answer
+|The coordinator cannot be reached, or its certificate is not trusted.
+|Check the address and the network from the place that makes the call. For a private CA, see step 3 for `curl` and step 4
+for KEDA.
+|===
+
+[[tools-test-distribution-autoscaling-other]]
+==== Without KEDA
+
+Any tool that can call an address and set the size of a group of machines works. First set up the machines so that each
+one starts a worker with the pool ID, the registration key and its key ID from step 2
+(<<tools-test-distribution-worker-installation>>). Then run a small script about every 30 seconds:
+
+. Call the address from step 3 with the autoscaler key. Read the key from the secret store of your cloud, and do not
+write it into the script.
+. If the status is `200`, set the size of the group to `wantedWorkers`.
+. For any other status, or no answer, change nothing.
+
+Two more rules:
+
+* Wait a few minutes before you make the group smaller. A build tests one module after another, so the number drops for
+a short time in between.
+* Stop workers gently. Before a machine is removed, send `SIGTERM` to the worker process and wait at least the drain
+timeout (<<tools-test-distribution-worker-stopping>>).
+
 [[tools-test-distribution-output]]
 == Per-test Output
 
@@ -2264,6 +2785,9 @@ the issuing CA (<<tools-test-distribution-workers>>).
 
 |A build fails, or a worker stops, with `Protocol mismatch`.
 |Upgrade the part that the message names (<<tools-test-distribution-upgrade>>).
+
+|An autoscaler starts too few workers, or none.
+|See "When the number of workers looks wrong" in <<tools-test-distribution-autoscaling>>.
 
 |A worker exits with code `1` and a registration rejection such as `INVALID_REGISTRATION_KEY`.
 |See the rejection table in <<tools-test-distribution-workers>>.

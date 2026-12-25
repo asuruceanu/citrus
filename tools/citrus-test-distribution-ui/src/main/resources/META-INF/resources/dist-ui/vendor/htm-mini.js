@@ -200,6 +200,8 @@ export function h(tag, props, ...children) {
       } else if (key.startsWith('on') && typeof val === 'function') {
         const eventName = key.slice(2).toLowerCase();
         el.addEventListener(eventName, val);
+        // Recorded so that an element kept across a render can take over the new listeners.
+        (el.templateListeners ||= []).push([eventName, val]);
       } else if (key === 'className' || key === 'class') {
         if (isSvg) {
           el.setAttribute('class', String(val));
