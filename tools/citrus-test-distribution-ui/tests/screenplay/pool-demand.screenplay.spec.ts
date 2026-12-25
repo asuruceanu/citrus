@@ -37,6 +37,8 @@ it('an administrator sets limits and sees the current demand', async ({ coordina
   await it.expect(editor.getByRole('group', { name: 'Autoscaling limits' })).toBeVisible();
   await minimum.fill('1');
   await maximum.fill('20');
+  await it.expect(editor.locator('#pool-limits-help')).toHaveText('Leave both empty if no autoscaler reads this pool. '
+    + 'Set split-ahead headroom and execution slots too, so new workers find work.');
   await editor.getByRole('button', { name: 'Create pool', exact: true }).click();
   await manage();
 
@@ -77,4 +79,189 @@ it('an on-demand pool offers no limits', async ({ coordinator: c, actorCalled, p
   await it.expect(page.getByRole('group', { name: 'Autoscaling limits' })).toHaveCount(0);
   await it.expect(minimum).toHaveCount(0);
   await it.expect(page.getByLabel('Maximum workers')).toHaveCount(0);
+});
+
+/** Calls the coordinator as the signed-in administrator, the way a build or another tab would. */
+async function asAdministrator(page: Page, url: string) {
+  const { csrfToken } = await (await page.request.get(url + '/api/account')).json();
+  const headers = { 'X-CSRF-Token': csrfToken, 'X-CTD-Protocol': '1' };
+  const send = async (method: string, path: string, data: unknown) => {
+    const response = await page.request.fetch(url + path, { method, headers, data });
+    it.expect(response.ok(), method + ' ' + path + ' returned ' + response.status()).toBe(true);
+    return response.json();
+  };
+  return {
+    pool: async (displayName: string, minWorkers: number, maxWorkers: number): Promise<string> =>
+      (await send('POST', '/api/v1/agent-pools', { displayName, minWorkers, maxWorkers })).pool.poolId,
+    rename: (poolId: string, displayName: string) => send('PUT', '/api/v1/agent-pools/' + poolId, { displayName }),
+    startBuild: async (): Promise<string> =>
+      (await send('POST', '/api/v1/sessions', { projectName: 'Demand build' })).sessionId,
+    submitWork: (sessionId: string, name: string) => send('POST', `/api/v1/sessions/${sessionId}/work`, {
+      submissionId: name, moduleName: name,
+      workUnits: [{ key: name + '.ExampleTest', className: name + '.ExampleTest', requiredCapabilities: {} }],
+    }),
+    abortBuild: (sessionId: string) => send('POST', `/api/v1/sessions/${sessionId}/abort`, { reason: 'Test' }),
+  };
+}
+
+async function signedIn(page: Page, url: string) {
+  const coordinator = await asAdministrator(page, url);
+  return {
+    ...coordinator,
+    openPool: async (poolId: string) => {
+      // Start from a freshly loaded page after the new pools' own events have been sent,
+      // so that nothing but the events a test causes can change what the page shows.
+      await page.waitForTimeout(1500);
+      // The query makes this a new page load rather than a change of hash.
+      await page.goto(`${url}/ui/index.html?pool=${poolId}#pools/${poolId}`);
+      await it.expect(page.getByText('Live SSE')).toBeVisible();
+    },
+  };
+}
+
+const counted = (waiting: number, wanted: string, limits: string) =>
+  `Demand now: ${wanted} wanted (${waiting} waiting, 0 running) · Limits ${limits}`;
+const poolRead = (poolId: string) => new RegExp(`/api/v1/agent-pools/${poolId}$`);
+const demandRead = (poolId: string) => new RegExp(`/api/v1/agent-pools/${poolId}/demand$`);
+
+it('the demand line follows builds while the pool page stays open', async ({ coordinator: c, actorCalled, page }) => {
+  await actorCalled(administrator).attemptsTo(setup(c.url, c.admin), signIn(c.url, c.admin));
+  const ctd = await signedIn(page, c.url);
+  const poolId = await ctd.pool('Scaled pool', 0, 20);
+  await ctd.openPool(poolId);
+  await it.expect(demandLine(page)).toHaveText(counted(0, '0 workers', '0 to 20'));
+  await page.getByLabel('Display name').fill('Unsaved name');
+  await page.waitForTimeout(500); // the reload that follows the stream opening is not a build's doing
+  const reads: string[] = [];
+  page.on('request', request => {
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith('/api/v1/agent-pools')) reads.push(path);
+  });
+
+  const build = await ctd.startBuild();
+  await ctd.submitWork(build, 'first');
+  await it.expect(demandLine(page)).toHaveText(counted(1, '1 worker', '0 to 20'));
+  await ctd.submitWork(build, 'second');
+  await it.expect(demandLine(page)).toHaveText(counted(2, '2 workers', '0 to 20'));
+  await ctd.abortBuild(build);
+  await it.expect(demandLine(page)).toHaveText(counted(0, '0 workers', '0 to 20'));
+
+  // Build events refresh the count only, and keep what the user is typing.
+  it.expect(reads.filter(path => !path.endsWith('/demand'))).toEqual([]);
+  await it.expect(page.getByLabel('Display name')).toHaveValue('Unsaved name');
+});
+
+it('a failed pool refresh does not leave the old count beside the error', async ({ coordinator: c, actorCalled, page }) => {
+  await actorCalled(administrator).attemptsTo(setup(c.url, c.admin), signIn(c.url, c.admin));
+  const ctd = await signedIn(page, c.url);
+  const poolId = await ctd.pool('Scaled pool', 1, 20);
+  await ctd.openPool(poolId);
+  await it.expect(demandLine(page)).toHaveText(counted(0, '1 worker', '1 to 20'));
+
+  await page.route(poolRead(poolId), route => route.request().method() === 'GET'
+    ? route.fulfill({ status: 503, body: 'Unavailable' }) : route.fallback());
+  await ctd.rename(poolId, 'Renamed elsewhere');
+
+  await it.expect(page.getByRole('alert')).toHaveText('Could not refresh worker pool (HTTP 503).');
+  await it.expect(demandLine(page)).toHaveText('Demand is unavailable right now.');
+});
+
+it('saving limits removes the old count before the pool is read again', async ({ coordinator: c, actorCalled, page }) => {
+  await actorCalled(administrator).attemptsTo(setup(c.url, c.admin), signIn(c.url, c.admin));
+  const ctd = await signedIn(page, c.url);
+  const poolId = await ctd.pool('Scaled pool', 1, 20);
+  await ctd.openPool(poolId);
+  await it.expect(demandLine(page)).toHaveText(counted(0, '1 worker', '1 to 20'));
+
+  let release = () => {};
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route(poolRead(poolId), async route => {
+    if (route.request().method() === 'GET') await held;
+    await route.fallback();
+  });
+  await page.getByLabel('Minimum workers').fill('3');
+  const save = page.getByRole('button', { name: 'Save', exact: true });
+  await save.click();
+  await it.expect(save).toBeEnabled();
+  await it.expect(demandLine(page)).toHaveCount(0);
+
+  release();
+  await it.expect(demandLine(page)).toHaveText(counted(0, '3 workers', '3 to 20'));
+});
+
+it('a slow demand read neither holds the page back nor follows the user to another pool', async ({
+  coordinator: c, actorCalled, page,
+}) => {
+  await actorCalled(administrator).attemptsTo(setup(c.url, c.admin), signIn(c.url, c.admin));
+  const ctd = await signedIn(page, c.url);
+  // Created first, so it has priority and waiting work is counted for it.
+  await ctd.pool('Other pool', 3, 9);
+  const slow = await ctd.pool('Slow pool', 1, 20);
+  let slowReads = 0;
+  let release = () => {};
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let answered = () => {};
+  const late = new Promise<void>(resolve => { answered = resolve; });
+  await page.route(demandRead(slow), async route => {
+    slowReads++;
+    await held;
+    await route.fulfill({ json: { wantedWorkers: 99, waitingPartitions: 99, runningPartitions: 0,
+      minWorkers: 1, maxWorkers: 20 } }).catch(() => {});
+    answered();
+  });
+
+  await ctd.openPool(slow);
+  await it.expect(page.getByRole('heading', { name: 'Edit Pool' })).toBeVisible();
+  await it.expect.poll(() => slowReads).toBe(1);
+  await page.getByRole('button', { name: 'All Worker Pools' }).click();
+  await page.getByRole('row').filter({ hasText: 'Other pool' }).getByRole('button', { name: 'Manage' }).click();
+  await it.expect(demandLine(page)).toHaveText(counted(0, '3 workers', '3 to 9'));
+  release();
+  await late;
+
+  // No read for the pool that was left, however many builds change demand.
+  await ctd.submitWork(await ctd.startBuild(), 'later');
+  await it.expect(demandLine(page)).toHaveText(counted(1, '3 workers', '3 to 9'));
+  it.expect(slowReads).toBe(1);
+});
+
+it('a demand read that never answers is given up', async ({ coordinator: c, actorCalled, page }) => {
+  await actorCalled(administrator).attemptsTo(setup(c.url, c.admin), signIn(c.url, c.admin));
+  const ctd = await signedIn(page, c.url);
+  const poolId = await ctd.pool('Scaled pool', 1, 20);
+  let reads = 0;
+  await page.route(demandRead(poolId), route => { if (++reads > 1) return route.fallback(); });
+  await page.clock.install();
+  await ctd.openPool(poolId);
+  await it.expect.poll(() => reads).toBe(1);
+
+  await page.clock.fastForward(10_000);
+  await it.expect(demandLine(page)).toHaveText('Demand is unavailable right now.');
+  await ctd.submitWork(await ctd.startBuild(), 'after');
+  await page.clock.fastForward(1000);
+  await it.expect(demandLine(page)).toHaveText(counted(1, '1 worker', '1 to 20'));
+});
+
+it.describe('with a worker provider', () => {
+  it.use({ workerProvisioning: true });
+
+  it('saving an on-demand pool sends no limit fields', async ({ coordinator: c, actorCalled, page }) => {
+    await actorCalled(administrator).attemptsTo(setup(c.url, c.admin), signIn(c.url, c.admin), open(c.url, 'pools'));
+    await startPool(page, 'Hosted pool');
+    await page.getByRole('radio', { name: /On demand/ }).check();
+    await page.getByRole('button', { name: /Continue to provider/ }).click();
+    await page.getByRole('combobox', { name: 'Provider', exact: true }).selectOption('fake');
+    await page.getByRole('spinbutton', { name: 'Maximum concurrent workers', exact: true }).fill('3');
+    await page.getByRole('button', { name: 'Create pool', exact: true }).click();
+    await page.getByRole('row').filter({ hasText: 'Hosted pool' }).getByRole('button', { name: 'Manage' }).click();
+
+    await page.getByLabel('Display name').fill('Hosted pool renamed');
+    const sent = page.waitForRequest(request => request.method() === 'PUT');
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    const body = (await sent).postDataJSON();
+    it.expect(body.displayName).toBe('Hosted pool renamed');
+    it.expect(Object.keys(body)).not.toContain('minWorkers');
+    it.expect(Object.keys(body)).not.toContain('maxWorkers');
+    await it.expect(demandLine(page)).toHaveCount(0);
+  });
 });

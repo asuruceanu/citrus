@@ -128,6 +128,14 @@ let poolRefreshInFlight = false;
 let poolRefreshPending = false;
 let poolViewSeq = 0;
 let poolRefreshTimer = null;
+let demandTimer = null;
+// The demand read under way; leaving the pool aborts it.
+let demandRequest = null;
+let demandPending = false;
+let lastDemandReadAt = 0;
+// Each demand read takes the coordinator lock, and busy builds send many events.
+const DEMAND_MIN_INTERVAL_MS = 1000;
+const DEMAND_TIMEOUT_MS = 10000;
 let usageRefreshTimer = null;
 let usageRequest = null;
 let usageRefreshIntervalMs = DEFAULT_USAGE_REFRESH_INTERVAL_MS;
@@ -260,6 +268,7 @@ function changeView(view, poolId = null) {
   }
   if (state.view === 'pools' || view === 'pools') {
     poolViewSeq++;
+    stopDemandRefresh();
     state.selectedPoolId = poolId;
     state.provisioning = null;
     state.poolDetail = null;
@@ -602,6 +611,11 @@ function connectSse() {
     if ((showsPoolData() && changes.some(type => type.startsWith('pool.')))
         || (state.view === 'pools' && changes.some(type => type.startsWith('worker.')))) {
       schedulePoolRefresh();
+    }
+    // Builds change demand without changing the pool: read the count again, not the whole page.
+    if (state.view === 'pools' && changes.some(type => type === 'work.submitted'
+        || type.startsWith('session.') || type.startsWith('partition.'))) {
+      refreshDemand();
     }
   });
 }
@@ -2576,16 +2590,16 @@ async function loadPools() {
         state.provisioning = {saved, binding:draftBinding(catalogue.find(p => p.id === saved.configuration?.providerId), saved)};
       }
       if (hasWorkerLimits(result.pool)) {
-        const demand = await apiGet(poolPath(poolId) + '/demand').catch(err => {
-          if (err.message === 'Unauthorized') throw err;
-          return { unavailable: true };
-        });
-        if (isCurrentDetail()) state.poolDemand = demand;
+        refreshDemand(); // independent: a slow demand read must not hold back the page
       } else {
+        stopDemandRefresh();
         state.poolDemand = null;
       }
     }).catch(err => {
       if (!isCurrentDetail() || err.message === 'Unauthorized') return;
+      stopDemandRefresh();
+      // A count from an earlier read must not stand beside the error.
+      if (hasWorkerLimits(state.poolDetail?.pool)) state.poolDemand = { unavailable: true };
       if (err.status === 404) {
         state.poolDetail = null;
         state.poolDemand = null;
@@ -2609,6 +2623,56 @@ function schedulePoolRefresh() {
     poolRefreshTimer = null;
     loadPools();
   }, 140);
+}
+
+/** Reads the open pool's demand soon: one read at a time, and another one after changes that arrive during it. */
+function refreshDemand() {
+  if (!hasWorkerLimits(state.poolDetail?.pool)) return;
+  if (demandRequest) {
+    demandPending = true;
+    return;
+  }
+  if (demandTimer) return;
+  demandTimer = setTimeout(readDemand, Math.max(0, lastDemandReadAt + DEMAND_MIN_INTERVAL_MS - Date.now()));
+}
+
+async function readDemand() {
+  demandTimer = null;
+  const visit = poolViewSeq;
+  const revision = poolDataRevision;
+  const request = new AbortController();
+  demandRequest = request;
+  lastDemandReadAt = Date.now();
+  const timeout = setTimeout(() => request.abort(), DEMAND_TIMEOUT_MS);
+  let demand;
+  try {
+    demand = await apiGet(poolPath(state.selectedPoolId) + '/demand', request.signal);
+  } catch (err) {
+    demand = err.message === 'Unauthorized' ? null : { unavailable: true };
+  } finally {
+    clearTimeout(timeout);
+  }
+  if (demandRequest !== request) return;
+  demandRequest = null;
+  if (!demand) return;
+  // An answer from before a save is out of date; the reload after the save reads again.
+  if (revision === poolDataRevision && !state.poolMutationInFlight && isCurrentPoolVisit(visit)) {
+    state.poolDemand = demand;
+    renderApp();
+  }
+  if (demandPending) {
+    demandPending = false;
+    refreshDemand();
+  }
+}
+
+function stopDemandRefresh() {
+  clearTimeout(demandTimer);
+  demandTimer = null;
+  demandRequest?.abort();
+  demandRequest = null;
+  demandPending = false;
+  lastDemandReadAt = 0;
 }
 
 const capabilityHint = 'Enter a key or key=value using letters, numbers, periods, underscores, or hyphens.';
@@ -2776,7 +2840,10 @@ function saveAgentPool(e) {
       return;
     }
     const updated = await apiPut(poolPath(poolId), request);
-    if (isCurrent()) state.poolDraft = newPoolDraft(updated);
+    if (isCurrent()) {
+      state.poolDraft = newPoolDraft(updated);
+      state.poolDemand = null; // counted for the limits before this save
+    }
     if (generate) {
       try {
         const key = await apiPost(`${poolPath(poolId)}/keys`);
@@ -4401,6 +4468,7 @@ function stopDashboard() {
   clearTimeout(detailTimer);
   clearTimeout(poolRefreshTimer);
   poolRefreshTimer = null;
+  stopDemandRefresh();
   stopUsageRefresh();
   detailRequestSeq++;
   poolViewSeq++;
