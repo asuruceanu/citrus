@@ -198,17 +198,19 @@ UNIT `PoolDemandCalculatorTest`. Expected: compilation fails because the class i
 
 ```text
 slots(pool)  = pool.maxSlotsPerWorker, or 1 when null
-spare(pool)  = sum of freeSlots over busy workers
-need(pool)   = busyWorkers + max(isolatedWaiting, ceil(max(0, waiting - spare) / slots))
+shared(pool) = waiting work that step 1 placed on a busy worker
+need(pool)   = busyWorkers + max(isolatedWaiting, ceil((waiting - shared) / slots))
 wanted(pool) = clamp(need(pool), min, max)
 
 candidates(work) = pools where CapabilityMatcher.matchesPool(requirements, pool.capabilities)
 growable(work)   = candidates where reported is null
                    or CapabilityMatcher.matches(builtIns(requirements), reported)
 
-sort work by candidates.size(), then sorted requirements, then isolated first
+sort work by candidates.size(), then work held back from some workers first,
+     then sorted requirements, then isolated first
 for each piece of work, take the first that applies:
-  1. a candidate with a worker that accepts it and has a free slot
+  1. a candidate with a worker that accepts it, is not one it is held back from,
+     and has a free slot; busy workers first within a pool
      (isolated work also needs a worker without isolated work); use up that slot
   2. a growable pool with limits where need(pool) with this work added <= max
   3. the first growable pool with limits
@@ -216,7 +218,7 @@ for each piece of work, take the first that applies:
   otherwise count it for no pool
 ```
 
-Step 1 records the slot as used only for placing later work. `spare` is always taken from the input.
+Split-ahead batches are held back from some workers by the lending rule in `canPlace`. Use that same rule here.
 
 - [ ] **Step 4: Run them and see them pass.** UNIT `PoolDemandCalculatorTest`.
 

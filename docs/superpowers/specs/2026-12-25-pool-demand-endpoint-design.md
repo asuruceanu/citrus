@@ -93,18 +93,21 @@ coordinator already stores this, including for workers that have left, so the an
 pool scales to zero. A pool that never had a worker is assumed to match. If no pool passes this check, the
 work counts for no pool, because no new worker could run it.
 
-Place the partitions with the fewest matching pools first, then sort by requirements, so the result does
+Place the partitions with the fewest matching pools first, then those CTD holds back from some workers, then sort by requirements, so the result does
 not depend on map order. Step 3 differs from the usage chart, which ignores pool limits. Without it, work
 above the first pool's maximum would never start workers in the second pool. The usage chart stays as it is.
 
 **The count for a pool:**
 
 ```text
-spare  = free second slots on busy workers
-extra  = max(waiting isolated partitions, ceil(max(0, waiting - spare) / slotsPerWorker))
+shared = waiting partitions that step 2 placed on a free second slot of a busy worker
+extra  = max(waiting isolated partitions, ceil((waiting - shared) / slotsPerWorker))
 wanted = clamp(busyWorkers + extra, minWorkers, maxWorkers)
 ```
 
+- `shared` follows the check in step 2, not the plain number of free slots. CTD holds split-ahead batches back
+  from second slots, so that new workers can take them. Counting those slots as spare would stop the pool from
+  growing for exactly the work that split-ahead created. Within a pool, step 2 fills busy workers first.
 - `busyWorkers` counts each worker once, even with two busy slots. It leaves out workers that are draining:
   they are already leaving, and their work needs no replacement.
 - Starting from `busyWorkers` matters with two slots. Four workers running one partition each must not
