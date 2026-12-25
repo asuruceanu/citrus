@@ -55,6 +55,7 @@ import org.citrusframework.distribution.model.PartitionCompletedPayload;
 import org.citrusframework.distribution.model.PartitionPolicy;
 import org.citrusframework.distribution.model.PartitionRecord;
 import org.citrusframework.distribution.model.PartitionState;
+import org.citrusframework.distribution.model.PoolDemand;
 import org.citrusframework.distribution.model.ReportLocalTestsRequest;
 import org.citrusframework.distribution.model.FailureOutput;
 import org.citrusframework.distribution.model.OutputChunk;
@@ -4475,6 +4476,197 @@ class SessionCoordinatorTest {
                 gated.releaseAppends();
             }
         }
+    }
+
+    @Test
+    void reportsDemandOfAnIndependentPool() {
+        useControlledClock(false);
+        var pool = scalingPool("A", 1, 1, 20);
+        String id = pool.pool().poolId();
+        joinPool("worker", pool, Map.of());
+        String session = newSession(1);
+        for (String work : List.of("one", "two", "three")) {
+            demand(session, work, Map.of());
+        }
+
+        assertThat(poolDemand(pool)).isEqualTo(new PoolDemand(id, 2, 1, 1, 1, 1, 3, 1, 20));
+    }
+
+    @Test
+    void drainingWorkerIsNotCountedAsBusy() {
+        useControlledClock(false);
+        var pool = scalingPool("A", 1, 0, 20);
+        joinPool("worker", pool, Map.of());
+        demand(newSession(1), "running", Map.of());
+        coordinator.drainWorker("worker");
+
+        assertThat(poolDemand(pool)).isEqualTo(new PoolDemand(pool.pool().poolId(), 0, 1, 0, 0, 1, 0, 0, 20));
+    }
+
+    @Test
+    void reconnectedWorkerCountsOnce() {
+        useControlledClock(false);
+        var pool = scalingPool("A", 1, 0, 20);
+        joinPool("worker", pool, Map.of());
+        String session = newSession(1);
+        demand(session, "running", Map.of());
+        connect("reconnected", "worker", pool, false);
+        demand(session, "waiting", Map.of());
+
+        assertThat(poolDemand(pool)).isEqualTo(new PoolDemand(pool.pool().poolId(), 1, 1, 1, 1, 1, 2, 0, 20));
+    }
+
+    @Test
+    void secondSlotCountsAsSpareOnlyWhileItMayTakeWork() {
+        useControlledClock(false);
+        var pool = scalingPool("A", 2, 0, 20);
+        joinPool("worker", pool, Map.of());
+        connect("overflow", "worker", pool, true);
+        String session = newSession(1);
+        submit(session, "running", List.of(), List.of(), false, isolatedUnit("running"));
+        submit(session, "isolated", List.of(), List.of(), false, isolatedUnit("isolated"));
+        assertThat(poolDemand(pool)).as("isolated work needs another worker, not the free slot")
+                .isEqualTo(new PoolDemand(pool.pool().poolId(), 1, 1, 1, 1, 2, 2, 0, 20));
+
+        String other = newSession(1);
+        coordinator.abortSession(session, "stop");
+        assertThat(poolDemand(pool).busyWorkers()).as("a worker still stopping its partition is busy").isEqualTo(1);
+        demand(other, "waiting", Map.of());
+        assertThat(poolDemand(pool).wantedWorkers()).as("the second slot takes no work until the first has stopped").isEqualTo(2);
+    }
+
+    @Test
+    void slotsOfAWorkerWithARevokedKeyAreNotSpare() {
+        useControlledClock(false);
+        var pool = scalingPool("A", 2, 0, 20);
+        joinPool("worker", pool, Map.of());
+        connect("overflow", "worker", pool, true);
+        String session = newSession(1);
+        demand(session, "running", Map.of());
+        coordinator.revokeRegistrationKey(pool.pool().poolId(), pool.generatedKey().metadata().keyId());
+        demand(session, "waiting", Map.of());
+
+        assertThat(poolDemand(pool)).isEqualTo(new PoolDemand(pool.pool().poolId(), 1, 1, 1, 1, 2, 2, 0, 20));
+    }
+
+    @Test
+    void secondSlotIsNotSpareWhenThePoolAllowsOne() {
+        useControlledClock(false);
+        var pool = scalingPool("A", 1, 0, 20);
+        joinPool("worker", pool, Map.of());
+        connect("overflow", "worker", pool, true);
+        String session = newSession(1);
+        demand(session, "running", Map.of());
+        demand(session, "waiting", Map.of());
+
+        assertThat(poolDemand(pool)).isEqualTo(new PoolDemand(pool.pool().poolId(), 1, 1, 1, 1, 1, 2, 0, 20));
+    }
+
+    @Test
+    void abortedBuildLeavesNoWaitingWork() {
+        useControlledClock(false);
+        var pool = scalingPool("A", 1, 1, 20);
+        String session = newSession(1);
+        for (String work : List.of("one", "two", "three")) {
+            demand(session, work, Map.of());
+        }
+        assertThat(poolDemand(pool).wantedWorkers()).isEqualTo(3);
+
+        coordinator.abortSession(session, "stop");
+
+        assertThat(poolDemand(pool)).isEqualTo(new PoolDemand(pool.pool().poolId(), 0, 0, 0, 0, 1, 1, 1, 20));
+    }
+
+    @Test
+    void lostWorkerAndRestartTurnRunningWorkIntoWaitingWork() {
+        useControlledClock(false);
+        var pool = scalingPool("A", 1, 0, 20);
+        var requeued = new PoolDemand(pool.pool().poolId(), 1, 0, 0, 0, 1, 1, 0, 20);
+        joinPool("worker", pool, Map.of());
+        String lost = newSession(1);
+        demand(lost, "lost", Map.of());
+        assertThat(poolDemand(pool).runningPartitions()).isEqualTo(1);
+        coordinator.handleWorkerDisconnect("worker");
+        assertThat(poolDemand(pool)).isEqualTo(requeued);
+        coordinator.abortSession(lost, "done");
+
+        joinPool("worker", pool, Map.of());
+        demand(newSession(1), "interrupted", Map.of());
+        assertThat(poolDemand(pool).runningPartitions()).isEqualTo(1);
+        restart();
+        assertThat(poolDemand(pool)).isEqualTo(requeued);
+    }
+
+    @Test
+    void remembersTheJavaVersionAfterThePoolScalesToZero() {
+        useControlledClock(false);
+        var a = scalingPool("A", 1, 0, 20);
+        var b = scalingPool("B", 1, 0, 20);
+        demand(newSession(1), "work", JDK);
+        assertThat(poolDemand(a).waitingPartitions()).as("a pool without worker history is assumed to match").isEqualTo(1);
+
+        joinPool("old-java", a, Map.of("jdk", "17"));
+        coordinator.handleWorkerDisconnect("old-java");
+        assertThat(poolDemand(a).waitingPartitions()).isZero();
+        assertThat(poolDemand(b).waitingPartitions()).isEqualTo(1);
+
+        restart();
+        assertThat(poolDemand(a).waitingPartitions()).isZero();
+        assertThat(poolDemand(b).waitingPartitions()).isEqualTo(1);
+    }
+
+    @Test
+    void leavesOutBuildsThatSelectedAnOnDemandPool() throws Exception {
+        configureShardPools(1);
+        var pool = scalingPool("Independent", 1, 0, 20);
+        String session = shard("build", "group", "pool", "launcher", RegistrationKeyCrypto.generateSecret().secretKey());
+        demand(session, "work", Map.of());
+        assertThat(partition(session).state()).isEqualTo(PartitionState.PENDING);
+
+        assertThat(poolDemand(pool).waitingPartitions()).isZero();
+        assertThat(poolDemand(pool).wantedWorkers()).isZero();
+    }
+
+    @Test
+    void refusesDemandWithoutLimitsOrForOnDemandPools() throws Exception {
+        configureShardPools(1);
+        var unlimited = coordinator.createAgentPool("Unlimited", Map.of(), true, "");
+
+        assertThatThrownBy(() -> coordinator.poolDemand("pool")).isInstanceOf(JdbcAccountStore.Conflict.class)
+                .hasMessage("On-demand pools start their own workers and have no demand to read");
+        assertThatThrownBy(() -> poolDemand(unlimited)).isInstanceOf(JdbcAccountStore.Conflict.class)
+                .hasMessage("Set minimum and maximum workers on this pool first");
+        assertThat(coordinator.poolDemand("unknown")).isEmpty();
+    }
+
+    private SessionCoordinator.CreatedAgentPool scalingPool(String name, int slots, int min, int max) {
+        return coordinator.createAgentPool(name, Map.of(), 0, slots, new WorkerLimits(min, max), true, "");
+    }
+
+    private Worker joinPool(String name, SessionCoordinator.CreatedAgentPool pool, Map<String, String> caps) {
+        return join(name, pool.pool().poolId(), pool.generatedKey().secretKey(), caps);
+    }
+
+    /** Opens another connection for a worker, either for its second slot or as a reconnect of the first. */
+    private void connect(String connectionId, String workerId, SessionCoordinator.CreatedAgentPool pool, boolean overflow) {
+        var connection = new Worker(connectionId);
+        coordinator.registerWorker(connectionId, new WorkerRegisterPayload(workerId, "host", "5.0", pool.pool().poolId(),
+                pool.generatedKey().secretKey(), Map.of(), null, overflow), connection.received::add);
+    }
+
+    private PoolDemand poolDemand(SessionCoordinator.CreatedAgentPool pool) {
+        return coordinator.poolDemand(pool.pool().poolId()).orElseThrow();
+    }
+
+    /** Replaces the coordinator by a new one that restores its state from the same store. */
+    private void restart() {
+        coordinator.flushWritesForTest();
+        useControlledClock(false);
+        coordinator.restorePendingWork();
+    }
+
+    private static WorkUnitSpec isolatedUnit(String key) {
+        return new WorkUnitSpec(key, key, null, null, Map.of(), 100L, List.of(), true);
     }
 
     private String newSession(int maxRetries) {

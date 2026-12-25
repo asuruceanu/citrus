@@ -30,6 +30,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -60,6 +61,7 @@ import org.citrusframework.distribution.model.PartitionTiming;
 import org.citrusframework.distribution.model.PartitionPolicy;
 import org.citrusframework.distribution.model.PartitionRecord;
 import org.citrusframework.distribution.model.PartitionState;
+import org.citrusframework.distribution.model.PoolDemand;
 import org.citrusframework.distribution.model.RegistrationKeyRecord;
 import org.citrusframework.distribution.model.ReportLocalTestsRequest;
 import org.citrusframework.distribution.model.SessionDetailResponse;
@@ -123,6 +125,11 @@ public final class SessionCoordinator {
     private final Map<String, PartitionRuntime> partitions = new ConcurrentHashMap<>();
     private final Map<String, WorkerConnection> workers = new ConcurrentHashMap<>();
     private final Map<String, List<WorkerConnection>> connectionsByWorker = new HashMap<>();
+    /**
+     * What the newest worker of each independent pool reported about its own runtime, by pool ID. Kept after the
+     * worker leaves, so the pool's demand stays the same when it scales to zero.
+     */
+    private final Map<String, Map<String, String>> reportedByPool = new HashMap<>();
     /** Finished sessions whose rows are being deleted outside the coordinator lock. */
     private final Set<String> deletingSessions = new HashSet<>();
     private long assignmentSequence;
@@ -243,7 +250,9 @@ public final class SessionCoordinator {
     }
 
     synchronized void restorePendingWork() {
+        // Ordered by registration time, so the newest worker of each pool is remembered.
         for (WorkerRecord worker : store.listWorkers()) {
+            rememberReported(worker.poolId() == null ? null : pools.get(worker.poolId()), worker.capabilities());
             if (worker.state() != WorkerState.OFFLINE || worker.activePartitionId() != null
                     || worker.activeTestDisplay() != null || !worker.warnings().isEmpty()) {
                 resetPersistedWorker(worker, WorkerState.OFFLINE);
@@ -1309,6 +1318,74 @@ public final class SessionCoordinator {
                 pool.minWorkers(), pool.maxWorkers());
     }
 
+    /**
+     * How many workers an independent pool needs right now; empty for an unknown pool.
+     *
+     * @throws JdbcAccountStore.Conflict if the pool is on-demand or has no worker limits
+     */
+    synchronized Optional<PoolDemand> poolDemand(String poolId) {
+        AgentPoolRecord requested = pools.get(poolId);
+        if (requested == null) {
+            return Optional.empty();
+        }
+        if (requested.provisioningRevision() != null) {
+            throw new JdbcAccountStore.Conflict("On-demand pools start their own workers and have no demand to read");
+        }
+        if (requested.minWorkers() == null || requested.maxWorkers() == null) {
+            throw new JdbcAccountStore.Conflict("Set minimum and maximum workers on this pool first");
+        }
+        // Waiting work is shared out among all independent pools, so the answer for one needs all of them.
+        long now = now();
+        // Sorted by worker ID, so the result does not depend on map order.
+        var connectedWorkers = new TreeMap<>(connectionsByWorker).values();
+        List<PoolDemandCalculator.Pool> independent = pools.ordered().stream()
+                .filter(pool -> pool.provisioningRevision() == null).map(pool -> demandInput(pool, connectedWorkers, now)).toList();
+        List<PoolDemandCalculator.Waiting> waiting = new ArrayList<>();
+        for (PartitionRuntime partition : partitions.values()) {
+            var session = sessions.get(partition.record.sessionId());
+            if (partition.record.state() == PartitionState.PENDING && session != null && session.selectedPoolId == null) {
+                waiting.add(new PoolDemandCalculator.Waiting(partition.record.requiredCapabilities(), partition.isolated));
+            }
+        }
+        return Optional.of(PoolDemandCalculator.calculate(independent, waiting).get(poolId));
+    }
+
+    private PoolDemandCalculator.Pool demandInput(AgentPoolRecord pool,
+            Collection<List<WorkerConnection>> connectedWorkers, long now) {
+        int running = 0;
+        List<PoolDemandCalculator.Worker> available = new ArrayList<>();
+        for (var connections : connectedWorkers) {
+            if (!displayedWorker(connections).inPool(pool.poolId())) {
+                continue;
+            }
+            running += (int) connections.stream().filter(conn -> conn.activePartitionId != null).count();
+            if (connections.stream().noneMatch(conn -> conn.state == WorkerState.DRAINING)) {
+                available.add(new PoolDemandCalculator.Worker(
+                        connections.stream().anyMatch(SessionCoordinator::slotOccupied), !allowsIsolatedWork(connections),
+                        freeSlots(connections, now),
+                        requirements -> connections.stream().anyMatch(conn -> eligible(conn, requirements, now))));
+            }
+        }
+        return new PoolDemandCalculator.Pool(pool, reportedByPool.get(pool.poolId()), running, available);
+    }
+
+    /** Slots of one worker that could take more work now, counting a reconnected slot once. */
+    private int freeSlots(List<WorkerConnection> connections, long now) {
+        if (connections.stream().noneMatch(conn -> !conn.overflowSlot && available(conn, Map.of(), now))) {
+            return connections.stream().anyMatch(conn -> conn.overflowSlot && available(conn, Map.of(), now)) ? 1 : 0;
+        }
+        // The second slot opens once the free first slot has work, so an idle worker offers both.
+        boolean second = connections.stream().anyMatch(conn -> conn.overflowSlot && eligible(conn, Map.of(), now))
+                && connections.stream().noneMatch(conn -> conn.overflowSlot && slotOccupied(conn));
+        return second ? 2 : 1;
+    }
+
+    private void rememberReported(AgentPoolRecord pool, Map<String, String> capabilities) {
+        if (pool != null && pool.provisioningRevision() == null) {
+            reportedByPool.put(pool.poolId(), CapabilityMatcher.builtIns(capabilities));
+        }
+    }
+
     synchronized CreatedAgentPool createManagedPool(String name, Map<String, String> capabilities, int headroom,
             org.citrusframework.distribution.store.JdbcWorkerReservationStore.Configuration binding) {
         var pool = pools.newPool(name, capabilities, headroom, null, WorkerLimits.NONE, now());
@@ -1443,6 +1520,7 @@ public final class SessionCoordinator {
         if (!pools.delete(poolId)) {
             return false;
         }
+        reportedByPool.remove(poolId);
         long now = now();
         var affected = workersInPool(poolId);
         affected.forEach(conn -> conn.warn(WorkerWarningCode.POOL_DELETED, "Agent pool was deleted",
@@ -1685,6 +1763,7 @@ public final class SessionCoordinator {
             handleWorkerDisconnect(connectionId);
             throw e;
         }
+        rememberReported(pool, conn.capabilities);
         // Capabilities: event batches, and captured output in test events and test log blob uploads.
         Map<String, Object> acknowledgement = pool == null
                 ? Map.of("workerId", workerId, WorkerWsMessage.TEST_EVENTS, true, WorkerWsMessage.TEST_OUTPUT, true)
