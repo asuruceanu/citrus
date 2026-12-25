@@ -32,10 +32,14 @@ public class UuidV4ValidationMatcher implements ValidationMatcher {
 
     @Override
     public void validate(String fieldName, String value, List<String> controlParameters, TestContext context) throws ValidationException {
+        if (value == null) {
+            throwValidationException(fieldName, null);
+        }
+
         try {
             UUID uuid = UUID.fromString(value);
 
-            if (uuid.version() != 4) {
+            if (uuid.version() != 4 || !uuid.toString().equalsIgnoreCase(value)) {
                 throwValidationException(fieldName, value);
             }
         } catch (IllegalArgumentException e) {

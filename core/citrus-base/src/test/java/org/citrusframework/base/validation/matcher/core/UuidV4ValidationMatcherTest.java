@@ -37,6 +37,23 @@ public class UuidV4ValidationMatcherTest extends UnitTestSupport {
     }
 
     @Test
+    public void testValidateUpperCase() {
+        try {
+            matcher.validate("field", "34D68C48-1455-43AC-A0D6-B7B894C7A7D2", null, context);
+        } catch (Exception e) {
+            fail(e);
+        }
+    }
+
+    @Test
+    public void testShortUuidGroups() {
+        assertThatThrownBy(() ->
+                matcher.validate("field", "0-0-4000-8000-0", null, context))
+                .isInstanceOf(ValidationException.class)
+                .hasMessage("UuidV4ValidationMatcher failed for field 'field'. Received value '0-0-4000-8000-0' is not a uuid v4.");
+    }
+
+    @Test
     public void testInvalidUuid() {
         assertThatThrownBy(() ->
                 matcher.validate("field", "34d68c48-1455-43ac-a0d6-b7b894c7a7d2uuidtoolong", null, context))
@@ -50,5 +67,12 @@ public class UuidV4ValidationMatcherTest extends UnitTestSupport {
                 matcher.validate("field", "34be571d-7180-3bcf-bbda-20cffbfae9ed", null, context))
                 .isInstanceOf(ValidationException.class)
                 .hasMessage("UuidV4ValidationMatcher failed for field 'field'. Received value '34be571d-7180-3bcf-bbda-20cffbfae9ed' is not a uuid v4.");
+    }
+
+    @Test
+    public void testValidateNullValue() {
+        assertThatThrownBy(() -> matcher.validate("field", null, null, context))
+                .isInstanceOf(ValidationException.class)
+                .hasMessage("UuidV4ValidationMatcher failed for field 'field'. Received value 'null' is not a uuid v4.");
     }
 }

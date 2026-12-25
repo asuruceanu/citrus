@@ -190,13 +190,12 @@ public class HamcrestValidationMatcher implements ParameterizedValidationMatcher
 
                     if (matcherExpression.contains("(") && matcherExpression.contains(")")) {
                         String nestedMatcherName = matcherExpression.trim().substring(0, matcherExpression.trim().indexOf("("));
-                        String[] nestedMatcherParameter = matcherExpression.trim()
+                        String[] nestedMatcherParameter = determineNestedMatcherParameters(matcherExpression.trim()
                             .substring(
                                 nestedMatcherName.length() + 1,
-                                matcherExpression.trim().length() - 1)
-                            .split(",");
+                                matcherExpression.trim().length() - 1));
 
-                        return (Matcher<?>) matcherMethod.invoke(null, getMatcher(nestedMatcherName, nestedMatcherParameter,context));
+                        return (Matcher<?>) matcherMethod.invoke(null, getMatcher(nestedMatcherName, nestedMatcherParameter, context));
                     }
                 }
             }
@@ -531,15 +530,17 @@ public class HamcrestValidationMatcher implements ParameterizedValidationMatcher
          * </ol>
          * <p/>
          * Please note:
-         * - 'sometext' may contain an escaped quote.
+         * - 'sometext' may contain unescaped or escaped quotes.
          * - 'unquotedtext' must not contain brackets or commas.
          * <p/>
-         * To match quotes, commas, or brackets, you must quote the text. To match a quote, it should be escaped with a backslash.
-         * Therefore, the regex expressions explicitly match the escaped quote -> \\\\'
+         * To match quotes, commas, or brackets, you must quote the text. A quote is only treated as the closing
+         * quote of the block when it is followed by the end of the expression, a comma or a closing bracket.
+         * This way quotes inside the text (e.g. an apostrophe like in 'Chemin de l'Apiculture 5') do not
+         * terminate the quoted block early. A quote may also be escaped with a backslash.
          */
         private static final Pattern TEXT_PARAMETER_PATTERN = Pattern.compile(
-                "(?<quoted1>\\('(?:[^']|\\\\')*[^\\\\]'\\))"
-                + "|(?<quoted2>('(?:[^']|\\\\')*[^\\\\]'))"
+                "(?<quoted1>\\('(?:(?:[^'])|(?:\\\\')|(?:'(?!\\))))*'\\))"
+                + "|(?<quoted2>'(?:(?:[^'])|(?:\\\\')|(?:'(?!$|[,)])))*'(?=$|[,)]))"
                 + "|(?<unquoted>\\(((?:[^']|\\\\')*?)[^\\\\]?\\))"
         );
 

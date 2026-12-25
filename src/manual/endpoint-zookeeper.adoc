@@ -78,6 +78,8 @@ These commands will be sent to the Zookeeper server for execution.
 
 See below all available Zookeeper commands that a Citrus client is able to execute.
 
+NOTE: The legacy Spring XML `zookeeper:info`, `zookeeper:create`, `zookeeper:delete`, `zookeeper:exists`, `zookeeper:get`, `zookeeper:set` and `zookeeper:children` elements are deprecated as of `5.3.0`. Legacy tests still load. Use the plain XML `<zookeeper>` element with the `citrus-spring-xml` module instead. Only the test case elements are deprecated — the `citrus-zookeeper:client` configuration element stays.
+
 [source,plaintext]
 ----
 info: Retrieves the current state of the client connection
@@ -165,14 +167,46 @@ public void testZookeeper() {
               ]]>
             </zookeeper:result>
           </zookeeper:expect>
-        </zookeeper:getData>
+        </zookeeper:get>
 
         <zookeeper:set zookeeper-client="zookeeperClient" path="/${randomString}">
           <zookeeper:data>bar</zookeeper:data>
-        </zookeeper:setData>
+        </zookeeper:set>
     </actions>
   </testcase>
 </spring:beans>
+----
+
+.YAML
+[source,yaml,indent=0,role="secondary"]
+----
+name: ZookeeperNodeTest
+variables:
+  - name: nodeName
+    value: "citrus:randomString(10)"
+actions:
+  - zookeeper:
+      client: zookeeperClient
+      create:
+        path: '/${nodeName}'
+        data: "foo"
+        mode: PERSISTENT
+        acl: OPEN_ACL_UNSAFE
+      validate:
+        - path: $.responseData.path
+          value: '/${nodeName}'
+  - zookeeper:
+      client: zookeeperClient
+      get:
+        path: '/${nodeName}'
+      validate:
+        - path: $.responseData.data
+          value: "foo"
+  - zookeeper:
+      client: zookeeperClient
+      set:
+        path: '/${nodeName}'
+        data: "bar"
 ----
 
 NOTE: We added the Zookeeper specific namespace with prefix *zookeeper:* in the Spring XML application context,

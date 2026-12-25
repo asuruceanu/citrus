@@ -589,6 +589,8 @@ The endpoint has to pick the context to use with the attribute *camel-context* w
 
 Since Citrus 2.4 we introduced some Camel specific test actions that enable easy interaction with Camel routes and the Camel context.
 
+NOTE: The legacy Spring XML `camel:create-routes`, `camel:start-routes`, `camel:stop-routes`, `camel:remove-routes` and `camel:control-bus` elements are deprecated as of `5.3.0`. Legacy tests still load. Use the plain XML `<camel>` element with the `citrus-spring-xml` module instead.
+
 NOTE: In XML the Camel route test actions do follow a specific XML namespace.
 This means you have to add this namespace to the test case when using the actions.
 
@@ -1000,6 +1002,8 @@ $(camel().camelContext(camelContext)
 The Camel controlbus component is a good way to access route statistics and route status information within a Camel context.
 Citrus provides controlbus test actions to easily access the controlbus operations at runtime.
 
+NOTE: The legacy Spring XML `camel:control-bus` element is deprecated as of `5.3.0`. Legacy tests still load. Use the plain XML `<control-bus>` element with the `citrus-spring-xml` module instead.
+
 .Java
 [source,java,indent=0,role="primary"]
 ----
@@ -1164,6 +1168,16 @@ export CITRUS_CAMEL_CLI_LAUNCHER_JAR_PATH=/path/to/camel-launcher.jar
 ----
 
 When configured, Citrus will execute Camel CLI commands as `java -jar <path-to-jar> <command> <args>` instead of using JBang.
+By default, Citrus uses the `java` executable of the running JVM (`<java.home>/bin/java`, `java.exe` on Windows, where `java.home` is the Java system property of the running JVM), falling back to `java` from the `PATH`.
+This makes sure the Camel CLI runs with the same Java version as the test itself, even when `java` is not on the `PATH`.
+To use a different Java executable, set the optional `citrus.camel.cli.launcher.java` system property (or the `CITRUS_CAMEL_CLI_LAUNCHER_JAVA` environment variable):
+
+[source,properties]
+----
+citrus.camel.cli.launcher.java=/path/to/java
+----
+
+A relative path is resolved against the current working directory when Citrus starts, so it stays valid when an integration runs in its own working directory. A bare command name without a directory part (for example `java`) is left unchanged and resolved from the `PATH`.
 
 === Run Camel integrations
 
@@ -2038,6 +2052,9 @@ Settings use the `citrus.camel.cli.*` prefix. The older `citrus.camel.jbang.*` p
 | citrus.camel.cli.launcher.jar.path
 | Path to the Camel Launcher jar file. Required when `citrus.camel.cli.type` is set to `launcher`. Falls back to the `camel.launcher.jar` system property.
 
+| citrus.camel.cli.launcher.java
+| Java executable used to run the Camel Launcher jar. Optional. Defaults to the java executable of the running JVM (`java.home`), falling back to `java` on the `PATH`. Environment variable: `CITRUS_CAMEL_CLI_LAUNCHER_JAVA`.
+
 | citrus.camel.cli.app
 | Camel JBang app name. (default="camel@apache/camel")
 
@@ -2094,6 +2111,9 @@ Settings use the `citrus.camel.cli.*` prefix. The older `citrus.camel.jbang.*` p
 
 | CITRUS_CAMEL_CLI_LAUNCHER_JAR_PATH
 | Path to the Camel Launcher jar file.
+
+| CITRUS_CAMEL_CLI_LAUNCHER_JAVA
+| Java executable used to run the Camel Launcher jar.
 
 | CITRUS_CAMEL_CLI_APP
 | Camel JBang app name.
@@ -2767,6 +2787,332 @@ $(send(camel().endpoint(seda("test")::getRawUri))
 The fluent endpoint DSL in Camel allows to build the endpoint uri.
 The `camel().endpoint(seda("test")::getRawUri)` builds the endpoint uri `seda:test`.
 The endpoint DSL provides all settings and properties that you can set for a Camel endpoint component.
+
+[[camel-kamelet-support]]
+== Camel Kamelet support
+
+link:https://camel.apache.org/camel-kamelets/latest/[Kamelets] are reusable Camel integration building blocks that encapsulate a source, sink, or action pattern and declare their required properties via a JSON Schema definition.
+Citrus provides first-class Kamelet support with three usage styles: inline send/receive endpoints, standalone endpoints, and action Kamelet message processors.
+
+When a Kamelet definition is available on the classpath (e.g. from the `camel-kamelets-catalog` dependency), Citrus validates that all required Kamelet properties are set at build time (fail-fast).
+When the definition is not found (custom or locally defined Kamelets), validation is skipped and a debug message is logged.
+
+=== Kamelet as inline send/receive endpoint
+
+Use `kamelet()` on a `camel().send()` or `camel().receive()` action to target a Kamelet endpoint directly in a test action.
+Pass the Kamelet name and an optional map of parameters.
+
+.Java
+[source,java,indent=0,role="primary"]
+----
+$(camel().send()
+    .kamelet("kafka-sink", Map.of(
+        "topic", "orders",
+        "bootstrapServers", "localhost:9092"))
+    .message()
+    .body("{ \"orderId\": \"ORD-1001\" }"));
+----
+
+The corresponding receive action follows the same pattern:
+
+.Java
+[source,java,indent=0,role="primary"]
+----
+$(camel().receive()
+    .kamelet("kafka-source", Map.of(
+        "topic", "orders",
+        "bootstrapServers", "localhost:9092"))
+    .message()
+    .body("{ \"orderId\": \"ORD-1001\" }"));
+----
+
+For Kamelets without parameters (or with defaults), use the name-only variant:
+
+.Java
+[source,java,indent=0,role="primary"]
+----
+$(camel().send()
+    .kamelet("log-sink")
+    .message()
+    .body("Hello Kamelet!"));
+----
+
+=== Standalone Kamelet endpoint
+
+Use `camel().kamelet()` to build a reusable `CamelEndpoint` backed by a Kamelet URI.
+This is useful when you want to reference the same Kamelet endpoint across multiple test actions.
+
+.Java
+[source,java,indent=0,role="primary"]
+----
+CamelEndpoint kameletEndpoint = camel()
+    .kamelet("kafka-sink")
+    .parameter("topic", "orders")
+    .parameter("bootstrapServers", "localhost:9092")
+    .asEndpoint();
+
+$(send(kameletEndpoint)
+    .message()
+    .body("{ \"orderId\": \"ORD-1001\" }"));
+----
+
+For synchronous (InOut) communication, use `asEndpoint(true)`:
+
+.Java
+[source,java,indent=0,role="primary"]
+----
+CamelEndpoint syncEndpoint = camel()
+    .kamelet("http-sink")
+    .parameter("url", "http://localhost:8080/api")
+    .asEndpoint(true);
+----
+
+=== Action Kamelet as message processor
+
+Action Kamelets transform or enrich messages in a processing pipeline.
+Use `asProcessor()` to get a `KameletProcessor.Builder` that can be passed to the `process()` method on send/receive actions.
+
+.Java
+[source,java,indent=0,role="primary"]
+----
+$(send(camel().endpoint(seda("test")::getRawUri))
+    .process(camel()
+        .kamelet("set-header-action")
+        .parameter("name", "X-Processed")
+        .parameter("value", "true")
+        .asProcessor())
+    .message()
+    .body("Hello Kamelet!"));
+----
+
+The Kamelet processor creates a temporary Camel route under the hood: it routes the message through the Kamelet and removes the temporary route after processing.
+This follows the same disposable-route pattern used by the Camel route processor.
+
+The `KameletProcessor` can also be used in the `CamelMessageProcessors` DSL:
+
+.Java
+[source,java,indent=0,role="primary"]
+----
+$(send(camel().endpoint(seda("test")::getRawUri))
+    .process(processor()
+        .camel()
+        .camelContext(camelContext)
+        .kamelet()
+        .kamelet("insert-field-action")
+        .parameter("name", "source")
+        .parameter("value", "citrus"))
+    .message()
+    .body("{ \"orderId\": \"ORD-1001\" }"));
+----
+
+=== Property validation
+
+When a Kamelet definition is available on the classpath under `kamelets/<name>.kamelet.yaml`, Citrus reads the `spec.definition.required` list and validates that all required properties have been set.
+Missing required properties cause a `CitrusRuntimeException` at build time:
+
+----
+Missing required Kamelet properties for 'kafka-sink': [topic, bootstrapServers]
+----
+
+When the Kamelet definition cannot be found, validation is skipped so that custom or programmatically registered Kamelets work without requiring a YAML definition on the classpath.
+
+=== Using Kamelets in YAML and XML tests
+
+The `camel` action group provides structured `send` and `receive` sub-actions with built-in Kamelet support and fail-fast property validation.
+This avoids the need to craft raw endpoint URIs manually.
+
+.YAML
+[source,yaml,indent=0,role="primary"]
+----
+actions:
+  - camel:
+      send:
+        kamelet:
+          name: "kafka-sink"
+          parameters:
+            topic: orders
+            bootstrapServers: "localhost:9092"
+        message:
+          body:
+            data: '{ "orderId": "ORD-1001" }'
+
+  - camel:
+      receive:
+        kamelet:
+          name: "kafka-source"
+          parameters:
+            topic: orders
+            bootstrapServers: "localhost:9092"
+        timeout: 5000
+        message:
+          body:
+            data: '{ "orderId": "ORD-1001" }'
+----
+
+.XML
+[source,xml,indent=0,role="secondary"]
+----
+<camel>
+  <send>
+    <kamelet name="kafka-sink">
+      <parameter name="topic" value="orders"/>
+      <parameter name="bootstrapServers" value="localhost:9092"/>
+    </kamelet>
+    <message>
+      <body>{ "orderId": "ORD-1001" }</body>
+    </message>
+  </send>
+</camel>
+
+<camel>
+  <receive timeout="5000">
+    <kamelet name="kafka-source">
+      <parameter name="topic" value="orders"/>
+      <parameter name="bootstrapServers" value="localhost:9092"/>
+    </kamelet>
+    <message>
+      <body>{ "orderId": "ORD-1001" }</body>
+    </message>
+  </receive>
+</camel>
+----
+
+You can also use a plain Camel endpoint URI instead of a Kamelet:
+
+.YAML
+[source,yaml,indent=0,role="primary"]
+----
+actions:
+  - camel:
+      send:
+        endpoint: "seda:orders"
+        message:
+          type: JSON
+          body:
+            data: '{ "orderId": "ORD-1001" }'
+          headers:
+            operation: "create"
+----
+
+.XML
+[source,xml,indent=0,role="secondary"]
+----
+<camel>
+  <send endpoint="seda:orders">
+    <message type="JSON">
+      <body>{ "orderId": "ORD-1001" }</body>
+      <header name="operation" value="create"/>
+    </message>
+  </send>
+</camel>
+----
+
+The `camel:` prefix is added automatically to the endpoint URI.
+
+TIP: For dynamic endpoint URIs without the structured Kamelet DSL, you can still use the core `send` and `receive` actions directly with a `camel:kamelet:name?params` endpoint URI.
+
+==== Extracting variables
+
+The `extract` element extracts message header or body values into test variables.
+This works on both `send` and `receive` actions.
+
+.YAML
+[source,yaml,indent=0,role="primary"]
+----
+actions:
+  - camel:
+      receive:
+        endpoint: "seda:orders"
+        message:
+          body:
+            data: '{ "orderId": "ORD-1001" }'
+        extract:
+          header:
+            - name: "operation"
+              variable: "extractedOperation"
+          body:
+            - path: "$.orderId"
+              variable: "extractedOrderId"
+----
+
+.XML
+[source,xml,indent=0,role="secondary"]
+----
+<camel>
+  <receive endpoint="seda:orders">
+    <message>
+      <body>{ "orderId": "ORD-1001" }</body>
+    </message>
+    <extract>
+      <header name="operation" variable="extractedOperation"/>
+      <body path="$.orderId" variable="extractedOrderId"/>
+    </extract>
+  </receive>
+</camel>
+----
+
+==== Validation
+
+The `receive` action supports explicit message validators, header validators, and inline validation expressions via `validate`, `validator`, `validators`, `headerValidator`, and `headerValidators`.
+
+.YAML
+[source,yaml,indent=0,role="primary"]
+----
+actions:
+  - camel:
+      receive:
+        endpoint: "seda:orders"
+        validator: "myJsonValidator"
+        headerValidator: "myHeaderValidator"
+        message:
+          body:
+            data: '{ "orderId": "ORD-1001" }'
+----
+
+.XML
+[source,xml,indent=0,role="secondary"]
+----
+<camel>
+  <receive endpoint="seda:orders" validator="myJsonValidator"
+           header-validator="myHeaderValidator">
+    <message>
+      <body>{ "orderId": "ORD-1001" }</body>
+    </message>
+  </receive>
+</camel>
+----
+
+==== Message selector
+
+Use `select` or `selector` on a `receive` action to selectively consume messages from the endpoint.
+
+.YAML
+[source,yaml,indent=0,role="primary"]
+----
+actions:
+  - camel:
+      receive:
+        endpoint: "seda:orders"
+        select: "operation = 'create'"
+        message:
+          body:
+            data: '{ "orderId": "ORD-1001" }'
+----
+
+.XML
+[source,xml,indent=0,role="secondary"]
+----
+<camel>
+  <receive endpoint="seda:orders">
+    <selector>
+      <element name="operation" value="create"/>
+    </selector>
+    <message>
+      <body>{ "orderId": "ORD-1001" }</body>
+    </message>
+  </receive>
+</camel>
+----
 
 [[camel-processor-support]]
 == Camel processor support

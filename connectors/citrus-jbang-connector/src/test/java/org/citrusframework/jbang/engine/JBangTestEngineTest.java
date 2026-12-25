@@ -16,12 +16,41 @@
 
 package org.citrusframework.jbang.engine;
 
+import java.util.List;
+
 import org.citrusframework.api.main.TestEngine;
 import org.citrusframework.api.main.TestRunConfiguration;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 public class JBangTestEngineTest {
+
+    @Test
+    public void shouldConvertPackageNameToDirectory() {
+        Assertions.assertEquals("com/foo/bar", JBangTestEngine.toDirectory("com.foo.bar"));
+        Assertions.assertEquals("foo", JBangTestEngine.toDirectory("foo"));
+        Assertions.assertEquals("", JBangTestEngine.toDirectory(""));
+    }
+
+    @Test
+    public void shouldNotConvertDirectoryPath() {
+        List<String> paths = List.of(
+                "/home/john.doe/tests",
+                "C:\\Users\\john.doe\\tests",
+                "C:/Users/john.doe/tests",
+                "tests/v1.0",
+                "tests\\v1.0",
+                "my.tests/",
+                "./tests",
+                "../tests",
+                ".",
+                "..",
+                ".hidden");
+
+        for (String path : paths) {
+            Assertions.assertEquals(path, JBangTestEngine.toDirectory(path));
+        }
+    }
 
     @Test
     public void shouldResolveJBangEngine() {

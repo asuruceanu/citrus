@@ -1000,7 +1000,7 @@
     "name": "camel:cli:run",
     "group": "camel:cli",
     "title": "Run",
-    "description": "Runs a Camel integration. Sets test variables {integrationName}:pid and {integrationName}:process.",
+    "description": "Runs a Camel integration. Sets test variables {integrationName}:pid, {integrationName}:process, {integrationName}.port and {integrationName}.url.",
     "propertiesSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",
@@ -1087,6 +1087,11 @@
               "type": "string",
               "title": "Name",
               "description": "The Camel integration name."
+            },
+            "port": {
+              "type": "integer",
+              "title": "Port",
+              "description": "The HTTP port for the Camel integration. Use 0 to let the OS pick a free port. The actual bound port is exposed as test variable {integrationName}.port."
             },
             "source": {
               "type": "string",
@@ -1182,6 +1187,14 @@
       {
         "name": "{integrationName}:process",
         "description": "Process handle reference of the running Camel integration."
+      },
+      {
+        "name": "{integrationName}.port",
+        "description": "The HTTP port the Camel integration is listening on."
+      },
+      {
+        "name": "{integrationName}.url",
+        "description": "The base URL of the Camel integration HTTP server (http://localhost:<port>)."
       }
     ]
   },
@@ -1671,6 +1684,789 @@
       "additionalProperties": false
     }
   },
+  "camel:receive": {
+    "kind": "testAction",
+    "version": "${citrus.version}",
+    "name": "camel:receive",
+    "group": "camel",
+    "module": "citrus-camel",
+    "title": "Receive",
+    "description": "Receive a message from a Camel endpoint or Kamelet.",
+    "propertiesSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "endpoint": {
+          "type": "string",
+          "title": "Endpoint",
+          "description": "Camel endpoint URI."
+        },
+        "extract": {
+          "type": "object",
+          "properties": {
+            "body": {
+              "title": "Body",
+              "description": "Extract elements from the message body into test variables.",
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string",
+                    "title": "Path",
+                    "description": "The path expression to evaluate."
+                  },
+                  "resultType": {
+                    "type": "string",
+                    "title": "ResultType",
+                    "description": "The expression result type. By default the path expression evaluate to String values.With this setting you can force another expression result type.",
+                    "$comment": "group:advanced"
+                  },
+                  "variable": {
+                    "type": "string",
+                    "title": "Variable",
+                    "description": "The test variable name."
+                  }
+                },
+                "required": [
+                  "variable"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "header": {
+              "title": "Header",
+              "description": "Extract elements from the message header into test variables.",
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "title": "Name",
+                    "description": "The name of the message header."
+                  },
+                  "variable": {
+                    "type": "string",
+                    "title": "Variable",
+                    "description": "The test variable name."
+                  }
+                },
+                "required": [
+                  "name",
+                  "variable"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "additionalProperties": false,
+          "title": "Extract",
+          "description": "Extract message content to test variables after the message validation."
+        },
+        "headerValidator": {
+          "type": "string",
+          "title": "HeaderValidator",
+          "description": "Explicit message header validator reference."
+        },
+        "headerValidators": {
+          "type": "string",
+          "title": "HeaderValidators",
+          "description": "Explicit message header validator references (comma-separated)."
+        },
+        "kamelet": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "title": "Name",
+              "description": "The Kamelet name."
+            },
+            "parameters": {
+              "type": "object",
+              "title": "Parameters",
+              "description": "Kamelet parameters as key-value pairs."
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "additionalProperties": false,
+          "title": "Kamelet",
+          "description": "Kamelet endpoint configuration."
+        },
+        "message": {
+          "type": "object",
+          "properties": {
+            "body": {
+              "type": "object",
+              "properties": {
+                "data": {
+                  "type": "string",
+                  "title": "Data",
+                  "description": "The message body content as inline data."
+                },
+                "resource": {},
+                "script": {}
+              },
+              "additionalProperties": false,
+              "anyOf": [
+                {
+                  "oneOf": [
+                    {
+                      "required": [
+                        "data"
+                      ]
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "resource": {
+                          "type": "object",
+                          "properties": {
+                            "charset": {
+                              "type": "string",
+                              "title": "Charset",
+                              "$comment": "group:advanced"
+                            },
+                            "file": {
+                              "type": "string",
+                              "title": "File"
+                            }
+                          },
+                          "additionalProperties": false,
+                          "title": "Resource",
+                          "description": "The message body loaded from a file resource."
+                        }
+                      },
+                      "required": [
+                        "resource"
+                      ]
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "script": {
+                          "type": "object",
+                          "properties": {
+                            "charset": {
+                              "type": "string",
+                              "title": "Charset",
+                              "description": "The charset used to load the file resource.",
+                              "$comment": "group:advanced"
+                            },
+                            "content": {
+                              "type": "string",
+                              "title": "Content",
+                              "description": "The script content as inline data."
+                            },
+                            "file": {
+                              "type": "string",
+                              "title": "File",
+                              "description": "The script content loaded as a file resource."
+                            },
+                            "type": {
+                              "type": "string",
+                              "title": "Type",
+                              "description": "The script type.",
+                              "default": "groovy"
+                            }
+                          },
+                          "additionalProperties": false,
+                          "title": "Script",
+                          "description": "The message body set via script."
+                        }
+                      },
+                      "required": [
+                        "script"
+                      ]
+                    },
+                    {
+                      "not": {
+                        "anyOf": [
+                          {
+                            "required": [
+                              "data"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "resource"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "script"
+                            ]
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "title": "Body",
+              "description": "The message body."
+            },
+            "dataDictionary": {
+              "type": "string",
+              "title": "DataDictionary",
+              "description": "Sets a data dictionary that transforms message content before it is being processed.",
+              "$comment": "group:dictionary"
+            },
+            "expression": {
+              "title": "Expression",
+              "description": "List of path expressions to evaluate on the message content before processing the message.",
+              "$comment": "group:advanced",
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string",
+                    "title": "Path",
+                    "description": "The path expression to evaluate."
+                  },
+                  "value": {
+                    "type": "string",
+                    "title": "Value",
+                    "description": "The expected expression result value."
+                  }
+                },
+                "required": [
+                  "path",
+                  "value"
+                ],
+                "additionalProperties": false,
+                "$comment": "group:advanced"
+              }
+            },
+            "headerIgnoreCase": {
+              "type": "boolean",
+              "title": "HeaderIgnoreCase",
+              "description": "When enabled the header case is not verified.",
+              "$comment": "group:advanced"
+            },
+            "headers": {
+              "title": "Headers",
+              "description": "The message headers.",
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "data": {
+                    "type": "string",
+                    "title": "Data",
+                    "description": "The message header value as inline data."
+                  },
+                  "name": {
+                    "type": "string",
+                    "title": "Name",
+                    "description": "The message header name."
+                  },
+                  "resource": {},
+                  "type": {
+                    "type": "string",
+                    "title": "Type",
+                    "description": "The message header type to create typed message headers.",
+                    "$comment": "group:advanced"
+                  },
+                  "value": {
+                    "type": "string",
+                    "title": "Value",
+                    "description": "The message header value."
+                  }
+                },
+                "additionalProperties": false,
+                "anyOf": [
+                  {
+                    "oneOf": [
+                      {
+                        "required": [
+                          "value"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "resource": {
+                            "type": "object",
+                            "properties": {
+                              "charset": {
+                                "type": "string",
+                                "title": "Charset",
+                                "description": "Optional file resource charset used to read the file content.",
+                                "$comment": "group:advanced"
+                              },
+                              "file": {
+                                "type": "string",
+                                "title": "File",
+                                "description": "The file resource path."
+                              }
+                            },
+                            "required": [
+                              "file"
+                            ],
+                            "additionalProperties": false,
+                            "title": "Resource",
+                            "description": "The header data loaded from a file resource."
+                          }
+                        },
+                        "required": [
+                          "resource"
+                        ]
+                      },
+                      {
+                        "required": [
+                          "data"
+                        ]
+                      },
+                      {
+                        "not": {
+                          "anyOf": [
+                            {
+                              "required": [
+                                "value"
+                              ]
+                            },
+                            {
+                              "required": [
+                                "resource"
+                              ]
+                            },
+                            {
+                              "required": [
+                                "data"
+                              ]
+                            }
+                          ]
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            "name": {
+              "type": "string",
+              "title": "Name",
+              "description": "The message name. Named messages may be referenced in subsequent test steps."
+            },
+            "schema": {
+              "type": "string",
+              "title": "Schema",
+              "description": "The reference to a schema in the bean registry that should be used for validation.",
+              "$comment": "group:schema"
+            },
+            "schemaRepository": {
+              "type": "string",
+              "title": "SchemaRepository",
+              "description": "The schema repository holding the schema.",
+              "$comment": "group:schema"
+            },
+            "schemaValidation": {
+              "type": "boolean",
+              "title": "SchemaValidation",
+              "description": "Enables the schema validation.",
+              "$comment": "group:schema"
+            },
+            "type": {
+              "type": "string",
+              "title": "Type",
+              "description": "The message type. Gives the test action a hint which validators are capable of performing proper message validation for this message.",
+              "$comment": "group:advanced"
+            }
+          },
+          "additionalProperties": false,
+          "title": "Message",
+          "description": "The expected message to receive."
+        },
+        "process": {
+          "title": "Process",
+          "description": "Process the message content when received.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "binary": {
+                "type": "object",
+                "properties": {
+                  "encoding": {
+                    "type": "string",
+                    "title": "Encoding",
+                    "description": "Sets a custom file encoding.",
+                    "$comment": "group:advanced"
+                  }
+                },
+                "additionalProperties": false,
+                "title": "Binary",
+                "description": "Message processor to create binary message content."
+              },
+              "camel": {
+                "type": "object",
+                "properties": {
+                  "camelContext": {
+                    "type": "string",
+                    "title": "CamelContext",
+                    "description": "Camel context used with this processor."
+                  },
+                  "convertBodyTo": {
+                    "type": "object",
+                    "properties": {
+                      "type": {
+                        "type": "string",
+                        "title": "Type",
+                        "description": "Fully qualified class name of the target type."
+                      }
+                    },
+                    "required": [
+                      "type"
+                    ],
+                    "additionalProperties": false,
+                    "title": "ConvertBodyTo",
+                    "description": "Converts message body to given type."
+                  },
+                  "marshal": {
+                    "type": "object",
+                    "title": "Marshal",
+                    "description": "Marshal message content with a Camel data format."
+                  },
+                  "processor": {
+                    "type": "string",
+                    "title": "Processor",
+                    "description": "Camel message processor referenced by its bean name."
+                  },
+                  "transform": {
+                    "type": "object",
+                    "title": "Transform",
+                    "description": "Transform message content with a Camel expression."
+                  },
+                  "unmarshal": {
+                    "type": "object",
+                    "title": "Unmarshal",
+                    "description": "Unmarshal message content with a Camel data format."
+                  }
+                },
+                "additionalProperties": false,
+                "title": "Camel",
+                "description": "Camel message processors using transform capabilities of Apache Camel with supported data formats."
+              },
+              "gzip": {
+                "type": "object",
+                "properties": {
+                  "encoding": {
+                    "type": "string",
+                    "title": "Encoding",
+                    "description": "Sets a custom file encoding.",
+                    "$comment": "group:advanced"
+                  }
+                },
+                "additionalProperties": false,
+                "title": "Gzip",
+                "description": "Gzip message processor transforms content into zipped content."
+              },
+              "json": {
+                "type": "object",
+                "properties": {
+                  "expressions": {
+                    "title": "Expressions",
+                    "description": "List of expressions to evaluate.",
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "path": {
+                          "type": "string",
+                          "title": "Path",
+                          "description": "The path expression to evaluate."
+                        },
+                        "value": {
+                          "type": "string",
+                          "title": "Value",
+                          "description": "The path expression value."
+                        }
+                      },
+                      "required": [
+                        "value"
+                      ],
+                      "additionalProperties": false
+                    }
+                  }
+                },
+                "additionalProperties": false,
+                "title": "Json",
+                "description": "Json message processors."
+              },
+              "xpath": {
+                "type": "object",
+                "properties": {
+                  "expressions": {
+                    "title": "Expressions",
+                    "description": "List of expressions to evaluate.",
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "path": {
+                          "type": "string",
+                          "title": "Path",
+                          "description": "The path expression to evaluate."
+                        },
+                        "value": {
+                          "type": "string",
+                          "title": "Value",
+                          "description": "The path expression value."
+                        }
+                      },
+                      "required": [
+                        "value"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "namespaces": {
+                    "title": "Namespaces",
+                    "description": "List of namespaces that should be used with the expression evaluation.",
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "prefix": {
+                          "type": "string",
+                          "title": "Prefix",
+                          "description": "The namespace prefix."
+                        },
+                        "uri": {
+                          "type": "string",
+                          "title": "Uri",
+                          "description": "The namespace uri."
+                        }
+                      },
+                      "required": [
+                        "prefix",
+                        "uri"
+                      ],
+                      "additionalProperties": false
+                    }
+                  }
+                },
+                "additionalProperties": false,
+                "title": "Xpath",
+                "description": "Xml message processors."
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "select": {
+          "type": "string",
+          "title": "Select",
+          "description": "Message select expression to selectively receive a message."
+        },
+        "selector": {
+          "type": "object",
+          "properties": {
+            "element": {
+              "title": "Element",
+              "description": "List of elements to build the selector expression.",
+              "$comment": "group:advanced",
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "title": "Name",
+                    "description": "Select element key name."
+                  },
+                  "value": {
+                    "type": "string",
+                    "title": "Value",
+                    "description": "Select expression value."
+                  }
+                },
+                "required": [
+                  "name",
+                  "value"
+                ],
+                "additionalProperties": false,
+                "$comment": "group:advanced"
+              }
+            },
+            "value": {
+              "type": "string",
+              "title": "Value",
+              "description": "Selector expression value."
+            }
+          },
+          "additionalProperties": false,
+          "title": "Selector",
+          "description": "Message selector used to selectively receive a message."
+        },
+        "timeout": {
+          "type": "integer",
+          "title": "Timeout",
+          "description": "Receive timeout in milliseconds."
+        },
+        "validate": {
+          "title": "Validate",
+          "description": "Validation expressions evaluated on the message.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "jsonPath": {
+                "title": "JsonPath",
+                "description": "JsonPath validation expression.",
+                "$comment": "group:jsonPath",
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "expression": {
+                      "type": "string",
+                      "title": "Expression",
+                      "description": "The Json path expression to evaluate."
+                    },
+                    "value": {
+                      "type": "string",
+                      "title": "Value",
+                      "description": "The expected result."
+                    }
+                  },
+                  "required": [
+                    "expression",
+                    "value"
+                  ],
+                  "additionalProperties": false,
+                  "$comment": "group:jsonPath"
+                }
+              },
+              "namespace": {
+                "title": "Namespace",
+                "description": "List of expected namespaces.",
+                "$comment": "group:xml",
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "prefix": {
+                      "type": "string",
+                      "title": "Prefix",
+                      "description": "The expected namespace prefix."
+                    },
+                    "value": {
+                      "type": "string",
+                      "title": "Value",
+                      "description": "The expected namespace value."
+                    }
+                  },
+                  "required": [
+                    "prefix",
+                    "value"
+                  ],
+                  "additionalProperties": false,
+                  "$comment": "group:xml"
+                }
+              },
+              "path": {
+                "type": "string",
+                "title": "Path",
+                "description": "Message validation expression."
+              },
+              "resultType": {
+                "type": "string",
+                "title": "ResultType",
+                "description": "Expected expression result type.",
+                "$comment": "group:advanced"
+              },
+              "script": {
+                "type": "object",
+                "properties": {
+                  "charset": {
+                    "type": "string",
+                    "title": "Charset",
+                    "description": "The charset used to load the file resource.",
+                    "$comment": "group:advanced"
+                  },
+                  "content": {
+                    "type": "string",
+                    "title": "Content",
+                    "description": "The script content as inline data."
+                  },
+                  "file": {
+                    "type": "string",
+                    "title": "File",
+                    "description": "The script content loaded as a file resource."
+                  },
+                  "type": {
+                    "type": "string",
+                    "title": "Type",
+                    "description": "The script type.",
+                    "default": "groovy"
+                  }
+                },
+                "additionalProperties": false,
+                "title": "Script",
+                "description": "Script that builds the expected validate value.",
+                "$comment": "group:script"
+              },
+              "value": {
+                "type": "string",
+                "title": "Value",
+                "description": "Expected message validation expression value."
+              },
+              "xpath": {
+                "title": "Xpath",
+                "description": "Xpath validation expression.",
+                "$comment": "group:xml",
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "expression": {
+                      "type": "string",
+                      "title": "Expression",
+                      "description": "The Xpath expression to evaluate."
+                    },
+                    "resultType": {
+                      "type": "string",
+                      "title": "ResultType",
+                      "description": "The expected result type.",
+                      "$comment": "group:advanced"
+                    },
+                    "value": {
+                      "type": "string",
+                      "title": "Value",
+                      "description": "The expected result."
+                    }
+                  },
+                  "required": [
+                    "expression",
+                    "value"
+                  ],
+                  "additionalProperties": false,
+                  "$comment": "group:xml"
+                }
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "validator": {
+          "type": "string",
+          "title": "Validator",
+          "description": "Explicit message validator reference."
+        },
+        "validators": {
+          "type": "string",
+          "title": "Validators",
+          "description": "Explicit message validator references (comma-separated)."
+        }
+      },
+      "additionalProperties": false
+    }
+  },
   "camel:removeRoutes": {
     "kind": "testAction",
     "version": "${citrus.version}",
@@ -1711,6 +2507,579 @@
           "type": "string",
           "title": "Route",
           "description": "The Camel route id to reset statistics for."
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "camel:send": {
+    "kind": "testAction",
+    "version": "${citrus.version}",
+    "name": "camel:send",
+    "group": "camel",
+    "module": "citrus-camel",
+    "title": "Send",
+    "description": "Send a message to a Camel endpoint or Kamelet.",
+    "propertiesSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "endpoint": {
+          "type": "string",
+          "title": "Endpoint",
+          "description": "Camel endpoint URI."
+        },
+        "extract": {
+          "type": "object",
+          "properties": {
+            "body": {
+              "title": "Body",
+              "description": "Extract elements from the message body into test variables.",
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string",
+                    "title": "Path",
+                    "description": "The path expression to evaluate."
+                  },
+                  "resultType": {
+                    "type": "string",
+                    "title": "ResultType",
+                    "description": "The expression result type. By default the path expression evaluate to String values.With this setting you can force another expression result type.",
+                    "$comment": "group:advanced"
+                  },
+                  "variable": {
+                    "type": "string",
+                    "title": "Variable",
+                    "description": "The test variable name."
+                  }
+                },
+                "required": [
+                  "variable"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "header": {
+              "title": "Header",
+              "description": "Extract elements from the message header into test variables.",
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "title": "Name",
+                    "description": "The name of the message header."
+                  },
+                  "variable": {
+                    "type": "string",
+                    "title": "Variable",
+                    "description": "The test variable name."
+                  }
+                },
+                "required": [
+                  "name",
+                  "variable"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "additionalProperties": false,
+          "title": "Extract",
+          "description": "Extract message content to test variables before the message is sent."
+        },
+        "fork": {
+          "type": "boolean",
+          "title": "Fork",
+          "description": "When set the send operation does not block while waiting for the response."
+        },
+        "kamelet": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "title": "Name",
+              "description": "The Kamelet name."
+            },
+            "parameters": {
+              "type": "object",
+              "title": "Parameters",
+              "description": "Kamelet parameters as key-value pairs."
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "additionalProperties": false,
+          "title": "Kamelet",
+          "description": "Kamelet endpoint configuration."
+        },
+        "message": {
+          "type": "object",
+          "properties": {
+            "body": {
+              "type": "object",
+              "properties": {
+                "data": {
+                  "type": "string",
+                  "title": "Data",
+                  "description": "The message body content as inline data."
+                },
+                "resource": {},
+                "script": {}
+              },
+              "additionalProperties": false,
+              "anyOf": [
+                {
+                  "oneOf": [
+                    {
+                      "required": [
+                        "data"
+                      ]
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "resource": {
+                          "type": "object",
+                          "properties": {
+                            "charset": {
+                              "type": "string",
+                              "title": "Charset",
+                              "$comment": "group:advanced"
+                            },
+                            "file": {
+                              "type": "string",
+                              "title": "File"
+                            }
+                          },
+                          "additionalProperties": false,
+                          "title": "Resource",
+                          "description": "The message body loaded from a file resource."
+                        }
+                      },
+                      "required": [
+                        "resource"
+                      ]
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "script": {
+                          "type": "object",
+                          "properties": {
+                            "charset": {
+                              "type": "string",
+                              "title": "Charset",
+                              "description": "The charset used to load the file resource.",
+                              "$comment": "group:advanced"
+                            },
+                            "content": {
+                              "type": "string",
+                              "title": "Content",
+                              "description": "The script content as inline data."
+                            },
+                            "file": {
+                              "type": "string",
+                              "title": "File",
+                              "description": "The script content loaded as a file resource."
+                            },
+                            "type": {
+                              "type": "string",
+                              "title": "Type",
+                              "description": "The script type.",
+                              "default": "groovy"
+                            }
+                          },
+                          "additionalProperties": false,
+                          "title": "Script",
+                          "description": "The message body set via script."
+                        }
+                      },
+                      "required": [
+                        "script"
+                      ]
+                    },
+                    {
+                      "not": {
+                        "anyOf": [
+                          {
+                            "required": [
+                              "data"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "resource"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "script"
+                            ]
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "title": "Body",
+              "description": "The message body."
+            },
+            "dataDictionary": {
+              "type": "string",
+              "title": "DataDictionary",
+              "description": "Sets a data dictionary that transforms message content before it is being processed.",
+              "$comment": "group:dictionary"
+            },
+            "expression": {
+              "title": "Expression",
+              "description": "List of path expressions to evaluate on the message content before processing the message.",
+              "$comment": "group:advanced",
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string",
+                    "title": "Path",
+                    "description": "The path expression to evaluate."
+                  },
+                  "value": {
+                    "type": "string",
+                    "title": "Value",
+                    "description": "The expected expression result value."
+                  }
+                },
+                "required": [
+                  "path",
+                  "value"
+                ],
+                "additionalProperties": false,
+                "$comment": "group:advanced"
+              }
+            },
+            "headerIgnoreCase": {
+              "type": "boolean",
+              "title": "HeaderIgnoreCase",
+              "description": "When enabled the header case is not verified.",
+              "$comment": "group:advanced"
+            },
+            "headers": {
+              "title": "Headers",
+              "description": "The message headers.",
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "data": {
+                    "type": "string",
+                    "title": "Data",
+                    "description": "The message header value as inline data."
+                  },
+                  "name": {
+                    "type": "string",
+                    "title": "Name",
+                    "description": "The message header name."
+                  },
+                  "resource": {},
+                  "type": {
+                    "type": "string",
+                    "title": "Type",
+                    "description": "The message header type to create typed message headers.",
+                    "$comment": "group:advanced"
+                  },
+                  "value": {
+                    "type": "string",
+                    "title": "Value",
+                    "description": "The message header value."
+                  }
+                },
+                "additionalProperties": false,
+                "anyOf": [
+                  {
+                    "oneOf": [
+                      {
+                        "required": [
+                          "value"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "resource": {
+                            "type": "object",
+                            "properties": {
+                              "charset": {
+                                "type": "string",
+                                "title": "Charset",
+                                "description": "Optional file resource charset used to read the file content.",
+                                "$comment": "group:advanced"
+                              },
+                              "file": {
+                                "type": "string",
+                                "title": "File",
+                                "description": "The file resource path."
+                              }
+                            },
+                            "required": [
+                              "file"
+                            ],
+                            "additionalProperties": false,
+                            "title": "Resource",
+                            "description": "The header data loaded from a file resource."
+                          }
+                        },
+                        "required": [
+                          "resource"
+                        ]
+                      },
+                      {
+                        "required": [
+                          "data"
+                        ]
+                      },
+                      {
+                        "not": {
+                          "anyOf": [
+                            {
+                              "required": [
+                                "value"
+                              ]
+                            },
+                            {
+                              "required": [
+                                "resource"
+                              ]
+                            },
+                            {
+                              "required": [
+                                "data"
+                              ]
+                            }
+                          ]
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            "name": {
+              "type": "string",
+              "title": "Name",
+              "description": "The message name. Named messages may be referenced in subsequent test steps."
+            },
+            "schema": {
+              "type": "string",
+              "title": "Schema",
+              "description": "The reference to a schema in the bean registry that should be used for validation.",
+              "$comment": "group:schema"
+            },
+            "schemaRepository": {
+              "type": "string",
+              "title": "SchemaRepository",
+              "description": "The schema repository holding the schema.",
+              "$comment": "group:schema"
+            },
+            "schemaValidation": {
+              "type": "boolean",
+              "title": "SchemaValidation",
+              "description": "Enables the schema validation.",
+              "$comment": "group:schema"
+            },
+            "type": {
+              "type": "string",
+              "title": "Type",
+              "description": "The message type. Gives the test action a hint which validators are capable of performing proper message validation for this message.",
+              "$comment": "group:advanced"
+            }
+          },
+          "additionalProperties": false,
+          "title": "Message",
+          "description": "The message to send."
+        },
+        "process": {
+          "title": "Process",
+          "description": "Process the message content when sent.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "binary": {
+                "type": "object",
+                "properties": {
+                  "encoding": {
+                    "type": "string",
+                    "title": "Encoding",
+                    "description": "Sets a custom file encoding.",
+                    "$comment": "group:advanced"
+                  }
+                },
+                "additionalProperties": false,
+                "title": "Binary",
+                "description": "Message processor to create binary message content."
+              },
+              "camel": {
+                "type": "object",
+                "properties": {
+                  "camelContext": {
+                    "type": "string",
+                    "title": "CamelContext",
+                    "description": "Camel context used with this processor."
+                  },
+                  "convertBodyTo": {
+                    "type": "object",
+                    "properties": {
+                      "type": {
+                        "type": "string",
+                        "title": "Type",
+                        "description": "Fully qualified class name of the target type."
+                      }
+                    },
+                    "required": [
+                      "type"
+                    ],
+                    "additionalProperties": false,
+                    "title": "ConvertBodyTo",
+                    "description": "Converts message body to given type."
+                  },
+                  "marshal": {
+                    "type": "object",
+                    "title": "Marshal",
+                    "description": "Marshal message content with a Camel data format."
+                  },
+                  "processor": {
+                    "type": "string",
+                    "title": "Processor",
+                    "description": "Camel message processor referenced by its bean name."
+                  },
+                  "transform": {
+                    "type": "object",
+                    "title": "Transform",
+                    "description": "Transform message content with a Camel expression."
+                  },
+                  "unmarshal": {
+                    "type": "object",
+                    "title": "Unmarshal",
+                    "description": "Unmarshal message content with a Camel data format."
+                  }
+                },
+                "additionalProperties": false,
+                "title": "Camel",
+                "description": "Camel message processors using transform capabilities of Apache Camel with supported data formats."
+              },
+              "gzip": {
+                "type": "object",
+                "properties": {
+                  "encoding": {
+                    "type": "string",
+                    "title": "Encoding",
+                    "description": "Sets a custom file encoding.",
+                    "$comment": "group:advanced"
+                  }
+                },
+                "additionalProperties": false,
+                "title": "Gzip",
+                "description": "Gzip message processor transforms content into zipped content."
+              },
+              "json": {
+                "type": "object",
+                "properties": {
+                  "expressions": {
+                    "title": "Expressions",
+                    "description": "List of expressions to evaluate.",
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "path": {
+                          "type": "string",
+                          "title": "Path",
+                          "description": "The path expression to evaluate."
+                        },
+                        "value": {
+                          "type": "string",
+                          "title": "Value",
+                          "description": "The path expression value."
+                        }
+                      },
+                      "required": [
+                        "value"
+                      ],
+                      "additionalProperties": false
+                    }
+                  }
+                },
+                "additionalProperties": false,
+                "title": "Json",
+                "description": "Json message processors."
+              },
+              "xpath": {
+                "type": "object",
+                "properties": {
+                  "expressions": {
+                    "title": "Expressions",
+                    "description": "List of expressions to evaluate.",
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "path": {
+                          "type": "string",
+                          "title": "Path",
+                          "description": "The path expression to evaluate."
+                        },
+                        "value": {
+                          "type": "string",
+                          "title": "Value",
+                          "description": "The path expression value."
+                        }
+                      },
+                      "required": [
+                        "value"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "namespaces": {
+                    "title": "Namespaces",
+                    "description": "List of namespaces that should be used with the expression evaluation.",
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "prefix": {
+                          "type": "string",
+                          "title": "Prefix",
+                          "description": "The namespace prefix."
+                        },
+                        "uri": {
+                          "type": "string",
+                          "title": "Uri",
+                          "description": "The namespace uri."
+                        }
+                      },
+                      "required": [
+                        "prefix",
+                        "uri"
+                      ],
+                      "additionalProperties": false
+                    }
+                  }
+                },
+                "additionalProperties": false,
+                "title": "Xpath",
+                "description": "Xml message processors."
+              }
+            },
+            "additionalProperties": false
+          }
         }
       },
       "additionalProperties": false
@@ -6438,6 +7807,11 @@
                           "description": "When enabled the browser runs without a visible window.",
                           "default": false
                         },
+                        "implicitWait": {
+                          "type": "integer",
+                          "title": "ImplicitWait",
+                          "description": "The implicit wait timeout in milliseconds."
+                        },
                         "javaScript": {
                           "type": "boolean",
                           "title": "JavaScript",
@@ -6447,6 +7821,12 @@
                           "type": "string",
                           "title": "Name",
                           "description": "The name of the endpoint."
+                        },
+                        "options": {
+                          "type": "string",
+                          "title": "Options",
+                          "description": "Sets browser specific options as a bean reference.",
+                          "$comment": "group:advanced"
                         },
                         "pageLoadTimeout": {
                           "type": "integer",
@@ -24687,6 +26067,11 @@
           "title": "Alias",
           "description": "Alias for the browser page."
         },
+        "background": {
+          "type": "boolean",
+          "title": "Background",
+          "description": "Open the page without switching to it."
+        },
         "command": {
           "type": "string",
           "title": "Command",
@@ -27735,6 +29120,11 @@
           "title": "Dismiss",
           "description": "Dismisses the alert when true; accepts it when false."
         },
+        "input": {
+          "type": "string",
+          "title": "Input",
+          "description": "Input text sent to an alert prompt before accepting or dismissing."
+        },
         "text": {
           "type": "string",
           "title": "Text",
@@ -27754,14 +29144,8 @@
     "description": "Checks or unchecks a checkbox input element.",
     "propertiesSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
-      "type": "object",
-      "properties": {
-        "checked": {
-          "type": "boolean",
-          "title": "Checked",
-          "description": "Checks the checkbox when true; unchecks it when false."
-        },
-        "element": {
+      "definitions": {
+        "SeleniumElement": {
           "type": "object",
           "properties": {
             "className": {
@@ -27774,6 +29158,11 @@
               "title": "CssSelector",
               "description": "CSS selector for the target element."
             },
+            "direction": {
+              "type": "string",
+              "title": "Direction",
+              "description": "Relative position to the relative-to anchor element: above, below, left, right or near."
+            },
             "id": {
               "type": "string",
               "title": "Id",
@@ -27783,6 +29172,11 @@
               "type": "string",
               "title": "LinkText",
               "description": "Link text selector."
+            },
+            "locator": {
+              "type": "string",
+              "title": "Locator",
+              "description": "Custom Selenium By bean reference."
             },
             "name": {
               "type": "string",
@@ -27810,6 +29204,28 @@
               "title": "Property",
               "description": "Custom element property locator with name/value pair."
             },
+            "relativeTo": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SeleniumElement"
+                },
+                {
+                  "title": "RelativeTo",
+                  "description": "Anchor element selector for relative lookups."
+                }
+              ]
+            },
+            "shadowRoot": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SeleniumElement"
+                },
+                {
+                  "title": "ShadowRoot",
+                  "description": "Shadow root host element selector."
+                }
+              ]
+            },
             "tagName": {
               "type": "string",
               "title": "TagName",
@@ -27822,8 +29238,26 @@
             }
           },
           "additionalProperties": false,
-          "title": "Element",
-          "description": "Checkbox input element to check or uncheck."
+          "description": "Selenium element locator specification."
+        }
+      },
+      "type": "object",
+      "properties": {
+        "checked": {
+          "type": "boolean",
+          "title": "Checked",
+          "description": "Checks the checkbox when true; unchecks it when false."
+        },
+        "element": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SeleniumElement"
+            },
+            {
+              "title": "Element",
+              "description": "Checkbox input element to check or uncheck."
+            }
+          ]
         }
       },
       "additionalProperties": false
@@ -27853,9 +29287,8 @@
     "description": "Clicks an element on the current page.",
     "propertiesSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
-      "type": "object",
-      "properties": {
-        "element": {
+      "definitions": {
+        "SeleniumElement": {
           "type": "object",
           "properties": {
             "className": {
@@ -27868,6 +29301,11 @@
               "title": "CssSelector",
               "description": "CSS selector for the target element."
             },
+            "direction": {
+              "type": "string",
+              "title": "Direction",
+              "description": "Relative position to the relative-to anchor element: above, below, left, right or near."
+            },
             "id": {
               "type": "string",
               "title": "Id",
@@ -27877,6 +29315,11 @@
               "type": "string",
               "title": "LinkText",
               "description": "Link text selector."
+            },
+            "locator": {
+              "type": "string",
+              "title": "Locator",
+              "description": "Custom Selenium By bean reference."
             },
             "name": {
               "type": "string",
@@ -27904,6 +29347,28 @@
               "title": "Property",
               "description": "Custom element property locator with name/value pair."
             },
+            "relativeTo": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SeleniumElement"
+                },
+                {
+                  "title": "RelativeTo",
+                  "description": "Anchor element selector for relative lookups."
+                }
+              ]
+            },
+            "shadowRoot": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SeleniumElement"
+                },
+                {
+                  "title": "ShadowRoot",
+                  "description": "Shadow root host element selector."
+                }
+              ]
+            },
             "tagName": {
               "type": "string",
               "title": "TagName",
@@ -27916,8 +29381,21 @@
             }
           },
           "additionalProperties": false,
-          "title": "Element",
-          "description": "Element to click."
+          "description": "Selenium element locator specification."
+        }
+      },
+      "type": "object",
+      "properties": {
+        "element": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SeleniumElement"
+            },
+            {
+              "title": "Element",
+              "description": "Element to click."
+            }
+          ]
         }
       },
       "additionalProperties": false
@@ -28030,9 +29508,8 @@
     "description": "Double-clicks an element on the current page.",
     "propertiesSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
-      "type": "object",
-      "properties": {
-        "element": {
+      "definitions": {
+        "SeleniumElement": {
           "type": "object",
           "properties": {
             "className": {
@@ -28045,6 +29522,11 @@
               "title": "CssSelector",
               "description": "CSS selector for the target element."
             },
+            "direction": {
+              "type": "string",
+              "title": "Direction",
+              "description": "Relative position to the relative-to anchor element: above, below, left, right or near."
+            },
             "id": {
               "type": "string",
               "title": "Id",
@@ -28054,6 +29536,11 @@
               "type": "string",
               "title": "LinkText",
               "description": "Link text selector."
+            },
+            "locator": {
+              "type": "string",
+              "title": "Locator",
+              "description": "Custom Selenium By bean reference."
             },
             "name": {
               "type": "string",
@@ -28081,6 +29568,28 @@
               "title": "Property",
               "description": "Custom element property locator with name/value pair."
             },
+            "relativeTo": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SeleniumElement"
+                },
+                {
+                  "title": "RelativeTo",
+                  "description": "Anchor element selector for relative lookups."
+                }
+              ]
+            },
+            "shadowRoot": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SeleniumElement"
+                },
+                {
+                  "title": "ShadowRoot",
+                  "description": "Shadow root host element selector."
+                }
+              ]
+            },
             "tagName": {
               "type": "string",
               "title": "TagName",
@@ -28093,8 +29602,21 @@
             }
           },
           "additionalProperties": false,
-          "title": "Element",
-          "description": "Element to double-click."
+          "description": "Selenium element locator specification."
+        }
+      },
+      "type": "object",
+      "properties": {
+        "element": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SeleniumElement"
+            },
+            {
+              "title": "Element",
+              "description": "Element to double-click."
+            }
+          ]
         }
       },
       "additionalProperties": false
@@ -28110,135 +29632,126 @@
     "description": "Drags a source element and drops it onto a target element.",
     "propertiesSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
+      "definitions": {
+        "SeleniumElement": {
+          "type": "object",
+          "properties": {
+            "className": {
+              "type": "string",
+              "title": "ClassName",
+              "description": "HTML class name selector."
+            },
+            "cssSelector": {
+              "type": "string",
+              "title": "CssSelector",
+              "description": "CSS selector for the target element."
+            },
+            "direction": {
+              "type": "string",
+              "title": "Direction",
+              "description": "Relative position to the relative-to anchor element: above, below, left, right or near."
+            },
+            "id": {
+              "type": "string",
+              "title": "Id",
+              "description": "HTML element ID selector."
+            },
+            "linkText": {
+              "type": "string",
+              "title": "LinkText",
+              "description": "Link text selector."
+            },
+            "locator": {
+              "type": "string",
+              "title": "Locator",
+              "description": "Custom Selenium By bean reference."
+            },
+            "name": {
+              "type": "string",
+              "title": "Name",
+              "description": "HTML element name attribute selector."
+            },
+            "partialLinkText": {
+              "type": "string",
+              "title": "PartialLinkText",
+              "description": "Partial link text selector."
+            },
+            "property": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "title": "Name"
+                },
+                "value": {
+                  "type": "string",
+                  "title": "Value"
+                }
+              },
+              "additionalProperties": false,
+              "title": "Property",
+              "description": "Custom element property locator with name/value pair."
+            },
+            "relativeTo": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SeleniumElement"
+                },
+                {
+                  "title": "RelativeTo",
+                  "description": "Anchor element selector for relative lookups."
+                }
+              ]
+            },
+            "shadowRoot": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SeleniumElement"
+                },
+                {
+                  "title": "ShadowRoot",
+                  "description": "Shadow root host element selector."
+                }
+              ]
+            },
+            "tagName": {
+              "type": "string",
+              "title": "TagName",
+              "description": "HTML tag name selector."
+            },
+            "xpath": {
+              "type": "string",
+              "title": "Xpath",
+              "description": "XPath selector for the target element."
+            }
+          },
+          "additionalProperties": false,
+          "description": "Selenium element locator specification."
+        }
+      },
       "type": "object",
       "properties": {
         "element": {
-          "type": "object",
-          "properties": {
-            "className": {
-              "type": "string",
-              "title": "ClassName",
-              "description": "HTML class name selector."
+          "allOf": [
+            {
+              "$ref": "#/definitions/SeleniumElement"
             },
-            "cssSelector": {
-              "type": "string",
-              "title": "CssSelector",
-              "description": "CSS selector for the target element."
-            },
-            "id": {
-              "type": "string",
-              "title": "Id",
-              "description": "HTML element ID selector."
-            },
-            "linkText": {
-              "type": "string",
-              "title": "LinkText",
-              "description": "Link text selector."
-            },
-            "name": {
-              "type": "string",
-              "title": "Name",
-              "description": "HTML element name attribute selector."
-            },
-            "partialLinkText": {
-              "type": "string",
-              "title": "PartialLinkText",
-              "description": "Partial link text selector."
-            },
-            "property": {
-              "type": "object",
-              "properties": {
-                "name": {
-                  "type": "string",
-                  "title": "Name"
-                },
-                "value": {
-                  "type": "string",
-                  "title": "Value"
-                }
-              },
-              "additionalProperties": false,
-              "title": "Property",
-              "description": "Custom element property locator with name/value pair."
-            },
-            "tagName": {
-              "type": "string",
-              "title": "TagName",
-              "description": "HTML tag name selector."
-            },
-            "xpath": {
-              "type": "string",
-              "title": "Xpath",
-              "description": "XPath selector for the target element."
+            {
+              "title": "Element",
+              "description": "Source element to drag."
             }
-          },
-          "additionalProperties": false,
-          "title": "Element",
-          "description": "Source element to drag."
+          ]
         },
         "target": {
-          "type": "object",
-          "properties": {
-            "className": {
-              "type": "string",
-              "title": "ClassName",
-              "description": "HTML class name selector."
+          "allOf": [
+            {
+              "$ref": "#/definitions/SeleniumElement"
             },
-            "cssSelector": {
-              "type": "string",
-              "title": "CssSelector",
-              "description": "CSS selector for the target element."
-            },
-            "id": {
-              "type": "string",
-              "title": "Id",
-              "description": "HTML element ID selector."
-            },
-            "linkText": {
-              "type": "string",
-              "title": "LinkText",
-              "description": "Link text selector."
-            },
-            "name": {
-              "type": "string",
-              "title": "Name",
-              "description": "HTML element name attribute selector."
-            },
-            "partialLinkText": {
-              "type": "string",
-              "title": "PartialLinkText",
-              "description": "Partial link text selector."
-            },
-            "property": {
-              "type": "object",
-              "properties": {
-                "name": {
-                  "type": "string",
-                  "title": "Name"
-                },
-                "value": {
-                  "type": "string",
-                  "title": "Value"
-                }
-              },
-              "additionalProperties": false,
-              "title": "Property",
-              "description": "Custom element property locator with name/value pair."
-            },
-            "tagName": {
-              "type": "string",
-              "title": "TagName",
-              "description": "HTML tag name selector."
-            },
-            "xpath": {
-              "type": "string",
-              "title": "Xpath",
-              "description": "XPath selector for the target element."
+            {
+              "title": "Target",
+              "description": "Target element onto which the source element is dropped."
             }
-          },
-          "additionalProperties": false,
-          "title": "Target",
-          "description": "Target element onto which the source element is dropped."
+          ]
         }
       },
       "additionalProperties": false
@@ -28254,6 +29767,103 @@
     "description": "Selects or deselects options in a dropdown element.",
     "propertiesSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
+      "definitions": {
+        "SeleniumElement": {
+          "type": "object",
+          "properties": {
+            "className": {
+              "type": "string",
+              "title": "ClassName",
+              "description": "HTML class name selector."
+            },
+            "cssSelector": {
+              "type": "string",
+              "title": "CssSelector",
+              "description": "CSS selector for the target element."
+            },
+            "direction": {
+              "type": "string",
+              "title": "Direction",
+              "description": "Relative position to the relative-to anchor element: above, below, left, right or near."
+            },
+            "id": {
+              "type": "string",
+              "title": "Id",
+              "description": "HTML element ID selector."
+            },
+            "linkText": {
+              "type": "string",
+              "title": "LinkText",
+              "description": "Link text selector."
+            },
+            "locator": {
+              "type": "string",
+              "title": "Locator",
+              "description": "Custom Selenium By bean reference."
+            },
+            "name": {
+              "type": "string",
+              "title": "Name",
+              "description": "HTML element name attribute selector."
+            },
+            "partialLinkText": {
+              "type": "string",
+              "title": "PartialLinkText",
+              "description": "Partial link text selector."
+            },
+            "property": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "title": "Name"
+                },
+                "value": {
+                  "type": "string",
+                  "title": "Value"
+                }
+              },
+              "additionalProperties": false,
+              "title": "Property",
+              "description": "Custom element property locator with name/value pair."
+            },
+            "relativeTo": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SeleniumElement"
+                },
+                {
+                  "title": "RelativeTo",
+                  "description": "Anchor element selector for relative lookups."
+                }
+              ]
+            },
+            "shadowRoot": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SeleniumElement"
+                },
+                {
+                  "title": "ShadowRoot",
+                  "description": "Shadow root host element selector."
+                }
+              ]
+            },
+            "tagName": {
+              "type": "string",
+              "title": "TagName",
+              "description": "HTML tag name selector."
+            },
+            "xpath": {
+              "type": "string",
+              "title": "Xpath",
+              "description": "XPath selector for the target element."
+            }
+          },
+          "additionalProperties": false,
+          "description": "Selenium element locator specification."
+        }
+      },
       "type": "object",
       "properties": {
         "by": {
@@ -28275,68 +29885,15 @@
           }
         },
         "element": {
-          "type": "object",
-          "properties": {
-            "className": {
-              "type": "string",
-              "title": "ClassName",
-              "description": "HTML class name selector."
+          "allOf": [
+            {
+              "$ref": "#/definitions/SeleniumElement"
             },
-            "cssSelector": {
-              "type": "string",
-              "title": "CssSelector",
-              "description": "CSS selector for the target element."
-            },
-            "id": {
-              "type": "string",
-              "title": "Id",
-              "description": "HTML element ID selector."
-            },
-            "linkText": {
-              "type": "string",
-              "title": "LinkText",
-              "description": "Link text selector."
-            },
-            "name": {
-              "type": "string",
-              "title": "Name",
-              "description": "HTML element name attribute selector."
-            },
-            "partialLinkText": {
-              "type": "string",
-              "title": "PartialLinkText",
-              "description": "Partial link text selector."
-            },
-            "property": {
-              "type": "object",
-              "properties": {
-                "name": {
-                  "type": "string",
-                  "title": "Name"
-                },
-                "value": {
-                  "type": "string",
-                  "title": "Value"
-                }
-              },
-              "additionalProperties": false,
-              "title": "Property",
-              "description": "Custom element property locator with name/value pair."
-            },
-            "tagName": {
-              "type": "string",
-              "title": "TagName",
-              "description": "HTML tag name selector."
-            },
-            "xpath": {
-              "type": "string",
-              "title": "Xpath",
-              "description": "XPath selector for the target element."
+            {
+              "title": "Element",
+              "description": "Dropdown element whose options are changed."
             }
-          },
-          "additionalProperties": false,
-          "title": "Element",
-          "description": "Dropdown element whose options are changed."
+          ]
         },
         "option": {
           "type": "string",
@@ -28365,19 +29922,8 @@
     "description": "Extracts a page or element value into a test variable.",
     "propertiesSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
-      "type": "object",
-      "properties": {
-        "attribute": {
-          "type": "string",
-          "title": "Attribute",
-          "description": "Element attribute to extract when value is attribute."
-        },
-        "cssProperty": {
-          "type": "string",
-          "title": "CssProperty",
-          "description": "CSS property to extract when value is css-value."
-        },
-        "element": {
+      "definitions": {
+        "SeleniumElement": {
           "type": "object",
           "properties": {
             "className": {
@@ -28390,6 +29936,11 @@
               "title": "CssSelector",
               "description": "CSS selector for the target element."
             },
+            "direction": {
+              "type": "string",
+              "title": "Direction",
+              "description": "Relative position to the relative-to anchor element: above, below, left, right or near."
+            },
             "id": {
               "type": "string",
               "title": "Id",
@@ -28399,6 +29950,11 @@
               "type": "string",
               "title": "LinkText",
               "description": "Link text selector."
+            },
+            "locator": {
+              "type": "string",
+              "title": "Locator",
+              "description": "Custom Selenium By bean reference."
             },
             "name": {
               "type": "string",
@@ -28426,6 +29982,28 @@
               "title": "Property",
               "description": "Custom element property locator with name/value pair."
             },
+            "relativeTo": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SeleniumElement"
+                },
+                {
+                  "title": "RelativeTo",
+                  "description": "Anchor element selector for relative lookups."
+                }
+              ]
+            },
+            "shadowRoot": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SeleniumElement"
+                },
+                {
+                  "title": "ShadowRoot",
+                  "description": "Shadow root host element selector."
+                }
+              ]
+            },
             "tagName": {
               "type": "string",
               "title": "TagName",
@@ -28438,8 +30016,31 @@
             }
           },
           "additionalProperties": false,
-          "title": "Element",
-          "description": "Element from which the value is extracted."
+          "description": "Selenium element locator specification."
+        }
+      },
+      "type": "object",
+      "properties": {
+        "attribute": {
+          "type": "string",
+          "title": "Attribute",
+          "description": "Element attribute to extract when value is attribute."
+        },
+        "cssProperty": {
+          "type": "string",
+          "title": "CssProperty",
+          "description": "CSS property to extract when value is css-value."
+        },
+        "element": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SeleniumElement"
+            },
+            {
+              "title": "Element",
+              "description": "Element from which the value is extracted."
+            }
+          ]
         },
         "value": {
           "type": "string",
@@ -28510,9 +30111,8 @@
     "description": "Finds an element on the current page and validates its expected properties.",
     "propertiesSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
-      "type": "object",
-      "properties": {
-        "element": {
+      "definitions": {
+        "SeleniumElement": {
           "type": "object",
           "properties": {
             "className": {
@@ -28525,6 +30125,11 @@
               "title": "CssSelector",
               "description": "CSS selector for the target element."
             },
+            "direction": {
+              "type": "string",
+              "title": "Direction",
+              "description": "Relative position to the relative-to anchor element: above, below, left, right or near."
+            },
             "id": {
               "type": "string",
               "title": "Id",
@@ -28534,6 +30139,11 @@
               "type": "string",
               "title": "LinkText",
               "description": "Link text selector."
+            },
+            "locator": {
+              "type": "string",
+              "title": "Locator",
+              "description": "Custom Selenium By bean reference."
             },
             "name": {
               "type": "string",
@@ -28561,6 +30171,28 @@
               "title": "Property",
               "description": "Custom element property locator with name/value pair."
             },
+            "relativeTo": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SeleniumElement"
+                },
+                {
+                  "title": "RelativeTo",
+                  "description": "Anchor element selector for relative lookups."
+                }
+              ]
+            },
+            "shadowRoot": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SeleniumElement"
+                },
+                {
+                  "title": "ShadowRoot",
+                  "description": "Shadow root host element selector."
+                }
+              ]
+            },
             "tagName": {
               "type": "string",
               "title": "TagName",
@@ -28573,8 +30205,21 @@
             }
           },
           "additionalProperties": false,
-          "title": "Element",
-          "description": "Element selector used to locate the element on the current page."
+          "description": "Selenium element locator specification."
+        }
+      },
+      "type": "object",
+      "properties": {
+        "element": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SeleniumElement"
+            },
+            {
+              "title": "Element",
+              "description": "Element selector used to locate the element on the current page."
+            }
+          ]
         },
         "validate": {
           "type": "object",
@@ -28676,14 +30321,8 @@
     "description": "Switches browser focus to a frame, parent frame, or default content.",
     "propertiesSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
-      "type": "object",
-      "properties": {
-        "default": {
-          "type": "boolean",
-          "title": "Default",
-          "description": "Switches focus to the top-level page content when true."
-        },
-        "element": {
+      "definitions": {
+        "SeleniumElement": {
           "type": "object",
           "properties": {
             "className": {
@@ -28696,6 +30335,11 @@
               "title": "CssSelector",
               "description": "CSS selector for the target element."
             },
+            "direction": {
+              "type": "string",
+              "title": "Direction",
+              "description": "Relative position to the relative-to anchor element: above, below, left, right or near."
+            },
             "id": {
               "type": "string",
               "title": "Id",
@@ -28705,6 +30349,11 @@
               "type": "string",
               "title": "LinkText",
               "description": "Link text selector."
+            },
+            "locator": {
+              "type": "string",
+              "title": "Locator",
+              "description": "Custom Selenium By bean reference."
             },
             "name": {
               "type": "string",
@@ -28732,6 +30381,28 @@
               "title": "Property",
               "description": "Custom element property locator with name/value pair."
             },
+            "relativeTo": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SeleniumElement"
+                },
+                {
+                  "title": "RelativeTo",
+                  "description": "Anchor element selector for relative lookups."
+                }
+              ]
+            },
+            "shadowRoot": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SeleniumElement"
+                },
+                {
+                  "title": "ShadowRoot",
+                  "description": "Shadow root host element selector."
+                }
+              ]
+            },
             "tagName": {
               "type": "string",
               "title": "TagName",
@@ -28744,8 +30415,26 @@
             }
           },
           "additionalProperties": false,
-          "title": "Element",
-          "description": "Frame element to switch to."
+          "description": "Selenium element locator specification."
+        }
+      },
+      "type": "object",
+      "properties": {
+        "default": {
+          "type": "boolean",
+          "title": "Default",
+          "description": "Switches focus to the top-level page content when true."
+        },
+        "element": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SeleniumElement"
+            },
+            {
+              "title": "Element",
+              "description": "Frame element to switch to."
+            }
+          ]
         },
         "index": {
           "type": "integer",
@@ -28797,9 +30486,8 @@
     "description": "Moves the mouse pointer over an element.",
     "propertiesSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
-      "type": "object",
-      "properties": {
-        "element": {
+      "definitions": {
+        "SeleniumElement": {
           "type": "object",
           "properties": {
             "className": {
@@ -28812,6 +30500,11 @@
               "title": "CssSelector",
               "description": "CSS selector for the target element."
             },
+            "direction": {
+              "type": "string",
+              "title": "Direction",
+              "description": "Relative position to the relative-to anchor element: above, below, left, right or near."
+            },
             "id": {
               "type": "string",
               "title": "Id",
@@ -28821,6 +30514,11 @@
               "type": "string",
               "title": "LinkText",
               "description": "Link text selector."
+            },
+            "locator": {
+              "type": "string",
+              "title": "Locator",
+              "description": "Custom Selenium By bean reference."
             },
             "name": {
               "type": "string",
@@ -28848,6 +30546,28 @@
               "title": "Property",
               "description": "Custom element property locator with name/value pair."
             },
+            "relativeTo": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SeleniumElement"
+                },
+                {
+                  "title": "RelativeTo",
+                  "description": "Anchor element selector for relative lookups."
+                }
+              ]
+            },
+            "shadowRoot": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SeleniumElement"
+                },
+                {
+                  "title": "ShadowRoot",
+                  "description": "Shadow root host element selector."
+                }
+              ]
+            },
             "tagName": {
               "type": "string",
               "title": "TagName",
@@ -28860,8 +30580,21 @@
             }
           },
           "additionalProperties": false,
-          "title": "Element",
-          "description": "Element over which the mouse pointer is moved."
+          "description": "Selenium element locator specification."
+        }
+      },
+      "type": "object",
+      "properties": {
+        "element": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SeleniumElement"
+            },
+            {
+              "title": "Element",
+              "description": "Element over which the mouse pointer is moved."
+            }
+          ]
         }
       },
       "additionalProperties": false
@@ -28957,6 +30690,11 @@
           "title": "Name",
           "description": "Name to assign to the newly opened browser window."
         },
+        "type": {
+          "type": "string",
+          "title": "Type",
+          "description": "Type of browsing context to open: tab or window."
+        },
         "window": {
           "type": "string",
           "title": "Window",
@@ -29030,9 +30768,8 @@
     "description": "Presses a key or key combination on an element or the focused element.",
     "propertiesSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
-      "type": "object",
-      "properties": {
-        "element": {
+      "definitions": {
+        "SeleniumElement": {
           "type": "object",
           "properties": {
             "className": {
@@ -29045,6 +30782,11 @@
               "title": "CssSelector",
               "description": "CSS selector for the target element."
             },
+            "direction": {
+              "type": "string",
+              "title": "Direction",
+              "description": "Relative position to the relative-to anchor element: above, below, left, right or near."
+            },
             "id": {
               "type": "string",
               "title": "Id",
@@ -29054,6 +30796,11 @@
               "type": "string",
               "title": "LinkText",
               "description": "Link text selector."
+            },
+            "locator": {
+              "type": "string",
+              "title": "Locator",
+              "description": "Custom Selenium By bean reference."
             },
             "name": {
               "type": "string",
@@ -29081,6 +30828,28 @@
               "title": "Property",
               "description": "Custom element property locator with name/value pair."
             },
+            "relativeTo": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SeleniumElement"
+                },
+                {
+                  "title": "RelativeTo",
+                  "description": "Anchor element selector for relative lookups."
+                }
+              ]
+            },
+            "shadowRoot": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SeleniumElement"
+                },
+                {
+                  "title": "ShadowRoot",
+                  "description": "Shadow root host element selector."
+                }
+              ]
+            },
             "tagName": {
               "type": "string",
               "title": "TagName",
@@ -29093,8 +30862,21 @@
             }
           },
           "additionalProperties": false,
-          "title": "Element",
-          "description": "Optional target element that receives the key press. Defaults to the focused element."
+          "description": "Selenium element locator specification."
+        }
+      },
+      "type": "object",
+      "properties": {
+        "element": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SeleniumElement"
+            },
+            {
+              "title": "Element",
+              "description": "Optional target element that receives the key press. Defaults to the focused element."
+            }
+          ]
         },
         "keys": {
           "type": "string",
@@ -29115,9 +30897,8 @@
     "description": "Performs a right-click on an element to open its context menu.",
     "propertiesSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
-      "type": "object",
-      "properties": {
-        "element": {
+      "definitions": {
+        "SeleniumElement": {
           "type": "object",
           "properties": {
             "className": {
@@ -29130,6 +30911,11 @@
               "title": "CssSelector",
               "description": "CSS selector for the target element."
             },
+            "direction": {
+              "type": "string",
+              "title": "Direction",
+              "description": "Relative position to the relative-to anchor element: above, below, left, right or near."
+            },
             "id": {
               "type": "string",
               "title": "Id",
@@ -29139,6 +30925,11 @@
               "type": "string",
               "title": "LinkText",
               "description": "Link text selector."
+            },
+            "locator": {
+              "type": "string",
+              "title": "Locator",
+              "description": "Custom Selenium By bean reference."
             },
             "name": {
               "type": "string",
@@ -29166,6 +30957,28 @@
               "title": "Property",
               "description": "Custom element property locator with name/value pair."
             },
+            "relativeTo": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SeleniumElement"
+                },
+                {
+                  "title": "RelativeTo",
+                  "description": "Anchor element selector for relative lookups."
+                }
+              ]
+            },
+            "shadowRoot": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SeleniumElement"
+                },
+                {
+                  "title": "ShadowRoot",
+                  "description": "Shadow root host element selector."
+                }
+              ]
+            },
             "tagName": {
               "type": "string",
               "title": "TagName",
@@ -29178,8 +30991,21 @@
             }
           },
           "additionalProperties": false,
-          "title": "Element",
-          "description": "Target element to right-click, identified by selector or property."
+          "description": "Selenium element locator specification."
+        }
+      },
+      "type": "object",
+      "properties": {
+        "element": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SeleniumElement"
+            },
+            {
+              "title": "Element",
+              "description": "Target element to right-click, identified by selector or property."
+            }
+          ]
         }
       },
       "additionalProperties": false
@@ -29216,9 +31042,8 @@
     "description": "Sets the value of an input element.",
     "propertiesSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
-      "type": "object",
-      "properties": {
-        "element": {
+      "definitions": {
+        "SeleniumElement": {
           "type": "object",
           "properties": {
             "className": {
@@ -29231,6 +31056,11 @@
               "title": "CssSelector",
               "description": "CSS selector for the target element."
             },
+            "direction": {
+              "type": "string",
+              "title": "Direction",
+              "description": "Relative position to the relative-to anchor element: above, below, left, right or near."
+            },
             "id": {
               "type": "string",
               "title": "Id",
@@ -29240,6 +31070,11 @@
               "type": "string",
               "title": "LinkText",
               "description": "Link text selector."
+            },
+            "locator": {
+              "type": "string",
+              "title": "Locator",
+              "description": "Custom Selenium By bean reference."
             },
             "name": {
               "type": "string",
@@ -29267,6 +31102,28 @@
               "title": "Property",
               "description": "Custom element property locator with name/value pair."
             },
+            "relativeTo": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SeleniumElement"
+                },
+                {
+                  "title": "RelativeTo",
+                  "description": "Anchor element selector for relative lookups."
+                }
+              ]
+            },
+            "shadowRoot": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SeleniumElement"
+                },
+                {
+                  "title": "ShadowRoot",
+                  "description": "Shadow root host element selector."
+                }
+              ]
+            },
             "tagName": {
               "type": "string",
               "title": "TagName",
@@ -29279,8 +31136,21 @@
             }
           },
           "additionalProperties": false,
-          "title": "Element",
-          "description": "Target input element, identified by selector or property."
+          "description": "Selenium element locator specification."
+        }
+      },
+      "type": "object",
+      "properties": {
+        "element": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SeleniumElement"
+            },
+            {
+              "title": "Element",
+              "description": "Target input element, identified by selector or property."
+            }
+          ]
         },
         "value": {
           "type": "string",
@@ -29395,24 +31265,8 @@
     "description": "Verifies the current page URL, title, or element state and values.",
     "propertiesSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
-      "type": "object",
-      "properties": {
-        "attribute": {
-          "type": "string",
-          "title": "Attribute",
-          "description": "Name of the element attribute to verify."
-        },
-        "check": {
-          "type": "string",
-          "title": "Check",
-          "description": "Value or condition to verify, such as displayed, enabled, selected, or the expected text."
-        },
-        "cssProperty": {
-          "type": "string",
-          "title": "CssProperty",
-          "description": "Name of the CSS property to verify."
-        },
-        "element": {
+      "definitions": {
+        "SeleniumElement": {
           "type": "object",
           "properties": {
             "className": {
@@ -29425,6 +31279,11 @@
               "title": "CssSelector",
               "description": "CSS selector for the target element."
             },
+            "direction": {
+              "type": "string",
+              "title": "Direction",
+              "description": "Relative position to the relative-to anchor element: above, below, left, right or near."
+            },
             "id": {
               "type": "string",
               "title": "Id",
@@ -29434,6 +31293,11 @@
               "type": "string",
               "title": "LinkText",
               "description": "Link text selector."
+            },
+            "locator": {
+              "type": "string",
+              "title": "Locator",
+              "description": "Custom Selenium By bean reference."
             },
             "name": {
               "type": "string",
@@ -29461,6 +31325,28 @@
               "title": "Property",
               "description": "Custom element property locator with name/value pair."
             },
+            "relativeTo": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SeleniumElement"
+                },
+                {
+                  "title": "RelativeTo",
+                  "description": "Anchor element selector for relative lookups."
+                }
+              ]
+            },
+            "shadowRoot": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SeleniumElement"
+                },
+                {
+                  "title": "ShadowRoot",
+                  "description": "Shadow root host element selector."
+                }
+              ]
+            },
             "tagName": {
               "type": "string",
               "title": "TagName",
@@ -29473,8 +31359,36 @@
             }
           },
           "additionalProperties": false,
-          "title": "Element",
-          "description": "Target element to verify, identified by selector or property."
+          "description": "Selenium element locator specification."
+        }
+      },
+      "type": "object",
+      "properties": {
+        "attribute": {
+          "type": "string",
+          "title": "Attribute",
+          "description": "Name of the element attribute to verify."
+        },
+        "check": {
+          "type": "string",
+          "title": "Check",
+          "description": "Value or condition to verify, such as displayed, enabled, selected, or the expected text."
+        },
+        "cssProperty": {
+          "type": "string",
+          "title": "CssProperty",
+          "description": "Name of the CSS property to verify."
+        },
+        "element": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SeleniumElement"
+            },
+            {
+              "title": "Element",
+              "description": "Target element to verify, identified by selector or property."
+            }
+          ]
         },
         "expected": {
           "type": "string",
@@ -29495,14 +31409,8 @@
     "description": "Waits until an element or page satisfies the specified condition.",
     "propertiesSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
-      "type": "object",
-      "properties": {
-        "condition": {
-          "type": "string",
-          "title": "Condition",
-          "description": "Condition to wait for, such as visible, hidden, or a custom page condition."
-        },
-        "element": {
+      "definitions": {
+        "SeleniumElement": {
           "type": "object",
           "properties": {
             "className": {
@@ -29515,6 +31423,11 @@
               "title": "CssSelector",
               "description": "CSS selector for the target element."
             },
+            "direction": {
+              "type": "string",
+              "title": "Direction",
+              "description": "Relative position to the relative-to anchor element: above, below, left, right or near."
+            },
             "id": {
               "type": "string",
               "title": "Id",
@@ -29524,6 +31437,11 @@
               "type": "string",
               "title": "LinkText",
               "description": "Link text selector."
+            },
+            "locator": {
+              "type": "string",
+              "title": "Locator",
+              "description": "Custom Selenium By bean reference."
             },
             "name": {
               "type": "string",
@@ -29551,6 +31469,28 @@
               "title": "Property",
               "description": "Custom element property locator with name/value pair."
             },
+            "relativeTo": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SeleniumElement"
+                },
+                {
+                  "title": "RelativeTo",
+                  "description": "Anchor element selector for relative lookups."
+                }
+              ]
+            },
+            "shadowRoot": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/SeleniumElement"
+                },
+                {
+                  "title": "ShadowRoot",
+                  "description": "Shadow root host element selector."
+                }
+              ]
+            },
             "tagName": {
               "type": "string",
               "title": "TagName",
@@ -29563,8 +31503,26 @@
             }
           },
           "additionalProperties": false,
-          "title": "Element",
-          "description": "Target element to wait for, identified by selector or property."
+          "description": "Selenium element locator specification."
+        }
+      },
+      "type": "object",
+      "properties": {
+        "condition": {
+          "type": "string",
+          "title": "Condition",
+          "description": "Condition to wait for, such as visible, hidden, or a custom page condition."
+        },
+        "element": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SeleniumElement"
+            },
+            {
+              "title": "Element",
+              "description": "Target element to wait for, identified by selector or property."
+            }
+          ]
         },
         "expected": {
           "type": "string",
