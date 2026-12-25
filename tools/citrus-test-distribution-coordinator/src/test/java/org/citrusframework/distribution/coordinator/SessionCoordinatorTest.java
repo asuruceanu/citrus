@@ -4704,6 +4704,25 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void raisingTheMinimumLetsAnEmptyPoolLearnItsNewJavaVersion() {
+        useControlledClock(false);
+        var pool = scalingPool("A", 1, 0, 20);
+        String id = pool.pool().poolId();
+        joinPool("old-java", pool, Map.of("jdk", "17"));
+        coordinator.handleWorkerDisconnect("old-java");
+        demand(newSession(1), "work", JDK);
+        assertThat(poolDemand(pool).wantedWorkers()).as("the last worker could not run the work").isZero();
+
+        coordinator.updateAgentPool(id, "A", Map.of(), 0, false, null, limits -> new WorkerLimits(1, 20));
+        assertThat(poolDemand(pool).wantedWorkers()).isEqualTo(1);
+        joinPool("new-java", pool, Map.of("jdk", "21"));
+        coordinator.handleWorkerDisconnect("new-java");
+        coordinator.updateAgentPool(id, "A", Map.of(), 0, false, null, limits -> new WorkerLimits(0, 20));
+
+        assertThat(poolDemand(pool)).isEqualTo(new PoolDemand(id, 1, 0, 0, 0, 1, 1, 0, 20));
+    }
+
+    @Test
     void leavesOutBuildsThatSelectedAnOnDemandPool() throws Exception {
         configureShardPools(1);
         var pool = scalingPool("Independent", 1, 0, 20);

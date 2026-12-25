@@ -64,7 +64,7 @@ The user chose the endpoint for independent pools, without a Kubernetes provider
 | `403` | The key is not for this pool, or the pool no longer exists. |
 | `404` | A signed-in user asks for a pool that does not exist. |
 | `409` | The pool is on-demand, or has no limits. The message says which. |
-| `503` | The database is unavailable; no count. |
+| `503` | The database is busy; no count. Any other failure, such as a stopped database, gives `500`, also without a count. |
 
 An error never carries a count, so a caller cannot mistake it for "zero workers". Responses are sent with
 `Cache-Control: no-store`.
@@ -230,6 +230,7 @@ triggers:
   the autoscaler may add, up to its limit of 100, or keep a minimum above zero. Headroom has no effect on a
   module's first run, on builds with a fixed partition size, or with the `AVAILABLE_WORKERS` policy. It adds
   up across matching pools and across the shards of a run group.
+- **Stopping a pod that has just started.** Set `shareProcessNamespace: true`, or the worker can miss the signal.
 - **Startup time.** The build's session timeout (10 minutes by default) covers waiting and running
   together. New workers must join, and the work must finish, within it.
 - **Gaps between modules.** The count can drop briefly. Keep the autoscaler's scale-down delay at a few minutes.
@@ -270,7 +271,10 @@ triggers:
   autoscaler's count. The dashboard already shows their warnings.
 - **Isolated work with free second slots** can ask for slightly too many workers. They go idle and are
   scaled down.
-- **KEDA behaviour is taken from its documentation** and has not been tried yet. The KEDA check covers it.
+- **A pool at zero remembers its last worker.** After its Java version or worker image changes, CTD may keep
+  asking for zero workers. The manual tells the operator to set the minimum to 1 until a new worker registers.
+- **KEDA was tried with one small pool.** `docs/superpowers/research/2026-12-25-pool-demand-keda-check.md` lists
+  the results and what was not tried.
 
 ## Left to the builder
 

@@ -2149,6 +2149,9 @@ documentation describes.
 
 |`503`
 |The coordinator's database is busy. Try again after the time in the `Retry-After` header.
+
+|`500`
+|Something else failed in the coordinator, for example because its database is down. See the coordinator's log.
 |===
 
 An error never carries a number. *Change nothing when the call fails*, whether the answer is an error or there is no
@@ -2206,6 +2209,10 @@ CTD then creates extra partitions for them.
 Headroom has no effect on the first run of a module, on builds with a fixed partition size, or with the
 `AVAILABLE_WORKERS` policy (<<tools-test-distribution-partition-policies>>). It adds up across all matching pools
 and across the shards of a run group.
+
+*After you change the Java version or the worker image of a pool that has no workers*, set the pool's minimum to 1
+until a new worker has registered. Then set it back to 0. Until then, CTD judges the pool by its last worker. If that
+worker could not run the waiting tests, CTD keeps asking for zero workers, and the builds wait until they time out.
 
 ==== Startup time
 
