@@ -2,8 +2,9 @@
 
 **Date** 2026-12-25\
 **Checked** the KEDA example in the manual (`tools-test-distribution-autoscaling`) with the code at `2fa423459f`\
-**Result** All six planned cases pass. One problem was found beside them: a worker pod that is told to stop in the
-first moments of its life ignores it. The manual's example now sets `shareProcessNamespace: true`, which prevents it.
+**Result** All six planned cases pass, and pass again in a second run with the later fixes at `bf158f5439`. One problem
+was found beside them: a worker pod that is told to stop in the first moments of its life ignores it. The manual's
+example now sets `shareProcessNamespace: true`, which prevents it.
 
 ## Setup
 
@@ -94,6 +95,35 @@ stop at start was tried with it.
 
 **When it matters.** A pod must be told to stop within moments of its start: when the example is applied with a minimum
 of 0, or when demand drops just as new pods start.
+
+## Second run after the later fixes
+
+The trial was repeated the same evening with the code at `bf158f5439` and the example from the manual as it was then,
+so with `shareProcessNamespace: true`. Setup, project and changes to the example were the same, except that each
+failure lasted 90 seconds instead of 150. That is still longer than KEDA's polling, cooldown and stabilization times
+together (70 s).
+
+| Case | Observed | Result |
+|---|---|---|
+| Limits 0 to 5, nothing running | KEDA scaled the new Deployment from 1 to 0 within seconds. The pod was gone at once and did not hang as in the first run. | Pass |
+| Build with headroom 4 and recorded durations | Two builds started together at 22:37:16. 5 pods ready by 22:37:29, never more. Both builds passed. | Pass |
+| Work ends while a longer test runs | The pod running the long test was told to stop by 22:40:29, finished the test at 22:44:10, and the build passed. | Pass |
+| Limits cleared, `409` | 3 pods throughout | Pass |
+| Key revoked, `401` | 3 pods throughout. KEDA read with the new key within about 10 s, without a restart. | Pass |
+| Coordinator stopped for 90 s | 3 pods throughout; they reconnected afterwards | Pass |
+| Pool saved with `jdk` 21 while a Java 17 worker is connected | Before the save, demand 0 for a build that needs Java 21. Right after it, demand 4. KEDA started workers within 7 s and the build passed. | Pass |
+| A Java 17 worker joins last and leaves again, with work waiting | Demand 5 before it joined, 1 while it was connected, 5 as soon as it had left. KEDA then scaled to 5 and both builds passed. | Pass |
+
+All 7 builds passed with 25 of 25 tests, every partition on its first attempt and none `LOST`.
+
+- The Java 17 worker was a stand-in: the current worker, changed to report `jdk` 17. It ran no tests.
+- In the last case KEDA was paused at one worker until the old one had left, so that work kept waiting. The old worker
+  joined last because it was started last, not because the coordinator had restarted.
+- After the last build the workers went back to 0 with the shorter KEDA times. The 300 seconds from the manual were
+  not waited for again.
+- The coordinator logged one warning: at 22:55:00, while two builds and five workers were starting, one of its threads
+  was blocked for 2.3 s, and a readiness probe failed at about that time. It recovered by itself and no build was
+  affected. The cause was not looked into; the cluster had 3 CPUs.
 
 ## Limits of this check
 
