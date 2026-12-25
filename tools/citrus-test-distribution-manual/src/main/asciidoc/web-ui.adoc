@@ -175,14 +175,15 @@ Pools group workers with common capabilities. Use the list to compare capacity a
 [.ctd-guide-shot]
 image::ctd/pools.png[Worker Pools listing the Linux integration workers pool,link={imagesdir}/ctd/pools.png]
 
-On the pool detail page, save mandatory capabilities and split-ahead headroom. An independently managed pool with
-worker limits also shows its current demand, for example
+On the pool detail page, save *Mandatory capabilities* and *Split-ahead headroom*. An independently managed pool also
+has *Execution slots per worker* and *Autoscaling limits* there. With worker limits set, the page shows the pool's
+current demand, for example
 `Demand now: 16 workers wanted (12 waiting, 4 running) · Limits 1 to 20`. If the demand cannot be read, the line says
-*Demand is unavailable right now.* Administrators can generate a *registration key* for workers joining this pool. Copy a new key when it is shown. For a tool that creates or maintains pools, use <<ctd-guide-pool-credentials,Pool credentials>>.
+*Demand is unavailable right now.* Administrators can generate a *registration key* for workers joining this pool. Choose *Copy key* to copy a new key when it is shown. For a tool that creates or maintains pools, use <<ctd-guide-pool-credentials,Pool credentials>>.
 
 .The pool detail page keeps registration keys alongside the pool they belong to.
 [.ctd-guide-shot]
-image::ctd/pool-detail.png[Linux pool detail with its editable settings and registration key controls,link={imagesdir}/ctd/pool-detail.png]
+image::ctd/pool-detail.png[Linux pool detail with its current demand and autoscaling limits and registration key controls,link={imagesdir}/ctd/pool-detail.png]
 
 In *Create Pool*, choose how workers join and enter a pool name. Open *Scheduling options* to set mandatory capabilities or split-ahead headroom. For an *Independently managed* pool, *Scheduling options → Execution slots per worker* accepts *1*, *2*, or *Use worker setting*. Choose *Use worker setting* to honor each worker’s `CITRUS_DIST_WORKER_MAX_SLOTS`. You can change this in *Manage* and restart workers to apply it. An independently managed pool also has *Autoscaling limits* under *Scheduling options*: *Minimum workers* and *Maximum workers*. Leave both empty if no autoscaler reads this pool. Fill in both or neither. If an autoscaler reads it, set split-ahead headroom and execution slots too, so new workers find work (<<tools-test-distribution-autoscaling>>). For an on-demand pool, choose *Continue to provider*, configure the connection and set the worker capabilities, the worker limit, execution slots per worker (one or two), and registration timeout. In *Manage*, administrators can open *Configure provisioning* to edit those settings. The worker source and bound provider are fixed when the pool is created. Use the connection check before saving. The GitHub Actions credential reference is the alias of a GitHub App credential installed on the coordinator host, not in the dashboard (see `CTD_GITHUB_CREDENTIAL_DIR` in `tools/citrus-test-distribution/docker/README.md`). After creating the pool, issue its registration key privately, install it in the pool's protected workflow environment and record the key ID in the pool settings.
 
@@ -372,19 +373,19 @@ image::ctd/github-settings.png[Expanded GitHub provider settings with the config
 This page lists two kinds of credential, each with a type label:
 
 * A *Provisioner* creates and edits its pools and issues worker keys.
-* An *Autoscaler key* reads the demand for its pools. It cannot change anything (<<tools-test-distribution-autoscaling>>).
+* An *Autoscaler key* reads demand for its pools. It cannot change anything (<<tools-test-distribution-autoscaling>>).
 
-Open *Administration → Pool credentials*, or choose *Issue provisioner credential* from Worker Pools. Choose *Issue credential* and pick the type; *Provisioner* is selected at first.
+Open *Administration → Pool credentials*, or choose *Issue provisioner credential* from Worker Pools. Choose *Issue credential* and pick the *Credential type*; *Provisioner* is selected at first.
 
-For a provisioner, give the credential a label and select the pools the provisioner may manage. You can reserve a name for a pool that has yet to be created. Copy the secret on issuance.
+For a provisioner, enter a *Credential label* and select the pools the provisioner may manage under *Existing worker pools*. Under *Reserve new pool names*, you can reserve a name for a pool that has yet to be created. The dialog then shows the *Client ID* and the *Client secret*. The secret is shown once, so choose *Copy secret* and save it for your provisioner.
 
-For an autoscaler key, give it a label and choose at least one pool. Only independently managed pools are listed, and there are no reserved names. The dialog then shows the *Key ID* and the *Key*. Save this key for your autoscaler. It is shown once. The pools of a key cannot be changed later.
+For an autoscaler key, enter a *Credential label* and choose at least one pool. Only independently managed pools are listed, and there are no reserved names. The dialog then shows the *Key ID* and the *Key*. Choose *Copy key* and save this key for your autoscaler. It is shown once. The pools of a key cannot be changed later.
 
-Any active administrator can review the bindings or revoke a credential here. You can search by client ID or key ID. When you revoke an autoscaler key, the autoscaler loses access immediately. Running workers are not affected.
+Any active administrator can review the bindings or revoke a credential here. *Search by ID* finds a client ID or key ID. When you revoke an autoscaler key, the autoscaler loses access immediately. Running workers are not affected.
 
-.The bindings column shows exactly which pools a provisioner can manage.
+.The *Pool access* column shows exactly which pools each credential covers.
 [.ctd-guide-shot]
-image::ctd/provisioners.png[Pool credentials listing a provisioner bound to Linux integration workers,link={imagesdir}/ctd/provisioners.png]
+image::ctd/provisioners.png[Pool credentials listing a provisioner and an autoscaler key for Linux integration workers,link={imagesdir}/ctd/provisioners.png]
 
 [[ctd-guide-live]]
 == Live updates and links
