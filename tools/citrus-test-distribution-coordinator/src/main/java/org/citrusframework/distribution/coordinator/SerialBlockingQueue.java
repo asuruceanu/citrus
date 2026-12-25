@@ -20,6 +20,7 @@ package org.citrusframework.distribution.coordinator;
 import java.util.concurrent.Callable;
 
 import io.vertx.core.Future;
+import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 
 /**
@@ -37,8 +38,18 @@ final class SerialBlockingQueue {
 
     /** Runs task on a worker thread after every earlier task of this queue has finished, whether it succeeded or failed. */
     synchronized <T> Future<T> submit(Callable<T> task) {
-        Future<T> next = tail.transform(ignored -> vertx.executeBlocking(task, false));
+        Future<T> next = tail.transform(ignored -> freshStack()).compose(ignored -> vertx.executeBlocking(task, false));
         tail = next;
         return next;
+    }
+
+    /**
+     * Completes in a new event loop turn. A task that ends before its result is listened for would otherwise start the
+     * next one inside its own callback, and a long queue of those overflows the stack and never finishes.
+     */
+    private Future<Void> freshStack() {
+        Promise<Void> turn = Promise.promise();
+        vertx.runOnContext(turn::complete);
+        return turn.future();
     }
 }
