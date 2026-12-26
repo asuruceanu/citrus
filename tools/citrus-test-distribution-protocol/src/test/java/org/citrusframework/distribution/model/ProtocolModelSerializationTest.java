@@ -410,4 +410,22 @@ class ProtocolModelSerializationTest {
                 .hasMessage("Invalid value 'x' for " + DistributionSettings.OUTPUT_CAPTURE_PROPERTY
                         + " - expected one of ALL, FAILED, NONE");
     }
+
+    @Test
+    void carriesTheRerunNumberAndDefaultsToTheFirstRun() {
+        var event = new WorkerTestEventPayload("local", "session", 1, "unit", "pkg.Tests", "test",
+                TestOutcomeStatus.PASSED, 1L, null, null, List.of(), "uid");
+        assertThat(event.rerun()).isZero();
+        assertThat(DistributionJson.toJson(event)).as("older coordinators see the message they know").doesNotContain("rerun");
+        var repeated = DistributionJson.fromJson(DistributionJson.toJson(event.withRerun(2)), WorkerTestEventPayload.class);
+        assertThat(repeated).isEqualTo(event.withRerun(2));
+        assertThat(repeated.withoutOutput().rerun()).isEqualTo(2);
+        assertThat(DistributionJson.fromJson(DistributionJson.toJson(event), WorkerTestEventPayload.class)).isEqualTo(event);
+
+        var submission = DistributionJson.fromJson("""
+                {"submissionId":"s","moduleName":"m","cachedBlobs":0,"uploadedBlobs":0,"forkWorkspace":false}""",
+                SubmitWorkRequest.class);
+        assertThat(submission.rerun()).isZero();
+        assertThat(DistributionJson.toJson(submission)).doesNotContain("rerun");
+    }
 }

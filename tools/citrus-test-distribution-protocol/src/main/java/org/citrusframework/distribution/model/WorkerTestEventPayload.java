@@ -34,8 +34,29 @@ public record WorkerTestEventPayload(
         List<String> endpoints,
         String uniqueId,
         @JsonInclude(JsonInclude.Include.NON_NULL) TestFailureKind failureKind,
-        @JsonInclude(JsonInclude.Include.NON_NULL) FailureOutput output
+        @JsonInclude(JsonInclude.Include.NON_NULL) FailureOutput output,
+        @JsonInclude(JsonInclude.Include.NON_DEFAULT) int rerun
 ) {
+
+    /** Event of a test's first run. {@code rerun} counts how often the build has repeated the test after a failure. */
+    public WorkerTestEventPayload(
+            String partitionId,
+            String sessionId,
+            int attempt,
+            String workUnitKey,
+            String className,
+            String testName,
+            TestOutcomeStatus status,
+            long durationMs,
+            String errorMessage,
+            String stackTrace,
+            List<String> endpoints,
+            String uniqueId,
+            TestFailureKind failureKind,
+            FailureOutput output) {
+        this(partitionId, sessionId, attempt, workUnitKey, className, testName, status, durationMs, errorMessage,
+                stackTrace, endpoints, uniqueId, failureKind, output, 0);
+    }
 
     /** Event that carries no failure kind or captured output. */
     public WorkerTestEventPayload(
@@ -58,7 +79,13 @@ public record WorkerTestEventPayload(
     /** Copy of this event without the captured output; every other component is unchanged. */
     public WorkerTestEventPayload withoutOutput() {
         return new WorkerTestEventPayload(partitionId, sessionId, attempt, workUnitKey, className, testName, status,
-                durationMs, errorMessage, stackTrace, endpoints, uniqueId, failureKind, null);
+                durationMs, errorMessage, stackTrace, endpoints, uniqueId, failureKind, null, rerun);
+    }
+
+    /** Copy of this event for the given rerun; every other component is unchanged. */
+    public WorkerTestEventPayload withRerun(int rerun) {
+        return new WorkerTestEventPayload(partitionId, sessionId, attempt, workUnitKey, className, testName, status,
+                durationMs, errorMessage, stackTrace, endpoints, uniqueId, failureKind, output, rerun);
     }
 
     /** Event from a worker that does not report the JUnit unique id. */

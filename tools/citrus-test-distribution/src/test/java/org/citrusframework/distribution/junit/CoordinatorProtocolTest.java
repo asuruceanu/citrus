@@ -90,7 +90,7 @@ class CoordinatorProtocolTest {
 
     @Test
     void reportsTheRefusalOfACoordinator() throws Exception {
-        var client = coordinator(409, "2", "{\"error\":\"Protocol mismatch: upgrade the build\",\"code\":\"PROTOCOL_MISMATCH\"}");
+        var client = coordinator(409, Integer.toString(ProtocolVersion.CURRENT + 1), "{\"error\":\"Protocol mismatch: upgrade the build\",\"code\":\"PROTOCOL_MISMATCH\"}");
 
         assertThatThrownBy(() -> client.createSession(CREATE))
                 .isInstanceOf(ProtocolMismatchException.class)

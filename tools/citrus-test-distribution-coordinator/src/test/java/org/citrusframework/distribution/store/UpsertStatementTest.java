@@ -24,7 +24,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.List;
 
-import org.citrusframework.testsupport.PostgresTestDatabase;
+import org.citrusframework.distribution.testsupport.PostgresTestDatabase;
 import org.citrusframework.distribution.store.UpsertStatement.Column;
 import org.citrusframework.distribution.store.UpsertStatement.Dialect;
 import org.junit.jupiter.api.Test;

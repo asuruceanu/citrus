@@ -238,20 +238,19 @@ class PartitionClassLoaderTest {
     }
 
     @Test
-    void shouldLoadTheCitrusSourceFilterFromThePartitionLikeTheRestOfItsPackage() throws Exception {
-        // CitrusTestFactorySupport (partition) calls a package-private method of CitrusDynamicSourceFilter: both must
-        // come from the same loader, or the JVM sees two runtime packages and throws IllegalAccessError.
-        String filter = "org.citrusframework.junit.jupiter.CitrusDynamicSourceFilter";
-        Path partition = Files.createDirectories(tempDir.resolve("jupiter-partition"));
-        Path classFile = partition.resolve(filter.replace('.', '/') + ".class");
+    void shouldLoadAClassThePartitionShipsFromThePartition() throws Exception {
+        // The worker has the same class: were its copy used, package-private calls between the two would fail.
+        String shipped = WorkspaceReferences.class.getName();
+        Path partition = Files.createDirectories(tempDir.resolve("shipped-partition"));
+        Path classFile = partition.resolve(shipped.replace('.', '/') + ".class");
         Files.createDirectories(classFile.getParent());
-        try (InputStream bytes = WORKER.getResourceAsStream(filter.replace('.', '/') + ".class")) {
-            assertThat(bytes).as("citrus-junit-jupiter on the worker test classpath").isNotNull();
+        try (InputStream bytes = WORKER.getResourceAsStream(shipped.replace('.', '/') + ".class")) {
+            assertThat(bytes).as("class on the worker test classpath").isNotNull();
             Files.write(classFile, bytes.readAllBytes());
         }
 
         try (IsolatedPartitionRunner.PartitionClassLoader loader = loaderOver(partition)) {
-            assertThat(loader.loadClass(filter).getClassLoader()).isSameAs(loader);
+            assertThat(loader.loadClass(shipped).getClassLoader()).isSameAs(loader);
         }
     }
 

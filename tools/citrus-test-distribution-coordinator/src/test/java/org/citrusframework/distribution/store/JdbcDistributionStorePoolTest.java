@@ -27,9 +27,9 @@ import java.util.concurrent.TimeUnit;
 import org.citrusframework.distribution.model.CoordinatorEvent;
 import org.junit.jupiter.api.Test;
 
-import static org.citrusframework.testsupport.PostgresTestDatabase.newDatabaseUrl;
-import static org.citrusframework.testsupport.PostgresTestDatabase.username;
-import static org.citrusframework.testsupport.PostgresTestDatabase.password;
+import static org.citrusframework.distribution.testsupport.PostgresTestDatabase.newDatabaseUrl;
+import static org.citrusframework.distribution.testsupport.PostgresTestDatabase.username;
+import static org.citrusframework.distribution.testsupport.PostgresTestDatabase.password;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 

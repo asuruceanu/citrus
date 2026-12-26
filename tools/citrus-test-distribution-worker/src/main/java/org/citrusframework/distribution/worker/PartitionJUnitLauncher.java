@@ -30,9 +30,10 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
-import org.citrusframework.distribution.config.CitrusEndpointCollector;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.DistributionSettings.OutputCaptureMode;
+import org.citrusframework.distribution.config.ReportedEndpoints;
+import org.citrusframework.distribution.factory.TestFactoryShard;
 import org.citrusframework.distribution.logs.TestOutputHooks;
 import org.citrusframework.distribution.model.FailureOutput;
 import org.citrusframework.distribution.model.TestFailureKind;
@@ -46,6 +47,7 @@ import org.junit.platform.engine.DiscoverySelector;
 import org.junit.platform.engine.TestExecutionResult;
 import org.junit.platform.engine.TestSource;
 import org.junit.platform.engine.discovery.DiscoverySelectors;
+import org.junit.platform.engine.reporting.ReportEntry;
 import org.junit.platform.engine.support.descriptor.ClassSource;
 import org.junit.platform.engine.support.descriptor.MethodSource;
 import org.junit.platform.launcher.LauncherDiscoveryRequest;
@@ -166,8 +168,8 @@ public final class PartitionJUnitLauncher {
      * <p>
      * All class and method units run in one JUnit execution, so the module's own configuration (for example
      * {@code junit.jupiter.execution.parallel.*} in its {@code junit-platform.properties}) applies across the whole
-     * partition, as it does in a local Surefire run. Citrus factory source units run afterwards, one at a time, because
-     * each needs its own source filter. Execution stops once {@code cancellationToken} is cancelled.
+     * partition, as it does in a local Surefire run. Shares of a test factory run afterwards, one at a time,
+     * because each needs its own JUnit execution. Execution stops once {@code cancellationToken} is cancelled.
      */
     public static ExecutionSummary executeWorkUnits(String partitionId,
                                                     String sessionId,
@@ -207,11 +209,10 @@ public final class PartitionJUnitLauncher {
         ClassLoader previous = thread.getContextClassLoader();
         thread.setContextClassLoader(testClassLoader);
         try (IsolatedTestLock isolation = IsolatedTestLock.acquire(workUnits, testClassLoader,
-                     () -> isCancelled(cancellationToken));
-             CitrusEndpointCollector endpointCollector = CitrusEndpointCollector.install(testClassLoader)) {
-            resetCitrusExtensionIfPresent(testClassLoader);
+                     () -> isCancelled(cancellationToken))) {
+            ReportedEndpoints endpoints = new ReportedEndpoints();
             List<WorkUnitSpec> regular = new ArrayList<>();
-            List<WorkUnitSpec> dynamic = new ArrayList<>();
+            List<WorkUnitSpec> shards = new ArrayList<>();
             Set<String> reported = java.util.concurrent.ConcurrentHashMap.newKeySet();
             // A test class missing from the partition fails the partition, but only after every other unit has run.
             Set<String> missingClasses = new LinkedHashSet<>();
@@ -220,21 +221,21 @@ public final class PartitionJUnitLauncher {
                 try {
                     Class.forName(unit.className(), false, testClassLoader);
                     loadable.add(unit);
-                    (unit.dynamicSourceName() != null && !unit.dynamicSourceName().isBlank() ? dynamic : regular).add(unit);
+                    (unit.sharded() ? shards : regular).add(unit);
                 } catch (ClassNotFoundException e) {
                     missingClasses.add(unit.className());
                 }
             }
             if (!regular.isEmpty() && !isCancelled(cancellationToken)) {
-                executeTogether(partitionId, sessionId, attempt, regular, testClassLoader, endpointCollector,
+                executeTogether(partitionId, sessionId, attempt, regular, testClassLoader, endpoints,
                         cancellationToken, eventSink, reported, outputHooks, clock);
             }
-            for (WorkUnitSpec unit : dynamic) {
+            for (WorkUnitSpec unit : shards) {
                 if (isCancelled(cancellationToken)) {
                     break;
                 }
                 if (executeWorkUnit(new EventFactory(partitionId, sessionId, attempt, identifier -> unit),
-                        testClassLoader, endpointCollector, cancellationToken, eventSink, outputHooks, clock)) {
+                        testClassLoader, endpoints, cancellationToken, eventSink, outputHooks, clock)) {
                     reported.add(unit.key());
                 }
             }
@@ -356,7 +357,7 @@ public final class PartitionJUnitLauncher {
 
     /** Runs all {@code units} in one JUnit execution; adds the key of every unit that reported something. */
     private static void executeTogether(String partitionId, String sessionId, int attempt, List<WorkUnitSpec> units,
-                                        ClassLoader classLoader, CitrusEndpointCollector endpointCollector,
+                                        ClassLoader classLoader, ReportedEndpoints endpoints,
                                         CancellationToken cancellationToken, Consumer<WorkerTestEventPayload> eventSink,
                                         Set<String> reported, TestOutputHooks hooks, TestClock clock) throws ClassNotFoundException {
         List<DiscoverySelector> selectors = new ArrayList<>();
@@ -364,13 +365,12 @@ public final class PartitionJUnitLauncher {
             selectors.add(selectorFor(unit, classLoader));
         }
         UnitIndex index = new UnitIndex(units);
-        setDynamicSourceFilterIfPresent(classLoader, null);
         try (LauncherSession session = LauncherFactory.openSession()) {
             LauncherDiscoveryRequest discoveryRequest = LauncherDiscoveryRequestBuilder.request()
                     .selectors(selectors)
                     .build();
             EventListener listener = new EventListener(
-                    new EventFactory(partitionId, sessionId, attempt, null), endpointCollector, eventSink, hooks, clock);
+                    new EventFactory(partitionId, sessionId, attempt, null), endpoints, eventSink, hooks, clock);
             listener.events = new EventFactory(partitionId, sessionId, attempt, listener::unitOf);
             listener.index = index;
             listener.reportedUnits = reported;
@@ -496,57 +496,28 @@ public final class PartitionJUnitLauncher {
      */
     private static boolean executeWorkUnit(EventFactory events,
                                            ClassLoader classLoader,
-                                           CitrusEndpointCollector endpointCollector,
+                                           ReportedEndpoints endpoints,
                                            CancellationToken cancellationToken,
                                            Consumer<WorkerTestEventPayload> eventSink,
                                            TestOutputHooks hooks, TestClock clock) throws ClassNotFoundException {
         WorkUnitSpec unit = events.unit(null);
-        DiscoverySelector selector = unit.dynamicSourceName() == null
-                ? selectorFor(unit, classLoader)
-                : selectorFor(new WorkUnitSpec(unit.key(), unit.className(), null, null, Map.of(), 0L,
-                        unit.enclosingClassNames()), classLoader);
-
-        boolean dynamicFilter = unit.dynamicSourceName() != null && !unit.dynamicSourceName().isBlank();
-        setDynamicSourceFilterIfPresent(classLoader, dynamicFilter ? Set.of(unit.dynamicSourceName()) : null);
+        TestFactoryShard shard = TestFactoryShard.parse(unit.testFactoryShard());
         try (LauncherSession session = LauncherFactory.openSession()) {
-            LauncherDiscoveryRequest discoveryRequest = LauncherDiscoveryRequestBuilder.request()
-                    .selectors(selector)
-                    .build();
-            EventListener listener = new EventListener(events, endpointCollector, eventSink, hooks, clock);
+            LauncherDiscoveryRequest discoveryRequest = shard.configure(
+                    LauncherDiscoveryRequestBuilder.request().selectors(selectorFor(unit, classLoader))).build();
+            EventListener listener = new EventListener(events, endpoints, eventSink, hooks, clock);
+            listener.shard = shard;
             LauncherExecutionRequestBuilder execution = LauncherExecutionRequestBuilder.request(discoveryRequest)
                     .listeners(listener);
             if (cancellationToken != null) {
                 execution.cancellationToken(cancellationToken);
             }
             session.getLauncher().execute(execution.build());
-            return listener.reported;
-        } finally {
-            setDynamicSourceFilterIfPresent(classLoader, null);
-        }
-    }
-
-    private static void resetCitrusExtensionIfPresent(ClassLoader classLoader) {
-        try {
-            Class<?> citrusExt = Class.forName("org.citrusframework.junit.jupiter.CitrusExtension", false, classLoader);
-            Method resetMethod = citrusExt.getDeclaredMethod("reset");
-            resetMethod.setAccessible(true);
-            resetMethod.invoke(null);
-        } catch (Throwable ignored) {
-            // Optional if CitrusExtension is not on the partition classpath
-        }
-    }
-
-    private static void setDynamicSourceFilterIfPresent(ClassLoader classLoader, Set<String> allowed) {
-        try {
-            Class<?> filterClass = Class.forName(
-                    "org.citrusframework.junit.jupiter.CitrusDynamicSourceFilter", false, classLoader);
-            if (allowed == null) {
-                filterClass.getMethod("clear").invoke(null);
-            } else {
-                filterClass.getMethod("setAllowedSources", Set.class).invoke(null, new LinkedHashSet<>(allowed));
+            if (listener.foreignTest != null) {
+                throw new IllegalStateException("JUnit did not limit " + unit.key() + " to its share of the tests: it also ran "
+                        + listener.foreignTest);
             }
-        } catch (Throwable ignored) {
-            // Optional if CitrusDynamicSourceFilter is not on the partition classpath
+            return listener.reported;
         }
     }
 
@@ -568,8 +539,13 @@ public final class PartitionJUnitLauncher {
             WorkUnitSpec unit = unit(identifier);
             return new WorkerTestEventPayload(partitionId, sessionId, attempt, unit != null ? unit.key() : null,
                     resolveClassName(identifier, unit != null ? unit.className() : null), identifier.getDisplayName(), status, durationMs,
-                    errorMessage, stackTrace, endpoints != null ? endpoints : List.of(), identifier.getUniqueId(),
+                    errorMessage, stackTrace, endpoints != null ? endpoints : List.of(), reportedId(identifier, unit),
                     failureKind, output);
+        }
+
+        private static String reportedId(TestIdentifier identifier, WorkUnitSpec unit) {
+            return unit != null && unit.sharded()
+                    ? TestFactoryShard.parse(unit.testFactoryShard()).reportedId(identifier) : identifier.getUniqueId();
         }
 
         private static String resolveClassName(TestIdentifier identifier, String fallback) {
@@ -591,11 +567,15 @@ public final class PartitionJUnitLauncher {
     private static final class EventListener implements TestExecutionListener {
 
         private EventFactory events;
-        private final CitrusEndpointCollector endpointCollector;
+        private final ReportedEndpoints endpoints;
         private final Consumer<WorkerTestEventPayload> eventSink;
         private final TestOutputHooks hooks;
         private final Map<String, Long> startTimes = new ConcurrentHashMap<>();
         private volatile boolean reported;
+        /** The share of a test factory this run is limited to, or {@code null}. */
+        private TestFactoryShard shard;
+        /** A test that ran although it belongs to another share. */
+        private volatile String foreignTest;
         /** Set for a multi-unit execution: resolves each event's unit and collects the units that reported. */
         private UnitIndex index;
         private Set<String> reportedUnits;
@@ -604,6 +584,28 @@ public final class PartitionJUnitLauncher {
         @Override
         public void testPlanExecutionStarted(org.junit.platform.launcher.TestPlan testPlan) {
             this.plan = testPlan;
+        }
+
+        /** The id that events and captured output share. */
+        private String reportedId(TestIdentifier identifier) {
+            return shard != null ? shard.reportedId(identifier) : identifier.getUniqueId();
+        }
+
+        private void checkShard(TestIdentifier identifier) {
+            if (shard == null) {
+                return;
+            }
+            if (TestFactoryShard.isFactory(identifier)) {
+                // A share may be empty: then the factory ran, but no test does.
+                markReported(identifier);
+            }
+            TestFactoryShard.createdNode(plan, identifier).map(TestIdentifier::getDisplayName)
+                    .filter(name -> !shard.contains(name)).ifPresent(name -> foreignTest = name);
+        }
+
+        @Override
+        public void reportingEntryPublished(TestIdentifier testIdentifier, ReportEntry entry) {
+            endpoints.record(testIdentifier, entry);
         }
 
         WorkUnitSpec unitOf(TestIdentifier identifier) {
@@ -637,25 +639,25 @@ public final class PartitionJUnitLauncher {
 
         private EventListener(
                 EventFactory events,
-                CitrusEndpointCollector endpointCollector,
+                ReportedEndpoints endpoints,
                 Consumer<WorkerTestEventPayload> eventSink,
                 TestOutputHooks hooks, TestClock clock) {
             this.clock = clock;
             this.events = events;
-            this.endpointCollector = endpointCollector;
+            this.endpoints = endpoints;
             this.eventSink = eventSink;
             this.hooks = hooks;
         }
 
         @Override
         public void executionStarted(TestIdentifier testIdentifier) {
+            checkShard(testIdentifier);
             if (testIdentifier.isTest()) {
                 startTimes.put(testIdentifier.getUniqueId(), clock.start());
                 String className = EventFactory.resolveClassName(testIdentifier, null);
-                guard(() -> hooks.testStarted(testIdentifier.getUniqueId(), className != null ? className : "",
+                guard(() -> hooks.testStarted(reportedId(testIdentifier), className != null ? className : "",
                         testIdentifier.getDisplayName()));
                 markReported(testIdentifier);
-                endpointCollector.startTest();
                 eventSink.accept(events.event(testIdentifier, TestOutcomeStatus.STARTED, 0L, null, null, List.of()));
             } else if (testIdentifier.getSource().orElse(null) instanceof ClassSource cs) {
                 guard(() -> hooks.classStarted(cs.getClassName()));
@@ -689,13 +691,13 @@ public final class PartitionJUnitLauncher {
                     eventSink.accept(events.event(testIdentifier, TestOutcomeStatus.FAILED, 0L,
                             throwable != null ? throwable.getMessage() : "Container failed",
                             throwable != null ? formatStackTrace(throwable) : null,
-                            endpointCollector.drainEndpoints(), TestFailureKind.of(throwable), output));
+                            endpoints.drain(testIdentifier), TestFailureKind.of(throwable), output));
                 } else if (result.getStatus() == TestExecutionResult.Status.ABORTED && testIdentifier.getSource().isPresent()) {
                     executionSkipped(testIdentifier, throwable != null ? throwable.getMessage() : "Container aborted");
                 }
                 return;
             }
-            FailureOutput output = finishOutput(() -> hooks.testFinished(testIdentifier.getUniqueId(), failed));
+            FailureOutput output = finishOutput(() -> hooks.testFinished(reportedId(testIdentifier), failed));
             TestOutcomeStatus status = switch (result.getStatus()) {
                 case SUCCESSFUL -> TestOutcomeStatus.PASSED;
                 case ABORTED -> TestOutcomeStatus.SKIPPED;
@@ -704,7 +706,7 @@ public final class PartitionJUnitLauncher {
             eventSink.accept(events.event(testIdentifier, status, durationMs,
                     throwable != null ? throwable.getMessage() : null,
                     throwable != null ? formatStackTrace(throwable) : null,
-                    endpointCollector.drainEndpoints(),
+                    endpoints.drain(testIdentifier),
                     failed ? TestFailureKind.of(throwable) : null, failed ? output : null));
         }
 

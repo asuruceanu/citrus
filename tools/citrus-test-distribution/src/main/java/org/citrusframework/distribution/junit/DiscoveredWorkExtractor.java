@@ -17,7 +17,6 @@
 package org.citrusframework.distribution.junit;
 
 import java.lang.reflect.Method;
-import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -28,6 +27,8 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 import org.citrusframework.distribution.annotations.RemoteOnly;
+import org.citrusframework.distribution.config.DistributionSettings;
+import org.citrusframework.distribution.factory.TestFactoryShard;
 import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.scheduler.CapabilityMatcher;
 import org.junit.platform.engine.TestSource;
@@ -35,12 +36,16 @@ import org.junit.platform.engine.support.descriptor.ClassSource;
 import org.junit.platform.engine.support.descriptor.MethodSource;
 import org.junit.platform.launcher.TestIdentifier;
 import org.junit.platform.launcher.TestPlan;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Extracts distributable remote {@link WorkUnitSpec}s and pinned {@code @LocalOnly} units from a JUnit {@link TestPlan},
- * including probing {@code @CitrusTestFactory} methods to split declarative XML/YAML/Groovy sources individually.
+ * and spreads the tests of {@code @TestFactory} methods over several units when the build asks for it.
  */
 public final class DiscoveredWorkExtractor {
+
+    private static final Logger LOG = LoggerFactory.getLogger(DiscoveredWorkExtractor.class);
 
     private DiscoveredWorkExtractor() {
     }
@@ -73,8 +78,18 @@ public final class DiscoveredWorkExtractor {
         Selection selection = new Selection(
                 partiallySelectedClasses != null ? partiallySelectedClasses : Set.of(), remoteLocalOnlyClasses,
                 remoteLocalOnlyMethods.stream().map(DiscoveredWorkExtractor::normalizeMethodSelector)
-                        .collect(Collectors.toUnmodifiableSet()), new LinkedHashSet<>());
+                        .collect(Collectors.toUnmodifiableSet()), new LinkedHashSet<>(), factoryShards());
         return extractWork(testPlan, defaultDurationMs, selection);
+    }
+
+    private static int factoryShards() {
+        int shards = DistributionSettings.getTestFactoryShards();
+        if (shards > 1 && !TestFactoryShard.isSupported(DiscoveredWorkExtractor.class.getClassLoader())) {
+            LOG.warn("{} needs a newer JUnit Jupiter; the tests of a test factory stay together",
+                    DistributionSettings.TEST_FACTORY_SHARDS_PROPERTY);
+            return 1;
+        }
+        return shards;
     }
 
     private static String normalizeMethodSelector(String selector) {
@@ -82,7 +97,7 @@ public final class DiscoveredWorkExtractor {
     }
 
     private record Selection(Set<String> partialClasses, Set<String> remoteLocalOnlyClasses,
-                             Set<String> remoteLocalOnlyMethods, Set<String> durationEligibleKeys) {
+                             Set<String> remoteLocalOnlyMethods, Set<String> durationEligibleKeys, int factoryShards) {
 
         boolean isLocalOnly(Class<?> testClass) {
             return !remoteLocalOnlyClasses.contains(testClass.getName())
@@ -220,13 +235,12 @@ public final class DiscoveredWorkExtractor {
         Map<String, String> enclosingCaps = new LinkedHashMap<>();
         enclosing.forEach(c -> enclosingCaps.putAll(CapabilityMatcher.extractRequiredCapabilities(c, null)));
         boolean hasSpecialMethodAnnotations = false;
+        boolean splitsFactory = false;
         // A class unit selects the whole class, nested classes included. When nested classes are in the plan, the
         // plan may hold only some of them (Surefire includes such as *Tests select single nested classes), so the
         // class is split into its own method units and one unit per nested class instead.
         boolean hasNestedClasses = children.stream().anyMatch(
                 child -> child.getSource().orElse(null) instanceof ClassSource);
-        List<Method> factoryMethods = new ArrayList<>();
-        boolean keepFactoryMethodSelection = false;
 
         for (TestIdentifier child : children) {
             if (child.getSource().isPresent() && child.getSource().get() instanceof MethodSource ms) {
@@ -239,33 +253,15 @@ public final class DiscoveredWorkExtractor {
                             || !CapabilityMatcher.extractRequiredCapabilities(null, javaMethod).isEmpty()) {
                         hasSpecialMethodAnnotations = true;
                     }
-                    if (CitrusJupiterSupport.isFactoryMethod(testClass, javaMethod)) {
-                        factoryMethods.add(javaMethod);
-                        keepFactoryMethodSelection |= methodPin && (selection.remoteLocalOnlyClasses().contains(testClass.getName())
-                                || selection.overridesMethodPin(testClass, methodSelector));
-                    }
                 }
-            }
-        }
-
-        // Source splitting uses the class pin for all sources. Keep method selection when an override would
-        // make the placement of a pinned factory method differ from its class.
-        if (!keepFactoryMethodSelection && !factoryMethods.isEmpty() && children.size() == factoryMethods.size()) {
-            List<WorkUnitSpec> factoryUnits = probeCitrusTestFactory(testClass, factoryMethods, defaultDurationMs);
-            if (!factoryUnits.isEmpty()) {
-                for (WorkUnitSpec spec : factoryUnits) {
-                    boolean local = enclosingLocal || selection.isLocalOnly(testClass);
-                    if (!local && (enclosingRemote || selection.declaresRemoteOnly(testClass))) {
-                        hasRemoteOnly[0] = true;
-                    }
-                    (local ? localByKey : remoteByKey).putIfAbsent(spec.key(), spec);
+                if (selection.factoryShards() > 1 && TestFactoryShard.isFactory(child)) {
+                    splitsFactory = true;
                 }
-                return;
             }
         }
 
         boolean pruned = selection.partialClasses().contains(classNode.getUniqueId());
-        if (!hasSpecialMethodAnnotations && !hasNestedClasses && !pruned && !children.isEmpty()) {
+        if (!hasSpecialMethodAnnotations && !splitsFactory && !hasNestedClasses && !pruned && !children.isEmpty()) {
             boolean local = enclosingLocal || selection.isLocalOnly(testClass);
             if (!local && (enclosingRemote || selection.declaresRemoteOnly(testClass))) {
                 hasRemoteOnly[0] = true;
@@ -292,9 +288,14 @@ public final class DiscoveredWorkExtractor {
                 Map<String, String> caps = new LinkedHashMap<>(enclosingCaps);
                 caps.putAll(CapabilityMatcher.extractRequiredCapabilities(testClass, javaMethod));
                 String key = keyPrefix + testClass.getName() + "#" + methodSelector;
-                WorkUnitSpec unit = new WorkUnitSpec(
-                        key, testClass.getName(), methodSelector, null, caps, defaultDurationMs, enclosingNames);
-                (local ? localByKey : remoteByKey).putIfAbsent(key, unit);
+                int shards = !local && TestFactoryShard.isFactory(child) ? selection.factoryShards() : 1;
+                for (int index = 1; index <= shards; index++) {
+                    String shard = shards > 1 ? new TestFactoryShard(index, shards).toString() : null;
+                    String unitKey = shard != null ? key + "[" + shard + "]" : key;
+                    WorkUnitSpec unit = new WorkUnitSpec(
+                            unitKey, testClass.getName(), methodSelector, shard, caps, defaultDurationMs, enclosingNames);
+                    (local ? localByKey : remoteByKey).putIfAbsent(unitKey, unit);
+                }
             } else if (child.getSource().isPresent() && child.getSource().get() instanceof ClassSource) {
                 // @Nested classes are not covered by the outer class's method units: give them their own units.
                 collectClassOrMethodNode(plan, child, defaultDurationMs, localByKey, remoteByKey, hasRemoteOnly, selection);
@@ -317,34 +318,6 @@ public final class DiscoveredWorkExtractor {
             parent = plan.getParent(parent.get());
         }
         return enclosing;
-    }
-
-    private static List<WorkUnitSpec> probeCitrusTestFactory(Class<?> testClass,
-                                                             List<Method> factoryMethods,
-                                                             long defaultDurationMs) {
-        if (Modifier.isAbstract(testClass.getModifiers())) {
-            return List.of();
-        }
-        List<WorkUnitSpec> specs = new ArrayList<>();
-        try {
-            Object instance = testClass.getDeclaredConstructor().newInstance();
-            for (Method method : factoryMethods) {
-                if (method.getParameterCount() != 0) {
-                    continue;
-                }
-                method.setAccessible(true);
-                List<String> sources = CitrusJupiterSupport.probeSources(instance, method);
-                Map<String, String> caps = CapabilityMatcher.extractRequiredCapabilities(testClass, method);
-                for (String srcName : sources) {
-                    String key = testClass.getName() + "#" + method.getName() + "[" + srcName + "]";
-                    specs.add(new WorkUnitSpec(
-                            key, testClass.getName(), method.getName(), srcName, caps, defaultDurationMs));
-                }
-            }
-        } catch (Exception ignored) {
-            return List.of();
-        }
-        return specs;
     }
 
     private static String buildMethodSelectorName(MethodSource ms) {

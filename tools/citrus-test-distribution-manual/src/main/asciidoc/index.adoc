@@ -24,13 +24,13 @@ To try CTD on one machine, follow the <<tools-test-distribution-quickstart,quick
 Build host:: The machine that runs Maven: a developer's workstation or a CI runner. It discovers the tests, sends the remote ones to the coordinator, runs `@LocalOnly` tests itself and writes the reports.
 Build session:: One Maven run as the coordinator sees it. It records the project, Git branch, commit and changed files, and collects every result of that run.
 Run group:: Several build sessions shown as one run, for example the shards of a CI matrix. Each shard still finishes with its own exit status. See `citrus.test.distribution.runGroup`.
-Work unit:: The smallest piece of work CTD moves: a test class, a test method or a dynamic Citrus test source.
+Work unit:: The smallest piece of work CTD moves: a test class, a test method or a share of the tests that a JUnit `@TestFactory` method creates.
 Partition:: A group of work units that one worker runs in one go. The coordinator sizes partitions from recorded test durations (<<tools-test-distribution-partition-policies>>).
 Coordinator:: The server that keeps sessions, schedules partitions, stores blobs and serves the CTD Web UI.
 Worker:: A process on a machine, container or pod that connects to the coordinator and runs partitions. By default each partition gets its own JVM (`forkMode=ALWAYS`). With `forkMode=AUTO`, partitions without files to transfer run in the shared worker JVM.
 Worker pool:: A named group of workers with the capabilities its members must have. Pools have a priority order and registration keys (<<tools-test-distribution-agent-pools>>).
 Capability:: A property a worker advertises, such as `os`, `jdk`, `cpuCores` or a tag like `docker`. A partition goes only to workers whose capabilities match its requirements.
-Flaky test:: A test that failed or was interrupted on one attempt and passed when the coordinator retried its partition in the same session. The coordinator retries a partition only when its worker disconnects or stalls (`maxRetries`). A test that fails on a healthy worker is reported as failed and is not retried.
+Flaky test:: A test that failed or was interrupted and passed when it ran again in the same session. It runs again when Maven repeats failed tests (<<tools-test-distribution-reruns>>), or when its worker disconnects or stalls and the coordinator retries the partition (`maxRetries`). CTD itself never repeats a test that failed on a healthy worker.
 Blob:: A file or directory identified by its SHA-256 digest: the test classpath, declared inputs, outputs and logs. Each digest is uploaded and downloaded once, then cached.
 
 [[tools-test-distribution-when]]
@@ -47,7 +47,7 @@ CTD pays off when a module's tests take minutes and can run independently of eac
 
 * Maven with the `citrus-test-distribution-maven-extension` registered in `.mvn/extensions.xml`.
 * Tests on the JUnit Platform. Forked partitions, the default, need JUnit Platform 6 on the module's test classpath; older modules need workers started with `forkMode=AUTO` and must not declare `inputs`, `outputs` or `fork=true`, because those partitions are still forked.
-* The same Citrus version on the build host and the workers.
+* The same CTD version on the build host and the workers.
 * A coordinator reachable over HTTPS by the build host and the workers, or over plain HTTP on a trusted network
 (<<tools-test-distribution-plain-http>>). Workers only connect out, so they need no inbound port.
 
@@ -83,7 +83,7 @@ image::ctd/architecture.svg[Build host, coordinator and worker fleet with the nu
 . *Submit work units.* The JUnit `LauncherInterceptor` discovers the tests of each module and submits the remote work units (`POST /api/v1/sessions/<id>/work`).
 . *Schedule and assign.* The coordinator splits the work into partitions. It picks an idle worker whose capabilities match, checking pools in priority order; with the LPT (longest processing time first) policy it balances partitions using recorded test durations. It sends the assignment over the WebSocket that the worker opened (`/ws/v1/worker`).
 . *Fetch blobs.* The worker downloads the digests missing from its local cache.
-. *Run and report.* The worker runs the partition in a forked JVM (default) or, with `forkMode=AUTO`, in the shared worker JVM. It streams each test's outcome, the Citrus endpoints it used and, for forked runs, its console output. If a worker stops sending heartbeats, the coordinator requeues its partition, up to `maxRetries` times.
+. *Run and report.* The worker runs the partition in a forked JVM (default) or, with `forkMode=AUTO`, in the shared worker JVM. It streams each test's outcome, the endpoints it reported and, for forked runs, its console output. If a worker stops sending heartbeats, the coordinator requeues its partition, up to `maxRetries` times.
 . *Follow live events.* The build host follows the session's event stream and replays each remote result as a JUnit Platform event, so Surefire, Failsafe and the build log see results as they arrive.
 . *Run local tests.* `@LocalOnly` tests, and partitions that could not be recovered, run on the build host. Their results are reported to the coordinator (`POST /api/v1/sessions/<id>/local-tests`).
 . *Finish.* The build host writes standard `TEST-*.xml` reports, commits declared output files into the module and completes the session (`POST /api/v1/sessions/<id>/complete`).
@@ -95,7 +95,7 @@ For on-demand pools, the coordinator's provisioning SPI asks a worker provider, 
 
 . *Build Host (Maven Extension + JUnit `LauncherInterceptor`):* Opens a single build session on the coordinator (recording project name, Git branch, commit SHA, and changed workspace files), discovers JUnit Platform test descriptors per module, executes `@LocalOnly` tests locally, packages the test classpath and any declared external input paths into SHA-256 content-addressed blobs, uploads only missing digests, submits remote work units, streams live test and partition events over Server-Sent Events (SSE), writes standard `TEST-*.xml` Surefire/Failsafe reports, and atomically commits any declared output files back into the module.
 . *Coordinator (`DistributionCoordinatorServer`):* Persists sessions, partitions, worker leases, and historical test durations in JDBC (`HSQLDB` or `PostgreSQL`), schedules partitions on capability-matching workers and, when LPT is selected, balances work units using historical execution times (choosing an eligible idle worker by pool priority and then favoring workers least recently assigned), deduplicates classpath/workspace blobs on disk, monitors worker heartbeats, automatically requeues evicted or stalled partitions up to `maxRetries`, and serves the real-time Web UI and REST/SSE APIs.
-. *Workers (`DistributionWorkerClient`):* Maintain outbound WebSocket connections (`/ws/v1/worker`) to the coordinator, advertise auto-detected host capabilities (`os`, `arch`, `jdk`, `cpuCores`, `memoryMb`, `citrus.workspace.v1`) plus user tags, pull missing blobs into a local content-addressed cache, execute assigned partitions in a forked JVM (default) or, with `forkMode=AUTO`, in the shared worker JVM with an isolated class loader, stream per-test outcomes and captured Citrus endpoint names, capture each test's console output when the partition runs in its own JVM (see <<tools-test-distribution-output>>), and, on `SIGTERM`, finish the running partition within the drain timeout.
+. *Workers (`DistributionWorkerClient`):* Maintain outbound WebSocket connections (`/ws/v1/worker`) to the coordinator, advertise auto-detected host capabilities (`os`, `arch`, `jdk`, `cpuCores`, `memoryMb`, `citrus.workspace.v1`) plus user tags, pull missing blobs into a local content-addressed cache, execute assigned partitions in a forked JVM (default) or, with `forkMode=AUTO`, in the shared worker JVM with an isolated class loader, stream per-test outcomes and reported endpoint names, capture each test's console output when the partition runs in its own JVM (see <<tools-test-distribution-output>>), and, on `SIGTERM`, finish the running partition within the drain timeout.
 
 [[tools-test-distribution-maven]]
 == Maven Quickstart and Build Host Settings
@@ -354,8 +354,12 @@ TIP: Projects that do not use the Maven extension can add `org.citrusframework:c
 |In an unmanaged submission with at most this many remote units, allow local placement for units without a duration when no pin, capability or workspace requirement prevents it. Set to `0` to disable this fallback.
 |`0`
 
+|`citrus.test.distribution.testFactoryShards` / `CITRUS_DIST_TEST_FACTORY_SHARDS`
+|Over how many work units to spread the tests of each `@TestFactory` method. `1` keeps them together. See <<tools-test-distribution-factories>>.
+|`1`
+
 |`citrus.test.distribution.maxRetries` / `CITRUS_DIST_MAX_RETRIES`
-|Maximum automatic coordinator retries when a worker disconnects or stalls mid-partition. The build's value wins over the coordinator's `--max-retries`.
+|Maximum automatic coordinator retries when a worker disconnects or stalls mid-partition. The build's value wins over the coordinator's `--max-retries`. Failed tests are not retried by this setting; see <<tools-test-distribution-reruns>>.
 |`1`
 
 |`citrus.test.distribution.defaultTestDurationMs` / `CITRUS_DIST_DEFAULT_DURATION_MS`
@@ -379,9 +383,79 @@ TIP: Projects that do not use the Maven extension can add `org.citrusframework:c
 |`ALL`
 |===
 
-Duration placement respects class and enclosing placement pins and capability requirements. Method, partial-class and dynamic source selections retain their original placement. Modules with private workspace inputs or outputs, external build directories, Quarkus bootstrap models or additional worker classpaths keep worker placement. A module with only an explicit worker fork can place short classes locally inside a Surefire or Failsafe fork. The build host runs the discovered tests directly and reports the results to an existing Maven reactor session, when present. Scheduling and the duration-based bypass use timing history scoped to the Maven root group ID and artifact ID. Set `citrus.test.distribution.projectKey` to distinguish builds that share coordinates. Older sessions without a project key retain their recorded timing history under their project name.
+Duration placement respects class and enclosing placement pins and capability requirements. Method, partial-class and test factory selections retain their original placement. Modules with private workspace inputs or outputs, external build directories, Quarkus bootstrap models or additional worker classpaths keep worker placement. A module with only an explicit worker fork can place short classes locally inside a Surefire or Failsafe fork. The build host runs the discovered tests directly and reports the results to an existing Maven reactor session, when present. Scheduling and the duration-based bypass use timing history scoped to the Maven root group ID and artifact ID. Set `citrus.test.distribution.projectKey` to distinguish builds that share coordinates. Older sessions without a project key retain their recorded timing history under their project name.
 
 For module-level workspace and isolation settings (`inputs`, `outputs`, `fork`, `partitionPolicy`, `skip`), see <<tools-test-distribution-external-resources>>.
+
+[[tools-test-distribution-factories]]
+=== Splitting test factories
+
+A JUnit `@TestFactory` method creates its tests while it runs, for example one test per file. CTD sees one method, so
+one worker runs all of its tests. To spread them over several workers, set the number of shares:
+
+[source,shell]
+----
+./mvnw verify -Dcitrus.test.distribution.enabled=true \
+  -Dcitrus.test.distribution.testFactoryShards=4
+----
+
+With this setting, up to four workers call the factory method, and each runs only its own share of the tests. CTD picks
+the share by the display name of the test, so every test runs exactly once. This works for every library that creates its
+tests with `@TestFactory`.
+
+Turn it on only for modules whose factories meet these conditions:
+
+* The factory creates tests with the same names on every machine. A name with a time or a random part can be missed or
+  run twice.
+* The tests do not depend on each other. Tests of one share keep their order, but shares run on different workers.
+* The other test methods of the class do not depend on each other either: they become separate work units too.
+
+Good to know:
+
+* A `DynamicContainer` that the factory returns stays together with all its tests.
+* Shares can differ in size, and a share can be empty. Give tests different names: tests with equal names always land in
+  the same share.
+* Every share runs the factory method itself, so a slow factory costs its start-up time once per share.
+* The module needs a JUnit Jupiter version with the setting `junit.jupiter.extensions.autodetection.include`. With an
+  older version, the build prints a warning and keeps the tests together.
+* CTD lets JUnit detect one extension, `org.citrusframework.distribution.factory.TestFactoryShardExtension`. If your
+  build excludes it from detection, the share fails with a message instead of running tests twice.
+
+[[tools-test-distribution-reruns]]
+=== Repeating failed tests
+
+A failed test fails the build, unless you ask Maven to repeat it. CTD supports Maven's own setting for this:
+
+[source,shell]
+----
+./mvnw verify -Dcitrus.test.distribution.enabled=true \
+  -Dsurefire.rerunFailingTestsCount=2 \
+  -Dfailsafe.rerunFailingTestsCount=2
+----
+
+`surefire.rerunFailingTestsCount` applies to unit tests and `failsafe.rerunFailingTestsCount` to integration tests. You
+can also set `rerunFailingTestsCount` in the configuration of either plugin.
+
+After the first run, Maven repeats only the failed tests, up to the given number of times:
+
+* Every rerun really runs the test again. Tests that ran on a worker are sent to a worker again, not always the same
+  one. Tests that ran on the build host stay there.
+* When a rerun passes, the build passes, and both Maven and the CTD Web UI report the test as flaky.
+* When every rerun fails, the build and the session fail.
+* When a `@BeforeAll` method fails, Maven repeats the class. If it then succeeds, the tests of the class that pass count
+  as flaky.
+
+In the Web UI, `rerun 1` marks a result of the first repetition. Reruns count in the test history. They do not change
+the expected duration of a class.
+
+Limits:
+
+* A test method is the smallest unit. If one invocation of a parameterized or repeated method fails, all its invocations
+  run again. If one test of a `@TestFactory` method fails, all tests of that method run again.
+* Counting flaky tests needs the Maven extension, which keeps all runs of a build in one session. With a manual JUnit
+  setup, each rerun gets a session of its own and is not marked as flaky.
+* The coordinator and the build need a CTD version with this feature. With an older coordinator, a rerun of single tests
+  can leave the session failed although Maven passes.
 
 [[tools-test-distribution-deferred-failures]]
 === Failed tests and dependent modules
@@ -876,7 +950,7 @@ refused with a message that names both numbers, both release versions and the pa
   is refused too, but it only warns and runs its tests locally, unless it requires remote execution.
 
 A script that creates sessions or submits work through the REST API sends the number in the `X-CTD-Protocol` header.
-It is `1` in this release, and every reply of the coordinator carries it in the same header.
+It is `2` in this release, and every reply of the coordinator carries it in the same header.
 
 When a release raises the number, or when you upgrade from a release without numbers, upgrade everything in one
 maintenance window:
@@ -1441,7 +1515,7 @@ own sessions get `403`.
 
 |`/api/v1/sessions/:sessionId/local-tests`
 |`POST`
-|Records `@LocalOnly` and local fallback `TestExecutionRecord` items (`partitionId="local"`) so single- and multi-module sessions reflect 100% of executed tests and captured Citrus endpoints.
+|Records `@LocalOnly` and local fallback `TestExecutionRecord` items (`partitionId="local"`) so single- and multi-module sessions reflect 100% of executed tests and the endpoints they reported.
 
 |`/api/v1/sessions/:sessionId/complete`
 |`POST`
@@ -2512,13 +2586,11 @@ A worker of this version connected to an older coordinator, which does not adver
 
 [source,java]
 ----
-@CitrusSupport
 @AgentRequirement(key = "docker", value = "true")
 @AgentRequirement(key = "memoryMb", value = ">=4096")
-class KafkaTestcontainersIT implements TestActionSupport {
+class KafkaTestcontainersIT {
 
     @Test
-    @CitrusTest
     void shouldConsumeOrderEvents() {
         // Scheduled only on workers advertising docker=true and memoryMb >= 4096
     }
@@ -2531,7 +2603,19 @@ class KafkaTestcontainersIT implements TestActionSupport {
 }
 ----
 
-Declarative XML and YAML tests produced via `@CitrusTestFactory` are also split into individual distributable work units so large declarative test suites scale across workers automatically.
+[[tools-test-distribution-endpoints-reported]]
+=== Showing the endpoints of a test
+
+The Web UI can show which endpoints a test used. A test, or a JUnit extension of your test framework, names them with
+JUnit's `TestReporter` and the key `endpoint`:
+
+[source,java]
+----
+@Test
+void shouldSendOrder(TestReporter reporter) {
+    reporter.publishEntry("endpoint", "orders-queue");
+}
+----
 
 === Opting local tests into worker execution
 
@@ -2554,8 +2638,8 @@ ineligible for local execution.
 
 A nested launcher stays on the host when it runs on a thread executing the local test plan. When a test submits its
 embedded JUnit launch to a separate executor, set the per-request configuration parameter
-`citrus.junit.jupiter.embeddedLauncher=true` on its discovery request. Independent launches, including direct calls
-to the Citrus Jupiter engine, use normal placement rules.
+`citrus.test.distribution.embeddedLauncher=true` on its discovery request. Independent launches use normal
+placement rules.
 
 
 [[tools-test-distribution-external-resources]]
@@ -2656,6 +2740,10 @@ on the host and expanded on the worker. Only whole path segments are replaced (a
 untouched), including inside `file:` URIs, JDBC URLs, path lists and `@argument` files. Windows path separators inside
 matched paths are normalized for transfer. URL-encoded paths and embedded path-list delimiters retain their original
 form.
+
+With `forkMode=AUTO`, partitions share the worker's working directory. If your test framework writes reports to a
+relative path, point it to the workspace, for example `-Dmy.report.directory=${project.build.directory}/reports`.
+Otherwise the check of the working directory fails the partition.
 
 Citrus Test Distribution forwards assertion settings, portable module-access options and `--enable-preview` from
 the build test JVM to a compatible forked worker. Module paths and patched modules are rebuilt from transferred
@@ -2947,9 +3035,9 @@ Custom Quarkus class output directories still need to be supported by the Quarku
 
 Citrus Test Distribution ships as these artifacts.
 
-* `org.citrusframework:citrus-test-distribution-protocol` — Shared WebSocket/REST protocol DTOs, SHA-256 content-addressed blob cache, Citrus endpoint telemetry collector, capability matcher, and `@LocalOnly` / `@RemoteOnly` / `@AgentRequirement` annotations.
+* `org.citrusframework:citrus-test-distribution-protocol` — Shared WebSocket/REST protocol DTOs, SHA-256 content-addressed blob cache, collector for reported endpoints, capability matcher, and `@LocalOnly` / `@RemoteOnly` / `@AgentRequirement` annotations.
 * `org.citrusframework:citrus-test-distribution-ui` — Zero-Node monitoring Web UI served at `/ui/` (overview KPIs, live SVG Gantt partition waterfall, workspace/resource inspector, worker health, test history/flakiness, and failing test / partition crash diagnostics).
 * `org.citrusframework:citrus-test-distribution-coordinator` — Vert.x HTTP/WebSocket coordinator, Longest-Processing-Time (LPT) scheduler, SSE event hub, and JDBC persistence (file-backed `HSQLDB` or `PostgreSQL`). Runnable jar: `java -jar citrus-test-distribution-coordinator.jar` (see <<tools-test-distribution-coordinator-run>>).
 * `org.citrusframework:citrus-test-distribution-worker` — Standalone Java worker runtime that runs partitions in forked JVMs or, with `forkMode=AUTO`, in the shared worker JVM, and finishes the running partition on `SIGTERM` within the drain timeout. Runnable jar: `java -jar citrus-test-distribution-worker.jar` (see <<tools-test-distribution-worker-installation>>).
-* `org.citrusframework:citrus-test-distribution` — JUnit Platform launcher interceptor, `@LocalOnly` / lost-partition local fallback executor, Surefire XML writer, and `@CitrusTestFactory` declarative source splitter.
+* `org.citrusframework:citrus-test-distribution` — JUnit Platform launcher interceptor, `@LocalOnly` / lost-partition local fallback executor, Surefire XML writer, and `@TestFactory` splitter.
 * `org.citrusframework.mvn:citrus-test-distribution-maven-extension` — Opt-in Maven Core Extension (`-Dcitrus.test.distribution.enabled=true`) coordinating reactor-wide build sessions.

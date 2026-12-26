@@ -42,7 +42,7 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import org.citrusframework.distribution.config.ProtocolVersion;
-import org.citrusframework.testsupport.PostgresTestDatabase;
+import org.citrusframework.distribution.testsupport.PostgresTestDatabase;
 import org.citrusframework.distribution.cache.BlobCacheDirectory;
 import org.citrusframework.distribution.cache.ClasspathPackager;
 import org.citrusframework.distribution.config.DistributionJson;
@@ -481,15 +481,17 @@ class DistributionCoordinatorServerTest {
             AuthenticatedTestCluster.start(server);
             var uri = URI.create(server.baseUrl() + "/api/v1/sessions");
             var body = DistributionJson.toJson(new CreateSessionRequest("protocol", "main", "abc", List.of(), 1, 0));
-            for (String protocol : new String[] {null, "2", "abc"}) {
+            String newer = Integer.toString(ProtocolVersion.CURRENT + 1);
+            for (String protocol : new String[] {null, newer, "abc"}) {
                 var request = AuthenticatedTestCluster.withoutProtocol(uri).header("Content-Type", "application/json");
                 if (protocol != null) request.header(ProtocolVersion.PROTOCOL_HEADER, protocol);
                 var response = httpClient.send(request.POST(HttpRequest.BodyPublishers.ofString(body)).build(),
                         HttpResponse.BodyHandlers.ofString());
                 assertThat(response.statusCode()).isEqualTo(409);
                 assertThat(response.body()).contains(ProtocolVersion.MISMATCH_CODE,
-                        "2".equals(protocol) ? "Upgrade the coordinator" : "Upgrade the build");
-                assertThat(response.headers().firstValue(ProtocolVersion.PROTOCOL_HEADER)).hasValue("1");
+                        newer.equals(protocol) ? "Upgrade the coordinator" : "Upgrade the build");
+                assertThat(response.headers().firstValue(ProtocolVersion.PROTOCOL_HEADER))
+                        .hasValue(Integer.toString(ProtocolVersion.CURRENT));
             }
             assertThat(server.coordinator().listSessions(10)).isEmpty();
 

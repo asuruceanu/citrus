@@ -27,7 +27,7 @@ import java.util.Properties;
  */
 public final class ProtocolVersion {
 
-    public static final int CURRENT = 1;
+    public static final int CURRENT = 2;
 
     /** HTTP header carrying the protocol number of the sender. */
     public static final String PROTOCOL_HEADER = "X-CTD-Protocol";

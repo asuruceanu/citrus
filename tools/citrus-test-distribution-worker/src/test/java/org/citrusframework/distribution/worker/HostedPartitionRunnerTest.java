@@ -48,8 +48,10 @@ import java.util.logging.Logger;
 import java.util.stream.Stream;
 
 import org.citrusframework.distribution.cache.BlobCacheDirectory;
+import org.citrusframework.distribution.cache.ClasspathPackager;
 import org.citrusframework.distribution.cache.WorkspacePackager;
 import org.citrusframework.distribution.config.DistributionJson;
+import org.citrusframework.distribution.model.ArtifactKind;
 import org.citrusframework.distribution.model.ArtifactRef;
 import org.citrusframework.distribution.model.PartitionAssignPayload;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
@@ -711,6 +713,7 @@ class HostedPartitionRunnerTest {
                         .map(ArtifactRef::sha256).distinct().count());
                 assertThat(events).anyMatch(e -> e.status().name().equals("PASSED"));
                 assertThat(result.outputArtifacts()).hasSize(outputs.size());
+                assertThat(result.testLogs()).as("log of the container").isNotNull();
             }
         }
     }
@@ -742,6 +745,7 @@ class HostedPartitionRunnerTest {
             assertThat(events).isNotEmpty().allMatch(event -> event.partitionId().equals(assignment.partitionId()))
                     .anyMatch(event -> event.status() == TestOutcomeStatus.PASSED);
             assertThat(result.outputArtifacts()).hasSize(1);
+            assertThat(result.testLogs()).as("log of the container").isNotNull();
             Path report = Files.createDirectory(work.resolve("result-" + marker));
             WorkspacePackager.materializeIntoDirectory(seeded, result.outputArtifacts().getFirst(), report);
             return Files.readString(report.resolve("target/report/passed"));
@@ -793,7 +797,10 @@ class HostedPartitionRunnerTest {
             public void uploadMissing(List<String> digests) throws IOException {
                 for (String id : digests) assertThat(cache.verifyOrInvalidate(id)).isRegularFile();
             }
-            public ArtifactRef uploadTestLog(String session, Path file) { throw new AssertionError("Unexpected log upload"); }
+            public ArtifactRef uploadTestLog(String session, Path file) throws IOException {
+                byte[] log = Files.readAllBytes(file);
+                return new ArtifactRef("test-logs.gz", ClasspathPackager.sha256Hex(log), ArtifactKind.REGULAR_FILE, log.length);
+            }
         };
     }
 

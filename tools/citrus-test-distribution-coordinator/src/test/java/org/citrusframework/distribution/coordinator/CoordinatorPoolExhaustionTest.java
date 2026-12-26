@@ -34,7 +34,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.function.UnaryOperator;
 
-import org.citrusframework.testsupport.PostgresTestDatabase;
+import org.citrusframework.distribution.testsupport.PostgresTestDatabase;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.coordinator.WorkerTestClient.WsCollector;
 import org.citrusframework.distribution.model.ArtifactKind;

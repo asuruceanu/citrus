@@ -47,7 +47,7 @@ import java.util.function.Predicate;
 import java.util.stream.Stream;
 
 import com.sun.net.httpserver.HttpServer;
-import org.citrusframework.testsupport.PostgresTestDatabase;
+import org.citrusframework.distribution.testsupport.PostgresTestDatabase;
 import org.citrusframework.distribution.annotations.AgentRequirement;
 import org.citrusframework.distribution.annotations.LocalOnly;
 import org.citrusframework.distribution.annotations.RemoteOnly;
@@ -120,6 +120,8 @@ class DistributedLauncherTest {
         if (outerRole != null) {
             System.setProperty(DistributionSettings.ROLE_PROPERTY, outerRole);
         }
+        // Every test stands for a build with its own test JVM, though some share a session id.
+        TestLaunches.reset();
         System.clearProperty(DistributionSettings.CI_CLIENT_ID_PROPERTY);
         System.clearProperty(DistributionSettings.CI_CLIENT_SECRET_PROPERTY);
         System.clearProperty(DistributionSettings.ENABLED_PROPERTY);
@@ -726,6 +728,30 @@ class DistributedLauncherTest {
         }
     }
 
+    @Test
+    void repeatedLaunchRunsTheTestsAgainAndAResumedBuildReusesBothRuns() throws Exception {
+        try (Cluster cluster = Cluster.start(tempDir)) {
+            System.setProperty(DistributionSettings.COORDINATOR_URL_PROPERTY, cluster.coordinator.baseUrl());
+            System.setProperty(DistributionSettings.MAVEN_TEST_EXECUTION_PROPERTY, "module/surefire");
+            String session = cluster.createSession();
+            System.setProperty(DistributionSettings.SESSION_ID_PROPERTY, session);
+
+            assertThat(run(SiblingFailingFixture.class)).isEqualTo(new Outcome(0, 1));
+            assertThat(run(SiblingFailingFixture.class)).isEqualTo(new Outcome(0, 1));
+            assertThat(cluster.coordinator.store().listPartitions(session)).hasSize(2);
+            assertThat(cluster.coordinator.store().listTestExecutions(session))
+                    .extracting(result -> result.rerun()).containsExactly(0, 1);
+
+            // A resumed build starts a new test JVM.
+            TestLaunches.reset();
+            assertThat(run(SiblingFailingFixture.class)).isEqualTo(new Outcome(0, 1));
+            assertThat(run(SiblingFailingFixture.class)).isEqualTo(new Outcome(0, 1));
+            assertThat(cluster.coordinator.store().listPartitions(session)).hasSize(2);
+        } finally {
+            System.clearProperty(DistributionSettings.MAVEN_TEST_EXECUTION_PROPERTY);
+        }
+    }
+
     static void seedDuration(CoordinatorHttpClient client, String session, Class<?> fixture, long duration) throws Exception {
         String key = fixture.getName();
         client.reportLocalTests(session, new ReportLocalTestsRequest("local-host", List.of(
@@ -1034,7 +1060,8 @@ class DistributedLauncherTest {
             assertThat(RemoteSampleFixture.EXECUTED_ON_LAUNCHER_HOST.get()).isTrue();
             assertThat(coordinator.submission.get()).isNull();
 
-            // With one it needs a Docker worker, so it is submitted remotely.
+            // In another build with one, it needs a Docker worker, so it is submitted remotely.
+            TestLaunches.reset();
             System.setProperty(DistributionSettings.REQUIRES_PROPERTY, "docker");
             run(RemoteSampleFixture.class);
             assertThat(coordinator.submission.get()).isNotNull();
@@ -1056,7 +1083,8 @@ class DistributedLauncherTest {
             assertThat(RemoteSampleFixture.EXECUTED_ON_LAUNCHER_HOST.get()).isTrue();
             assertThat(coordinator.submission.get()).isNull();
 
-            // With one the same warm class needs a Docker worker, so it is submitted remotely.
+            // In another build with one, the same warm class needs a Docker worker, so it is submitted remotely.
+            TestLaunches.reset();
             RemoteSampleFixture.EXECUTED_ON_LAUNCHER_HOST.set(false);
             System.setProperty(DistributionSettings.REQUIRES_PROPERTY, "docker");
             run(RemoteSampleFixture.class);
@@ -1589,8 +1617,9 @@ class DistributedLauncherTest {
         Class<?> factory = PlanMappingFixture.class;
         Class<?> nested = BasePlanFixture.NestedPlanFixture.class;
         List<WorkUnitSpec> units = List.of(
-                new WorkUnitSpec("first-source", factory.getName(), "firstFactory", "source", Map.of(), 0L),
-                new WorkUnitSpec("second-source", factory.getName(), "secondFactory", "source", Map.of(), 0L),
+                new WorkUnitSpec("first-share", factory.getName(), "firstFactory", "1/1", Map.of(), 0L),
+                new WorkUnitSpec("second-share-1", factory.getName(), "secondFactory", "1/2", Map.of(), 0L),
+                new WorkUnitSpec("second-share-2", factory.getName(), "secondFactory", "2/2", Map.of(), 0L),
                 new WorkUnitSpec("first-nested", nested.getName(), null, null, Map.of(), 0L,
                         List.of(FirstDerivedPlanFixture.class.getName())),
                 new WorkUnitSpec("second-nested", nested.getName(), null, null, Map.of(), 0L,
@@ -1605,18 +1634,67 @@ class DistributedLauncherTest {
                 }
         });
 
-        var selectedNested = LocalFallbackExecutor.executeLocally(launcher, units.subList(2, 4), new TestExecutionListener[0]);
+        var selectedNested = LocalFallbackExecutor.executeLocally(launcher, units.subList(3, 5), new TestExecutionListener[0]);
         assertThat(selectedNested.executions()).extracting(WorkerTestEventPayload::workUnitKey)
                 .containsExactlyInAnyOrder("first-nested", "second-nested");
 
         assertThat(runningPlans).singleElement().satisfies(running -> assertThat(running.getRoots()).isEqualTo(plan.getRoots()));
-        assertThat(stats.passed()).isEqualTo(6);
+        assertThat(stats.passed()).isEqualTo(10);
         assertThat(stats.executions()).extracting(WorkerTestEventPayload::workUnitKey)
-                .containsExactlyInAnyOrder("first-source", "second-source", "first-nested", "second-nested", null, null);
+                .contains("first-share", "first-nested", "second-nested")
+                .containsAnyOf("second-share-1", "second-share-2");
         assertThat(stats.executions())
-                .filteredOn(execution -> execution.testName().equals("source-more")
+                .filteredOn(execution -> execution.testName().startsWith("test-")
                         || execution.className().equals(LocalPinnedFixture.class.getName()))
-                .hasSize(2).allSatisfy(execution -> assertThat(execution.workUnitKey()).isNull());
+                .hasSize(5).allSatisfy(execution -> assertThat(execution.workUnitKey()).isNull());
+        assertThat(stats.executions()).filteredOn(execution -> execution.testName().startsWith("source"))
+                .hasSize(3).noneSatisfy(execution -> assertThat(execution.workUnitKey()).isNull());
+    }
+
+    @Test
+    void shouldRunEveryTestOfAFactoryInExactlyOneLocalShare() {
+        Class<?> factory = PlanMappingFixture.class;
+        List<WorkUnitSpec> shares = List.of(
+                new WorkUnitSpec("share-1", factory.getName(), "manyFactory", "1/2", Map.of(), 0L),
+                new WorkUnitSpec("share-2", factory.getName(), "manyFactory", "2/2", Map.of(), 0L));
+
+        var stats = LocalFallbackExecutor.executeLocally(LauncherFactory.create(), shares, new TestExecutionListener[0]);
+
+        assertThat(stats.executions()).extracting(WorkerTestEventPayload::testName)
+                .containsExactlyInAnyOrder("test-0", "test-1", "test-2", "test-3");
+        assertThat(stats.executions()).extracting(WorkerTestEventPayload::uniqueId).doesNotHaveDuplicates();
+        assertThat(stats.executions()).extracting(WorkerTestEventPayload::workUnitKey).contains("share-1", "share-2");
+    }
+
+    @Test
+    void shouldReportSharesRunInThisJvmToTheBuildAsSeparateTests() {
+        Launcher launcher = LauncherFactory.create();
+        TestPlan plan = launcher.discover(LauncherDiscoveryRequestBuilder.request()
+                .selectors(DiscoverySelectors.selectClass(PlanMappingFixture.class)).build());
+        String factory = PlanMappingFixture.class.getName();
+        List<WorkUnitSpec> units = List.of(
+                new WorkUnitSpec("share-1", factory, "manyFactory", "1/2", Map.of(), 0L),
+                new WorkUnitSpec("share-2", factory, "manyFactory", "2/2", Map.of(), 0L),
+                new WorkUnitSpec("group", factory, "firstFactory", null, Map.of(), 0L));
+        List<TestIdentifier> finished = new ArrayList<>();
+        var replayer = new RemoteResultReplayer(plan, List.of(new TestExecutionListener() {
+            @Override
+            public void executionFinished(TestIdentifier id, TestExecutionResult result) {
+                if (id.isTest()) {
+                    finished.add(id);
+                }
+            }
+        }), units);
+
+        LocalFallbackExecutor.executeLocally(launcher, units, new TestExecutionListener[] {replayer.liveListener()});
+
+        assertThat(finished).extracting(TestIdentifier::getDisplayName).as("a group of tests is no test")
+                .containsExactlyInAnyOrder("test-0", "test-1", "test-2", "test-3", "source", "source-more");
+        // Surefire joins tests of the same method and index, and needs this form to see the index.
+        assertThat(finished).extracting(TestIdentifier::getLegacyReportingName).doesNotHaveDuplicates()
+                .allMatch(name -> name.matches("^.*\\[\\d+]$"));
+        assertThat(finished).allSatisfy(id -> assertThat(id.getSource().orElseThrow())
+                .isInstanceOf(org.junit.platform.engine.support.descriptor.MethodSource.class));
     }
 
     @Test
@@ -2087,6 +2165,11 @@ class DistributedLauncherTest {
             return DynamicContainer.dynamicContainer("factory group", List.of(
                     DynamicTest.dynamicTest("source", () -> {}),
                     DynamicTest.dynamicTest("source-more", () -> {})));
+        }
+
+        @TestFactory
+        Stream<DynamicTest> manyFactory() {
+            return java.util.stream.IntStream.range(0, 4).mapToObj(i -> DynamicTest.dynamicTest("test-" + i, () -> {}));
         }
 
         @TestFactory

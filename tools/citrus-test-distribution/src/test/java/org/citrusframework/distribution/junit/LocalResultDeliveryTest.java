@@ -48,7 +48,7 @@ class LocalResultDeliveryTest {
     @Test
     void sendsResultsInBoundedOrderedRequests() throws Exception {
         withJournal((client, requests) -> {
-            var delivery = new LocalResultDelivery(client, "run", "local-host");
+            var delivery = new LocalResultDelivery(client, "run", "local-host", 0);
             int executions = 1_100;
             for (int i = 0; i < executions; i++) {
                 delivery.accept(event(i, null));
@@ -75,9 +75,21 @@ class LocalResultDeliveryTest {
     }
 
     @Test
+    void marksResultsOfARerun() throws Exception {
+        withJournal((client, requests) -> {
+            var delivery = new LocalResultDelivery(client, "run", "local-host", 2);
+            delivery.accept(event(1, null));
+            delivery.flush();
+
+            assertThat(requests).singleElement().satisfies(request -> assertThat(executions(request)).singleElement()
+                    .satisfies(result -> assertThat(result.rerun()).isEqualTo(2)));
+        }, 0, false);
+    }
+
+    @Test
     void replaysTheSameIdsAfterAnUnacknowledgedResponse() throws Exception {
         withJournal((client, requests) -> {
-            var delivery = new LocalResultDelivery(client, "run", "local-host");
+            var delivery = new LocalResultDelivery(client, "run", "local-host", 0);
             delivery.accept(event(1, null));
             delivery.accept(event(2, null));
             delivery.flush();
@@ -95,7 +107,7 @@ class LocalResultDeliveryTest {
     void finalUploadAttemptsIndependentForkJournalsAfterOneFails() throws Exception {
         withJournal((client, requests) -> {
             for (int i = 0; i < 3; i++) {
-                new LocalResultDelivery(client, "run", "fork-" + i).accept(event(i, null));
+                new LocalResultDelivery(client, "run", "fork-" + i, 0).accept(event(i, null));
             }
             assertThatThrownBy(() -> LocalResultDelivery.flushSession(client, "run")).hasMessageContaining("503")
                     .satisfies(first -> assertThat(first.getSuppressed()).singleElement()
@@ -113,7 +125,7 @@ class LocalResultDeliveryTest {
     @Test
     void fallsBackToOriginalIdsOnACoordinatorThatIgnoresTheBatchFormat() throws Exception {
         withJournal((client, requests) -> {
-            var delivery = new LocalResultDelivery(client, "run", "local-host");
+            var delivery = new LocalResultDelivery(client, "run", "local-host", 0);
             delivery.accept(event(1, null));
             delivery.accept(event(2, null));
             delivery.flush();
@@ -130,7 +142,7 @@ class LocalResultDeliveryTest {
     @Test
     void preservesAnOversizeResultBySendingItOnItsOwnInJournalOrder() throws Exception {
         withJournal((client, requests) -> {
-            var delivery = new LocalResultDelivery(client, "run", "local-host");
+            var delivery = new LocalResultDelivery(client, "run", "local-host", 0);
             String large = "é".repeat(ReportLocalTestsRequest.MAX_BATCH_BYTES / 2);
             delivery.accept(event(1, null));
             delivery.accept(event(2, large));

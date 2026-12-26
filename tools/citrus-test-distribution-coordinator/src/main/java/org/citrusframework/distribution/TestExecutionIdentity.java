@@ -38,18 +38,21 @@ public final class TestExecutionIdentity {
     /**
      * Identity of one test across attempts: work unit plus JUnit unique id when reported, otherwise work unit, class,
      * and display name. The unique id keeps parameterized and dynamic invocations with equal display names apart; the
-     * work unit keeps Citrus factory sources apart, since each source runs in its own filtered JUnit run and so always
-     * reports the same {@code [dynamic-test:#1]} id.
+     * work unit keeps tests apart that different shares of a {@code @TestFactory} method report.
      */
     public static String key(String workUnitKey, String className, String testName, String uniqueId) {
         if (uniqueId != null && !uniqueId.isBlank()) {
-            String uid = uniqueId.length() > UNIQUE_ID_KEY_LENGTH ? uniqueId.substring(0, UNIQUE_ID_KEY_LENGTH) : uniqueId;
-            return "uid:" + (workUnitKey != null ? workUnitKey : "") + "|" + uid;
+            return "uid:" + (workUnitKey != null ? workUnitKey : "") + "|" + boundedUniqueId(uniqueId);
         }
         String keyPart = (workUnitKey != null && !workUnitKey.isBlank()) ? workUnitKey : "";
         String cls = (className != null && !className.isBlank()) ? className : "";
         String tst = (testName != null && !testName.isBlank()) ? testName : "";
         return keyPart + "|" + cls + "#" + tst;
+    }
+
+    /** The part of a JUnit unique id that the store keeps. */
+    public static String boundedUniqueId(String uniqueId) {
+        return uniqueId.length() > UNIQUE_ID_KEY_LENGTH ? uniqueId.substring(0, UNIQUE_ID_KEY_LENGTH) : uniqueId;
     }
 
     /**

@@ -18,6 +18,7 @@ import { submissionButton } from './maven-submission.js';
 import { draftBinding, editor as provisioningEditor, fieldError } from './provisioning/settings.js';
 import { originLabel, originIcon, originIndicator, originHint, showHint } from './provisioning/origins.js';
 import { renderUsageChart } from './usage-chart.js';
+import { countedResults, runLabel, testIdentity } from './test-results.js';
 
 const STORAGE_LOG_WRAP_KEY = 'citrus.dist.logWrap';
 const POLL_INTERVAL_MS = 4000;
@@ -891,7 +892,7 @@ function renderOverview() {
       <div class="page-header overview-header">
         <div>
           <h1 class="page-title">Test Distribution Control Plane</h1>
-          <p class="page-subtitle">Real-time LPT partition scheduling, content-addressed classpath & workspace caching, and Citrus execution telemetry.</p>
+          <p class="page-subtitle">Real-time LPT partition scheduling, content-addressed classpath & workspace caching, and test execution telemetry.</p>
         </div>
         <button type="button" class="btn overview-refresh" aria-busy=${String(overviewRefreshing)}
             onClick=${refreshOverview}>
@@ -1218,7 +1219,7 @@ function renderSessionsTable(rows, showActions = false) {
                     <div class="mono shard-group-id">${s.sessionId}</div>
                   </div>` : html`
                     <div class="origin-line"><strong class="mono" style="color:var(--citrus-orange-deep)">${s.sessionId}</strong>${submissionButton([s])}</div>
-                    <div style="font-size:11.5px;color:var(--text-muted)">${s.projectName || 'citrus'}</div>
+                    <div style="font-size:11.5px;color:var(--text-muted)">${s.projectName || 'unnamed project'}</div>
                   `}
                   ${Array.isArray(s.modules) && s.modules.length > 0 ? html`
                     <div class="session-modules" title=${s.modules.join('\n')}>${modulesLabel(s)}</div>
@@ -1699,35 +1700,11 @@ function collectPartitionFailures(partitions) {
   return out;
 }
 
-function testIdentity(t) {
-  const unit = t.workUnitKey || t.className || '';
-  return t.uniqueId ? JSON.stringify([unit, t.uniqueId]) : JSON.stringify([unit, t.className, t.testName]);
-}
-
-// Parameterized invocations can share a display name. Their JUnit IDs distinguish them.
 function countTestExecutions(tests) {
   const local = new Set();
   const workers = new Set();
   for (const t of tests) (t.partitionId === 'local' ? local : workers).add(testIdentity(t));
   return { local: local.size, workers: workers.size };
-}
-
-function collectLatestTestFailures(tests) {
-  const latestByIdentity = new Map();
-  for (const t of tests) {
-    const key = testIdentity(t);
-    const prev = latestByIdentity.get(key);
-    if (!prev || (t.attempt || 1) >= (prev.attempt || 1)) {
-      latestByIdentity.set(key, t);
-    }
-  }
-  const out = [];
-  for (const t of latestByIdentity.values()) {
-    if (t.status === 'FAILED') {
-      out.push(t);
-    }
-  }
-  return out;
 }
 
 const workspaceChangeLabels = {
@@ -1940,12 +1917,10 @@ function renderSessionDetail() {
     ? partitions.filter(p => (p.moduleName || 'default') === selectedModule)
     : partitions;
   const fileChanges = workspaceChanges?.length ? workspaceChanges : changedFiles.map(path => ({ path }));
-  const failures = collectLatestTestFailures(tests);
+  const failures = countedResults(tests).filter(t => t.status === 'FAILED');
   const partitionFailures = collectPartitionFailures(partitions);
   const totalFailureItems = failures.length + partitionFailures.length;
-  const flakyRecoveredCount = new Set(
-    tests.filter(t => t.flaky).map(t => `${t.className || ''}#${t.testName || ''}`)
-  ).size;
+  const flakyRecoveredCount = new Set(tests.filter(t => t.flaky).map(testIdentity)).size;
   const cachePct = session.totalBlobs > 0 ? Math.round((session.cachedBlobs / session.totalBlobs) * 100) : 0;
   const timing = sessionTiming(session, partitions, state.sessionDetail.firstSubmittedAt);
   const displayTime = (value, live) => value === null ? '—' : (live ? 'Live · ' : '') + formatDuration(value);
@@ -1982,7 +1957,7 @@ function renderSessionDetail() {
             ${submissionButton([session])}
           </h1>
           <p class="page-subtitle">
-            Project <strong>${session.projectName || 'citrus'}</strong>
+            Project <strong>${session.projectName || 'unnamed project'}</strong>
             ${Array.isArray(session.modules) && session.modules.length > 0 ? html` · <span class="session-modules" title=${session.modules.join('\n')}>${modulesLabel(session)}</span>` : null}${' '}· Branch <strong class="mono">${gitLabel(session.gitBranch)}</strong> · Commit <code class="mono">${gitLabel(session.gitCommit)}</code> · Started ${formatAgo(session.startedAt)}
           </p>
         </div>
@@ -2040,7 +2015,7 @@ function renderSessionDetail() {
         <div class="kpi-card accent-amber">
           <div class="kpi-label">Flaky Recovered</div>
           <div class="kpi-value">${flakyRecoveredCount}</div>
-          <div class="kpi-meta">Passed after partition retry</div>
+          <div class="kpi-meta">Passed after a retry or rerun</div>
         </div>
         <div class="kpi-card accent-blue">
           <div class="kpi-label">Total session time</div>
@@ -2164,7 +2139,7 @@ function renderSessionDetail() {
                         <tr class="clickable-row" onClick=${() => openTestExecution(t)}>
                           <td>
                             ${statusBadge(t.status)}
-                            ${t.flaky ? html` <span class="badge badge-flaky">FLAKY #${t.attempt}</span>` : null}
+                            ${t.flaky ? html` <span class="badge badge-flaky">FLAKY ${runLabel(t)}</span>` : null}
                             ${t.status === 'FAILED' && hasCapturedLog(session.sessionId, t.id) ? html` <button
                                 class="log-indicator" type="button" title="Output saved. View logs"
                                 aria-label=${`View logs of ${shortClass(t.className)}#${t.testName}`}
@@ -2178,7 +2153,7 @@ function renderSessionDetail() {
                             <div class="mono" style="font-size:12px">${t.partitionId === 'local' ? 'Maven host' : t.workerId || '—'}</div>
                             <div class="mono" style="font-size:11px;color:var(--text-muted)">${t.partitionId || '—'}</div>
                           </td>
-                          <td class="mono">#${t.attempt}</td>
+                          <td class="mono">${runLabel(t)}</td>
                           <td class="mono">${formatDuration(t.durationMs)}</td>
                         </tr>
                       `)}
@@ -2220,7 +2195,7 @@ function renderSessionDetail() {
                         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
                           ${statusBadge('FAILED')}
                           <strong style="font-size:15px">${shortClass(f.className)}#${f.testName}</strong>
-                          <span class="mono" style="font-size:12px;color:var(--text-muted)">on ${f.workerId} (${f.partitionId} #${f.attempt}) · ${formatDuration(f.durationMs)}</span>
+                          <span class="mono" style="font-size:12px;color:var(--text-muted)">on ${f.workerId} (${f.partitionId} ${runLabel(f)}) · ${formatDuration(f.durationMs)}</span>
                         </div>
                         <div style="margin-top:6px;font-weight:600;color:var(--rose-text)">${f.errorMessage || 'Assertion / validation failure'}</div>
                       </div>
@@ -3616,9 +3591,9 @@ function renderHistoryRuns(details) {
                         ${attempts.map(run => html`
                           <li>
                             <span>${statusBadge(run.status)}
-                              ${run.flaky ? html`<span class="badge badge-flaky">Recovered</span>` : null}
+                              ${run.flaky ? html`<span class="badge badge-flaky">${run.status === 'PASSED' ? 'Recovered' : 'Flaky'}</span>` : null}
                             </span>
-                            <span class="history-test-context">Attempt ${run.attempt || 1}
+                            <span class="history-test-context">${run.rerun ? `Rerun ${run.rerun} · ` : ''}Attempt ${run.attempt || 1}
                               ${run.workerId ? ` · ${run.workerId}` : ''}${run.moduleName ? ` · ${run.moduleName}` : ''}</span>
                             <span class="mono">${formatDuration(run.durationMs)}</span>
                           </li>
@@ -4226,7 +4201,7 @@ function renderModals() {
             <div>
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
                 ${statusBadge(t.status)}
-                ${t.flaky ? html`<span class="badge badge-flaky">FLAKY #${t.attempt}</span>` : null}
+                ${t.flaky ? html`<span class="badge badge-flaky">FLAKY ${runLabel(t)}</span>` : null}
                 <strong style="font-size:15px">${t.testName}</strong>
               </div>
               <div class="mono" style="font-size:12px;color:var(--text-muted);margin-top:3px">${t.className}</div>
@@ -4239,10 +4214,10 @@ function renderModals() {
               aria-labelledby=${failed ? `test-tab-${tab}` : undefined}>
             ${tab === 'logs' ? renderTestLogPanel(t) : html`
             <div style="margin-bottom:12px;font-size:13px">
-              ${t.partitionId === 'local' ? 'Executed on Maven host' : html`Worker: <strong class="mono">${t.workerId}</strong> · Partition: <strong class="mono">${t.partitionId}</strong>`} (#${t.attempt}) · Duration: <strong class="mono">${formatDuration(t.durationMs)}</strong>
+              ${t.partitionId === 'local' ? 'Executed on Maven host' : html`Worker: <strong class="mono">${t.workerId}</strong> · Partition: <strong class="mono">${t.partitionId}</strong>`} (${runLabel(t)}) · Duration: <strong class="mono">${formatDuration(t.durationMs)}</strong>
             </div>
             ${t.endpoints?.length ? html`<div style="margin-bottom:14px">
-              Citrus endpoints: ${t.endpoints.map(ep => html`<span class="tag tag-endpoint mono">${ep}</span>`)}
+              Endpoints: ${t.endpoints.map(ep => html`<span class="tag tag-endpoint mono">${ep}</span>`)}
             </div>` : null}
             ${t.errorMessage ? html`<div style="margin-bottom:10px;font-weight:600;color:var(--rose-text)">${t.errorMessage}</div>` : null}
             ${t.stackTrace ? html`<pre class="stacktrace-box" data-scroll-key=${`trace-detail-${t.id}`}>${t.stackTrace}</pre>` : html`<div style="color:var(--text-muted)">No failure stack trace recorded for this test execution.</div>`}

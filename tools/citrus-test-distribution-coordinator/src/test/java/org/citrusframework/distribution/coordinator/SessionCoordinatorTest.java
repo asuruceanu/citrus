@@ -88,10 +88,12 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
-import static org.citrusframework.testsupport.PostgresTestDatabase.newDatabaseUrl;
-import static org.citrusframework.testsupport.PostgresTestDatabase.username;
-import static org.citrusframework.testsupport.PostgresTestDatabase.password;
+import static org.citrusframework.distribution.testsupport.PostgresTestDatabase.newDatabaseUrl;
+import static org.citrusframework.distribution.testsupport.PostgresTestDatabase.username;
+import static org.citrusframework.distribution.testsupport.PostgresTestDatabase.password;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.tuple;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -1907,11 +1909,11 @@ class SessionCoordinatorTest {
                 new CreateSessionRequest("citrus", "main", "abc", List.of(), 5, 1)).sessionId();
 
         BuildSessionRecord completed = coordinator.completeSession(sessionId, new CompleteSessionRequest(
-                0, 0, 0, 0L, true, "citrus-api: NoClassDefFoundError: org/citrusframework/junit/jupiter/CitrusTestFactory"));
+                0, 0, 0, 0L, true, "orders: NoClassDefFoundError: com/acme/Orders"));
 
         assertThat(completed.status()).isEqualTo(SessionStatus.FAILED);
         assertThat(completed.failureReason())
-                .isEqualTo("citrus-api: NoClassDefFoundError: org/citrusframework/junit/jupiter/CitrusTestFactory");
+                .isEqualTo("orders: NoClassDefFoundError: com/acme/Orders");
         assertThat(coordinator.getSessionDetail(sessionId).orElseThrow().session().failureReason())
                 .isEqualTo(completed.failureReason());
     }
@@ -1934,10 +1936,10 @@ class SessionCoordinatorTest {
     }
 
     @Test
-    void shouldKeepCitrusFactorySourcesApartEvenThoughEachReportsTheSameUniqueId() {
+    void shouldKeepWorkUnitsApartEvenWhenTheyReportTheSameUniqueId() {
         String sessionId = coordinator.createSession(
                 new CreateSessionRequest("citrus", "main", "abc", List.of(), 5, 1)).sessionId();
-        // Each source runs in its own filtered JUnit run, so every source is dynamic-test #1.
+        // Each unit has its own JUnit run, which numbers its tests from 1.
         String sameId = "[engine:junit-jupiter]/[class:a.A]/[test-factory:f()]/[dynamic-test:#1]";
         coordinator.reportLocalTests(sessionId, new org.citrusframework.distribution.model.ReportLocalTestsRequest(
                 "local-host", List.of(
@@ -4876,6 +4878,110 @@ class SessionCoordinatorTest {
 
     private String newSession(int maxRetries) {
         return coordinator.createSession(new CreateSessionRequest("citrus", "main", "abc", List.of(), 1, maxRetries)).sessionId();
+    }
+
+    /** What the build sends when it repeats failed tests: new work for the failed tests only. */
+    private void submitRerun(String sessionId, String submissionId, int rerun, WorkUnitSpec... units) {
+        coordinator.submitWork(sessionId, new SubmitWorkRequest(submissionId, "module", List.of(), Map.of(),
+                List.of(units), 0, 0, List.of(), List.of(), false, PartitionPolicy.LPT, "target", null, rerun));
+    }
+
+    private static WorkerTestEventPayload methodResult(PartitionAssignPayload assignment, String unit, String method,
+                                                       TestOutcomeStatus status) {
+        return new WorkerTestEventPayload(assignment.partitionId(), assignment.sessionId(), assignment.attempt(), unit,
+                "pkg.Test", method, status, 5L, status == TestOutcomeStatus.FAILED ? "boom" : null, null, List.of(),
+                "[engine:junit-jupiter]/[class:pkg.Test]/[method:" + method + "()]");
+    }
+
+    private static void send(Worker worker, WorkerTestEventPayload event) {
+        worker.send(WorkerWsMessage.TEST_EVENT, DistributionJson.convert(event, Map.class));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void rerunOnAWorkerRecoversTheFailedTest(boolean restart) {
+        String session = newSession(1);
+        submit(session, "first", List.of(), List.of(), false, unit("pkg.Test"));
+        Worker worker = register("connection", "worker-a", Map.of());
+        var first = worker.lastAssignment();
+        send(worker, methodResult(first, "pkg.Test", "stable", TestOutcomeStatus.PASSED));
+        send(worker, methodResult(first, "pkg.Test", "flaky", TestOutcomeStatus.FAILED));
+        worker.complete(first, first.attempt(), List.of());
+
+        submitRerun(session, "second", 1, unit("pkg.Test#flaky()"));
+        if (restart) {
+            coordinator = newCoordinator(DistributionCoordinatorConfig.builder().build(), store, new CoordinatorEventStreamHub(store));
+            coordinator.restorePendingWork();
+            worker = register("connection-2", "worker-a", Map.of());
+        }
+        var second = worker.lastAssignment();
+        assertThat(second.partitionId()).isNotEqualTo(first.partitionId());
+        send(worker, methodResult(second, "pkg.Test#flaky()", "flaky", TestOutcomeStatus.PASSED));
+        worker.complete(second, second.attempt(), List.of());
+
+        var running = coordinator.getSessionDetail(session).orElseThrow().session();
+        assertThat(running.totalTests()).as("a rerun adds no tests").isEqualTo(2);
+        var finished = coordinator.completeSession(session, new CompleteSessionRequest(0, 0, 0, 0L));
+        assertThat(finished.status()).isEqualTo(SessionStatus.PASSED);
+        assertThat(finished.passedTests()).isEqualTo(2);
+        assertThat(finished.failedTests()).isZero();
+        assertThat(store.listTestExecutions(session)).filteredOn(TestExecutionRecord::flaky).singleElement()
+                .satisfies(result -> {
+                    assertThat(result.testName()).isEqualTo("flaky");
+                    assertThat(result.workUnitKey()).isEqualTo("pkg.Test");
+                    assertThat(result.rerun()).isEqualTo(1);
+                    assertThat(result.partitionId()).isEqualTo(second.partitionId());
+                    assertThat(result.attempt()).as("attempt of its partition").isEqualTo(second.attempt());
+                });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void rerunLostOnTheWorkerCanFinishLocally(boolean restart) {
+        String session = newSession(0);
+        submit(session, "first", List.of(), List.of(), false, unit("pkg.Test"));
+        Worker worker = register("connection", "worker-a", Map.of());
+        var first = worker.lastAssignment();
+        send(worker, methodResult(first, "pkg.Test", "flaky", TestOutcomeStatus.FAILED));
+        worker.complete(first, first.attempt(), List.of());
+        submitRerun(session, "second", 1, unit("pkg.Test#flaky()"));
+        var second = worker.lastAssignment();
+        coordinator.handleWorkerDisconnect("connection");
+        assertThat(store.listPartitions(session)).filteredOn(p -> p.partitionId().equals(second.partitionId()))
+                .singleElement().satisfies(p -> assertThat(p.state()).isEqualTo(PartitionState.LOST));
+
+        var local = methodResult(second, "pkg.Test#flaky()", "flaky", TestOutcomeStatus.PASSED).withRerun(1);
+        assertThat(coordinator.reportLocalTests(session, new ReportLocalTestsRequest("local-fallback", List.of(local)))).isOne();
+        if (restart) {
+            coordinator = newCoordinator(DistributionCoordinatorConfig.builder().build(), store, new CoordinatorEventStreamHub(store));
+            coordinator.restorePendingWork();
+        }
+
+        var finished = coordinator.completeSession(session, new CompleteSessionRequest(0, 0, 0, 0L));
+        assertThat(finished.status()).isEqualTo(SessionStatus.PASSED);
+        assertThat(finished.totalTests()).isEqualTo(1);
+        assertThat(store.listTestExecutions(session)).filteredOn(TestExecutionRecord::flaky).singleElement()
+                .satisfies(result -> assertThat(result.workUnitKey()).isEqualTo("pkg.Test"));
+    }
+
+    @Test
+    void localBatchKeepsFirstRunAndRerunTogether() {
+        String session = newSession(1);
+        var failed = new WorkerTestEventPayload("local", session, 1, "pkg.Test", "pkg.Test", "flaky",
+                TestOutcomeStatus.FAILED, 4L, "boom", null, List.of(), "[class:pkg.Test]/[method:flaky()]");
+        var passed = new WorkerTestEventPayload("local", session, 1, "pkg.Test#flaky()", "pkg.Test", "flaky",
+                TestOutcomeStatus.PASSED, 3L, null, null, List.of(), "[class:pkg.Test]/[method:flaky()]").withRerun(1);
+
+        assertThat(coordinator.reportLocalTests(session, ReportLocalTestsRequest.batch("local-host", List.of(
+                new ReportLocalTestsRequest.Delivery("0000000000000000001-00000000-0000-0000-0000-000000000001", failed),
+                new ReportLocalTestsRequest.Delivery("0000000000000000002-00000000-0000-0000-0000-000000000002", passed)))))
+                .isEqualTo(2);
+
+        var finished = coordinator.completeSession(session, new CompleteSessionRequest(0, 0, 0, 0L));
+        assertThat(finished.status()).isEqualTo(SessionStatus.PASSED);
+        assertThat(finished.totalTests()).isEqualTo(1);
+        assertThat(store.listTestExecutions(session)).filteredOn(TestExecutionRecord::flaky).singleElement()
+                .satisfies(result -> assertThat(result.rerun()).isEqualTo(1));
     }
 
     private void submit(String sessionId, String submissionId, List<WorkspaceFileSet> inputs, List<String> outputs,

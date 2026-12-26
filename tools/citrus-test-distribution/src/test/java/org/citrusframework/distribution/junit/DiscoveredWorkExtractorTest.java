@@ -16,69 +16,84 @@
 
 package org.citrusframework.distribution.junit;
 
-import java.io.File;
-import java.net.MalformedURLException;
-import java.net.URL;
-import java.net.URLClassLoader;
-import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.Callable;
-import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
+import org.citrusframework.distribution.config.DistributionSettings;
+import org.junit.jupiter.api.DynamicTest;
+import org.junit.jupiter.api.MethodOrderer;
+import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestFactory;
+import org.junit.jupiter.api.TestMethodOrder;
 import org.junit.jupiter.api.TestTemplate;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.extension.ExtensionContext;
 import org.junit.jupiter.api.extension.TestTemplateInvocationContext;
 import org.junit.jupiter.api.extension.TestTemplateInvocationContextProvider;
-import org.junit.jupiter.engine.JupiterTestEngine;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.junit.platform.engine.discovery.DiscoverySelectors;
 import org.junit.platform.launcher.Launcher;
 import org.junit.platform.launcher.TagFilter;
 import org.junit.platform.launcher.TestPlan;
-import org.junit.platform.launcher.core.LauncherConfig;
 import org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder;
 import org.junit.platform.launcher.core.LauncherFactory;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.tuple;
 
 class DiscoveredWorkExtractorTest {
 
-    private static final String HIDDEN_PACKAGE = "org.citrusframework.junit.jupiter.";
-
     @Test
-    void extractsPlainTestClassWhenCitrusJupiterIsNotOnClasspath() throws Exception {
-        try (HidingClassLoader loader = new HidingClassLoader(testClasspath(), HIDDEN_PACKAGE)) {
-            Class<?> probeType = Class.forName(ExtractProbe.class.getName(), true, loader);
-            @SuppressWarnings("unchecked")
-            Callable<String> probe = (Callable<String>) probeType.getDeclaredConstructor().newInstance();
+    @ResourceLock(Resources.SYSTEM_PROPERTIES)
+    void spreadsTheTestsOfAFactoryOnlyWhenAsked() {
+        String factory = FactoryFixture.class.getName();
+        assertThat(extract(FactoryFixture.class).remoteUnits()).extracting(unit -> unit.key()).containsExactly(factory);
 
-            assertThat(probe.call()).isEqualTo(PlainFixture.class.getName());
+        System.setProperty(DistributionSettings.TEST_FACTORY_SHARDS_PROPERTY, "3");
+        try {
+            assertThat(extract(FactoryFixture.class).remoteUnits())
+                    .extracting(unit -> unit.key(), unit -> unit.methodName(), unit -> unit.testFactoryShard())
+                    .containsExactly(
+                            tuple(factory + "#tests[1/3]", "tests", "1/3"),
+                            tuple(factory + "#tests[2/3]", "tests", "2/3"),
+                            tuple(factory + "#tests[3/3]", "tests", "3/3"),
+                            tuple(factory + "#beside", "beside", null));
+            assertThat(extract(PlainFixture.class).remoteUnits()).extracting(unit -> unit.key())
+                    .as("a class without a factory stays whole").containsExactly(PlainFixture.class.getName());
+            assertThat(extract(PinnedFactoryFixture.class).localUnits()).extracting(unit -> unit.key())
+                    .as("tests that stay in the build gain nothing").containsExactly(PinnedFactoryFixture.class.getName() + "#tests");
+        } finally {
+            System.clearProperty(DistributionSettings.TEST_FACTORY_SHARDS_PROPERTY);
         }
     }
 
-    @Test
-    void reportsCitrusJupiterAsUnavailableWhenHidden() throws Exception {
-        try (HidingClassLoader loader = new HidingClassLoader(testClasspath(), HIDDEN_PACKAGE)) {
-            Class<?> support = Class.forName(CitrusJupiterSupport.class.getName(), true, loader);
-            java.lang.reflect.Method isAvailable = support.getDeclaredMethod("isAvailable");
-            isAvailable.setAccessible(true);
-            assertThat(isAvailable.invoke(null)).isEqualTo(false);
-        }
-        assertThat(CitrusJupiterSupport.isAvailable()).isTrue();
+    private static DiscoveredWorkExtractor.ExtractedWork extract(Class<?> type) {
+        return DiscoveredWorkExtractor.extract(LauncherFactory.create().discover(LauncherDiscoveryRequestBuilder.request()
+                .selectors(DiscoverySelectors.selectClass(type)).build()), 1_000);
     }
 
-    @Test
-    void reportsCitrusJupiterAsUnavailableWhenOnlyPartOfItIsVisible() throws Exception {
-        try (HidingClassLoader loader = new HidingClassLoader(testClasspath(),
-                "org.citrusframework.junit.jupiter.CitrusDynamicSourceFilter")) {
-            Class<?> support = Class.forName(CitrusJupiterSupport.class.getName(), true, loader);
-            java.lang.reflect.Method isAvailable = support.getDeclaredMethod("isAvailable");
-            isAvailable.setAccessible(true);
-            assertThat(isAvailable.invoke(null)).isEqualTo(false);
+    @TestMethodOrder(MethodOrderer.OrderAnnotation.class)
+    static class FactoryFixture {
+        @TestFactory
+        @Order(1)
+        Stream<DynamicTest> tests() {
+            throw new AssertionError("planning must not run the factory");
+        }
+
+        @Test
+        @Order(2)
+        void beside() {
+        }
+    }
+
+    static class PinnedFactoryFixture {
+        @TestFactory
+        @org.citrusframework.distribution.annotations.LocalOnly
+        Stream<DynamicTest> tests() {
+            return Stream.empty();
         }
     }
 
@@ -304,58 +319,9 @@ class DiscoveredWorkExtractorTest {
         }
     }
 
-    /** Runs inside {@link HidingClassLoader}: discovers {@link PlainFixture} and extracts its work units. */
-    public static final class ExtractProbe implements Callable<String> {
-        @Override
-        public String call() {
-            Launcher launcher = LauncherFactory.create(LauncherConfig.builder()
-                    .enableTestEngineAutoRegistration(false)
-                    .enableLauncherSessionListenerAutoRegistration(false)
-                    .enableLauncherDiscoveryListenerAutoRegistration(false)
-                    .enablePostDiscoveryFilterAutoRegistration(false)
-                    .enableTestExecutionListenerAutoRegistration(false)
-                    .addTestEngines(new JupiterTestEngine())
-                    .build());
-            TestPlan plan = launcher.discover(LauncherDiscoveryRequestBuilder.request()
-                    .selectors(DiscoverySelectors.selectClass(PlainFixture.class))
-                    .build());
-            return DiscoveredWorkExtractor.extract(plan, 1000L).remoteUnits().stream()
-                    .map(unit -> unit.key())
-                    .collect(Collectors.joining(","));
-        }
-    }
-
     public static final class PlainFixture {
         @Test
         void plain() {
-        }
-    }
-
-    private static URL[] testClasspath() throws MalformedURLException {
-        List<URL> urls = new ArrayList<>();
-        for (String entry : System.getProperty("java.class.path").split(File.pathSeparator)) {
-            if (!entry.isBlank()) {
-                urls.add(Path.of(entry).toUri().toURL());
-            }
-        }
-        return urls.toArray(URL[]::new);
-    }
-
-    /** Child-first loader over the test classpath that pretends {@code hiddenPrefix} classes do not exist. */
-    private static final class HidingClassLoader extends URLClassLoader {
-        private final String hiddenPrefix;
-
-        HidingClassLoader(URL[] urls, String hiddenPrefix) {
-            super(urls, ClassLoader.getPlatformClassLoader());
-            this.hiddenPrefix = hiddenPrefix;
-        }
-
-        @Override
-        protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
-            if (name.startsWith(hiddenPrefix)) {
-                throw new ClassNotFoundException(name);
-            }
-            return super.loadClass(name, resolve);
         }
     }
 }

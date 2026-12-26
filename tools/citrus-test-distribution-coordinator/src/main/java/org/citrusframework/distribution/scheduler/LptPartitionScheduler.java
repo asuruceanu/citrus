@@ -127,7 +127,7 @@ public class LptPartitionScheduler {
                 raw.key(),
                 raw.className(),
                 raw.methodName(),
-                raw.dynamicSourceName(),
+                raw.testFactoryShard(),
                 normalizedCaps,
                 resolvedDuration,
                 raw.enclosingClassNames(), raw.isolated()

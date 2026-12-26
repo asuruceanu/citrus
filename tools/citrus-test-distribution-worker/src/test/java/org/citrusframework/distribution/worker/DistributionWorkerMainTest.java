@@ -36,7 +36,7 @@ import java.util.stream.Stream;
 
 import io.vertx.core.Vertx;
 import io.vertx.core.http.ServerWebSocket;
-import org.citrusframework.testsupport.PostgresTestDatabase;
+import org.citrusframework.distribution.testsupport.PostgresTestDatabase;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.WorkerCacheCliOptions;

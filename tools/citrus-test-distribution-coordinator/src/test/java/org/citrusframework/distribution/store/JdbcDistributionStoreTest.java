@@ -54,9 +54,9 @@ import org.citrusframework.distribution.model.WorkerWarningCode;
 import org.citrusframework.distribution.provisioning.WorkerReservation;
 import org.junit.jupiter.api.Test;
 
-import static org.citrusframework.testsupport.PostgresTestDatabase.newDatabaseUrl;
-import static org.citrusframework.testsupport.PostgresTestDatabase.username;
-import static org.citrusframework.testsupport.PostgresTestDatabase.password;
+import static org.citrusframework.distribution.testsupport.PostgresTestDatabase.newDatabaseUrl;
+import static org.citrusframework.distribution.testsupport.PostgresTestDatabase.username;
+import static org.citrusframework.distribution.testsupport.PostgresTestDatabase.password;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.tuple;
@@ -1486,6 +1486,32 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    void rerunsBelongToTheTestHistoryButNotToTheExpectedDuration() {
+        String key = "pkg.RepeatedTest";
+        try (JdbcDistributionStore store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
+            store.initialize();
+            for (String partition : List.of("local", "partition")) {
+                String session = "sess-" + partition;
+                store.saveTestExecution(new TestExecutionRecord(session + "-1", session, partition, "worker", key, key, "test",
+                        TestOutcomeStatus.FAILED, 1_000L, 1, false, "boom", null, List.of(), 5L, "uid"));
+                store.saveTestExecution(new TestExecutionRecord(session + "-0", session, partition, "worker", key, key, "test",
+                        TestOutcomeStatus.PASSED, 10L, 1, true, null, null, List.of(), 5L, "uid", 1));
+            }
+
+            assertThat(store.findHistoricalDurationsMs(List.of(key), 10)).containsEntry(key, 1_000L);
+            assertThat(store.listTestExecutions("sess-local")).extracting(TestExecutionRecord::rerun)
+                    .containsExactlyInAnyOrder(0, 1);
+            assertThat(store.listTestHistory(10)).singleElement().satisfies(test -> {
+                assertThat(test.totalRuns()).isEqualTo(4);
+                assertThat(test.flakyRuns()).isEqualTo(2);
+                assertThat(test.lastStatus()).isEqualTo(TestOutcomeStatus.PASSED);
+            });
+            assertThat(store.listTestHistoryRuns("name:", key, key, "test", 10)).hasSize(4)
+                    .extracting(run -> run.rerun()).startsWith(1);
+        }
+    }
+
+    @Test
     void shouldSumMethodDurationsPerSessionAndKeepOnlyLatestAttemptWhenComputingHistoricalDurations() {
         String key = "pkg.MultiMethodTest";
         try (JdbcDistributionStore store = new JdbcDistributionStore(newDatabaseUrl(), username(), password())) {
@@ -1689,19 +1715,19 @@ class JdbcDistributionStoreTest {
                     2_000L, 0L, 0, 0, 0, 0, 0, 0, 0L, 0L));
 
             store.updateSessionStatus("sess-fail", SessionStatus.FAILED, 1_926L, summary,
-                    "citrus-api: NoClassDefFoundError: org/citrusframework/junit/jupiter/CitrusTestFactory");
+                    "orders: NoClassDefFoundError: com/acme/Orders");
             store.updateSessionStatus("sess-ok", SessionStatus.PASSED, 2_926L, summary);
         }
 
         try (JdbcDistributionStore reopened = new JdbcDistributionStore(jdbcUrl, username(), password())) {
             reopened.initialize();
             assertThat(reopened.findSession("sess-fail").orElseThrow().failureReason())
-                    .isEqualTo("citrus-api: NoClassDefFoundError: org/citrusframework/junit/jupiter/CitrusTestFactory");
+                    .isEqualTo("orders: NoClassDefFoundError: com/acme/Orders");
             assertThat(reopened.findSession("sess-ok").orElseThrow().failureReason()).isNull();
             assertThat(reopened.listSessions(10))
                     .extracting(BuildSessionRecord::sessionId, BuildSessionRecord::failureReason)
                     .contains(org.assertj.core.groups.Tuple.tuple("sess-fail",
-                            "citrus-api: NoClassDefFoundError: org/citrusframework/junit/jupiter/CitrusTestFactory"));
+                            "orders: NoClassDefFoundError: com/acme/Orders"));
         }
     }
 

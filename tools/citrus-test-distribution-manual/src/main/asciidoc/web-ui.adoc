@@ -33,7 +33,7 @@ The Overview (`#overview`) counts:
 * *Online Workers*: workers that are not `OFFLINE` (`IDLE`, `BUSY` and `DRAINING`) out of all registered workers.
 * *Distribution Speedup*: total serial test time divided by the distributed wall-clock time.
 * *Blob Cache Efficiency*: `cachedBlobs / totalBlobs`.
-* *Flaky Tests Detected*: tests that failed or were interrupted on a first attempt and passed when the partition was retried automatically.
+* *Flaky Tests Detected*: tests that failed or were interrupted and passed when Maven repeated them or the partition was retried automatically.
 
 Below the counts, *Recent Build Sessions* and *Worker Health* link to the session or worker.
 
@@ -103,7 +103,7 @@ Use the status filters or search for a class, method, worker or partition. *Mave
 [.ctd-guide-shot]
 image::ctd/tests.png[Test Executions showing passing and failing order checks,link={imagesdir}/ctd/tests.png]
 
-The list covers remote and `@LocalOnly` executions. Filter by `ALL`, `FAILED`, `FLAKY`, `PASSED` or `SKIPPED`, and search by test class, method, worker ID or Citrus endpoint. On workers and in local fallback runs, Citrus records the endpoint names or URIs each test used, through `CitrusInstanceManager` and `TestActionListener`. They appear as badges in the list and in the test's detail window. A log icon marks executions with captured output and opens the detail window on its *Logs* tab.
+The list covers remote and `@LocalOnly` executions. Filter by `ALL`, `FAILED`, `FLAKY`, `PASSED` or `SKIPPED`, and search by test class, method, worker ID or endpoint. Endpoints are the names a test reports itself through JUnit's `TestReporter`, with the key `endpoint`. They appear as badges in the list and in the test's detail window. The *Attempt* column shows `#2` for the second attempt after a lost worker and `rerun 1` for the first repetition by Maven. A log icon marks executions with captured output and opens the detail window on its *Logs* tab.
 
 === Failing Tests
 
@@ -137,7 +137,7 @@ The coordinator keeps at most 8 KiB of diff preview per file and 32 KiB per sess
 
 === Test History & Flakiness
 
-Use this page when you know the test name but not the build. Search across sessions, narrow by project, and select *Last attempt failed* or *Flaky*. In CTD, a flaky result means a test recovered on a worker retry. Sorting by duration helps surface repeatedly slow tests.
+Use this page when you know the test name but not the build. Search across sessions, narrow by project, and select *Last attempt failed* or *Flaky*. In CTD, a flaky result means that a test failed or was interrupted and passed when it ran again in the same session: in a rerun by Maven, or after a lost worker. Sorting by duration helps surface repeatedly slow tests.
 
 .The history table combines attempt counts, pass rate and average duration.
 [.ctd-guide-shot]

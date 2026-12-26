@@ -23,19 +23,19 @@ import java.io.UncheckedIOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
-import org.citrusframework.distribution.config.CitrusEndpointCollector;
 import org.citrusframework.distribution.config.DistributionSettings;
+import org.citrusframework.distribution.config.ReportedEndpoints;
+import org.citrusframework.distribution.factory.TestFactoryShard;
 import org.citrusframework.distribution.model.FailureOutput;
 import org.citrusframework.distribution.model.TestFailureKind;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
@@ -46,6 +46,7 @@ import org.junit.platform.engine.DiscoverySelector;
 import org.junit.platform.engine.TestExecutionResult;
 import org.junit.platform.engine.TestSource;
 import org.junit.platform.engine.discovery.DiscoverySelectors;
+import org.junit.platform.engine.reporting.ReportEntry;
 import org.junit.platform.engine.support.descriptor.ClassSource;
 import org.junit.platform.engine.support.descriptor.MethodSource;
 import org.junit.platform.launcher.Launcher;
@@ -94,18 +95,18 @@ public final class LocalFallbackExecutor {
 
         Map<String, List<WorkUnitSpec>> unitsByClass = units.stream()
                 .collect(Collectors.groupingBy(WorkUnitSpec::className));
-        AtomicReference<WorkUnitSpec> activeDynamicUnit = new AtomicReference<>();
-        return collectExecutions(units, additionalListeners, resultSink, (plan, identifier) -> {
-            WorkUnitSpec dynamic = activeDynamicUnit.get();
-            return dynamic == null ? resolvePlanUnit(plan, identifier, unitsByClass)
-                    : new ExecutionUnit(dynamic.className(), dynamic.key());
+        AtomicReference<WorkUnitSpec> activeShard = new AtomicReference<>();
+        return collectExecutions(units, additionalListeners, resultSink, activeShard::get, (plan, identifier) -> {
+            WorkUnitSpec shard = activeShard.get();
+            return shard == null ? resolvePlanUnit(plan, identifier, unitsByClass)
+                    : new ExecutionUnit(shard.className(), shard.key());
         }, merged -> {
             List<DiscoverySelector> regularSelectors = new ArrayList<>();
-            List<WorkUnitSpec> dynamicUnits = new ArrayList<>();
+            List<WorkUnitSpec> shardUnits = new ArrayList<>();
 
             for (WorkUnitSpec unit : units) {
-                if (unit.dynamicSourceName() != null && !unit.dynamicSourceName().isBlank()) {
-                    dynamicUnits.add(unit);
+                if (unit.sharded()) {
+                    shardUnits.add(unit);
                 } else {
                     regularSelectors.add(toSelector(unit));
                 }
@@ -118,17 +119,13 @@ public final class LocalFallbackExecutor {
                 delegate.execute(req, merged);
             }
 
-            for (WorkUnitSpec dynamicUnit : dynamicUnits) {
-                activeDynamicUnit.set(dynamicUnit);
-                CitrusJupiterSupport.allowSources(new LinkedHashSet<>(Set.of(dynamicUnit.dynamicSourceName())));
+            for (WorkUnitSpec unit : shardUnits) {
+                activeShard.set(unit);
                 try {
-                    LauncherDiscoveryRequest req = LauncherDiscoveryRequestBuilder.request()
-                            .selectors(DiscoverySelectors.selectClass(dynamicUnit.className()))
-                            .build();
-                    delegate.execute(req, merged);
+                    delegate.execute(TestFactoryShard.parse(unit.testFactoryShard()).configure(
+                            LauncherDiscoveryRequestBuilder.request().selectors(toSelector(unit))).build(), merged);
                 } finally {
-                    CitrusJupiterSupport.clearAllowedSources();
-                    activeDynamicUnit.set(null);
+                    activeShard.set(null);
                 }
             }
         });
@@ -146,7 +143,7 @@ public final class LocalFallbackExecutor {
                                                        Consumer<WorkerTestEventPayload> resultSink) {
         Map<String, List<WorkUnitSpec>> unitsByClass = units.stream()
                 .collect(Collectors.groupingBy(WorkUnitSpec::className));
-        LocalExecutionStats stats = collectExecutions(units, additionalListeners, resultSink,
+        LocalExecutionStats stats = collectExecutions(units, additionalListeners, resultSink, () -> null,
                 (plan, identifier) -> resolvePlanUnit(plan, identifier, unitsByClass),
                 merged -> delegate.execute(testPlan, merged));
 
@@ -189,11 +186,15 @@ public final class LocalFallbackExecutor {
             if (!unit.enclosingClassNames().equals(enclosing)) {
                 continue;
             }
-            if (unit.dynamicSourceName() != null && !unit.dynamicSourceName().isBlank()) {
-                // Factory units use their leaf display name as the source name, scoped to the actual factory method.
-                if (method != null && matchesMethod(unit, method) && identifier.isTest()
-                        && unit.dynamicSourceName().equals(identifier.getDisplayName())) {
-                    return new ExecutionUnit(className, unit.key());
+            if (unit.sharded()) {
+                // The plan runs the whole factory; each of its tests belongs to one of the shares.
+                if (method != null && matchesMethod(unit, method)) {
+                    boolean owner = TestFactoryShard.createdNode(plan, identifier)
+                            .map(node -> TestFactoryShard.parse(unit.testFactoryShard()).contains(node.getDisplayName()))
+                            .orElse(true);
+                    if (owner) {
+                        return new ExecutionUnit(className, unit.key());
+                    }
                 }
             } else if (unit.methodName() == null || unit.methodName().isBlank()) {
                 classKey = unit.key();
@@ -210,9 +211,28 @@ public final class LocalFallbackExecutor {
                 || (method.getMethodName() + "(" + parameters + ")").equals(unit.methodName());
     }
 
+    /** The id to report, which differs between the shares of a test factory; {@code shard} is {@code null} outside one. */
+    private static String reportedId(WorkUnitSpec shard, TestIdentifier identifier) {
+        return shard == null ? identifier.getUniqueId()
+                : TestFactoryShard.parse(shard.testFactoryShard()).reportedId(identifier);
+    }
+
+    /** Fails the run when a test runs outside its share, since another share runs it too. */
+    private static void requireInShard(WorkUnitSpec shard, TestPlan plan, TestIdentifier identifier) {
+        if (shard != null) {
+            TestFactoryShard.createdNode(plan, identifier).map(TestIdentifier::getDisplayName)
+                    .filter(name -> !TestFactoryShard.parse(shard.testFactoryShard()).contains(name))
+                    .ifPresent(name -> {
+                        throw new IllegalStateException("JUnit did not limit " + shard.key()
+                                + " to its share of the tests: it also ran " + name);
+                    });
+        }
+    }
+
     private static LocalExecutionStats collectExecutions(List<WorkUnitSpec> units,
                                                           TestExecutionListener[] additionalListeners,
                                                           Consumer<WorkerTestEventPayload> resultSink,
+                                                          Supplier<WorkUnitSpec> activeShard,
                                                           BiFunction<TestPlan, TestIdentifier, ExecutionUnit> resolver,
                                                           Consumer<TestExecutionListener[]> execute) {
         AtomicInteger passed = new AtomicInteger();
@@ -233,8 +253,8 @@ public final class LocalFallbackExecutor {
 
         ClassLoader loader = Thread.currentThread().getContextClassLoader();
         try (IsolatedTestLock isolation = IsolatedTestLock.acquire(units, loader);
-             CitrusEndpointCollector endpointCollector = CitrusEndpointCollector.install(loader);
              LocalOutputTee outputTee = LocalOutputTee.install(DistributionSettings.getOutputCaptureMode())) {
+            ReportedEndpoints endpoints = new ReportedEndpoints();
             TestExecutionListener countingListener = new TestExecutionListener() {
                 private volatile TestPlan plan;
 
@@ -244,12 +264,22 @@ public final class LocalFallbackExecutor {
                 }
 
                 @Override
+                public void reportingEntryPublished(TestIdentifier testIdentifier, ReportEntry entry) {
+                    endpoints.record(testIdentifier, entry);
+                }
+
+                @Override
                 public void executionStarted(TestIdentifier testIdentifier) {
+                    try {
+                        requireInShard(activeShard.get(), plan, testIdentifier);
+                    } catch (IllegalStateException e) {
+                        // JUnit only logs what a listener throws.
+                        deliveryFailure.compareAndSet(null, e);
+                    }
                     if (testIdentifier.isTest()) {
                         if (resultSink instanceof LocalResultDelivery delivery) {
-                            delivery.traceStart(testIdentifier.getUniqueId(), resolver.apply(plan, testIdentifier).key());
+                            delivery.traceStart(reportedId(activeShard.get(), testIdentifier), resolver.apply(plan, testIdentifier).key());
                         }
-                        endpointCollector.startTest();
                         outputTee.testStarted(testIdentifier.getUniqueId());
                         testStartTimes.put(testIdentifier.getUniqueId(), System.currentTimeMillis());
                     }
@@ -271,7 +301,7 @@ public final class LocalFallbackExecutor {
                                 0L,
                                 reason,
                                 null,
-                                List.of(), testIdentifier.getUniqueId()));
+                                List.of(), reportedId(activeShard.get(), testIdentifier)));
                     }
                 }
 
@@ -292,7 +322,7 @@ public final class LocalFallbackExecutor {
                                     0L,
                                     result.getThrowable().map(Throwable::getMessage).orElse("Container failed"),
                                     result.getThrowable().map(LocalFallbackExecutor::formatStackTrace).orElse(null),
-                                    endpointCollector.drainEndpoints(), testIdentifier.getUniqueId(),
+                                    endpoints.drain(testIdentifier), reportedId(activeShard.get(), testIdentifier),
                                     TestFailureKind.of(result.getThrowable().orElse(null)),
                                     // container output is not attributed, so this is EMPTY (DISABLED when capture is off)
                                     outputTee.testFinished(testIdentifier.getUniqueId(), true)));
@@ -329,7 +359,7 @@ public final class LocalFallbackExecutor {
                             elapsed,
                             result.getThrowable().map(Throwable::getMessage).orElse(null),
                             result.getThrowable().map(LocalFallbackExecutor::formatStackTrace).orElse(null),
-                            endpointCollector.drainEndpoints(), testIdentifier.getUniqueId(),
+                            endpoints.drain(testIdentifier), reportedId(activeShard.get(), testIdentifier),
                             testFailed ? TestFailureKind.of(result.getThrowable().orElse(null)) : null,
                             failureOutput));
                 }

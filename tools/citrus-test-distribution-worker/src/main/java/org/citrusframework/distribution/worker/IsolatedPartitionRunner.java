@@ -87,9 +87,6 @@ public final class IsolatedPartitionRunner implements PartitionRunner {
     private static final Object WORKER_JVM_LOCK = new Object();
     private static final java.util.concurrent.atomic.AtomicInteger ACTIVE_WORKER_SCOPES = new java.util.concurrent.atomic.AtomicInteger();
 
-    static final String REPORT_DIRECTORY_PROPERTY = "citrus.report.directory";
-    static final String MESSAGE_TRACE_DIRECTORY_PROPERTY = "citrus.message.trace.directory";
-
     private final DistributionWorkerConfig config;
     private final WorkerFileCache sharedCache;
     private final CoordinatorBlobClient sharedBlobs;
@@ -149,9 +146,8 @@ public final class IsolatedPartitionRunner implements PartitionRunner {
      * <p>
      * The partition gets a private root ({@code <tmp>/cdist-*}) with {@code extracted/} for classpath archives and
      * {@code workspace/} (with {@code target/}) as its {@code basedir}. {@code ${citrus.dist.workspace}} in system
-     * properties expands to that workspace, and Citrus report and message-trace directories default to (or resolve
-     * relative to) it. Unless {@link DistributionWorkerConfig#cwdCheckMode()} is {@code OFF}, the worker's working
-     * directory is snapshotted before and after the run; new or modified entries fail ({@code FAIL}) or warn
+     * properties expands to that workspace. Unless {@link DistributionWorkerConfig#cwdCheckMode()} is {@code OFF}, the
+     * worker's working directory is snapshotted before and after the run; new or modified entries fail ({@code FAIL}) or warn
      * ({@code WARN}). Nothing in the working directory is ever deleted or modified.
      */
     @Override
@@ -222,7 +218,7 @@ public final class IsolatedPartitionRunner implements PartitionRunner {
 
             inputMetrics.finishPreparation();
 
-            Map<String, String> overrides = partitionOverrides(assignment.systemProperties(), workspaceDir);
+            Map<String, String> overrides = workspaceOverrides(assignment.systemProperties(), workspaceDir);
             String assertions = overrides.remove(ForkedJvmOptions.ASSERTIONS_PROPERTY);
             addWorkspaceLeaseTicket(overrides, workspace);
             WorkingDirectorySnapshot before = null;
@@ -315,24 +311,8 @@ public final class IsolatedPartitionRunner implements PartitionRunner {
     }
 
     /**
-     * System properties for the partition: the assignment's properties with {@code ${citrus.dist.workspace}} expanded,
-     * {@code basedir} set to the workspace, and Citrus report and message-trace directories defaulted to (or resolved
-     * relative to) the workspace.
-     */
-    static Map<String, String> partitionOverrides(Map<String, String> assigned, Path workspaceDir) {
-        Map<String, String> overrides = workspaceOverrides(assigned, workspaceDir);
-        Path workspace = workspaceDir.toAbsolutePath().normalize();
-        overrides.put(REPORT_DIRECTORY_PROPERTY,
-                workspaceRelative(workspace, overrides.get(REPORT_DIRECTORY_PROPERTY), "target/citrus-reports"));
-        overrides.put(MESSAGE_TRACE_DIRECTORY_PROPERTY,
-                workspaceRelative(workspace, overrides.get(MESSAGE_TRACE_DIRECTORY_PROPERTY), "target/citrus-logs/trace/messages"));
-        return overrides;
-    }
-
-    /**
      * The assignment's properties with {@code ${citrus.dist.workspace}} expanded and {@code basedir} set to the
-     * workspace. Forked partitions use exactly this: they run in the local working directory, so Citrus' relative
-     * report defaults already resolve as they do locally.
+     * workspace.
      */
     static Map<String, String> workspaceOverrides(Map<String, String> assigned, Path workspaceDir) {
         Map<String, String> overrides = PathRewriter.expandWorkspaceProperties(
@@ -352,27 +332,6 @@ public final class IsolatedPartitionRunner implements PartitionRunner {
         } else {
             properties.put(WorkspaceLease.TICKET_PROPERTY, ticket.toString());
         }
-    }
-
-    /**
-     * {@code configured} if absolute (or rooted, on Windows); otherwise resolved against the workspace, falling back
-     * to {@code defaultRelative} when unset or when the relative path would leave the workspace.
-     */
-    private static String workspaceRelative(Path workspace, String configured, String defaultRelative) {
-        Path fallback = workspace.resolve(defaultRelative);
-        if (configured == null || configured.isBlank()) {
-            return fallback.toString();
-        }
-        Path path = Path.of(configured);
-        if (path.isAbsolute() || path.getRoot() != null) {
-            return configured;
-        }
-        Path resolved = workspace.resolve(path).normalize();
-        if (!resolved.startsWith(workspace)) {
-            LOG.warn("Ignoring '{}' for a partition report directory: it leaves the partition workspace", configured);
-            return fallback.toString();
-        }
-        return resolved.toString();
     }
 
     private static Path workingDirectory() {
@@ -1095,8 +1054,8 @@ public final class IsolatedPartitionRunner implements PartitionRunner {
      * JDK classes (every package of a boot-layer module, including {@code org.w3c.dom} and {@code org.xml.sax}) and the
      * JUnit Platform, OpenTest4J, and SLF4J SPI types shared with the worker launcher come from the parent. Everything
      * else is loaded from the partition, falling back only to the JVM's own platform and bootstrap loaders: a class or
-     * resource the partition does not ship must not leak in from the worker's application classpath (for example the
-     * worker's own Citrus jars), or it would link against a second copy of the same classes.
+     * resource the partition does not ship must not leak in from the worker's application classpath, or it would
+     * link against a second copy of the same classes.
      * <p>
      * {@code jar:} URLs of partition resources open their connections without the JDK's JarFile cache: a cached
      * JarFile stays open until the worker JVM exits, which would keep the disk space of an evicted named jar in use

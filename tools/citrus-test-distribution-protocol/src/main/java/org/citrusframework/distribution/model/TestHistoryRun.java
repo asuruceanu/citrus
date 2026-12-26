@@ -16,7 +16,10 @@
 
 package org.citrusframework.distribution.model;
 
-/** One recorded attempt of a test, with the build session that produced it. */
+/**
+ * One recorded attempt of a test, with the build session that produced it. {@code rerun} counts how often that build had
+ * repeated the test after a failure.
+ */
 public record TestHistoryRun(
         String sessionId,
         String gitBranch,
@@ -27,6 +30,7 @@ public record TestHistoryRun(
         long durationMs,
         int attempt,
         boolean flaky,
-        long recordedAt
+        long recordedAt,
+        int rerun
 ) {
 }
