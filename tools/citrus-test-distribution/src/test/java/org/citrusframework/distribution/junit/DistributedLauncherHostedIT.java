@@ -98,22 +98,28 @@ class DistributedLauncherHostedIT {
     @Test
     @org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named = "CTD_TEST_WORKER_IMAGE", matches = ".+")
     void managedBuildReportsLocalAndIsolatedRemoteResults() throws Exception {
-        verifyManagedBuild("local", 1);
+        verifyManagedBuild("local", 1, false);
     }
 
     @Test
     @org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named = "CTD_TEST_WORKER_IMAGE", matches = ".+")
     void managedActionsBuildReportsLocalAndIsolatedRemoteResults() throws Exception {
-        verifyManagedBuild("github-actions", 1);
+        verifyManagedBuild("github-actions", 1, false);
     }
 
     @Test
     @org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named = "CTD_TEST_WORKER_IMAGE", matches = ".+")
     void oneReservationRunsTwoConcurrentPartitionsAndReturnsBothReports() throws Exception {
-        verifyManagedBuild("local", 2);
+        verifyManagedBuild("local", 2, false);
     }
 
-    private void verifyManagedBuild(String origin, int slotCount) throws Exception {
+    @Test
+    @org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named = "CTD_TEST_WORKER_IMAGE", matches = ".+")
+    void isolatedExecutorReturnsCoverageOrTheReasonWhyThereIsNone() throws Exception {
+        verifyManagedBuild("local", 1, true);
+    }
+
+    private void verifyManagedBuild(String origin, int slotCount, boolean coverage) throws Exception {
         String image = System.getenv("CTD_TEST_WORKER_IMAGE");
         var builder = AuthenticatedTestCluster.configuration().port(0).cacheDir(tempDir.resolve("cache"))
                 .jdbcUrl(PostgresTestDatabase.newDatabaseUrl()).jdbcUsername(PostgresTestDatabase.username())
@@ -212,7 +218,9 @@ class DistributedLauncherHostedIT {
                         && System.nanoTime() < expires) Thread.sleep(100);
                 assertThat(registeredSlots(server, id)).as("supervisor registrations").isEqualTo(slotCount);
                 assertThat(ledger.outstanding()).hasSize(1);
-                if (slotCount == 2) {
+                if (coverage) {
+                    verifyCoverage(trust);
+                } else if (slotCount == 2) {
                     verifyConcurrentReports(server, session.sessionId(), exchange);
                 } else {
                     System.setProperty(DistributionSettings.MAVEN_TEST_EXECUTION_PROPERTY, "fixture/surefire");
@@ -283,6 +291,46 @@ class DistributedLauncherHostedIT {
         server.store().replayEvents(null, 0, 100, events::add);
         return (int) events.stream().filter(e -> "worker.registered".equals(e.type())
                 && ("worker-" + reservationId).equals(e.workerId())).count();
+    }
+
+    private void verifyCoverage(Path trust) throws Exception {
+        Path file = tempDir.resolve("module/target/jacoco.exec");
+        assertThat(runMeasuredBuild(trust, file, WorkerCoverageTest.Build.class)).as(log("build.log")).isZero();
+        WorkerCoverageTest.assertCoverageOfAllTests(file, log("build.log"));
+
+        assertThat(runMeasuredBuild(trust, file, WorkerCoverageTest.LosingBuild.class)).as(log("build.log")).isNotZero();
+        assertThat(log("build.log")).contains("no coverage from partition");
+        assertThat(log("supervisor-0/supervisor.log")).contains("The executor returned no coverage data for partition",
+                "the test JVM wrote none");
+    }
+
+    private String log(String name) throws java.io.IOException {
+        return Files.readString(tempDir.resolve(name));
+    }
+
+    /** Runs a build that requires coverage in a JVM of its own, since only a JVM's start options turn the agent on. */
+    private int runMeasuredBuild(Path trust, Path coverageFile, Class<?> main) throws Exception {
+        Path module = Files.createDirectories(tempDir.resolve("module"));
+        var command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin/java").toString(),
+                WorkerCoverageTest.agent("destfile=" + coverageFile + ",includes=" + WorkerCoverageTest.class.getName() + "*"),
+                "-cp", System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
+                "-Djavax.net.ssl.trustStore=" + trust, "-Djavax.net.ssl.trustStorePassword=changeit"));
+        System.getProperties().stringPropertyNames().stream().filter(name -> name.startsWith("citrus.test.distribution."))
+                .forEach(name -> command.add("-D" + name + "=" + System.getProperty(name)));
+        // Later options replace the ones taken over from this JVM.
+        command.addAll(List.of("-D" + DistributionSettings.FALLBACK_LOCAL_PROPERTY + "=false",
+                "-D" + DistributionSettings.BASEDIR_PROPERTY + "=" + module,
+                "-D" + DistributionSettings.MAX_PARTITION_SIZE_PROPERTY + "=1",
+                "-D" + DistributionSettings.MIN_REMOTE_DURATION_MS_PROPERTY + "=0",
+                "-D" + DistributionSettings.COVERAGE_REQUIRED_PROPERTY + "=true", main.getName()));
+        Process build = new ProcessBuilder(command).directory(module.toFile()).redirectErrorStream(true)
+                .redirectOutput(tempDir.resolve("build.log").toFile()).start();
+        try {
+            assertThat(build.waitFor(3, TimeUnit.MINUTES)).as("build finished").isTrue();
+        } finally {
+            build.destroyForcibly();
+        }
+        return build.exitValue();
     }
 
     private void verifyConcurrentReports(DistributionCoordinatorServer server, String sessionId, Path exchange) throws Exception {

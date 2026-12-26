@@ -169,9 +169,14 @@ class WorkerCoverageTest {
                     .as("coverage belongs to one run, so the coordinator must not keep it").isEmpty();
         }
 
+        assertCoverageOfAllTests(file, buildLog());
+    }
+
+    /** Checks the file that {@link Build} leaves. */
+    static void assertCoverageOfAllTests(Path file, String buildLog) throws IOException {
         ExecFileLoader coverage = load(file);
         assertThat(coverage.getSessionInfoStore().getInfos())
-                .as("two partitions and the build's own JVM%n%s", Files.readString(directory.resolve("build.log"))).hasSize(3);
+                .as("two partitions and the build's own JVM%n%s", buildLog).hasSize(3);
         assertThat(coverage.getExecutionDataStore().getContents()).as("only what the build measures")
                 .extracting(ExecutionData::getName).allMatch(name -> name.startsWith("org/citrusframework/distribution/junit/WorkerCoverageTest"));
         CoverageBuilder report = new CoverageBuilder();
@@ -407,7 +412,7 @@ class WorkerCoverageTest {
         return found;
     }
 
-    private static String agent(String options) {
+    static String agent(String options) {
         return "-javaagent:" + Path.of(java.net.URI.create(RT.class.getProtectionDomain().getCodeSource().getLocation().toString()))
                 + "=" + options;
     }
