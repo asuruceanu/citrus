@@ -67,8 +67,7 @@ final class CoordinatorBlobClient implements AutoCloseable, PartitionBlobs {
     private static final Logger LOG = LoggerFactory.getLogger(CoordinatorBlobClient.class);
 
     static final int CHUNK_BYTES = 64 * 1024;
-    static final Duration TEST_LOG_UPLOAD_TIMEOUT = Duration.ofSeconds(30);
-    static final String TEST_LOG_NAME = "test-logs.gz";
+    static final Duration RUN_BLOB_UPLOAD_TIMEOUT = Duration.ofSeconds(30);
 
     private volatile String connectionCredential;
 
@@ -189,38 +188,39 @@ final class CoordinatorBlobClient implements AutoCloseable, PartitionBlobs {
     }
 
     /**
-     * Uploads a batch's gzip test log to {@code PUT /api/v1/sessions/{sessionId}/test-log-blobs/{sha256}}, streamed
-     * from {@code file}, and returns its reference. The whole exchange is bounded by {@link #TEST_LOG_UPLOAD_TIMEOUT}.
+     * Uploads to {@code PUT /api/v1/sessions/{sessionId}/test-log-blobs/{sha256}}, streamed from {@code file}. The path
+     * dates from when only test logs were sent; coordinators and workers of other versions rely on it.
+     * The whole exchange is bounded by {@link #RUN_BLOB_UPLOAD_TIMEOUT}.
      *
      * @throws IOException when the coordinator does not answer 200/201 in time
      */
     @Override
-    public ArtifactRef uploadTestLog(String sessionId, Path file) throws IOException, InterruptedException {
+    public ArtifactRef uploadRunBlob(String sessionId, String name, Path file) throws IOException, InterruptedException {
         String sha256 = ClasspathPackager.sha256Hex(file);
         long size = Files.size(file);
         HttpRequest put = request("/api/v1/sessions/" + URLEncoder.encode(sessionId, StandardCharsets.UTF_8)
                 + "/test-log-blobs/" + sha256)
-                .timeout(TEST_LOG_UPLOAD_TIMEOUT)
-                .header("Content-Type", "application/gzip")
+                .timeout(RUN_BLOB_UPLOAD_TIMEOUT)
+                .header("Content-Type", "application/octet-stream")
                 .PUT(HttpRequest.BodyPublishers.ofFile(file))
                 .build();
         CompletableFuture<HttpResponse<Void>> exchange = httpClient.sendAsync(put, HttpResponse.BodyHandlers.discarding());
         HttpResponse<Void> response;
         try {
-            response = exchange.get(TEST_LOG_UPLOAD_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            response = exchange.get(RUN_BLOB_UPLOAD_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
             exchange.cancel(true);
-            throw new IOException("Test log upload timed out after " + TEST_LOG_UPLOAD_TIMEOUT, e);
+            throw new IOException("Upload of " + name + " timed out after " + RUN_BLOB_UPLOAD_TIMEOUT, e);
         } catch (InterruptedException e) {
             exchange.cancel(true);
             throw e;
         } catch (ExecutionException e) {
-            throw new IOException("Test log upload failed: " + e.getCause(), e.getCause());
+            throw new IOException("Upload of " + name + " failed: " + e.getCause(), e.getCause());
         }
         if (response.statusCode() != 200 && response.statusCode() != 201) {
-            throw new IOException("Failed to upload test log " + sha256 + " to coordinator: HTTP " + response.statusCode());
+            throw new IOException("Failed to upload " + name + " " + sha256 + " to coordinator: HTTP " + response.statusCode());
         }
-        return new ArtifactRef(TEST_LOG_NAME, sha256, ArtifactKind.REGULAR_FILE, size);
+        return new ArtifactRef(name, sha256, ArtifactKind.REGULAR_FILE, size);
     }
 
     /**

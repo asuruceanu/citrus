@@ -49,6 +49,8 @@ import java.util.stream.Stream;
 
 import org.citrusframework.distribution.cache.ClasspathPackager;
 import org.citrusframework.distribution.config.DistributionJson;
+import org.citrusframework.distribution.config.JacocoAgent;
+import org.citrusframework.distribution.config.TransferRetry;
 import org.citrusframework.distribution.model.*;
 import org.citrusframework.distribution.worker.IsolatedPartitionRunner.PartitionExecutionResult;
 import org.junit.platform.engine.CancellationToken;
@@ -60,6 +62,8 @@ import org.junit.platform.engine.CancellationToken;
  */
 class HostedPartitionRunner implements PartitionRunner, AutoCloseable {
     private static final System.Logger LOG = System.getLogger(HostedPartitionRunner.class.getName());
+    private static final String COVERAGE_PROBLEM_FILE = "coverage-problem.txt";
+    private static final int MAX_COVERAGE_PROBLEM_LENGTH = 1_000;
     /** The executor's cache, on its private {@code /tmp}. */
     private static final Path EXECUTOR_CACHE = Path.of("/tmp/ctd-cache");
     /** Partition folders are shared with whatever the launcher attached, whose users may differ from the executor's. */
@@ -418,7 +422,27 @@ class HostedPartitionRunner implements PartitionRunner, AutoCloseable {
             if (process.exitValue() != 0) throw new IOException("Isolated executor exited with status " + process.exitValue());
             timing.hostedFinished(readTiming(output));
             var result = DistributionJson.fromJson(Files.readString(regular(output, "result.json", 4L << 20)), PartitionExecutionResult.class);
+            boolean measured = assignment.systemProperties() != null
+                    && assignment.systemProperties().containsKey(JacocoAgent.OPTIONS_PROPERTY);
+            if (measured && result.success()
+                    && result.outputArtifacts().stream().noneMatch(file -> JacocoAgent.DATA_PATH.equals(file.relativePath()))) {
+                LOG.log(System.Logger.Level.WARNING, "The executor returned no coverage data for partition "
+                        + assignment.partitionId() + ": " + readCoverageProblem(output));
+            }
+            List<WorkspaceFileSet> outputs = new ArrayList<>();
             for (var file : result.outputArtifacts()) {
+                if (measured && JacocoAgent.DATA_PATH.equals(file.relativePath())) {
+                    try {
+                        Path data = exportedBlob(output, file.artifact());
+                        outputs.add(new WorkspaceFileSet(file.relativePath(), TransferRetry.retry(() ->
+                                blobs.uploadRunBlob(assignment.sessionId(), PartitionBlobs.COVERAGE_NAME, data))));
+                    } catch (IOException uploadFailure) {
+                        // The build warns that its coverage is too low.
+                        LOG.log(System.Logger.Level.WARNING,
+                                "Could not upload coverage data for partition " + assignment.partitionId() + ": " + uploadFailure.getMessage());
+                    }
+                    continue;
+                }
                 if (!assignment.outputPaths().contains(file.relativePath())) throw new IOException("Undeclared partition output");
                 Path data = exportedBlob(output, file.artifact());
                 var temp = cache.newDownloadTempFile();
@@ -428,12 +452,16 @@ class HostedPartitionRunner implements PartitionRunner, AutoCloseable {
                 } finally {
                     Files.deleteIfExists(temp);
                 }
+                outputs.add(file);
             }
-            blobs.uploadMissing(result.outputArtifacts().stream().map(o -> o.artifact().sha256()).toList());
+            blobs.uploadMissing(outputs.stream().filter(o -> assignment.outputPaths().contains(o.relativePath()))
+                    .map(o -> o.artifact().sha256()).toList());
+            result = new PartitionExecutionResult(result.success(), result.errorMessage(), outputs, result.inputPreparation(),
+                    result.testLogs(), result.outputCapture());
             if (result.testLogs() != null) {
                 Path log = exportedBlob(output, result.testLogs());
                 try {
-                    var logs = blobs.uploadTestLog(assignment.sessionId(), log);
+                    var logs = blobs.uploadRunBlob(assignment.sessionId(), PartitionBlobs.TEST_LOG_NAME, log);
                     return result.withTestOutput(logs, result.outputCapture());
                 } catch (IOException uploadFailure) {
                     LOG.log(System.Logger.Level.WARNING,
@@ -541,6 +569,28 @@ class HostedPartitionRunner implements PartitionRunner, AutoCloseable {
         return file;
     }
 
+    /** Tells the supervisor why there is no coverage data: the executor's own output is discarded. */
+    static void writeCoverageProblem(Path output, String reason) {
+        try {
+            Files.writeString(output.resolve(COVERAGE_PROBLEM_FILE),
+                    reason.substring(0, Math.min(reason.length(), MAX_COVERAGE_PROBLEM_LENGTH)));
+        } catch (IOException e) {
+            // The supervisor then says that there is no reason. Missing coverage never fails the partition.
+            LOG.log(System.Logger.Level.DEBUG, "Could not report the coverage problem", e);
+        }
+    }
+
+    /** The executor's reason, on one line: tests can write to the same directory, so the text is not trusted. */
+    private static String readCoverageProblem(Path output) {
+        try {
+            // Up to four bytes per character in UTF-8.
+            return Files.readString(regular(output, COVERAGE_PROBLEM_FILE, 4L * MAX_COVERAGE_PROBLEM_LENGTH))
+                    .replaceAll("[\\p{C}\\p{Zl}\\p{Zp}]+", " ");
+        } catch (IOException e) {
+            return "the executor did not report why";
+        }
+    }
+
     private static Path exportedBlob(Path output, ArtifactRef ref) throws IOException {
         if (!ref.sha256().matches("[0-9a-f]{64}")) throw new IOException("Invalid output digest");
         Path data = regular(output, ref.sha256(), 1L << 30);
@@ -616,10 +666,13 @@ class HostedPartitionRunner implements PartitionRunner, AutoCloseable {
                     for (String digest : digests) Files.copy(cache.verifyOrInvalidate(digest), output.resolve(digest),
                             StandardCopyOption.REPLACE_EXISTING);
                 }
-                public ArtifactRef uploadTestLog(String session, Path file) throws IOException {
+                public ArtifactRef uploadRunBlob(String session, String name, Path file) throws IOException {
                     String digest = ClasspathPackager.sha256Hex(file);
                     Files.copy(file, output.resolve(digest), StandardCopyOption.REPLACE_EXISTING);
-                    return new ArtifactRef("test-logs.gz", digest, ArtifactKind.REGULAR_FILE, Files.size(file));
+                    return new ArtifactRef(name, digest, ArtifactKind.REGULAR_FILE, Files.size(file));
+                }
+                public void coverageMissing(String reason) {
+                    writeCoverageProblem(output, reason);
                 }
             };
             var executor = new ForkedPartitionRunner(config, cache, files);

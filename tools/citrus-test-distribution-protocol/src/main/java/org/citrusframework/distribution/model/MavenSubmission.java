@@ -40,7 +40,8 @@ public record MavenSubmission(Map<String, String> properties, String projects, b
             DistributionSettings.MIN_REMOTE_DURATION_MS_PROPERTY, DistributionSettings.MIN_REMOTE_COLD_UNITS_PROPERTY,
             DistributionSettings.MAX_PARTITION_SIZE_PROPERTY, DistributionSettings.MAX_RETRIES_PROPERTY,
             DistributionSettings.DEFAULT_DURATION_MS_PROPERTY, DistributionSettings.LOCAL_EXECUTORS_PROPERTY,
-            DistributionSettings.FORK_PROPERTY, DistributionSettings.SKIP_PROPERTY, DistributionSettings.OUTPUT_CAPTURE_PROPERTY);
+            DistributionSettings.FORK_PROPERTY, DistributionSettings.SKIP_PROPERTY, DistributionSettings.OUTPUT_CAPTURE_PROPERTY,
+            DistributionSettings.COVERAGE_REQUIRED_PROPERTY);
 
     public MavenSubmission(Map<String, String> properties, String projects, boolean noTransferProgress, boolean truncated) {
         this(properties, projects, noTransferProgress, truncated, null);

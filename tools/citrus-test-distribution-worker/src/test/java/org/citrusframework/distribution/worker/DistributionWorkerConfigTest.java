@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.Properties;
 
 import org.citrusframework.distribution.config.DistributionSettings;
+import org.citrusframework.distribution.config.JacocoAgent;
 import org.citrusframework.distribution.config.QuarkusWorkspace;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -124,7 +125,8 @@ class DistributionWorkerConfigTest {
                 .containsEntry("os", detected.get("os")).containsEntry("arch", detected.get("arch"))
                 .containsEntry("cpuCores", detected.get("cpuCores"))
                 .containsEntry(DistributionSettings.WORKSPACE_CAPABILITY_KEY, "true")
-                .containsEntry(QuarkusWorkspace.CAPABILITY, "true");
+                .containsEntry(QuarkusWorkspace.CAPABILITY, "true")
+                .containsEntry(JacocoAgent.CAPABILITY, "true");
     }
 
     @Test

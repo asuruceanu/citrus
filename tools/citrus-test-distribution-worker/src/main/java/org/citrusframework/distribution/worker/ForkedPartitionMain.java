@@ -40,7 +40,6 @@ import org.citrusframework.distribution.model.FailureOutput;
 import org.citrusframework.distribution.model.TestOutputState;
 import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.workspace.WorkspaceLease;
-import org.junit.platform.engine.CancellationToken;
 
 /**
  * Entry point of a forked partition JVM started by {@link ForkedPartitionRunner}.
@@ -110,7 +109,7 @@ public final class ForkedPartitionMain {
                 AtomicInteger events = new AtomicInteger();
                 PartitionJUnitLauncher.ExecutionSummary summary = PartitionJUnitLauncher.executeWorkUnits(
                         request.partitionId(), request.sessionId(), request.attempt(), request.workUnits(),
-                        ClassLoader.getSystemClassLoader(), CancellationToken.create(), event -> {
+                        ClassLoader.getSystemClassLoader(), null, event -> {
                             events.incrementAndGet();
                             sendQuietly(out, EVENT + ForkEventJson.event(event));
                         }, capture.hooks());

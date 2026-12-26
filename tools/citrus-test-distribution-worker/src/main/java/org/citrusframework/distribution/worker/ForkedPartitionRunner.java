@@ -69,6 +69,8 @@ import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.DistributionSettings.OutputCaptureMode;
 import org.citrusframework.distribution.config.ForkedJvmOptions;
+import org.citrusframework.distribution.config.JacocoAgent;
+import org.citrusframework.distribution.config.TransferRetry;
 import org.citrusframework.distribution.config.QuarkusWorkspace;
 import org.citrusframework.distribution.model.InputPreparation;
 import org.citrusframework.distribution.model.ArtifactKind;
@@ -96,6 +98,8 @@ import tools.jackson.core.type.TypeReference;
  * Unless output capture is {@code NONE}, the child writes its tests' output to {@code logs/test-output.gz}; once the
  * child is gone (after a result or a crash) that log is uploaded as one blob and deleted. A log that cannot be
  * uploaded only leaves the result without {@code testLogs}.
+ * When the build measures coverage, the child runs the build's JaCoCo agent, and the execution data it writes on exit is
+ * returned like an output, under {@link JacocoAgent#DATA_PATH}.
  */
 final class ForkedPartitionRunner implements PartitionRunner {
 
@@ -112,7 +116,10 @@ final class ForkedPartitionRunner implements PartitionRunner {
     static final String TEST_LOG_FILE = "logs/test-output.gz";
     private static final int MAX_JAR_RESOURCE_CACHE_ENTRIES = 4_096;
     private static final String TEST_ENGINE_RESOURCE = "org/junit/platform/engine/TestEngine.class";
+    /** Added in JUnit Platform 6. */
     private static final String CANCELLATION_TOKEN_RESOURCE = "org/junit/platform/engine/CancellationToken.class";
+    /** Added in JUnit Platform 1.10. */
+    private static final String LAUNCHER_INTERCEPTOR_RESOURCE = "org/junit/platform/launcher/LauncherInterceptor.class";
 
     /**
      * Classes the child needs from the worker runtime, added to its classpath only when the partition classpath does
@@ -136,7 +143,7 @@ final class ForkedPartitionRunner implements PartitionRunner {
             .map(ForkedPartitionRunner::classResourceName)
             .collect(Collectors.toUnmodifiableSet());
     private static final Set<String> WATCHED_RESOURCES = Stream.concat(RUNTIME_ANCHOR_RESOURCES.stream(),
-            Stream.of(CANCELLATION_TOKEN_RESOURCE)).collect(Collectors.toUnmodifiableSet());
+            Stream.of(CANCELLATION_TOKEN_RESOURCE, LAUNCHER_INTERCEPTOR_RESOURCE)).collect(Collectors.toUnmodifiableSet());
 
     private static final Map<JarResourceCacheKey, Set<String>> JAR_RESOURCE_CACHE =
             Collections.synchronizedMap(new LinkedHashMap<>(256, 0.75f, true) {
@@ -385,7 +392,8 @@ final class ForkedPartitionRunner implements PartitionRunner {
             properties.remove(QuarkusWorkspace.PROPERTY);
             properties.remove(ForkedJvmOptions.LAYOUT_PROPERTY);
             String optionsJson = properties.remove(ForkedJvmOptions.PROPERTY);
-            List<String> testJvmOptions = new ArrayList<>();
+            String coverageOptions = properties.remove(JacocoAgent.OPTIONS_PROPERTY);
+            List<String> testJvmOptions = forkJvmOptions(config.forkJvmArgs(), workspace, coverageOptions);
             if (jvmLayout != null) {
                 addModuleOptions(testJvmOptions, jvmLayout, classpath);
             }
@@ -479,6 +487,9 @@ final class ForkedPartitionRunner implements PartitionRunner {
                 return cancelledResult();
             }
             blobs.uploadMissing(outputs.stream().map(o -> o.artifact().sha256()).toList());
+            if (coverageOptions != null) {
+                uploadCoverage(blobs, assignment, workspace, testOutputAccepted.getAsBoolean()).ifPresent(outputs::add);
+            }
             return new IsolatedPartitionRunner.PartitionExecutionResult(true, null, outputs, preparation)
                     .withTestOutput(testLogs, captureState);
         } catch (Throwable t) {
@@ -503,37 +514,98 @@ final class ForkedPartitionRunner implements PartitionRunner {
     }
 
     /**
-     * Uploads the child's test log once the child is gone and deletes it. Returns {@code null} when there is no log
-     * (nothing printed, capture off), the coordinator does not accept test logs ({@code accepted} is {@code false}: no
-     * request is made) or the upload fails: a log problem never fails the partition.
+     * The worker's options for a test JVM, with the build's JaCoCo agent when it measures coverage
+     * ({@code coverageOptions} is not {@code null}).
      */
-    private static ArtifactRef uploadTestLog(PartitionBlobs blobs, PartitionAssignPayload assignment,
-                                             Path testLog, boolean accepted) {
+    static List<String> forkJvmOptions(List<String> workerOptions, Path workspace, String coverageOptions) {
+        List<String> options = new ArrayList<>(workerOptions);
+        if (coverageOptions != null) {
+            // Two JaCoCo agents would instrument every class twice: the build's replaces one set up on the worker.
+            options.removeIf(JacocoAgent::isAgent);
+            // Agents see classes in this order, and JaCoCo identifies a class by its unchanged bytecode.
+            options.addFirst(JacocoAgent.workerArgument(workspace, coverageOptions));
+        }
+        return options;
+    }
+
+    /**
+     * Uploads the coverage data the child wrote on exit. Like a test log it belongs to one run, so the coordinator keeps
+     * it only until the build has read it. Without it the build warns that its coverage is too low.
+     */
+    static Optional<WorkspaceFileSet> uploadCoverage(PartitionBlobs blobs, PartitionAssignPayload assignment,
+                                                     Path workspace, boolean accepted) {
+        Path file = workspace.resolve(JacocoAgent.DATA_PATH);
+        String problem = coverageProblem(file, accepted).orElse(null);
+        try {
+            if (problem == null) {
+                return Optional.of(new WorkspaceFileSet(JacocoAgent.DATA_PATH, TransferRetry.retry(() ->
+                        blobs.uploadRunBlob(assignment.sessionId(), PartitionBlobs.COVERAGE_NAME, file))));
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            problem = "the upload was interrupted";
+        } catch (IOException | RuntimeException e) {
+            problem = "it could not be uploaded: " + e;
+        } finally {
+            deleteRunFile(file);
+        }
+        LOG.warn("Partition {}: no coverage data for the build: {}", assignment.partitionId(), problem);
+        blobs.coverageMissing(problem);
+        return Optional.empty();
+    }
+
+    /** Why there is no coverage data to upload, or empty when there is. */
+    static Optional<String> coverageProblem(Path file, boolean accepted) {
+        if (!accepted) {
+            return Optional.of("the coordinator does not accept files about a run; upgrade it");
+        }
+        try {
+            if (!Files.isRegularFile(file) || Files.size(file) == 0) {
+                return Optional.of("the test JVM wrote none; its JaCoCo agent failed, or the JVM did not exit within "
+                        + POST_RESULT_EXIT_WAIT_MS / 1_000 + " s after its last test and was killed");
+            }
+        } catch (IOException e) {
+            return Optional.of("it cannot be read: " + e);
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * Uploads the child's test log once the child is gone and deletes it. Returns {@code null} when there is none
+     * (nothing printed, capture off), the coordinator does not accept test logs ({@code accepted} is {@code false}: no
+     * request is made) or the upload fails: that never fails the partition.
+     */
+    private static ArtifactRef uploadTestLog(PartitionBlobs blobs, PartitionAssignPayload assignment, Path testLog,
+                                             boolean accepted) {
         if (testLog == null) {
             return null;
         }
         try {
             if (!accepted) {
-                LOG.debug("Partition {}: the coordinator does not accept test output logs", assignment.partitionId());
+                LOG.debug("Partition {}: the coordinator does not accept test logs", assignment.partitionId());
                 return null;
             }
             if (!Files.isRegularFile(testLog) || Files.size(testLog) == 0) {
                 return null;
             }
-            return blobs.uploadTestLog(assignment.sessionId(), testLog);
+            return blobs.uploadRunBlob(assignment.sessionId(), PartitionBlobs.TEST_LOG_NAME, testLog);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            LOG.warn("Partition {}: test output log not uploaded (interrupted)", assignment.partitionId());
+            LOG.warn("Partition {}: test log not uploaded (interrupted)", assignment.partitionId());
             return null;
         } catch (Exception e) {
-            LOG.warn("Partition {}: test output log not uploaded: {}", assignment.partitionId(), e.toString());
+            LOG.warn("Partition {}: test log not uploaded: {}", assignment.partitionId(), e.toString());
             return null;
         } finally {
-            try {
-                Files.deleteIfExists(testLog);
-            } catch (IOException e) {
-                LOG.debug("Could not delete test output log {}", testLog, e);
-            }
+            deleteRunFile(testLog);
+        }
+    }
+
+    private static void deleteRunFile(Path file) {
+        try {
+            Files.deleteIfExists(file);
+        } catch (IOException e) {
+            LOG.debug("Could not delete {}", file, e);
         }
     }
 
@@ -610,17 +682,20 @@ final class ForkedPartitionRunner implements PartitionRunner {
     }
 
     /**
-     * Fails clearly when the partition brings a JUnit Platform without the cancellation API the forked launcher uses
-     * (JUnit 6), instead of letting the child JVM die with a linkage error.
+     * Fails clearly when the child JVM could not run the partition's JUnit Platform, instead of letting it die with a
+     * linkage error: below version 6 the partition must also bring the launcher, because the worker's fits only its own
+     * version, and that launcher must be at least 1.10, the oldest the build host supports.
      */
     static void verifyJUnitPlatform(List<Path> partitionClasspath) {
-        verifyJUnitPlatform(presentResources(partitionClasspath, Set.of(TEST_ENGINE_RESOURCE, CANCELLATION_TOKEN_RESOURCE)));
+        verifyJUnitPlatform(presentResources(partitionClasspath, Set.of(TEST_ENGINE_RESOURCE, CANCELLATION_TOKEN_RESOURCE,
+                LAUNCHER_INTERCEPTOR_RESOURCE)));
     }
 
     private static void verifyJUnitPlatform(Set<String> found) {
-        if (found.contains(TEST_ENGINE_RESOURCE) && !found.contains(CANCELLATION_TOKEN_RESOURCE)) {
-            throw new IllegalStateException("The partition's test classpath provides a JUnit Platform without "
-                    + "org.junit.platform.engine.CancellationToken; forked partitions need JUnit Platform 6 or newer");
+        if (found.contains(TEST_ENGINE_RESOURCE) && !found.contains(CANCELLATION_TOKEN_RESOURCE)
+                && !found.contains(LAUNCHER_INTERCEPTOR_RESOURCE)) {
+            throw new IllegalStateException("The partition's test classpath needs JUnit Platform 1.10 or newer, "
+                    + "including junit-platform-launcher in the same version");
         }
     }
 
@@ -827,7 +902,6 @@ final class ForkedPartitionRunner implements PartitionRunner {
         List<String> command = new ArrayList<>();
         command.add(java);
         command.add("@" + argfile);
-        command.addAll(config.forkJvmArgs());
         command.addAll(testJvmOptions);
         command.add("-Djava.io.tmpdir=" + tmpDir);
         command.addAll(CHILD_SYSTEM_PROPERTIES);

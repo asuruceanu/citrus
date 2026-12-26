@@ -38,6 +38,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
 
 import org.citrusframework.distribution.cache.BlobCacheDirectory;
 import org.citrusframework.distribution.cache.ClasspathPackager;
@@ -45,6 +46,7 @@ import org.citrusframework.distribution.cache.WorkspacePackager;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.DistributionSettings.WorkerForkMode;
+import org.citrusframework.distribution.config.JacocoAgent;
 import org.citrusframework.distribution.logs.TestLogReader;
 import org.citrusframework.distribution.model.ArtifactKind;
 import org.citrusframework.distribution.model.ArtifactRef;
@@ -57,6 +59,7 @@ import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.model.WorkerTestEventPayload;
 import org.citrusframework.distribution.model.WorkspaceFileSet;
 import org.citrusframework.distribution.workspace.WorkspaceLease;
+import org.jacoco.agent.rt.RT;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Test;
@@ -64,6 +67,8 @@ import org.junit.jupiter.api.TestMethodOrder;
 import org.junit.jupiter.api.condition.DisabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.platform.engine.CancellationToken;
 import org.slf4j.LoggerFactory;
 
@@ -880,15 +885,185 @@ class ForkedPartitionRunnerTest {
     }
 
     @Test
-    void shouldRejectPartitionClasspathWithOldJUnitPlatform() throws Exception {
-        Path oldPlatform = Files.createDirectories(tempDir.resolve("old/org/junit/platform/engine"));
-        Files.writeString(oldPlatform.resolve("TestEngine.class"), "x");
-        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
-                        ForkedPartitionRunner.verifyJUnitPlatform(List.of(tempDir.resolve("old"))))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("JUnit Platform");
-        Files.writeString(oldPlatform.resolve("CancellationToken.class"), "x");
-        ForkedPartitionRunner.verifyJUnitPlatform(List.of(tempDir.resolve("old")));
+    void shouldReturnCoverageOnlyToBuildsThatMeasureItAndReplaceTheWorkersOwnAgent() throws Exception {
+        Path agent = Path.of(RT.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        Path workersOwn = tempDir.resolve("workers-own.exec");
+        try (StubCoordinator coordinator = new StubCoordinator(201)) {
+            DistributionWorkerConfig config = DistributionWorkerConfig.builder().workerId("coverage")
+                    .cacheDir(tempDir.resolve("worker-cache")).coordinatorUrl(coordinator.url())
+                    .forkJvmArgs(List.of("-Xmx256m", "-javaagent:" + agent + "=destfile=" + workersOwn)).build();
+            BlobCacheDirectory cache = new BlobCacheDirectory(config.cacheDir());
+            String digest = ClasspathPackager.sha256Hex(agent);
+            cache.putFromFile(digest, agent);
+            var input = new WorkspaceFileSet(JacocoAgent.JAR_PATH,
+                    new ArtifactRef("agent.jar", digest, ArtifactKind.REGULAR_FILE, Files.size(agent)));
+
+            var measured = new ForkedPartitionRunner(config).execute(assignment(cache,
+                    Map.of(JacocoAgent.OPTIONS_PROPERTY, "includes=" + ForkedPartitionRunnerTest.class.getName() + "*"),
+                    List.of(input), List.of(), unit(PlainFixture.class, "passes")), CancellationToken.create(), e -> { });
+
+            assertThat(measured.success()).as(measured.errorMessage()).isTrue();
+            assertThat(measured.outputArtifacts()).singleElement().satisfies(output -> {
+                assertThat(output.relativePath()).isEqualTo(JacocoAgent.DATA_PATH);
+                assertThat(output.artifact().name()).isEqualTo(PartitionBlobs.COVERAGE_NAME);
+                assertThat(output.artifact().sizeBytes()).isPositive();
+            });
+            assertThat(workersOwn).as("the build's agent replaces the worker's").doesNotExist();
+            String data = measured.outputArtifacts().getFirst().artifact().sha256();
+            assertThat(coordinator.puts).as("kept for this run only, not in the blob cache").extracting(StubCoordinator.Put::path)
+                    .filteredOn(path -> path.endsWith(data)).singleElement().asString().endsWith("/test-log-blobs/" + data);
+
+            var plain = new ForkedPartitionRunner(config).execute(assignment(cache, Map.of(), List.of(), List.of(),
+                    unit(PlainFixture.class, "passes")), CancellationToken.create(), e -> { });
+
+            assertThat(plain.success()).as(plain.errorMessage()).isTrue();
+            assertThat(plain.outputArtifacts()).isEmpty();
+            assertThat(workersOwn).as("the worker's agent stays for other builds").exists();
+        }
+    }
+
+    @Test
+    void shouldPassThePartitionWhenItsCoverageCannotBeUploaded() throws Exception {
+        Path agent = Path.of(RT.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        try (StubCoordinator coordinator = new StubCoordinator(500)) {
+            DistributionWorkerConfig config = DistributionWorkerConfig.builder().workerId("coverage-lost")
+                    .cacheDir(tempDir.resolve("worker-cache")).coordinatorUrl(coordinator.url()).build();
+            BlobCacheDirectory cache = new BlobCacheDirectory(config.cacheDir());
+            String digest = ClasspathPackager.sha256Hex(agent);
+            cache.putFromFile(digest, agent);
+            var input = new WorkspaceFileSet(JacocoAgent.JAR_PATH,
+                    new ArtifactRef("agent.jar", digest, ArtifactKind.REGULAR_FILE, Files.size(agent)));
+
+            var result = new ForkedPartitionRunner(config).execute(assignment(cache, Map.of(JacocoAgent.OPTIONS_PROPERTY, ""),
+                    List.of(input), List.of(), unit(PlainFixture.class, "passes")), CancellationToken.create(), e -> { });
+
+            assertThat(result.success()).as(result.errorMessage()).isTrue();
+            assertThat(result.outputArtifacts()).isEmpty();
+        }
+    }
+
+    @Test
+    void shouldSayWhyThereIsNoCoverage() throws Exception {
+        Path data = tempDir.resolve("jacoco.exec");
+        assertThat(ForkedPartitionRunner.coverageProblem(data, true)).get().asString().contains("wrote none");
+        Files.createFile(data);
+        assertThat(ForkedPartitionRunner.coverageProblem(data, true)).get().asString().contains("wrote none");
+        Files.writeString(data, "x");
+        assertThat(ForkedPartitionRunner.coverageProblem(data, true)).isEmpty();
+        assertThat(ForkedPartitionRunner.coverageProblem(data, false)).get().asString().contains("coordinator does not accept");
+    }
+
+    @Test
+    void shouldRetryTheCoverageUploadAndReportWhyItFailed() throws Exception {
+        var assignment = new PartitionAssignPayload("partition", "session", 1, List.of(), Map.of(), List.of());
+        Path data = tempDir.resolve(JacocoAgent.DATA_PATH);
+        for (int failures : List.of(1, 3)) {
+            Files.createDirectories(data.getParent());
+            Files.writeString(data, "x");
+            List<String> problems = new ArrayList<>();
+            var uploads = new java.util.concurrent.atomic.AtomicInteger();
+            PartitionBlobs blobs = new PartitionBlobs() {
+                public Path ensureCached(ArtifactRef artifact, WorkerInputMetrics metrics) { throw new AssertionError("No inputs"); }
+                public void uploadMissing(List<String> digests) { throw new AssertionError("No outputs"); }
+                public ArtifactRef uploadRunBlob(String session, String name, Path file) throws IOException {
+                    if (uploads.incrementAndGet() <= failures) throw new IOException("connection reset");
+                    return new ArtifactRef(name, "0".repeat(64), ArtifactKind.REGULAR_FILE, 1);
+                }
+                public void coverageMissing(String reason) { problems.add(reason); }
+            };
+
+            assertThat(ForkedPartitionRunner.uploadCoverage(blobs, assignment, tempDir, true).isPresent()).isEqualTo(failures == 1);
+
+            if (failures == 1) {
+                assertThat(problems).isEmpty();
+            } else {
+                assertThat(problems).singleElement().asString().contains("connection reset");
+            }
+            assertThat(data).doesNotExist();
+        }
+    }
+
+    @Test
+    void shouldNameTheFileThatCouldNotBeUploaded() throws Exception {
+        Path data = Files.writeString(tempDir.resolve("data"), "x");
+        try (StubCoordinator coordinator = new StubCoordinator(500)) {
+            DistributionWorkerConfig config = workerConfig(tempDir.resolve("worker-cache"), coordinator.url());
+            try (WorkerFileCache cache = WorkerFileCache.open(config.cacheDir(), false, 0);
+                 CoordinatorBlobClient blobs = new CoordinatorBlobClient(config, cache)) {
+                assertThatThrownBy(() -> blobs.uploadRunBlob("session", PartitionBlobs.COVERAGE_NAME, data))
+                        .hasMessageContaining("upload jacoco.exec").hasMessageContaining("HTTP 500");
+            }
+        }
+    }
+
+    @Test
+    void shouldStartTheBuildsJacocoAgentBeforeOtherAgentsOfTheWorker() throws Exception {
+        String jacoco = "-javaagent:" + Path.of(RT.class.getProtectionDomain().getCodeSource().getLocation().toURI()) + "=append=false";
+        List<String> worker = List.of("-Xmx256m", "-javaagent:weaver.jar", jacoco);
+
+        assertThat(ForkedPartitionRunner.forkJvmOptions(worker, tempDir, "includes=org.foo.*")).containsExactly(
+                JacocoAgent.workerArgument(tempDir, "includes=org.foo.*"), "-Xmx256m", "-javaagent:weaver.jar");
+        assertThat(ForkedPartitionRunner.forkJvmOptions(worker, tempDir, null)).isEqualTo(worker);
+    }
+
+    /** Runs on the module's own JUnit, not on the worker's. */
+    public static class OlderJUnitFixture {
+        @Test
+        void runsWithTheModulesPlatform() {
+            check(getClass().getClassLoader().getResource("org/junit/platform/engine/CancellationToken.class") == null,
+                    "JUnit Platform 6 is on the classpath");
+        }
+
+        @Test
+        void fails() {
+            throw new AssertionError("expected failure");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"junit-5.10", "junit-5.14"})
+    void shouldRunPartitionsOfModulesWithAnOlderJUnit(String jars) throws Exception {
+        List<Path> junit;
+        try (Stream<Path> files = Files.list(Path.of(ForkedPartitionRunnerTest.class.getResource("/" + jars).toURI()))) {
+            junit = files.toList();
+        }
+        assertThat(junit).hasSize(5);
+        Path testClasses = Path.of(ForkedPartitionRunnerTest.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        try (StubCoordinator coordinator = new StubCoordinator(201)) {
+            DistributionWorkerConfig config = workerConfig(tempDir.resolve("worker-cache"), coordinator.url());
+            BlobCacheDirectory cache = new BlobCacheDirectory(config.cacheDir());
+            List<Path> classpath = Stream.concat(Stream.of(testClasses), junit.stream()).toList();
+            // A unit with a dynamic source runs in a JUnit execution of its own.
+            WorkUnitSpec single = new WorkUnitSpec("single", PlainFixture.class.getName(), null, "source", Map.of(), 0L);
+            List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
+
+            var result = new ForkedPartitionRunner(config).execute(assignmentOf(cache, Map.of(), List.of(), List.of(), classpath,
+                    unit(OlderJUnitFixture.class, "runsWithTheModulesPlatform"), unit(OlderJUnitFixture.class, "fails"), single),
+                    CancellationToken.create(), events::add);
+
+            assertThat(result.success()).as(result.errorMessage()).isTrue();
+            assertThat(finishedEvent(events, "runsWithTheModulesPlatform()").status()).isEqualTo(TestOutcomeStatus.PASSED);
+            assertThat(finishedEvent(events, "fails()").status()).isEqualTo(TestOutcomeStatus.FAILED);
+            assertThat(finishedEvent(events, "passes()").status()).isEqualTo(TestOutcomeStatus.PASSED);
+        }
+    }
+
+    @Test
+    void shouldRejectAJUnitPlatformThatIsTooOldOrHasNoLauncher() throws Exception {
+        Path module = tempDir.resolve("old");
+        Files.createDirectories(module.resolve("org/junit/platform/engine"));
+        Files.createDirectories(module.resolve("org/junit/platform/launcher"));
+        Files.writeString(module.resolve("org/junit/platform/engine/TestEngine.class"), "x");
+        List<Path> classpath = List.of(module);
+        assertThatThrownBy(() -> ForkedPartitionRunner.verifyJUnitPlatform(classpath))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("JUnit Platform 1.10");
+
+        Path since110 = Files.writeString(module.resolve("org/junit/platform/launcher/LauncherInterceptor.class"), "x");
+        ForkedPartitionRunner.verifyJUnitPlatform(classpath);
+
+        Files.delete(since110);
+        Files.writeString(module.resolve("org/junit/platform/engine/CancellationToken.class"), "x");
+        ForkedPartitionRunner.verifyJUnitPlatform(classpath);
         ForkedPartitionRunner.verifyJUnitPlatform(List.of());
     }
 
@@ -1203,12 +1378,21 @@ class ForkedPartitionRunnerTest {
                                                      List<WorkspaceFileSet> inputs, List<String> outputs,
                                                      List<Class<?>> extraAnchors, WorkUnitSpec... units)
             throws Exception {
-        List<ArtifactRef> classpath = new ArrayList<>();
         List<Class<?>> anchors = new ArrayList<>(List.of(ForkedPartitionRunnerTest.class, Test.class,
                 Class.forName("org.junit.jupiter.engine.JupiterTestEngine")));
         anchors.addAll(extraAnchors);
+        List<Path> locations = new ArrayList<>();
         for (Class<?> anchor : anchors) {
-            Path location = Path.of(anchor.getProtectionDomain().getCodeSource().getLocation().toURI());
+            locations.add(Path.of(anchor.getProtectionDomain().getCodeSource().getLocation().toURI()));
+        }
+        return assignmentOf(cache, props, inputs, outputs, locations, units);
+    }
+
+    private static PartitionAssignPayload assignmentOf(BlobCacheDirectory cache, Map<String, String> props,
+                                                       List<WorkspaceFileSet> inputs, List<String> outputs,
+                                                       List<Path> locations, WorkUnitSpec... units) throws Exception {
+        List<ArtifactRef> classpath = new ArrayList<>();
+        for (Path location : locations) {
             ClasspathPackager.PackagedArtifact packaged = ClasspathPackager.packagePath(location);
             if (packaged.sourceFile() != null) {
                 cache.putFromFile(packaged.ref().sha256(), packaged.sourceFile());

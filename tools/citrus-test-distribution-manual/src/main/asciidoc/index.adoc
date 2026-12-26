@@ -46,7 +46,7 @@ CTD pays off when a module's tests take minutes and can run independently of eac
 === Requirements
 
 * Maven with the `citrus-test-distribution-maven-extension` registered in `.mvn/extensions.xml`.
-* Tests on the JUnit Platform. Forked partitions, the default, need JUnit Platform 6 on the module's test classpath; older modules need workers started with `forkMode=AUTO` and must not declare `inputs`, `outputs` or `fork=true`, because those partitions are still forked.
+* Tests on JUnit Platform 1.10 or newer, which JUnit Jupiter 5.10 and later use. Partitions of a module older than JUnit Platform 6 always run in a JVM of their own, also on workers started with `forkMode=AUTO`.
 * The same Citrus version on the build host and the workers.
 * A coordinator reachable over HTTPS by the build host and the workers, or over plain HTTP on a trusted network
 (<<tools-test-distribution-plain-http>>). Workers only connect out, so they need no inbound port.
@@ -377,6 +377,10 @@ TIP: Projects that do not use the Maven extension can add `org.citrusframework:c
 |`citrus.test.distribution.output.capture` / `CITRUS_DIST_OUTPUT_CAPTURE`
 |Which tests have their console output (stdout and stderr) captured on workers and shown in the build report and Web UI: `ALL`, `FAILED` or `NONE`. The build host reads the setting and sends it to the workers with each partition. See <<tools-test-distribution-output>>.
 |`ALL`
+
+|`citrus.test.distribution.coverage.required` / `CITRUS_DIST_COVERAGE_REQUIRED`
+|When `true`, a build that measures code coverage with JaCoCo fails if coverage from workers is missing, instead of logging a warning. Any value other than `true` or `false` is an error. See <<tools-test-distribution-coverage>>.
+|`false`
 |===
 
 Duration placement respects class and enclosing placement pins and capability requirements. Method, partial-class and dynamic source selections retain their original placement. Modules with private workspace inputs or outputs, external build directories, Quarkus bootstrap models or additional worker classpaths keep worker placement. A module with only an explicit worker fork can place short classes locally inside a Surefire or Failsafe fork. The build host runs the discovered tests directly and reports the results to an existing Maven reactor session, when present. Scheduling and the duration-based bypass use timing history scoped to the Maven root group ID and artifact ID. Set `citrus.test.distribution.projectKey` to distinguish builds that share coordinates. Older sessions without a project key retain their recorded timing history under their project name.
@@ -620,6 +624,11 @@ as user `10002:10002`, with `--cap-drop=ALL`, `--security-opt=no-new-privileges`
 a process and a memory limit, `--log-driver=none` and a `/tmp` tmpfs. It is never started with `--privileged` or
 `--cap-add`, never publishes a port, and never receives a Docker socket or any file of the supervisor, such as
 `bootstrap.json`.
+
+*One image for both.* A launcher must start the supervisor from the same image digest that it names as `image` in
+`bootstrap.json`, as the example workflow does. The supervisor reports the `citrus.workspace.*` capabilities for the
+executor. With an older executor image, tests could be sent to an executor that lacks a feature, and coverage data, for
+example, would be missing.
 
 [[tools-test-distribution-test-docker]]
 === Providing Docker for tests
@@ -1466,7 +1475,7 @@ Use `afterSeq` or `Last-Event-ID` to resume. A launcher supplies the accepted `s
 
 |`/api/v1/sessions/:sessionId/test-log-blobs/:sha256`
 |`PUT`, `GET`, `DELETE`
-|Uploads (limit 64 MiB), downloads or deletes a compressed per-partition log blob. Workers upload the blob and the build host downloads it to replay the output into its reports.
+|Uploads (limit 64 MiB), downloads or deletes a per-partition blob that belongs to one run: a compressed test log or JaCoCo coverage data. Workers upload the blob and the build host downloads it for its reports.
 
 |`/api/v1/events/stream`
 |`GET` (SSE)
@@ -1855,7 +1864,8 @@ The output capture mode (`CITRUS_DIST_OUTPUT_CAPTURE`) is not a worker setting. 
 
 The worker detects `os`, `arch`, `jdk` (Java feature version), `cpuCores` (available processors) and `memoryMb`
 (maximum JVM heap in MiB). It advertises workspace support by default with `citrus.workspace.v1`,
-`citrus.workspace.quarkus.v1`, `citrus.workspace.jvm-options.v1` and `citrus.workspace.jvm-layout.v1`, each set to `true`.
+`citrus.workspace.quarkus.v1`, `citrus.workspace.jvm-options.v1`, `citrus.workspace.jvm-layout.v1` and
+`citrus.workspace.jacoco.v1`, each set to `true`.
 The coordinator checks `jdk` and these workspace capabilities against the worker only, so the worker's pool does not
 need to declare them (<<pool-capabilities>>). An on-demand pool must not declare them at all
 (<<tools-test-distribution-on-demand-capabilities>>).
@@ -2493,9 +2503,10 @@ With the Maven extension, the build downloads the logs and replays the output in
 
 Local tests on the build host keep Surefire's own capture. The trimmed output (first 32 KiB and last 32 KiB) of a failed local test is also sent to the coordinator, so the Web UI can show it.
 
+[[tools-test-distribution-coordinator-storage]]
 === Coordinator storage
 
-* Log blobs are stored under `<cacheDir>/test-logs/<sessionId>/`, separate from the blob cache. They are deleted after the build downloads them, when the session finishes or is deleted, and at coordinator startup.
+* Log blobs and JaCoCo coverage data are stored under `<cacheDir>/test-logs/<sessionId>/`, separate from the blob cache. They are deleted after the build downloads them, when the session finishes or is deleted, and at coordinator startup.
 * The output of failed tests (first 32 KiB and last 32 KiB per test, at most 1 MiB per partition) is stored compressed in the database table `dist_test_failure_output` and is deleted with the session. This is what the Web UI shows once the blobs are gone. The coordinator trims what a client sends to the same 64 KiB before storing it.
 * All blob uploads stream to disk instead of being buffered in memory. The worker WebSocket accepts frames and messages of up to 2 MiB.
 
@@ -2687,6 +2698,43 @@ the module’s build directory) and are not evicted automatically. `citrus.test.
 cache; an embedded coordinator reads it too, while the coordinator jar uses `--cache-dir`. Workers keep their own local file cache, by default in
 `${user.home}/.citrus-test-distribution-agent/file-cache` (see <<tools-test-distribution-workers>>).
 
+[[tools-test-distribution-coverage]]
+=== Code coverage with JaCoCo
+
+A build that measures coverage with the JaCoCo agent, for example through the `prepare-agent` goal of the
+`jacoco-maven-plugin`, needs no extra setting. The coverage of tests that ran on workers ends up in the same `jacoco.exec` file as the
+coverage of tests that ran on the build host. `jacoco:report`, `jacoco:check` and SonarQube read that file as they do
+after a local build.
+
+. The build finds the JaCoCo agent on its own test JVM. It sends the workers the same agent JAR and the options that
+  decide what is measured: `includes`, `excludes`, `exclclassloader`, `inclbootstrapclasses`, `inclnolocationclasses`
+  and `sessionid`.
+. Each worker runs its tests with that agent and returns the coverage data with the results. Tests that fail count too.
+. When all partitions finished, the build merges the data and appends it to the agent's `destfile`.
+
+Do not declare the coverage file in `citrus.test.distribution.outputs`. Every partition writes a different one, so that
+is a conflict. You also do not need a JaCoCo agent in the worker's `forkJvmArgs`: if there is one, the build's
+agent replaces it for builds that measure coverage.
+
+Keep these points in mind:
+
+* Leave the agent's `append` option at `true`, its default. With `append=false` the build's own agent overwrites the file when its JVM
+  ends, so the coverage from workers is not collected and the build logs a warning.
+* Only `output=file`, the default, is supported. With another output the build logs a warning.
+* If a worker returns no usable coverage data, the tests still count and the build logs
+  `Reported code coverage will be too low` with the partition. Missing data can only lower the reported coverage.
+  The worker's log says why it had no data.
+* Set `citrus.test.distribution.coverage.required=true` to fail the build instead, in the root POM, on the command line or as
+  `CITRUS_DIST_COVERAGE_REQUIRED=true`. The build then also fails if the coverage cannot be written to `destfile`, or if the agent
+  uses `append=false` or another `output` and tests run on workers. Modules that run without the JaCoCo agent are not affected.
+* If a build fails because a partition crashed or outputs conflict, no coverage from workers is written.
+* Workers need the capability `citrus.workspace.jacoco.v1`. Upgrade older workers before you measure coverage: they are
+  not given tests of such a build.
+* Coverage data belongs to one build. The coordinator stores it like test logs, at most 64 MiB per partition, and
+  deletes it once the build has read it (<<tools-test-distribution-coordinator-storage>>).
+* Data that is recorded without the agent is not collected. This applies to the `quarkus-jacoco` extension and to classes instrumented
+  offline.
+
 [[tools-test-distribution-workspace-lease]]
 === Workspace leases for background helpers
 
@@ -2739,7 +2787,7 @@ version.
 the partition's other tests have run.
 * TestNG data-provider and invocation-count methods run on workers with either fork mode. With `AUTO`, the
   partition loads TestNG and its engine together from the module’s test classpath.
-* In the shared worker JVM (`forkMode=AUTO`) the JUnit Platform, SLF4J and the Log4j API come from the worker; the tests
+* In the shared worker JVM (`forkMode=AUTO`) the JUnit Platform (version 6), SLF4J and the Log4j API come from the worker; the tests
 see no other worker classes except those of the worker's own `-javaagent` jars (for example a JaCoCo runtime).
 * Worker cache eviction is exact least-recently-used ordering while a worker runs. After a restart, files last used
 within the same file system timestamp interval are evicted in a fixed (deterministic) order, so the order across
@@ -2754,8 +2802,8 @@ no symbolic links or special files, valid names, at most 50,000 entries.
 entries, 256 MiB per entry and 2 GiB uncompressed in total.
 * Symbolic links and Windows junctions in inputs or outputs are rejected, as are absolute paths, `..`, `:` and Windows
 reserved names such as `CON` or `aux.json` (on every operating system, so workspaces stay portable).
-* Forked partitions require JUnit Platform 6 on the module's test classpath. Because workers fork every partition by
-default, modules on an older JUnit Platform need workers started with `forkMode=AUTO`.
+* Modules need JUnit Platform 1.10 or newer. Below version 6 they always run in forked partitions with their own JUnit
+version, and the build sends its JUnit launcher along. Upgrade the workers first: older ones reject such partitions.
 
 [[tools-test-distribution-troubleshooting]]
 == Troubleshooting
@@ -2763,6 +2811,10 @@ default, modules on an older JUnit Platform need workers started with `forkMode=
 [cols="2,3",options="header"]
 |===
 |Symptom |What to check
+
+|A coverage check fails only in distributed builds.
+|Look for `code coverage` warnings in the build log. They say why coverage from workers is missing
+(<<tools-test-distribution-coverage>>).
 
 |The build stops with `CI credentials require an HTTPS coordinator URL`, or a worker with
 `CITRUS_DIST_COORDINATOR_URL must use HTTPS`.

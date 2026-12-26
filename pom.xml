@@ -256,6 +256,7 @@
     <!-- Only used by citrus-jbang to add the JMS client of a connection factory bean (no dependency management, update by hand) -->
     <ibm.mq.version>10.0.1.0</ibm.mq.version>
     <jackson.version>3.2.4</jackson.version>
+    <jacoco.version>0.8.16</jacoco.version>
     <jackson-databind-nullable.version>0.2.13</jackson-databind-nullable.version>
     <jackson2.version>2.23.0</jackson2.version>
     <jackson2.annotations.version>2.23</jackson2.annotations.version>
