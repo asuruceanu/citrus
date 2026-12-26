@@ -48,6 +48,7 @@ import org.junit.platform.engine.TestSource;
 import org.junit.platform.engine.discovery.DiscoverySelectors;
 import org.junit.platform.engine.support.descriptor.ClassSource;
 import org.junit.platform.engine.support.descriptor.MethodSource;
+import org.junit.platform.launcher.Launcher;
 import org.junit.platform.launcher.LauncherDiscoveryRequest;
 import org.junit.platform.launcher.LauncherSession;
 import org.junit.platform.launcher.TestExecutionListener;
@@ -167,7 +168,8 @@ public final class PartitionJUnitLauncher {
      * All class and method units run in one JUnit execution, so the module's own configuration (for example
      * {@code junit.jupiter.execution.parallel.*} in its {@code junit-platform.properties}) applies across the whole
      * partition, as it does in a local Surefire run. Citrus factory source units run afterwards, one at a time, because
-     * each needs its own source filter. Execution stops once {@code cancellationToken} is cancelled.
+     * each needs its own source filter. Execution stops once {@code cancellationToken} is cancelled; it is
+     * {@code null} for an execution that cannot be cancelled, which also works before JUnit Platform 6.
      */
     public static ExecutionSummary executeWorkUnits(String partitionId,
                                                     String sessionId,
@@ -194,20 +196,55 @@ public final class PartitionJUnitLauncher {
                                                     Consumer<WorkerTestEventPayload> eventSink,
                                                     TestOutputHooks hooks) {
         TestClock clock = new TestClock();
-        ExecutionSummary outcome = run(partitionId, sessionId, attempt, workUnits, testClassLoader, cancellationToken,
+        ExecutionSummary outcome = run(partitionId, sessionId, attempt, workUnits, testClassLoader,
+                cancellationToken != null ? new Cancellable(cancellationToken) : JUnitExecution.UNCANCELLABLE,
                 eventSink, hooks, clock);
         return new ExecutionSummary(outcome.success(), outcome.errorMessage(), clock.snapshot());
     }
 
+    /** How test plans are executed and cancelled; keeps what only JUnit Platform 6 has out of the code around it. */
+    private interface JUnitExecution {
+
+        /** Also works on an older platform, which a forked JVM takes from the module. */
+        JUnitExecution UNCANCELLABLE = new JUnitExecution() {
+            @Override
+            public void run(Launcher launcher, LauncherDiscoveryRequest request, TestExecutionListener listener) {
+                launcher.execute(request, listener);
+            }
+
+            @Override
+            public boolean isCancelled() {
+                return false;
+            }
+        };
+
+        void run(Launcher launcher, LauncherDiscoveryRequest request, TestExecutionListener listener);
+
+        boolean isCancelled();
+    }
+
+    /** Needs JUnit Platform 6. */
+    private record Cancellable(CancellationToken token) implements JUnitExecution {
+        @Override
+        public void run(Launcher launcher, LauncherDiscoveryRequest request, TestExecutionListener listener) {
+            launcher.execute(LauncherExecutionRequestBuilder.request(request).listeners(listener).cancellationToken(token).build());
+        }
+
+        @Override
+        public boolean isCancelled() {
+            return token.isCancellationRequested();
+        }
+    }
+
     private static ExecutionSummary run(String partitionId, String sessionId, int attempt, List<WorkUnitSpec> workUnits,
-                                        ClassLoader testClassLoader, CancellationToken cancellationToken,
+                                        ClassLoader testClassLoader, JUnitExecution execution,
                                         Consumer<WorkerTestEventPayload> eventSink, TestOutputHooks hooks, TestClock clock) {
         TestOutputHooks outputHooks = hooks != null ? hooks : TestOutputHooks.NONE;
         Thread thread = Thread.currentThread();
         ClassLoader previous = thread.getContextClassLoader();
         thread.setContextClassLoader(testClassLoader);
         try (IsolatedTestLock isolation = IsolatedTestLock.acquire(workUnits, testClassLoader,
-                     () -> isCancelled(cancellationToken));
+                     execution::isCancelled);
              CitrusEndpointCollector endpointCollector = CitrusEndpointCollector.install(testClassLoader)) {
             resetCitrusExtensionIfPresent(testClassLoader);
             List<WorkUnitSpec> regular = new ArrayList<>();
@@ -225,16 +262,16 @@ public final class PartitionJUnitLauncher {
                     missingClasses.add(unit.className());
                 }
             }
-            if (!regular.isEmpty() && !isCancelled(cancellationToken)) {
+            if (!regular.isEmpty() && !execution.isCancelled()) {
                 executeTogether(partitionId, sessionId, attempt, regular, testClassLoader, endpointCollector,
-                        cancellationToken, eventSink, reported, outputHooks, clock);
+                        execution, eventSink, reported, outputHooks, clock);
             }
             for (WorkUnitSpec unit : dynamic) {
-                if (isCancelled(cancellationToken)) {
+                if (execution.isCancelled()) {
                     break;
                 }
                 if (executeWorkUnit(new EventFactory(partitionId, sessionId, attempt, identifier -> unit),
-                        testClassLoader, endpointCollector, cancellationToken, eventSink, outputHooks, clock)) {
+                        testClassLoader, endpointCollector, execution, eventSink, outputHooks, clock)) {
                     reported.add(unit.key());
                 }
             }
@@ -242,7 +279,7 @@ public final class PartitionJUnitLauncher {
                 return new ExecutionSummary(false, "Test class not found: " + String.join(", ", missingClasses));
             }
             List<String> unmatched = new ArrayList<>();
-            if (!isCancelled(cancellationToken)) {
+            if (!execution.isCancelled()) {
                 for (WorkUnitSpec unit : loadable) {
                     if (!reported.contains(unit.key())) {
                         unmatched.add(unit.key() + " (" + (unit.methodName() != null ? unit.methodName() : unit.className()) + ")");
@@ -350,14 +387,10 @@ public final class PartitionJUnitLauncher {
         return DiscoverySelectors.selectMethod(testClass, methodName);
     }
 
-    private static boolean isCancelled(CancellationToken cancellationToken) {
-        return cancellationToken != null && cancellationToken.isCancellationRequested();
-    }
-
     /** Runs all {@code units} in one JUnit execution; adds the key of every unit that reported something. */
     private static void executeTogether(String partitionId, String sessionId, int attempt, List<WorkUnitSpec> units,
                                         ClassLoader classLoader, CitrusEndpointCollector endpointCollector,
-                                        CancellationToken cancellationToken, Consumer<WorkerTestEventPayload> eventSink,
+                                        JUnitExecution execution, Consumer<WorkerTestEventPayload> eventSink,
                                         Set<String> reported, TestOutputHooks hooks, TestClock clock) throws ClassNotFoundException {
         List<DiscoverySelector> selectors = new ArrayList<>();
         for (WorkUnitSpec unit : units) {
@@ -374,12 +407,7 @@ public final class PartitionJUnitLauncher {
             listener.events = new EventFactory(partitionId, sessionId, attempt, listener::unitOf);
             listener.index = index;
             listener.reportedUnits = reported;
-            LauncherExecutionRequestBuilder execution = LauncherExecutionRequestBuilder.request(discoveryRequest)
-                    .listeners(listener);
-            if (cancellationToken != null) {
-                execution.cancellationToken(cancellationToken);
-            }
-            session.getLauncher().execute(execution.build());
+            execution.run(session.getLauncher(), discoveryRequest, listener);
         }
     }
 
@@ -497,7 +525,7 @@ public final class PartitionJUnitLauncher {
     private static boolean executeWorkUnit(EventFactory events,
                                            ClassLoader classLoader,
                                            CitrusEndpointCollector endpointCollector,
-                                           CancellationToken cancellationToken,
+                                           JUnitExecution execution,
                                            Consumer<WorkerTestEventPayload> eventSink,
                                            TestOutputHooks hooks, TestClock clock) throws ClassNotFoundException {
         WorkUnitSpec unit = events.unit(null);
@@ -513,12 +541,7 @@ public final class PartitionJUnitLauncher {
                     .selectors(selector)
                     .build();
             EventListener listener = new EventListener(events, endpointCollector, eventSink, hooks, clock);
-            LauncherExecutionRequestBuilder execution = LauncherExecutionRequestBuilder.request(discoveryRequest)
-                    .listeners(listener);
-            if (cancellationToken != null) {
-                execution.cancellationToken(cancellationToken);
-            }
-            session.getLauncher().execute(execution.build());
+            execution.run(session.getLauncher(), discoveryRequest, listener);
             return listener.reported;
         } finally {
             setDynamicSourceFilterIfPresent(classLoader, null);

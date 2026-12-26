@@ -38,6 +38,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
 
 import org.citrusframework.distribution.cache.BlobCacheDirectory;
 import org.citrusframework.distribution.cache.ClasspathPackager;
@@ -66,6 +67,8 @@ import org.junit.jupiter.api.TestMethodOrder;
 import org.junit.jupiter.api.condition.DisabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.platform.engine.CancellationToken;
 import org.slf4j.LoggerFactory;
 
@@ -948,16 +951,64 @@ class ForkedPartitionRunnerTest {
         assertThat(ForkedPartitionRunner.forkJvmOptions(worker, tempDir, null)).isEqualTo(worker);
     }
 
+    /** Runs on the module's own JUnit, not on the worker's. */
+    public static class OlderJUnitFixture {
+        @Test
+        void runsWithTheModulesPlatform() {
+            check(getClass().getClassLoader().getResource("org/junit/platform/engine/CancellationToken.class") == null,
+                    "JUnit Platform 6 is on the classpath");
+        }
+
+        @Test
+        void fails() {
+            throw new AssertionError("expected failure");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"junit-5.10", "junit-5.14"})
+    void shouldRunPartitionsOfModulesWithAnOlderJUnit(String jars) throws Exception {
+        List<Path> junit;
+        try (Stream<Path> files = Files.list(Path.of(ForkedPartitionRunnerTest.class.getResource("/" + jars).toURI()))) {
+            junit = files.toList();
+        }
+        assertThat(junit).hasSize(5);
+        Path testClasses = Path.of(ForkedPartitionRunnerTest.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        try (StubCoordinator coordinator = new StubCoordinator(201)) {
+            DistributionWorkerConfig config = workerConfig(tempDir.resolve("worker-cache"), coordinator.url());
+            BlobCacheDirectory cache = new BlobCacheDirectory(config.cacheDir());
+            List<Path> classpath = Stream.concat(Stream.of(testClasses), junit.stream()).toList();
+            // A unit with a dynamic source runs in a JUnit execution of its own.
+            WorkUnitSpec single = new WorkUnitSpec("single", PlainFixture.class.getName(), null, "source", Map.of(), 0L);
+            List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
+
+            var result = new ForkedPartitionRunner(config).execute(assignmentOf(cache, Map.of(), List.of(), List.of(), classpath,
+                    unit(OlderJUnitFixture.class, "runsWithTheModulesPlatform"), unit(OlderJUnitFixture.class, "fails"), single),
+                    CancellationToken.create(), events::add);
+
+            assertThat(result.success()).as(result.errorMessage()).isTrue();
+            assertThat(finishedEvent(events, "runsWithTheModulesPlatform()").status()).isEqualTo(TestOutcomeStatus.PASSED);
+            assertThat(finishedEvent(events, "fails()").status()).isEqualTo(TestOutcomeStatus.FAILED);
+            assertThat(finishedEvent(events, "passes()").status()).isEqualTo(TestOutcomeStatus.PASSED);
+        }
+    }
+
     @Test
-    void shouldRejectPartitionClasspathWithOldJUnitPlatform() throws Exception {
-        Path oldPlatform = Files.createDirectories(tempDir.resolve("old/org/junit/platform/engine"));
-        Files.writeString(oldPlatform.resolve("TestEngine.class"), "x");
-        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
-                        ForkedPartitionRunner.verifyJUnitPlatform(List.of(tempDir.resolve("old"))))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("JUnit Platform");
-        Files.writeString(oldPlatform.resolve("CancellationToken.class"), "x");
-        ForkedPartitionRunner.verifyJUnitPlatform(List.of(tempDir.resolve("old")));
+    void shouldRejectAJUnitPlatformThatIsTooOldOrHasNoLauncher() throws Exception {
+        Path module = tempDir.resolve("old");
+        Files.createDirectories(module.resolve("org/junit/platform/engine"));
+        Files.createDirectories(module.resolve("org/junit/platform/launcher"));
+        Files.writeString(module.resolve("org/junit/platform/engine/TestEngine.class"), "x");
+        List<Path> classpath = List.of(module);
+        assertThatThrownBy(() -> ForkedPartitionRunner.verifyJUnitPlatform(classpath))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("JUnit Platform 1.10");
+
+        Path since110 = Files.writeString(module.resolve("org/junit/platform/launcher/LauncherInterceptor.class"), "x");
+        ForkedPartitionRunner.verifyJUnitPlatform(classpath);
+
+        Files.delete(since110);
+        Files.writeString(module.resolve("org/junit/platform/engine/CancellationToken.class"), "x");
+        ForkedPartitionRunner.verifyJUnitPlatform(classpath);
         ForkedPartitionRunner.verifyJUnitPlatform(List.of());
     }
 
@@ -1272,12 +1323,21 @@ class ForkedPartitionRunnerTest {
                                                      List<WorkspaceFileSet> inputs, List<String> outputs,
                                                      List<Class<?>> extraAnchors, WorkUnitSpec... units)
             throws Exception {
-        List<ArtifactRef> classpath = new ArrayList<>();
         List<Class<?>> anchors = new ArrayList<>(List.of(ForkedPartitionRunnerTest.class, Test.class,
                 Class.forName("org.junit.jupiter.engine.JupiterTestEngine")));
         anchors.addAll(extraAnchors);
+        List<Path> locations = new ArrayList<>();
         for (Class<?> anchor : anchors) {
-            Path location = Path.of(anchor.getProtectionDomain().getCodeSource().getLocation().toURI());
+            locations.add(Path.of(anchor.getProtectionDomain().getCodeSource().getLocation().toURI()));
+        }
+        return assignmentOf(cache, props, inputs, outputs, locations, units);
+    }
+
+    private static PartitionAssignPayload assignmentOf(BlobCacheDirectory cache, Map<String, String> props,
+                                                       List<WorkspaceFileSet> inputs, List<String> outputs,
+                                                       List<Path> locations, WorkUnitSpec... units) throws Exception {
+        List<ArtifactRef> classpath = new ArrayList<>();
+        for (Path location : locations) {
             ClasspathPackager.PackagedArtifact packaged = ClasspathPackager.packagePath(location);
             if (packaged.sourceFile() != null) {
                 cache.putFromFile(packaged.ref().sha256(), packaged.sourceFile());

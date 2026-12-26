@@ -50,9 +50,6 @@ final class WorkerCoverage {
     private static final System.Logger LOG = System.getLogger(WorkerCoverage.class.getName());
     private static final Duration LOCK_TIMEOUT = Duration.ofSeconds(30);
     private static final long LOCK_RETRY_MS = 10;
-    private static final String TEST_ENGINE = "org/junit/platform/engine/TestEngine.class";
-    /** Added in JUnit Platform 6. */
-    private static final String CANCELLATION_TOKEN = "org/junit/platform/engine/CancellationToken.class";
 
     private final JacocoAgent agent;
     private final Path destination;
@@ -64,12 +61,8 @@ final class WorkerCoverage {
         this.destination = Path.of(agent.options().getOrDefault("destfile", "jacoco.exec")).toAbsolutePath();
     }
 
-    /**
-     * Coverage to collect for a test JVM started with {@code jvmArguments}, if it measures any into a shared file.
-     *
-     * @param testClasspath loads the module's tests
-     */
-    static Optional<WorkerCoverage> of(List<String> jvmArguments, ClassLoader testClasspath) {
+    /** Coverage to collect for a test JVM started with {@code jvmArguments}, if it measures any into a shared file. */
+    static Optional<WorkerCoverage> of(List<String> jvmArguments) {
         Optional<JacocoAgent> agent = JacocoAgent.find(jvmArguments);
         if (agent.isEmpty()) {
             return Optional.empty();
@@ -83,12 +76,6 @@ final class WorkerCoverage {
         if (!Boolean.parseBoolean(agent.get().options().getOrDefault("append", "true"))) {
             LOG.log(System.Logger.Level.WARNING, "Code coverage of tests on workers is not collected: "
                     + "with append=false the JaCoCo agent of this JVM would overwrite it. Remove append=false from the JaCoCo configuration");
-            return Optional.empty();
-        }
-        if (testClasspath.getResource(TEST_ENGINE) != null && testClasspath.getResource(CANCELLATION_TOKEN) == null) {
-            // Only a forked partition can run the agent, and forks need JUnit Platform 6. The tests still run without it.
-            LOG.log(System.Logger.Level.WARNING, "Code coverage of tests on workers is not collected: "
-                    + "it needs JUnit Platform 6 or newer on the module's test classpath");
             return Optional.empty();
         }
         return Optional.of(new WorkerCoverage(agent.get()));

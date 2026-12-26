@@ -19,6 +19,7 @@ package org.citrusframework.distribution.junit;
 import java.io.File;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
+import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -29,6 +30,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
@@ -41,6 +43,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import org.citrusframework.distribution.cache.BlobCacheDirectory;
 import org.citrusframework.distribution.cache.ClasspathPackager;
@@ -187,8 +190,7 @@ public class DistributedLauncher implements Launcher {
         // Inputs are packaged before the coordinator is contacted, so a missing required input fails fast.
         WorkspaceSettings workspace = WorkspaceSettings.resolve();
         List<String> testJvmOptions = ForkedJvmOptions.capture();
-        WorkerCoverage coverage = WorkerCoverage.of(ManagementFactory.getRuntimeMXBean().getInputArguments(),
-                Thread.currentThread().getContextClassLoader()).orElse(null);
+        WorkerCoverage coverage = WorkerCoverage.of(ManagementFactory.getRuntimeMXBean().getInputArguments()).orElse(null);
 
         String coordinatorUrl = DistributionSettings.getCoordinatorUrl();
         boolean fallbackLocal = !managed && DistributionSettings.isFallbackLocal();
@@ -276,7 +278,8 @@ public class DistributedLauncher implements Launcher {
 
         try {
             Map<Path, String> mavenOutputs = mavenOutputDirectories();
-            TestJvmClasspath launchClasspath = TestJvmClasspath.capture(workspace.additionalClasspath());
+            TestJvmClasspath launchClasspath = TestJvmClasspath.capture(
+                    Stream.concat(workspace.additionalClasspath().stream(), olderJUnitLauncher().stream()).toList());
             Map<String, String> properties = PathRewriter.rewriteHostProperties(
                     collectPropagatedProperties(), workspace.hostBaseDir(), workspace.hostBuildDir(),
                     workspace.externalBuildDirectory());
@@ -536,7 +539,7 @@ public class DistributedLauncher implements Launcher {
                     uploadedCount,
                     inputs,
                     workspace.outputPaths(),
-                    workspace.forkWorkspace() || requireFork,
+                    workspace.forkWorkspace() || requireFork || olderJUnitLauncher().isPresent(),
                     workspace.partitionPolicy(),
                     workspace.workingDirectory(), notice == null ? null : notice.submission));
         }
@@ -922,6 +925,24 @@ public class DistributedLauncher implements Launcher {
         required.forEach(capabilities::putIfAbsent);
         return new WorkUnitSpec(unit.key(), unit.className(), unit.methodName(), unit.dynamicSourceName(), capabilities,
                 unit.estimatedDurationMs(), unit.enclosingClassNames(), unit.isolated());
+    }
+
+    /**
+     * The JUnit launcher this JVM runs on when the module's JUnit Platform is older than 6, the version of the workers.
+     * Its test engines call internals that the workers' platform no longer has, so they need a JVM of their own with the
+     * module's platform. Surefire keeps the launcher off the test classpath, so it has to be sent along.
+     */
+    private static Optional<Path> olderJUnitLauncher() {
+        ClassLoader tests = Thread.currentThread().getContextClassLoader();
+        if (tests.getResource("org/junit/platform/engine/TestEngine.class") == null
+                || tests.getResource("org/junit/platform/engine/CancellationToken.class") != null) {
+            return Optional.empty();
+        }
+        try {
+            return Optional.of(Path.of(Launcher.class.getProtectionDomain().getCodeSource().getLocation().toURI()));
+        } catch (URISyntaxException e) {
+            throw new IllegalStateException("Cannot locate the JUnit launcher", e);
+        }
     }
 
     private static WorkUnitSpec requireJava(WorkUnitSpec unit, TestJvmClasspath.JavaRelease release,

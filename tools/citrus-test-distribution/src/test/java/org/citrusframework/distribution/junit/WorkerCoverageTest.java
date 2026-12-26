@@ -18,7 +18,6 @@ package org.citrusframework.distribution.junit;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.net.URL;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -53,7 +52,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class WorkerCoverageTest {
 
-    private static final ClassLoader CLASSPATH = WorkerCoverageTest.class.getClassLoader();
 
     @TempDir
     Path directory;
@@ -189,7 +187,7 @@ class WorkerCoverageTest {
         Path complete = Files.write(directory.resolve("complete.exec"), worker);
         Path cut = Files.write(directory.resolve("cut.exec"), Arrays.copyOf(worker, worker.length - 1));
 
-        WorkerCoverage coverage = WorkerCoverage.of(List.of(agent("destfile=" + file)), CLASSPATH).orElseThrow();
+        WorkerCoverage coverage = WorkerCoverage.of(List.of(agent("destfile=" + file))).orElseThrow();
         coverage.add("p1", cut);
         coverage.write();
         assertThat(load(file).getSessionInfoStore().getInfos()).as("nothing usable, nothing written").hasSize(1);
@@ -201,23 +199,10 @@ class WorkerCoverageTest {
 
     @Test
     void collectsNothingWhenTheBuildsAgentWouldNotKeepIt() {
-        assertThat(WorkerCoverage.of(List.of("-Xmx1g"), CLASSPATH)).isEmpty();
-        assertThat(WorkerCoverage.of(List.of(agent("output=tcpserver")), CLASSPATH)).isEmpty();
-        assertThat(WorkerCoverage.of(List.of(agent("destfile=x,append=false")), CLASSPATH)).isEmpty();
-        assertThat(WorkerCoverage.of(List.of(agent("destfile=x,append=true,output=file")), CLASSPATH)).isPresent();
-    }
-
-    @Test
-    void collectsNothingWhenTheModuleCannotRunInAForkedPartition() {
-        var oldPlatform = new ClassLoader(CLASSPATH) {
-            @Override
-            public URL getResource(String name) {
-                return name.endsWith("/CancellationToken.class") ? null : super.getResource(name);
-            }
-        };
-
-        assertThat(WorkerCoverage.of(List.of(agent("destfile=x")), oldPlatform)).isEmpty();
-        assertThat(WorkerCoverage.of(List.of(agent("destfile=x")), CLASSPATH)).isPresent();
+        assertThat(WorkerCoverage.of(List.of("-Xmx1g"))).isEmpty();
+        assertThat(WorkerCoverage.of(List.of(agent("output=tcpserver")))).isEmpty();
+        assertThat(WorkerCoverage.of(List.of(agent("destfile=x,append=false")))).isEmpty();
+        assertThat(WorkerCoverage.of(List.of(agent("destfile=x,append=true,output=file")))).isPresent();
     }
 
     @Test
@@ -269,7 +254,7 @@ class WorkerCoverageTest {
     }
 
     private WorkerCoverage measured(Path destination, ExecutionData... classes) throws IOException {
-        WorkerCoverage coverage = WorkerCoverage.of(List.of(agent("destfile=" + destination)), CLASSPATH).orElseThrow();
+        WorkerCoverage coverage = WorkerCoverage.of(List.of(agent("destfile=" + destination))).orElseThrow();
         coverage.add("partition", Files.write(directory.resolve("worker.exec"), JacocoExecutionDataTest.file("worker", classes)));
         return coverage;
     }

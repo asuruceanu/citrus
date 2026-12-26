@@ -761,6 +761,45 @@ class DistributedLauncherTest {
     }
 
     @Test
+    void forksAndSendsTheJUnitLauncherOnlyWhenTheModuleHasAnOlderJUnitThanTheWorker() throws Exception {
+        ClassLoader own = Thread.currentThread().getContextClassLoader();
+        var olderJUnit = new ClassLoader(own) {
+            @Override
+            public java.net.URL getResource(String name) {
+                return name.endsWith("/CancellationToken.class") ? null : super.getResource(name);
+            }
+        };
+        String launcher = ClasspathPackager.sha256Hex(
+                Path.of(Launcher.class.getProtectionDomain().getCodeSource().getLocation().toURI()));
+        String surefireClasspath = System.getProperty("surefire.test.class.path");
+        String classpath = surefireClasspath != null ? surefireClasspath : System.getProperty("java.class.path");
+        try (Cluster cluster = Cluster.start(tempDir)) {
+            System.setProperty(DistributionSettings.COORDINATOR_URL_PROPERTY, cluster.coordinator.baseUrl());
+            // In a module without its own launcher dependency, Surefire keeps the launcher off the test classpath.
+            System.setProperty("surefire.test.class.path", java.util.Arrays.stream(classpath.split(File.pathSeparator))
+                    .filter(entry -> !entry.contains("junit-platform-launcher"))
+                    .collect(java.util.stream.Collectors.joining(File.pathSeparator)));
+            for (ClassLoader module : List.of(own, olderJUnit)) {
+                String session = cluster.createSession();
+                System.setProperty(DistributionSettings.SESSION_ID_PROPERTY, session);
+                Thread.currentThread().setContextClassLoader(module);
+                assertThat(run(RemoteSampleFixture.class)).isEqualTo(new Outcome(1, 0));
+                assertThat(cluster.coordinator.store().listPartitions(session)).singleElement()
+                        .satisfies(partition -> assertThat(partition.forkWorkspace()).isEqualTo(module == olderJUnit));
+                assertThat(cluster.client.findMissingDigests(session, List.of(launcher)).isEmpty())
+                        .as("launcher sent").isEqualTo(module == olderJUnit);
+            }
+        } finally {
+            if (surefireClasspath != null) {
+                System.setProperty("surefire.test.class.path", surefireClasspath);
+            } else {
+                System.clearProperty("surefire.test.class.path");
+            }
+            Thread.currentThread().setContextClassLoader(own);
+        }
+    }
+
+    @Test
     void knownMethodStaysRemoteWhenColdPlacementIsEnabled() throws Exception {
         try (Cluster cluster = Cluster.start(tempDir)) {
             System.setProperty(DistributionSettings.PROJECT_NAME_PROPERTY, "citrus");

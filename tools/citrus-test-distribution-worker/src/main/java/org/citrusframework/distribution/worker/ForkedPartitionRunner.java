@@ -115,7 +115,10 @@ final class ForkedPartitionRunner implements PartitionRunner {
     static final String TEST_LOG_FILE = "logs/test-output.gz";
     private static final int MAX_JAR_RESOURCE_CACHE_ENTRIES = 4_096;
     private static final String TEST_ENGINE_RESOURCE = "org/junit/platform/engine/TestEngine.class";
+    /** Added in JUnit Platform 6. */
     private static final String CANCELLATION_TOKEN_RESOURCE = "org/junit/platform/engine/CancellationToken.class";
+    /** Added in JUnit Platform 1.10. */
+    private static final String LAUNCHER_INTERCEPTOR_RESOURCE = "org/junit/platform/launcher/LauncherInterceptor.class";
 
     /**
      * Classes the child needs from the worker runtime, added to its classpath only when the partition classpath does
@@ -139,7 +142,7 @@ final class ForkedPartitionRunner implements PartitionRunner {
             .map(ForkedPartitionRunner::classResourceName)
             .collect(Collectors.toUnmodifiableSet());
     private static final Set<String> WATCHED_RESOURCES = Stream.concat(RUNTIME_ANCHOR_RESOURCES.stream(),
-            Stream.of(CANCELLATION_TOKEN_RESOURCE)).collect(Collectors.toUnmodifiableSet());
+            Stream.of(CANCELLATION_TOKEN_RESOURCE, LAUNCHER_INTERCEPTOR_RESOURCE)).collect(Collectors.toUnmodifiableSet());
 
     private static final Map<JarResourceCacheKey, Set<String>> JAR_RESOURCE_CACHE =
             Collections.synchronizedMap(new LinkedHashMap<>(256, 0.75f, true) {
@@ -641,17 +644,20 @@ final class ForkedPartitionRunner implements PartitionRunner {
     }
 
     /**
-     * Fails clearly when the partition brings a JUnit Platform without the cancellation API the forked launcher uses
-     * (JUnit 6), instead of letting the child JVM die with a linkage error.
+     * Fails clearly when the child JVM could not run the partition's JUnit Platform, instead of letting it die with a
+     * linkage error: below version 6 the partition must also bring the launcher, because the worker's fits only its own
+     * version, and that launcher must be at least 1.10, the oldest the build host supports.
      */
     static void verifyJUnitPlatform(List<Path> partitionClasspath) {
-        verifyJUnitPlatform(presentResources(partitionClasspath, Set.of(TEST_ENGINE_RESOURCE, CANCELLATION_TOKEN_RESOURCE)));
+        verifyJUnitPlatform(presentResources(partitionClasspath, Set.of(TEST_ENGINE_RESOURCE, CANCELLATION_TOKEN_RESOURCE,
+                LAUNCHER_INTERCEPTOR_RESOURCE)));
     }
 
     private static void verifyJUnitPlatform(Set<String> found) {
-        if (found.contains(TEST_ENGINE_RESOURCE) && !found.contains(CANCELLATION_TOKEN_RESOURCE)) {
-            throw new IllegalStateException("The partition's test classpath provides a JUnit Platform without "
-                    + "org.junit.platform.engine.CancellationToken; forked partitions need JUnit Platform 6 or newer");
+        if (found.contains(TEST_ENGINE_RESOURCE) && !found.contains(CANCELLATION_TOKEN_RESOURCE)
+                && !found.contains(LAUNCHER_INTERCEPTOR_RESOURCE)) {
+            throw new IllegalStateException("The partition's test classpath needs JUnit Platform 1.10 or newer, "
+                    + "including junit-platform-launcher in the same version");
         }
     }
 

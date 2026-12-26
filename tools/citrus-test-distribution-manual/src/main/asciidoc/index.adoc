@@ -46,7 +46,7 @@ CTD pays off when a module's tests take minutes and can run independently of eac
 === Requirements
 
 * Maven with the `citrus-test-distribution-maven-extension` registered in `.mvn/extensions.xml`.
-* Tests on the JUnit Platform. Forked partitions, the default, need JUnit Platform 6 on the module's test classpath; older modules need workers started with `forkMode=AUTO` and must not declare `inputs`, `outputs` or `fork=true`, because those partitions are still forked.
+* Tests on JUnit Platform 1.10 or newer, which JUnit Jupiter 5.10 and later use. Partitions of a module older than JUnit Platform 6 always run in a JVM of their own, also on workers started with `forkMode=AUTO`.
 * The same Citrus version on the build host and the workers.
 * A coordinator reachable over HTTPS by the build host and the workers, or over plain HTTP on a trusted network
 (<<tools-test-distribution-plain-http>>). Workers only connect out, so they need no inbound port.
@@ -2722,9 +2722,6 @@ Keep these points in mind:
 * If a build fails because a partition crashed or outputs conflict, no coverage from workers is written.
 * Workers need the capability `citrus.workspace.jacoco.v1`. Upgrade older workers before you measure coverage: they are
   not given tests of such a build.
-* The module needs JUnit Platform 6 on its test classpath, because only forked partitions can run the agent. For an older
-  module on workers with `forkMode=AUTO`, the tests run as usual, but coverage from workers is not collected and the build
-  logs a warning.
 * Coverage data belongs to one build. The coordinator stores it like test logs, at most 64 MiB per partition, and
   deletes it once the build has read it (<<tools-test-distribution-coordinator-storage>>).
 * Data that is recorded without the agent is not collected. This applies to the `quarkus-jacoco` extension and to classes instrumented
@@ -2782,7 +2779,7 @@ version.
 the partition's other tests have run.
 * TestNG data-provider and invocation-count methods run on workers with either fork mode. With `AUTO`, the
   partition loads TestNG and its engine together from the module’s test classpath.
-* In the shared worker JVM (`forkMode=AUTO`) the JUnit Platform, SLF4J and the Log4j API come from the worker; the tests
+* In the shared worker JVM (`forkMode=AUTO`) the JUnit Platform (version 6), SLF4J and the Log4j API come from the worker; the tests
 see no other worker classes except those of the worker's own `-javaagent` jars (for example a JaCoCo runtime).
 * Worker cache eviction is exact least-recently-used ordering while a worker runs. After a restart, files last used
 within the same file system timestamp interval are evicted in a fixed (deterministic) order, so the order across
@@ -2797,8 +2794,8 @@ no symbolic links or special files, valid names, at most 50,000 entries.
 entries, 256 MiB per entry and 2 GiB uncompressed in total.
 * Symbolic links and Windows junctions in inputs or outputs are rejected, as are absolute paths, `..`, `:` and Windows
 reserved names such as `CON` or `aux.json` (on every operating system, so workspaces stay portable).
-* Forked partitions require JUnit Platform 6 on the module's test classpath. Because workers fork every partition by
-default, modules on an older JUnit Platform need workers started with `forkMode=AUTO`.
+* Modules need JUnit Platform 1.10 or newer. Below version 6 they always run in forked partitions with their own JUnit
+version, and the build sends its JUnit launcher along. Upgrade the workers first: older ones reject such partitions.
 
 [[tools-test-distribution-troubleshooting]]
 == Troubleshooting
