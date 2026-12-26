@@ -548,7 +548,7 @@ class DistributedLauncherTest {
     }
 
     /** An embedded coordinator with two workers. */
-    private record Cluster(DistributionCoordinatorServer coordinator, List<DistributionWorkerClient> workers, CoordinatorHttpClient client)
+    record Cluster(DistributionCoordinatorServer coordinator, List<DistributionWorkerClient> workers, CoordinatorHttpClient client)
             implements AutoCloseable {
 
         static Cluster start(Path tempDir) throws Exception {

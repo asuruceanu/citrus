@@ -49,6 +49,7 @@ import java.util.stream.Stream;
 
 import org.citrusframework.distribution.cache.ClasspathPackager;
 import org.citrusframework.distribution.config.DistributionJson;
+import org.citrusframework.distribution.config.JacocoAgent;
 import org.citrusframework.distribution.model.*;
 import org.citrusframework.distribution.worker.IsolatedPartitionRunner.PartitionExecutionResult;
 import org.junit.platform.engine.CancellationToken;
@@ -419,7 +420,9 @@ class HostedPartitionRunner implements PartitionRunner, AutoCloseable {
             timing.hostedFinished(readTiming(output));
             var result = DistributionJson.fromJson(Files.readString(regular(output, "result.json", 4L << 20)), PartitionExecutionResult.class);
             for (var file : result.outputArtifacts()) {
-                if (!assignment.outputPaths().contains(file.relativePath())) throw new IOException("Undeclared partition output");
+                boolean coverage = JacocoAgent.DATA_PATH.equals(file.relativePath()) && assignment.systemProperties() != null
+                        && assignment.systemProperties().containsKey(JacocoAgent.OPTIONS_PROPERTY);
+                if (!coverage && !assignment.outputPaths().contains(file.relativePath())) throw new IOException("Undeclared partition output");
                 Path data = exportedBlob(output, file.artifact());
                 var temp = cache.newDownloadTempFile();
                 try {

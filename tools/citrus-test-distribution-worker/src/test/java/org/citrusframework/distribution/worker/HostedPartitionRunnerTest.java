@@ -48,13 +48,17 @@ import java.util.logging.Logger;
 import java.util.stream.Stream;
 
 import org.citrusframework.distribution.cache.BlobCacheDirectory;
+import org.citrusframework.distribution.cache.ClasspathPackager;
 import org.citrusframework.distribution.cache.WorkspacePackager;
 import org.citrusframework.distribution.config.DistributionJson;
+import org.citrusframework.distribution.config.JacocoAgent;
+import org.citrusframework.distribution.model.ArtifactKind;
 import org.citrusframework.distribution.model.ArtifactRef;
 import org.citrusframework.distribution.model.PartitionAssignPayload;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
 import org.citrusframework.distribution.model.WorkerWsMessage;
 import org.citrusframework.distribution.model.WorkerTestEventPayload;
+import org.citrusframework.distribution.model.WorkspaceFileSet;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -655,6 +659,36 @@ class HostedPartitionRunnerTest {
                 (ForkedPartitionRunner.BatchSink) batches::add)).isInstanceOf(IOException.class);
         assertThat(batches).singleElement().satisfies(batch ->
                 assertThat(batch).extracting(WorkerTestEventPayload::attempt).containsExactly(1));
+    }
+
+    @Test
+    void acceptsCoverageFromTheExecutorOnlyWhenTheBuildMeasuresIt() throws Exception {
+        String digest = ClasspathPackager.sha256Hex("coverage".getBytes(StandardCharsets.UTF_8));
+        var coverage = new WorkspaceFileSet(JacocoAgent.DATA_PATH,
+                new ArtifactRef("jacoco.exec", digest, ArtifactKind.REGULAR_FILE, 8));
+        String result = DistributionJson.toJson(new IsolatedPartitionRunner.PartitionExecutionResult(true, null, List.of(coverage)));
+        for (boolean measures : List.of(true, false)) {
+            var assignment = new PartitionAssignPayload("partition", "session", 1, List.of(),
+                    measures ? Map.of(JacocoAgent.OPTIONS_PROPERTY, "") : Map.of(), List.of());
+            try (var cache = WorkerFileCache.open(work.resolve("cache-" + measures), false, 0)) {
+                var runner = new HostedPartitionRunner(work, IMAGE, cache, cachedBlobs(cache), ExecutorOptions.DEFAULT) {
+                    @Override
+                    Process startExecutor(String name, Path input, Path output, Path partitionWork) throws IOException {
+                        return new ProcessBuilder("sh", "-c", """
+                                printf coverage > "$1"
+                                printf '%s' "$2" > result.json
+                                touch events.jsonl
+                                """, "fixture", digest, result).directory(output.toFile()).start();
+                    }
+                };
+                var outcome = runner.execute(assignment, CancellationToken.disabled(), event -> { });
+                assertThat(outcome.success()).as(outcome.errorMessage()).isEqualTo(measures);
+                if (measures) {
+                    assertThat(outcome.outputArtifacts()).containsExactly(coverage);
+                    assertThat(cache.verifyOrInvalidate(digest)).hasContent("coverage");
+                }
+            }
+        }
     }
 
     @Test

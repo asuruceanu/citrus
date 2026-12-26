@@ -45,6 +45,7 @@ import org.citrusframework.distribution.cache.WorkspacePackager;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.DistributionSettings.WorkerForkMode;
+import org.citrusframework.distribution.config.JacocoAgent;
 import org.citrusframework.distribution.logs.TestLogReader;
 import org.citrusframework.distribution.model.ArtifactKind;
 import org.citrusframework.distribution.model.ArtifactRef;
@@ -57,6 +58,7 @@ import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.model.WorkerTestEventPayload;
 import org.citrusframework.distribution.model.WorkspaceFileSet;
 import org.citrusframework.distribution.workspace.WorkspaceLease;
+import org.jacoco.agent.rt.RT;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Test;
@@ -876,6 +878,40 @@ class ForkedPartitionRunnerTest {
             assertThat(WorkspacePackager.materializeIntoDirectory(cache, result.outputArtifacts().getFirst(), host))
                     .extracting(WorkspacePackager.MaterializedEntry::workspaceRelativePath)
                     .containsExactly("target/docs/hook.txt");
+        }
+    }
+
+    @Test
+    void shouldReturnCoverageOnlyToBuildsThatMeasureItAndReplaceTheWorkersOwnAgent() throws Exception {
+        Path agent = Path.of(RT.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        Path workersOwn = tempDir.resolve("workers-own.exec");
+        try (StubCoordinator coordinator = new StubCoordinator(201)) {
+            DistributionWorkerConfig config = DistributionWorkerConfig.builder().workerId("coverage")
+                    .cacheDir(tempDir.resolve("worker-cache")).coordinatorUrl(coordinator.url())
+                    .forkJvmArgs(List.of("-Xmx256m", "-javaagent:" + agent + "=destfile=" + workersOwn)).build();
+            BlobCacheDirectory cache = new BlobCacheDirectory(config.cacheDir());
+            String digest = ClasspathPackager.sha256Hex(agent);
+            cache.putFromFile(digest, agent);
+            var input = new WorkspaceFileSet(JacocoAgent.JAR_PATH,
+                    new ArtifactRef("agent.jar", digest, ArtifactKind.REGULAR_FILE, Files.size(agent)));
+
+            var measured = new ForkedPartitionRunner(config).execute(assignment(cache,
+                    Map.of(JacocoAgent.OPTIONS_PROPERTY, "includes=" + ForkedPartitionRunnerTest.class.getName() + "*"),
+                    List.of(input), List.of(), unit(PlainFixture.class, "passes")), CancellationToken.create(), e -> { });
+
+            assertThat(measured.success()).as(measured.errorMessage()).isTrue();
+            assertThat(measured.outputArtifacts()).singleElement().satisfies(output -> {
+                assertThat(output.relativePath()).isEqualTo(JacocoAgent.DATA_PATH);
+                assertThat(output.artifact().sizeBytes()).isPositive();
+            });
+            assertThat(workersOwn).as("the build's agent replaces the worker's").doesNotExist();
+
+            var plain = new ForkedPartitionRunner(config).execute(assignment(cache, Map.of(), List.of(), List.of(),
+                    unit(PlainFixture.class, "passes")), CancellationToken.create(), e -> { });
+
+            assertThat(plain.success()).as(plain.errorMessage()).isTrue();
+            assertThat(plain.outputArtifacts()).isEmpty();
+            assertThat(workersOwn).as("the worker's agent stays for other builds").exists();
         }
     }
 

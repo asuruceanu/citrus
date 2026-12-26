@@ -1855,7 +1855,8 @@ The output capture mode (`CITRUS_DIST_OUTPUT_CAPTURE`) is not a worker setting. 
 
 The worker detects `os`, `arch`, `jdk` (Java feature version), `cpuCores` (available processors) and `memoryMb`
 (maximum JVM heap in MiB). It advertises workspace support by default with `citrus.workspace.v1`,
-`citrus.workspace.quarkus.v1`, `citrus.workspace.jvm-options.v1` and `citrus.workspace.jvm-layout.v1`, each set to `true`.
+`citrus.workspace.quarkus.v1`, `citrus.workspace.jvm-options.v1`, `citrus.workspace.jvm-layout.v1` and
+`citrus.workspace.jacoco.v1`, each set to `true`.
 The coordinator checks `jdk` and these workspace capabilities against the worker only, so the worker's pool does not
 need to declare them (<<pool-capabilities>>). An on-demand pool must not declare them at all
 (<<tools-test-distribution-on-demand-capabilities>>).
@@ -2687,6 +2688,37 @@ the module’s build directory) and are not evicted automatically. `citrus.test.
 cache; an embedded coordinator reads it too, while the coordinator jar uses `--cache-dir`. Workers keep their own local file cache, by default in
 `${user.home}/.citrus-test-distribution-agent/file-cache` (see <<tools-test-distribution-workers>>).
 
+[[tools-test-distribution-coverage]]
+=== Code coverage with JaCoCo
+
+A build that measures coverage with the JaCoCo agent, for example through the `prepare-agent` goal of the
+`jacoco-maven-plugin`, needs no extra setting. The coverage of tests that ran on workers ends up in the same `jacoco.exec` file as the
+coverage of tests that ran on the build host. `jacoco:report`, `jacoco:check` and SonarQube read that file as they do
+after a local build.
+
+. The build finds the JaCoCo agent on its own test JVM. It sends the workers the same agent JAR and the options that
+  decide what is measured: `includes`, `excludes`, `exclclassloader`, `inclbootstrapclasses`, `inclnolocationclasses`
+  and `sessionid`.
+. Each worker runs its tests with that agent and returns the coverage data with the results. Tests that fail count too.
+. When all partitions finished, the build merges the data and appends it to the agent's `destfile`.
+
+Do not declare the coverage file in `citrus.test.distribution.outputs`. Every partition writes a different one, so that
+is a conflict. You also do not need a JaCoCo agent in the worker's `forkJvmArgs`: if there is one, the build's
+agent replaces it for builds that measure coverage.
+
+Keep these points in mind:
+
+* Leave the agent's `append` option at `true`, its default. With `append=false` the build's own agent overwrites the file when its JVM
+  ends, so the coverage from workers is not collected and the build logs a warning.
+* Only `output=file`, the default, is supported. With another output the build logs a warning.
+* If a worker returns no usable coverage data, the tests still count and the build logs
+  `Reported code coverage will be too low` with the partition. Missing data can only lower the reported coverage.
+* If a build fails because a partition crashed or outputs conflict, no coverage from workers is written.
+* Workers need the capability `citrus.workspace.jacoco.v1`. Upgrade older workers before you measure coverage: they are
+  not given tests of such a build.
+* Data that is recorded without the agent is not collected. This applies to the `quarkus-jacoco` extension and to classes instrumented
+  offline.
+
 [[tools-test-distribution-workspace-lease]]
 === Workspace leases for background helpers
 
@@ -2763,6 +2795,10 @@ default, modules on an older JUnit Platform need workers started with `forkMode=
 [cols="2,3",options="header"]
 |===
 |Symptom |What to check
+
+|A coverage check fails only in distributed builds.
+|Look for `code coverage` warnings in the build log. They say why coverage from workers is missing
+(<<tools-test-distribution-coverage>>).
 
 |The build stops with `CI credentials require an HTTPS coordinator URL`, or a worker with
 `CITRUS_DIST_COORDINATOR_URL must use HTTPS`.

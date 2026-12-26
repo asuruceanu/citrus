@@ -18,6 +18,7 @@ package org.citrusframework.distribution.junit;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.management.ManagementFactory;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -48,6 +49,7 @@ import org.citrusframework.distribution.config.PathRewriter;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.ForkedJvmOptions;
+import org.citrusframework.distribution.config.JacocoAgent;
 import org.citrusframework.distribution.config.QuarkusWorkspace;
 import org.citrusframework.distribution.logs.TestLogReader;
 import org.citrusframework.distribution.model.ArtifactRef;
@@ -185,6 +187,7 @@ public class DistributedLauncher implements Launcher {
         // Inputs are packaged before the coordinator is contacted, so a missing required input fails fast.
         WorkspaceSettings workspace = WorkspaceSettings.resolve();
         List<String> testJvmOptions = ForkedJvmOptions.capture();
+        WorkerCoverage coverage = WorkerCoverage.of(ManagementFactory.getRuntimeMXBean().getInputArguments()).orElse(null);
 
         String coordinatorUrl = DistributionSettings.getCoordinatorUrl();
         boolean fallbackLocal = !managed && DistributionSettings.isFallbackLocal();
@@ -292,11 +295,14 @@ public class DistributedLauncher implements Launcher {
             if (defaultAssertions != null) {
                 properties.put(ForkedJvmOptions.ASSERTIONS_PROPERTY, defaultAssertions);
             }
+            if (coverage != null) {
+                properties.put(JacocoAgent.OPTIONS_PROPERTY, coverage.options());
+            }
             String activeSessionId = sessionId;
 
             List<WorkUnitSpec> lostUnits = new ArrayList<>();
             PartitionOutcomes outcomes = new PartitionOutcomes(new HostOutputCommitter(workspace.hostBaseDir(), workspace.hostBuildDir(),
-                    workspace.outputPaths(), workspace.cacheExclusion()), workspace.cache());
+                    workspace.outputPaths(), workspace.cacheExclusion()), workspace.cache(), coverage);
             Map<String, WorkUnitSpec> unitsByKey = new LinkedHashMap<>();
             extracted.remoteUnits().forEach(unit -> unitsByKey.putIfAbsent(unit.key(), unit));
             List<WorkUnitSpec> expectedUnits = new ArrayList<>(extracted.localUnits());
@@ -313,7 +319,7 @@ public class DistributedLauncher implements Launcher {
                     // Exactly one side can claim this permit: the worker POST or cancellation after local failure.
                     AtomicBoolean maySubmit = new AtomicBoolean(true);
                     Callable<SubmitWorkResponse> remoteSubmission = () -> prepareAndSubmit(
-                            client, activeSessionId, submission, moduleName, managed, workspace, testJvmOptions,
+                            client, activeSessionId, submission, moduleName, managed, workspace, testJvmOptions, coverage,
                             launchClasspath, jvmLayout, mavenOutputs, properties, extracted.remoteUnits(), maySubmit);
                     SubmitWorkResponse submitted;
                     if (extracted.localUnits().isEmpty()) {
@@ -474,14 +480,14 @@ public class DistributedLauncher implements Launcher {
 
     private static SubmitWorkResponse prepareAndSubmit(
             CoordinatorHttpClient client, String sessionId, String submission, String moduleName, boolean managed,
-            WorkspaceSettings workspace, List<String> testJvmOptions, TestJvmClasspath launchClasspath,
+            WorkspaceSettings workspace, List<String> testJvmOptions, WorkerCoverage coverage, TestJvmClasspath launchClasspath,
             ForkedJvmOptions.Layout jvmLayout, Map<Path, String> mavenOutputs, Map<String, String> properties,
             List<WorkUnitSpec> selectedUnits, AtomicBoolean maySubmit) throws IOException, InterruptedException {
         PackagedClasspath packaged = packageCurrentClasspath(launchClasspath.artifacts(), mavenOutputs);
         TestJvmClasspath.JavaRelease javaRelease = launchClasspath.javaRelease(testJvmOptions.contains("--enable-preview"));
         Map<String, ClasspathPackager.PackagedArtifact> uploadable = new LinkedHashMap<>(packaged.byDigest());
         List<WorkspaceFileSet> inputs = new ArrayList<>(workspace.inputArtifacts());
-        boolean requireFork = jvmLayout != null || !testJvmOptions.isEmpty();
+        boolean requireFork = jvmLayout != null || !testJvmOptions.isEmpty() || coverage != null;
         boolean requireJvmLayout = requireFork || properties.containsKey(ForkedJvmOptions.ASSERTIONS_PROPERTY);
         List<WorkUnitSpec> remoteUnits = selectedUnits.stream().map(unit -> requireJava(unit, javaRelease, requireJvmLayout)).toList();
         if (workspace.quarkusModel() != null) {
@@ -495,6 +501,13 @@ public class DistributedLauncher implements Launcher {
         for (WorkspaceFileSet input : inputs) {
             uploadable.putIfAbsent(input.artifact().sha256(), new ClasspathPackager.PackagedArtifact(
                     input.artifact(), workspace.cache().resolveBlobPath(input.artifact().sha256()), null));
+        }
+        if (coverage != null) {
+            ClasspathPackager.PackagedArtifact agent = coverage.agentJar();
+            uploadable.putIfAbsent(agent.ref().sha256(), agent);
+            inputs.add(new WorkspaceFileSet(JacocoAgent.JAR_PATH, agent.ref()));
+            // An older worker would run the tests without measuring them.
+            remoteUnits = remoteUnits.stream().map(unit -> requireCapabilities(unit, Map.of(JacocoAgent.CAPABILITY, "true"))).toList();
         }
         try (var notice = managed ? new DiscoveryNotice(client, sessionId, java.util.UUID.randomUUID().toString()) : null) {
             if (notice != null) notice.start(remoteUnits, workspace.outputPaths().isEmpty());
@@ -1205,10 +1218,12 @@ public class DistributedLauncher implements Launcher {
     /**
      * Results of this launcher's partitions: runner failures and staged outputs, finished once all partitions ended.
      */
-    private record PartitionOutcomes(HostOutputCommitter committer, BlobCacheDirectory cache, List<String> failures) {
+    private record PartitionOutcomes(HostOutputCommitter committer, BlobCacheDirectory cache, WorkerCoverage coverage,
+                                     List<String> failures) {
 
-        PartitionOutcomes(HostOutputCommitter committer, BlobCacheDirectory cache) {
-            this(committer, cache, new ArrayList<>());
+        /** {@code coverage} is {@code null} when the build does not measure any. */
+        PartitionOutcomes(HostOutputCommitter committer, BlobCacheDirectory cache, WorkerCoverage coverage) {
+            this(committer, cache, coverage, new ArrayList<>());
         }
 
         void completed(CoordinatorEvent event, CoordinatorHttpClient client) {
@@ -1217,13 +1232,13 @@ public class DistributedLauncher implements Launcher {
                 failures.add("Partition " + event.partitionId() + " failed: " + data.getOrDefault("errorMessage", "no details"));
                 return;
             }
-            Object rawOutputs = data.get("outputArtifacts");
-            if (rawOutputs == null) {
-                return;
-            }
+            Object rawOutputs = data.getOrDefault("outputArtifacts", List.of());
             try {
-                List<WorkspaceFileSet> outputs = DistributionJson.mapper().convertValue(rawOutputs,
-                        new tools.jackson.core.type.TypeReference<List<WorkspaceFileSet>>() { });
+                List<WorkspaceFileSet> outputs = new ArrayList<>(DistributionJson.mapper().convertValue(rawOutputs,
+                        new tools.jackson.core.type.TypeReference<List<WorkspaceFileSet>>() { }));
+                if (coverage != null) {
+                    collectCoverage(event, client, outputs);
+                }
                 for (WorkspaceFileSet output : outputs) {
                     String sha256 = output.artifact().sha256();
                     if (cache.getVerifiedPath(sha256) == null) {
@@ -1245,6 +1260,38 @@ public class DistributedLauncher implements Launcher {
             }
         }
 
+        /** Takes the execution data out of {@code outputs}: unlike a declared output, every partition returns its own. */
+        private void collectCoverage(CoordinatorEvent event, CoordinatorHttpClient client, List<WorkspaceFileSet> outputs)
+                throws InterruptedException {
+            WorkspaceFileSet returned = outputs.stream()
+                    .filter(output -> JacocoAgent.DATA_PATH.equals(output.relativePath())).findFirst().orElse(null);
+            if (returned == null) {
+                coverage.missing(event.partitionId(), "the worker returned none");
+                return;
+            }
+            outputs.remove(returned);
+            Path download = null;
+            try {
+                download = Files.createTempFile("citrus-coverage", ".exec");
+                client.downloadBlobToFile(event.sessionId(), returned.artifact().sha256(), download);
+                coverage.add(event.partitionId(), download);
+            } catch (IOException e) {
+                coverage.missing(event.partitionId(), e.toString());
+            } finally {
+                deleteFile(download);
+            }
+        }
+
+        private static void deleteFile(Path file) {
+            try {
+                if (file != null) {
+                    Files.deleteIfExists(file);
+                }
+            } catch (IOException e) {
+                LOG.log(System.Logger.Level.DEBUG, "Could not delete {0}: {1}", file, e.toString());
+            }
+        }
+
         /**
          * Commits the staged outputs when every partition succeeded and no outputs conflict; otherwise writes nothing.
          *
@@ -1260,6 +1307,9 @@ public class DistributedLauncher implements Launcher {
             }
             try {
                 committer.commitOrRollback();
+                if (coverage != null) {
+                    coverage.write();
+                }
                 return null;
             } catch (IOException | RuntimeException e) {
                 return new IllegalStateException("Failed to write remote outputs into the module: " + e.getMessage(), e);

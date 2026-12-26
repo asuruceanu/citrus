@@ -1,0 +1,208 @@
+/*
+ * Copyright the original author or authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.citrusframework.distribution.junit;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyStore;
+import java.security.cert.CertificateFactory;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+
+import io.vertx.core.net.PemKeyCertOptions;
+import org.citrusframework.distribution.annotations.LocalOnly;
+import org.citrusframework.distribution.config.DistributionSettings;
+import org.citrusframework.distribution.coordinator.AuthenticatedTestCluster;
+import org.jacoco.agent.rt.RT;
+import org.jacoco.core.analysis.Analyzer;
+import org.jacoco.core.analysis.CoverageBuilder;
+import org.jacoco.core.analysis.ICounter;
+import org.jacoco.core.data.ExecutionData;
+import org.jacoco.core.tools.ExecFileLoader;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+class WorkerCoverageTest {
+
+    @TempDir
+    Path directory;
+
+    @BeforeEach
+    void trustCoordinator() throws Exception {
+        AuthenticatedTestCluster.trustTestCoordinator();
+    }
+
+    @AfterEach
+    void forgetCoordinator() {
+        System.clearProperty(DistributionSettings.CI_CLIENT_ID_PROPERTY);
+        System.clearProperty(DistributionSettings.CI_CLIENT_SECRET_PROPERTY);
+        AuthenticatedTestCluster.restoreTrust();
+    }
+
+    /** Only the tests together cover this method: two run on workers in partitions of their own, one on the host. */
+    static final class Covered {
+        private Covered() {
+        }
+
+        static String side(int number) {
+            if (number < 0) {
+                return "negative";
+            }
+            if (number > 0) {
+                return "positive";
+            }
+            return "zero";
+        }
+    }
+
+    static class NegativeFixture {
+        @Test
+        void negative() {
+            assertThat(Covered.side(-1)).isEqualTo("negative");
+        }
+    }
+
+    static class PositiveFixture {
+        @Test
+        void positiveThenFails() {
+            assertThat(Covered.side(1)).isEqualTo("a failed test covers code too");
+        }
+    }
+
+    @LocalOnly
+    static class ZeroFixture {
+        @Test
+        void zero() {
+            assertThat(Covered.side(0)).isEqualTo("zero");
+        }
+    }
+
+    /** The build's test JVM. */
+    static final class Build {
+        public static void main(String[] args) {
+            var outcome = DistributedLauncherTest.run(NegativeFixture.class, PositiveFixture.class, ZeroFixture.class);
+            assertThat(outcome.passed()).isEqualTo(2);
+            assertThat(outcome.failed()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void addsTheCoverageOfWorkersToTheFileOfTheBuildsOwnAgent() throws Exception {
+        Path file = directory.resolve("module/target/jacoco.exec");
+        try (var cluster = DistributedLauncherTest.Cluster.start(directory)) {
+            runBuild(cluster.coordinator().baseUrl(), file);
+        }
+
+        ExecFileLoader coverage = load(file);
+        assertThat(coverage.getSessionInfoStore().getInfos())
+                .as("two partitions and the build's own JVM%n%s", Files.readString(directory.resolve("build.log"))).hasSize(3);
+        assertThat(coverage.getExecutionDataStore().getContents()).as("only what the build measures")
+                .extracting(ExecutionData::getName).allMatch(name -> name.startsWith("org/citrusframework/distribution/junit/WorkerCoverageTest"));
+        CoverageBuilder report = new CoverageBuilder();
+        try (var bytecode = Covered.class.getResourceAsStream("WorkerCoverageTest$Covered.class")) {
+            new Analyzer(coverage.getExecutionDataStore(), report).analyzeClass(bytecode, "Covered");
+        }
+        var side = report.getClasses().iterator().next();
+        assertThat(side.getBranchCounter().getStatus()).isEqualTo(ICounter.FULLY_COVERED);
+        assertThat(side.getInstructionCounter().getStatus()).isEqualTo(ICounter.FULLY_COVERED);
+    }
+
+    private void runBuild(String coordinator, Path file) throws Exception {
+        Path module = Files.createDirectories(directory.resolve("module"));
+        List<String> command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                agent("destfile=" + file + ",includes=" + WorkerCoverageTest.class.getName() + "*"),
+                "-cp", System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"))));
+        for (String credential : List.of(DistributionSettings.CI_CLIENT_ID_PROPERTY, DistributionSettings.CI_CLIENT_SECRET_PROPERTY)) {
+            command.add("-D" + credential + "=" + System.getProperty(credential));
+        }
+        command.addAll(List.of("-D" + DistributionSettings.ENABLED_PROPERTY + "=true",
+                "-Djavax.net.ssl.trustStore=" + trustStore(), "-Djavax.net.ssl.trustStorePassword=changeit",
+                "-D" + DistributionSettings.COORDINATOR_URL_PROPERTY + "=" + coordinator,
+                "-D" + DistributionSettings.FALLBACK_LOCAL_PROPERTY + "=false",
+                "-D" + DistributionSettings.BASEDIR_PROPERTY + "=" + module,
+                "-D" + DistributionSettings.MAX_PARTITION_SIZE_PROPERTY + "=1", Build.class.getName()));
+        Path log = directory.resolve("build.log");
+        Process build = new ProcessBuilder(command).directory(module.toFile()).redirectErrorStream(true)
+                .redirectOutput(log.toFile()).start();
+        try {
+            assertThat(build.waitFor(2, TimeUnit.MINUTES)).as("build finished").isTrue();
+        } finally {
+            build.destroyForcibly();
+        }
+        assertThat(build.exitValue()).as(Files.readString(log)).isZero();
+    }
+
+    /** The coordinator's certificate exists only in this JVM. */
+    private Path trustStore() throws Exception {
+        var certificate = ((PemKeyCertOptions) AuthenticatedTestCluster.serverTls().getKeyCertOptions()).getCertPath();
+        KeyStore store = KeyStore.getInstance("PKCS12");
+        store.load(null, null);
+        try (var input = Files.newInputStream(Path.of(certificate))) {
+            store.setCertificateEntry("coordinator", CertificateFactory.getInstance("X.509").generateCertificate(input));
+        }
+        Path file = directory.resolve("trust.p12");
+        try (var output = Files.newOutputStream(file)) {
+            store.store(output, "changeit".toCharArray());
+        }
+        return file;
+    }
+
+    @Test
+    void appendsToExistingDataAndSkipsWhatAWorkerDidNotFinishWriting() throws Exception {
+        Path file = directory.resolve("target/jacoco.exec");
+        Files.createDirectories(file.getParent());
+        Files.write(file, JacocoExecutionDataTest.file("earlier fork", new ExecutionData(1L, "a/A", new boolean[] {true, false})));
+        byte[] worker = JacocoExecutionDataTest.file("worker", new ExecutionData(1L, "a/A", new boolean[] {false, true}));
+        Path complete = Files.write(directory.resolve("complete.exec"), worker);
+        Path cut = Files.write(directory.resolve("cut.exec"), Arrays.copyOf(worker, worker.length - 1));
+
+        WorkerCoverage coverage = WorkerCoverage.of(List.of(agent("destfile=" + file))).orElseThrow();
+        coverage.add("p1", cut);
+        coverage.write();
+        assertThat(load(file).getSessionInfoStore().getInfos()).as("nothing usable, nothing written").hasSize(1);
+        coverage.add("p2", complete);
+        coverage.write();
+
+        assertThat(load(file).getExecutionDataStore().get(1L).getProbes()).containsExactly(true, true);
+    }
+
+    @Test
+    void collectsNothingWhenTheBuildsAgentWouldNotKeepIt() {
+        assertThat(WorkerCoverage.of(List.of("-Xmx1g"))).isEmpty();
+        assertThat(WorkerCoverage.of(List.of(agent("output=tcpserver")))).isEmpty();
+        assertThat(WorkerCoverage.of(List.of(agent("destfile=x,append=false")))).isEmpty();
+        assertThat(WorkerCoverage.of(List.of(agent("destfile=x,append=true,output=file")))).isPresent();
+    }
+
+    private static String agent(String options) {
+        return "-javaagent:" + Path.of(java.net.URI.create(RT.class.getProtectionDomain().getCodeSource().getLocation().toString()))
+                + "=" + options;
+    }
+
+    private static ExecFileLoader load(Path file) throws IOException {
+        ExecFileLoader loader = new ExecFileLoader();
+        loader.load(file.toFile());
+        return loader;
+    }
+}

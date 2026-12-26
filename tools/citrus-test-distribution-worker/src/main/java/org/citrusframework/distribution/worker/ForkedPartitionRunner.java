@@ -69,6 +69,7 @@ import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.DistributionSettings.OutputCaptureMode;
 import org.citrusframework.distribution.config.ForkedJvmOptions;
+import org.citrusframework.distribution.config.JacocoAgent;
 import org.citrusframework.distribution.config.QuarkusWorkspace;
 import org.citrusframework.distribution.model.InputPreparation;
 import org.citrusframework.distribution.model.ArtifactKind;
@@ -96,6 +97,8 @@ import tools.jackson.core.type.TypeReference;
  * Unless output capture is {@code NONE}, the child writes its tests' output to {@code logs/test-output.gz}; once the
  * child is gone (after a result or a crash) that log is uploaded as one blob and deleted. A log that cannot be
  * uploaded only leaves the result without {@code testLogs}.
+ * When the build measures coverage, the child runs the build's JaCoCo agent, and the execution data it writes on exit is
+ * returned like an output, under {@link JacocoAgent#DATA_PATH}.
  */
 final class ForkedPartitionRunner implements PartitionRunner {
 
@@ -385,7 +388,13 @@ final class ForkedPartitionRunner implements PartitionRunner {
             properties.remove(QuarkusWorkspace.PROPERTY);
             properties.remove(ForkedJvmOptions.LAYOUT_PROPERTY);
             String optionsJson = properties.remove(ForkedJvmOptions.PROPERTY);
-            List<String> testJvmOptions = new ArrayList<>();
+            String coverageOptions = properties.remove(JacocoAgent.OPTIONS_PROPERTY);
+            List<String> testJvmOptions = new ArrayList<>(config.forkJvmArgs());
+            if (coverageOptions != null) {
+                // Two JaCoCo agents would instrument every class twice: the build's replaces one set up on the worker.
+                testJvmOptions.removeIf(JacocoAgent::isAgent);
+                testJvmOptions.add(JacocoAgent.workerArgument(workspace, coverageOptions));
+            }
             if (jvmLayout != null) {
                 addModuleOptions(testJvmOptions, jvmLayout, classpath);
             }
@@ -474,6 +483,9 @@ final class ForkedPartitionRunner implements PartitionRunner {
                     return cancelledResult();
                 }
                 cache.stageAndPinOutput(workspace, outputPath, baseline, pins::pin).ifPresent(outputs::add);
+            }
+            if (coverageOptions != null) {
+                cache.stageAndPinOutput(workspace, JacocoAgent.DATA_PATH, baseline, pins::pin).ifPresent(outputs::add);
             }
             if (cancelled(cancellationToken)) {
                 return cancelledResult();
@@ -827,7 +839,6 @@ final class ForkedPartitionRunner implements PartitionRunner {
         List<String> command = new ArrayList<>();
         command.add(java);
         command.add("@" + argfile);
-        command.addAll(config.forkJvmArgs());
         command.addAll(testJvmOptions);
         command.add("-Djava.io.tmpdir=" + tmpDir);
         command.addAll(CHILD_SYSTEM_PROPERTIES);
