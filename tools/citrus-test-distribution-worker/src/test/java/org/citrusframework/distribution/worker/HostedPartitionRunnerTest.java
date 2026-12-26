@@ -66,6 +66,7 @@ import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.platform.engine.CancellationToken;
 
@@ -661,8 +662,9 @@ class HostedPartitionRunnerTest {
                 assertThat(batch).extracting(WorkerTestEventPayload::attempt).containsExactly(1));
     }
 
-    @Test
-    void acceptsCoverageFromTheExecutorOnlyWhenTheBuildMeasuresIt() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void acceptsCoverageFromTheExecutorOnlyWhenTheBuildMeasuresIt(boolean uploadFails) throws Exception {
         String digest = ClasspathPackager.sha256Hex("coverage".getBytes(StandardCharsets.UTF_8));
         var coverage = new WorkspaceFileSet(JacocoAgent.DATA_PATH,
                 new ArtifactRef("jacoco.exec", digest, ArtifactKind.REGULAR_FILE, 8));
@@ -671,7 +673,17 @@ class HostedPartitionRunnerTest {
             var assignment = new PartitionAssignPayload("partition", "session", 1, List.of(),
                     measures ? Map.of(JacocoAgent.OPTIONS_PROPERTY, "") : Map.of(), List.of());
             try (var cache = WorkerFileCache.open(work.resolve("cache-" + measures), false, 0)) {
-                var runner = new HostedPartitionRunner(work, IMAGE, cache, cachedBlobs(cache), ExecutorOptions.DEFAULT) {
+                List<String> uploads = new ArrayList<>();
+                PartitionBlobs blobs = new PartitionBlobs() {
+                    public Path ensureCached(ArtifactRef ref, WorkerInputMetrics metrics) { throw new AssertionError("No inputs"); }
+                    public void uploadMissing(List<String> digests) { assertThat(digests).isEmpty(); }
+                    public ArtifactRef uploadTestLog(String session, Path file) throws IOException {
+                        uploads.add(Files.readString(file));
+                        if (uploadFails) throw new IOException("coordinator unavailable");
+                        return coverage.artifact();
+                    }
+                };
+                var runner = new HostedPartitionRunner(work, IMAGE, cache, blobs, ExecutorOptions.DEFAULT) {
                     @Override
                     Process startExecutor(String name, Path input, Path output, Path partitionWork) throws IOException {
                         return new ProcessBuilder("sh", "-c", """
@@ -684,8 +696,8 @@ class HostedPartitionRunnerTest {
                 var outcome = runner.execute(assignment, CancellationToken.disabled(), event -> { });
                 assertThat(outcome.success()).as(outcome.errorMessage()).isEqualTo(measures);
                 if (measures) {
-                    assertThat(outcome.outputArtifacts()).containsExactly(coverage);
-                    assertThat(cache.verifyOrInvalidate(digest)).hasContent("coverage");
+                    assertThat(uploads).containsExactly("coverage");
+                    assertThat(outcome.outputArtifacts()).isEqualTo(uploadFails ? List.of() : List.of(coverage));
                 }
             }
         }

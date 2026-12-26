@@ -621,6 +621,11 @@ a process and a memory limit, `--log-driver=none` and a `/tmp` tmpfs. It is neve
 `--cap-add`, never publishes a port, and never receives a Docker socket or any file of the supervisor, such as
 `bootstrap.json`.
 
+*One image for both.* A launcher must start the supervisor from the same image digest that it names as `image` in
+`bootstrap.json`, as the example workflow does. The supervisor reports the `citrus.workspace.*` capabilities for the
+executor. With an older executor image, tests could be sent to an executor that lacks a feature, and coverage data, for
+example, would be missing.
+
 [[tools-test-distribution-test-docker]]
 === Providing Docker for tests
 
@@ -1466,7 +1471,7 @@ Use `afterSeq` or `Last-Event-ID` to resume. A launcher supplies the accepted `s
 
 |`/api/v1/sessions/:sessionId/test-log-blobs/:sha256`
 |`PUT`, `GET`, `DELETE`
-|Uploads (limit 64 MiB), downloads or deletes a compressed per-partition log blob. Workers upload the blob and the build host downloads it to replay the output into its reports.
+|Uploads (limit 64 MiB), downloads or deletes a per-partition blob that belongs to one run: a compressed test log or JaCoCo coverage data. Workers upload the blob and the build host downloads it for its reports.
 
 |`/api/v1/events/stream`
 |`GET` (SSE)
@@ -2494,9 +2499,10 @@ With the Maven extension, the build downloads the logs and replays the output in
 
 Local tests on the build host keep Surefire's own capture. The trimmed output (first 32 KiB and last 32 KiB) of a failed local test is also sent to the coordinator, so the Web UI can show it.
 
+[[tools-test-distribution-coordinator-storage]]
 === Coordinator storage
 
-* Log blobs are stored under `<cacheDir>/test-logs/<sessionId>/`, separate from the blob cache. They are deleted after the build downloads them, when the session finishes or is deleted, and at coordinator startup.
+* Log blobs and JaCoCo coverage data are stored under `<cacheDir>/test-logs/<sessionId>/`, separate from the blob cache. They are deleted after the build downloads them, when the session finishes or is deleted, and at coordinator startup.
 * The output of failed tests (first 32 KiB and last 32 KiB per test, at most 1 MiB per partition) is stored compressed in the database table `dist_test_failure_output` and is deleted with the session. This is what the Web UI shows once the blobs are gone. The coordinator trims what a client sends to the same 64 KiB before storing it.
 * All blob uploads stream to disk instead of being buffered in memory. The worker WebSocket accepts frames and messages of up to 2 MiB.
 
@@ -2716,6 +2722,11 @@ Keep these points in mind:
 * If a build fails because a partition crashed or outputs conflict, no coverage from workers is written.
 * Workers need the capability `citrus.workspace.jacoco.v1`. Upgrade older workers before you measure coverage: they are
   not given tests of such a build.
+* The module needs JUnit Platform 6 on its test classpath, because only forked partitions can run the agent. For an older
+  module on workers with `forkMode=AUTO`, the tests run as usual, but coverage from workers is not collected and the build
+  logs a warning.
+* Coverage data belongs to one build. The coordinator stores it like test logs, at most 64 MiB per partition, and
+  deletes it once the build has read it (<<tools-test-distribution-coordinator-storage>>).
 * Data that is recorded without the agent is not collected. This applies to the `quarkus-jacoco` extension and to classes instrumented
   offline.
 

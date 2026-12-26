@@ -419,10 +419,22 @@ class HostedPartitionRunner implements PartitionRunner, AutoCloseable {
             if (process.exitValue() != 0) throw new IOException("Isolated executor exited with status " + process.exitValue());
             timing.hostedFinished(readTiming(output));
             var result = DistributionJson.fromJson(Files.readString(regular(output, "result.json", 4L << 20)), PartitionExecutionResult.class);
+            boolean measured = assignment.systemProperties() != null
+                    && assignment.systemProperties().containsKey(JacocoAgent.OPTIONS_PROPERTY);
+            List<WorkspaceFileSet> outputs = new ArrayList<>();
             for (var file : result.outputArtifacts()) {
-                boolean coverage = JacocoAgent.DATA_PATH.equals(file.relativePath()) && assignment.systemProperties() != null
-                        && assignment.systemProperties().containsKey(JacocoAgent.OPTIONS_PROPERTY);
-                if (!coverage && !assignment.outputPaths().contains(file.relativePath())) throw new IOException("Undeclared partition output");
+                if (measured && JacocoAgent.DATA_PATH.equals(file.relativePath())) {
+                    try {
+                        outputs.add(new WorkspaceFileSet(file.relativePath(),
+                                blobs.uploadTestLog(assignment.sessionId(), exportedBlob(output, file.artifact()))));
+                    } catch (IOException uploadFailure) {
+                        // The build warns that its coverage is too low.
+                        LOG.log(System.Logger.Level.WARNING,
+                                "Could not upload coverage data for partition " + assignment.partitionId());
+                    }
+                    continue;
+                }
+                if (!assignment.outputPaths().contains(file.relativePath())) throw new IOException("Undeclared partition output");
                 Path data = exportedBlob(output, file.artifact());
                 var temp = cache.newDownloadTempFile();
                 try {
@@ -431,8 +443,12 @@ class HostedPartitionRunner implements PartitionRunner, AutoCloseable {
                 } finally {
                     Files.deleteIfExists(temp);
                 }
+                outputs.add(file);
             }
-            blobs.uploadMissing(result.outputArtifacts().stream().map(o -> o.artifact().sha256()).toList());
+            blobs.uploadMissing(outputs.stream().filter(o -> assignment.outputPaths().contains(o.relativePath()))
+                    .map(o -> o.artifact().sha256()).toList());
+            result = new PartitionExecutionResult(result.success(), result.errorMessage(), outputs, result.inputPreparation(),
+                    result.testLogs(), result.outputCapture());
             if (result.testLogs() != null) {
                 Path log = exportedBlob(output, result.testLogs());
                 try {

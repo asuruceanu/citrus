@@ -389,12 +389,7 @@ final class ForkedPartitionRunner implements PartitionRunner {
             properties.remove(ForkedJvmOptions.LAYOUT_PROPERTY);
             String optionsJson = properties.remove(ForkedJvmOptions.PROPERTY);
             String coverageOptions = properties.remove(JacocoAgent.OPTIONS_PROPERTY);
-            List<String> testJvmOptions = new ArrayList<>(config.forkJvmArgs());
-            if (coverageOptions != null) {
-                // Two JaCoCo agents would instrument every class twice: the build's replaces one set up on the worker.
-                testJvmOptions.removeIf(JacocoAgent::isAgent);
-                testJvmOptions.add(JacocoAgent.workerArgument(workspace, coverageOptions));
-            }
+            List<String> testJvmOptions = forkJvmOptions(config.forkJvmArgs(), workspace, coverageOptions);
             if (jvmLayout != null) {
                 addModuleOptions(testJvmOptions, jvmLayout, classpath);
             }
@@ -484,13 +479,13 @@ final class ForkedPartitionRunner implements PartitionRunner {
                 }
                 cache.stageAndPinOutput(workspace, outputPath, baseline, pins::pin).ifPresent(outputs::add);
             }
-            if (coverageOptions != null) {
-                cache.stageAndPinOutput(workspace, JacocoAgent.DATA_PATH, baseline, pins::pin).ifPresent(outputs::add);
-            }
             if (cancelled(cancellationToken)) {
                 return cancelledResult();
             }
             blobs.uploadMissing(outputs.stream().map(o -> o.artifact().sha256()).toList());
+            if (coverageOptions != null) {
+                uploadCoverage(blobs, assignment, workspace).ifPresent(outputs::add);
+            }
             return new IsolatedPartitionRunner.PartitionExecutionResult(true, null, outputs, preparation)
                     .withTestOutput(testLogs, captureState);
         } catch (Throwable t) {
@@ -515,9 +510,33 @@ final class ForkedPartitionRunner implements PartitionRunner {
     }
 
     /**
-     * Uploads the child's test log once the child is gone and deletes it. Returns {@code null} when there is no log
-     * (nothing printed, capture off), the coordinator does not accept test logs ({@code accepted} is {@code false}: no
-     * request is made) or the upload fails: a log problem never fails the partition.
+     * The worker's options for a test JVM, with the build's JaCoCo agent when it measures coverage
+     * ({@code coverageOptions} is not {@code null}).
+     */
+    static List<String> forkJvmOptions(List<String> workerOptions, Path workspace, String coverageOptions) {
+        List<String> options = new ArrayList<>(workerOptions);
+        if (coverageOptions != null) {
+            // Two JaCoCo agents would instrument every class twice: the build's replaces one set up on the worker.
+            options.removeIf(JacocoAgent::isAgent);
+            // Agents see classes in this order, and JaCoCo identifies a class by its unchanged bytecode.
+            options.addFirst(JacocoAgent.workerArgument(workspace, coverageOptions));
+        }
+        return options;
+    }
+
+    /**
+     * Uploads the coverage data the child wrote on exit. Like a test log it belongs to one run, so the coordinator keeps
+     * it only until the build has read it. Without it the build warns that its coverage is too low.
+     */
+    private Optional<WorkspaceFileSet> uploadCoverage(PartitionBlobs blobs, PartitionAssignPayload assignment, Path workspace) {
+        ArtifactRef data = uploadTestLog(blobs, assignment, workspace.resolve(JacocoAgent.DATA_PATH), testOutputAccepted.getAsBoolean());
+        return Optional.ofNullable(data).map(ref -> new WorkspaceFileSet(JacocoAgent.DATA_PATH, ref));
+    }
+
+    /**
+     * Uploads a file about the run, the child's test log or its coverage data, once the child is gone and deletes it.
+     * Returns {@code null} when there is none (nothing printed, capture off), the coordinator does not accept test logs
+     * ({@code accepted} is {@code false}: no request is made) or the upload fails: that never fails the partition.
      */
     private static ArtifactRef uploadTestLog(PartitionBlobs blobs, PartitionAssignPayload assignment,
                                              Path testLog, boolean accepted) {
@@ -535,10 +554,10 @@ final class ForkedPartitionRunner implements PartitionRunner {
             return blobs.uploadTestLog(assignment.sessionId(), testLog);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            LOG.warn("Partition {}: test output log not uploaded (interrupted)", assignment.partitionId());
+            LOG.warn("Partition {}: {} not uploaded (interrupted)", assignment.partitionId(), testLog.getFileName());
             return null;
         } catch (Exception e) {
-            LOG.warn("Partition {}: test output log not uploaded: {}", assignment.partitionId(), e.toString());
+            LOG.warn("Partition {}: {} not uploaded: {}", assignment.partitionId(), testLog.getFileName(), e.toString());
             return null;
         } finally {
             try {

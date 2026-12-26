@@ -187,7 +187,8 @@ public class DistributedLauncher implements Launcher {
         // Inputs are packaged before the coordinator is contacted, so a missing required input fails fast.
         WorkspaceSettings workspace = WorkspaceSettings.resolve();
         List<String> testJvmOptions = ForkedJvmOptions.capture();
-        WorkerCoverage coverage = WorkerCoverage.of(ManagementFactory.getRuntimeMXBean().getInputArguments()).orElse(null);
+        WorkerCoverage coverage = WorkerCoverage.of(ManagementFactory.getRuntimeMXBean().getInputArguments(),
+                Thread.currentThread().getContextClassLoader()).orElse(null);
 
         String coordinatorUrl = DistributionSettings.getCoordinatorUrl();
         boolean fallbackLocal = !managed && DistributionSettings.isFallbackLocal();
@@ -1273,7 +1274,12 @@ public class DistributedLauncher implements Launcher {
             Path download = null;
             try {
                 download = Files.createTempFile("citrus-coverage", ".exec");
-                client.downloadBlobToFile(event.sessionId(), returned.artifact().sha256(), download);
+                String sha256 = returned.artifact().sha256();
+                if (!client.downloadTestLog(event.sessionId(), sha256, download)) {
+                    coverage.missing(event.partitionId(), "it is gone from the coordinator");
+                    return;
+                }
+                client.deleteTestLog(event.sessionId(), sha256);
                 coverage.add(event.partitionId(), download);
             } catch (IOException e) {
                 coverage.missing(event.partitionId(), e.toString());

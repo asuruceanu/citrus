@@ -17,14 +17,17 @@
 package org.citrusframework.distribution.junit;
 
 import java.io.BufferedOutputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.nio.channels.Channels;
+import java.io.InterruptedIOException;
+import java.io.RandomAccessFile;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
+import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
 
@@ -45,6 +48,11 @@ import org.citrusframework.distribution.model.ArtifactRef;
 final class WorkerCoverage {
 
     private static final System.Logger LOG = System.getLogger(WorkerCoverage.class.getName());
+    private static final Duration LOCK_TIMEOUT = Duration.ofSeconds(30);
+    private static final long LOCK_RETRY_MS = 10;
+    private static final String TEST_ENGINE = "org/junit/platform/engine/TestEngine.class";
+    /** Added in JUnit Platform 6. */
+    private static final String CANCELLATION_TOKEN = "org/junit/platform/engine/CancellationToken.class";
 
     private final JacocoAgent agent;
     private final Path destination;
@@ -56,8 +64,12 @@ final class WorkerCoverage {
         this.destination = Path.of(agent.options().getOrDefault("destfile", "jacoco.exec")).toAbsolutePath();
     }
 
-    /** Coverage to collect for a test JVM started with {@code jvmArguments}, if it measures any into a shared file. */
-    static Optional<WorkerCoverage> of(List<String> jvmArguments) {
+    /**
+     * Coverage to collect for a test JVM started with {@code jvmArguments}, if it measures any into a shared file.
+     *
+     * @param testClasspath loads the module's tests
+     */
+    static Optional<WorkerCoverage> of(List<String> jvmArguments, ClassLoader testClasspath) {
         Optional<JacocoAgent> agent = JacocoAgent.find(jvmArguments);
         if (agent.isEmpty()) {
             return Optional.empty();
@@ -71,6 +83,12 @@ final class WorkerCoverage {
         if (!Boolean.parseBoolean(agent.get().options().getOrDefault("append", "true"))) {
             LOG.log(System.Logger.Level.WARNING, "Code coverage of tests on workers is not collected: "
                     + "with append=false the JaCoCo agent of this JVM would overwrite it. Remove append=false from the JaCoCo configuration");
+            return Optional.empty();
+        }
+        if (testClasspath.getResource(TEST_ENGINE) != null && testClasspath.getResource(CANCELLATION_TOKEN) == null) {
+            // Only a forked partition can run the agent, and forks need JUnit Platform 6. The tests still run without it.
+            LOG.log(System.Logger.Level.WARNING, "Code coverage of tests on workers is not collected: "
+                    + "it needs JUnit Platform 6 or newer on the module's test classpath");
             return Optional.empty();
         }
         return Optional.of(new WorkerCoverage(agent.get()));
@@ -104,28 +122,56 @@ final class WorkerCoverage {
 
     /** Appends the merged data to the build's file, or leaves that file as it was. */
     void write() {
+        write(LOCK_TIMEOUT);
+    }
+
+    void write(Duration lockTimeout) {
         if (merged.isEmpty()) {
             return;
         }
         try {
             Files.createDirectories(destination.getParent());
-            try (FileChannel file = FileChannel.open(destination, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-                 // JaCoCo agents take the same lock, so forks of one module can write to one file.
-                 FileLock ignored = file.lock()) {
-                long end = file.size();
-                file.position(end);
-                try {
-                    var output = new BufferedOutputStream(Channels.newOutputStream(file));
-                    merged.write(output);
-                } catch (IOException e) {
-                    // A cut-off block would make the whole file unreadable.
-                    file.truncate(end);
-                    throw e;
-                }
-            }
-        } catch (IOException e) {
+            append(lockTimeout);
+        } catch (IOException | RuntimeException e) {
             LOG.log(System.Logger.Level.WARNING, "Reported code coverage will be too low: could not add the coverage from workers to "
                     + destination, e);
+        }
+    }
+
+    private void append(Duration lockTimeout) throws IOException {
+        // Not written through the channel: an interrupt would close it half way, and the file could not be repaired.
+        try (var file = new RandomAccessFile(destination.toFile(), "rw");
+             // JaCoCo agents take the same lock, so forks of one module can write to one file.
+             FileLock ignored = lock(file.getChannel(), lockTimeout)) {
+            long end = file.length();
+            file.seek(end);
+            try {
+                merged.write(new BufferedOutputStream(new FileOutputStream(file.getFD())));
+            } catch (IOException | RuntimeException e) {
+                // A cut-off block would make the whole file unreadable.
+                file.setLength(end);
+                throw e;
+            }
+        }
+    }
+
+    /** Waits for other processes, and for this JVM's own agent or another launcher, which the file lock refuses instead. */
+    private static FileLock lock(FileChannel channel, Duration timeout) throws IOException {
+        long start = System.nanoTime();
+        while (true) {
+            try {
+                return channel.lock();
+            } catch (OverlappingFileLockException e) {
+                if (System.nanoTime() - start >= timeout.toNanos()) {
+                    throw new IOException("the file is still locked in this JVM after " + timeout, e);
+                }
+            }
+            try {
+                Thread.sleep(LOCK_RETRY_MS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new InterruptedIOException("interrupted while waiting for the file lock");
+            }
         }
     }
 }

@@ -905,6 +905,9 @@ class ForkedPartitionRunnerTest {
                 assertThat(output.artifact().sizeBytes()).isPositive();
             });
             assertThat(workersOwn).as("the build's agent replaces the worker's").doesNotExist();
+            String data = measured.outputArtifacts().getFirst().artifact().sha256();
+            assertThat(coordinator.puts).as("kept for this run only, not in the blob cache").extracting(StubCoordinator.Put::path)
+                    .filteredOn(path -> path.endsWith(data)).singleElement().asString().endsWith("/test-log-blobs/" + data);
 
             var plain = new ForkedPartitionRunner(config).execute(assignment(cache, Map.of(), List.of(), List.of(),
                     unit(PlainFixture.class, "passes")), CancellationToken.create(), e -> { });
@@ -913,6 +916,36 @@ class ForkedPartitionRunnerTest {
             assertThat(plain.outputArtifacts()).isEmpty();
             assertThat(workersOwn).as("the worker's agent stays for other builds").exists();
         }
+    }
+
+    @Test
+    void shouldPassThePartitionWhenItsCoverageCannotBeUploaded() throws Exception {
+        Path agent = Path.of(RT.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        try (StubCoordinator coordinator = new StubCoordinator(500)) {
+            DistributionWorkerConfig config = DistributionWorkerConfig.builder().workerId("coverage-lost")
+                    .cacheDir(tempDir.resolve("worker-cache")).coordinatorUrl(coordinator.url()).build();
+            BlobCacheDirectory cache = new BlobCacheDirectory(config.cacheDir());
+            String digest = ClasspathPackager.sha256Hex(agent);
+            cache.putFromFile(digest, agent);
+            var input = new WorkspaceFileSet(JacocoAgent.JAR_PATH,
+                    new ArtifactRef("agent.jar", digest, ArtifactKind.REGULAR_FILE, Files.size(agent)));
+
+            var result = new ForkedPartitionRunner(config).execute(assignment(cache, Map.of(JacocoAgent.OPTIONS_PROPERTY, ""),
+                    List.of(input), List.of(), unit(PlainFixture.class, "passes")), CancellationToken.create(), e -> { });
+
+            assertThat(result.success()).as(result.errorMessage()).isTrue();
+            assertThat(result.outputArtifacts()).isEmpty();
+        }
+    }
+
+    @Test
+    void shouldStartTheBuildsJacocoAgentBeforeOtherAgentsOfTheWorker() throws Exception {
+        String jacoco = "-javaagent:" + Path.of(RT.class.getProtectionDomain().getCodeSource().getLocation().toURI()) + "=append=false";
+        List<String> worker = List.of("-Xmx256m", "-javaagent:weaver.jar", jacoco);
+
+        assertThat(ForkedPartitionRunner.forkJvmOptions(worker, tempDir, "includes=org.foo.*")).containsExactly(
+                JacocoAgent.workerArgument(tempDir, "includes=org.foo.*"), "-Xmx256m", "-javaagent:weaver.jar");
+        assertThat(ForkedPartitionRunner.forkJvmOptions(worker, tempDir, null)).isEqualTo(worker);
     }
 
     @Test

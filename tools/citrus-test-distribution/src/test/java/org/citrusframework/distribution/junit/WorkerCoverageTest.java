@@ -17,14 +17,22 @@
 package org.citrusframework.distribution.junit;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.net.URL;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.security.KeyStore;
 import java.security.cert.CertificateFactory;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.LongStream;
 
 import io.vertx.core.net.PemKeyCertOptions;
 import org.citrusframework.distribution.annotations.LocalOnly;
@@ -44,6 +52,8 @@ import org.junit.jupiter.api.io.TempDir;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class WorkerCoverageTest {
+
+    private static final ClassLoader CLASSPATH = WorkerCoverageTest.class.getClassLoader();
 
     @TempDir
     Path directory;
@@ -112,6 +122,8 @@ class WorkerCoverageTest {
         Path file = directory.resolve("module/target/jacoco.exec");
         try (var cluster = DistributedLauncherTest.Cluster.start(directory)) {
             runBuild(cluster.coordinator().baseUrl(), file);
+            assertThat(coverageFilesIn(directory.resolve("coordinator-cache")))
+                    .as("coverage belongs to one run, so the coordinator must not keep it").isEmpty();
         }
 
         ExecFileLoader coverage = load(file);
@@ -177,7 +189,7 @@ class WorkerCoverageTest {
         Path complete = Files.write(directory.resolve("complete.exec"), worker);
         Path cut = Files.write(directory.resolve("cut.exec"), Arrays.copyOf(worker, worker.length - 1));
 
-        WorkerCoverage coverage = WorkerCoverage.of(List.of(agent("destfile=" + file))).orElseThrow();
+        WorkerCoverage coverage = WorkerCoverage.of(List.of(agent("destfile=" + file)), CLASSPATH).orElseThrow();
         coverage.add("p1", cut);
         coverage.write();
         assertThat(load(file).getSessionInfoStore().getInfos()).as("nothing usable, nothing written").hasSize(1);
@@ -189,10 +201,92 @@ class WorkerCoverageTest {
 
     @Test
     void collectsNothingWhenTheBuildsAgentWouldNotKeepIt() {
-        assertThat(WorkerCoverage.of(List.of("-Xmx1g"))).isEmpty();
-        assertThat(WorkerCoverage.of(List.of(agent("output=tcpserver")))).isEmpty();
-        assertThat(WorkerCoverage.of(List.of(agent("destfile=x,append=false")))).isEmpty();
-        assertThat(WorkerCoverage.of(List.of(agent("destfile=x,append=true,output=file")))).isPresent();
+        assertThat(WorkerCoverage.of(List.of("-Xmx1g"), CLASSPATH)).isEmpty();
+        assertThat(WorkerCoverage.of(List.of(agent("output=tcpserver")), CLASSPATH)).isEmpty();
+        assertThat(WorkerCoverage.of(List.of(agent("destfile=x,append=false")), CLASSPATH)).isEmpty();
+        assertThat(WorkerCoverage.of(List.of(agent("destfile=x,append=true,output=file")), CLASSPATH)).isPresent();
+    }
+
+    @Test
+    void collectsNothingWhenTheModuleCannotRunInAForkedPartition() {
+        var oldPlatform = new ClassLoader(CLASSPATH) {
+            @Override
+            public URL getResource(String name) {
+                return name.endsWith("/CancellationToken.class") ? null : super.getResource(name);
+            }
+        };
+
+        assertThat(WorkerCoverage.of(List.of(agent("destfile=x")), oldPlatform)).isEmpty();
+        assertThat(WorkerCoverage.of(List.of(agent("destfile=x")), CLASSPATH)).isPresent();
+    }
+
+    @Test
+    void waitsForALockHeldInTheSameJvmAndGivesUpWithoutFailing() throws Exception {
+        Path file = Files.write(directory.resolve("jacoco.exec"),
+                JacocoExecutionDataTest.file("earlier fork", new ExecutionData(1L, "a/A", new boolean[] {true, false})));
+        byte[] before = Files.readAllBytes(file);
+        WorkerCoverage coverage = measured(file, new ExecutionData(1L, "a/A", new boolean[] {false, true}));
+
+        try (var agent = FileChannel.open(file, StandardOpenOption.WRITE)) {
+            var lock = agent.lock();
+            coverage.write(Duration.ofMillis(50));
+            assertThat(file).as("nothing written without the lock").hasBinaryContent(before);
+
+            CompletableFuture.delayedExecutor(200, TimeUnit.MILLISECONDS).execute(() -> {
+                try {
+                    lock.release();
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            });
+            coverage.write(Duration.ofSeconds(30));
+        }
+
+        assertThat(load(file).getExecutionDataStore().get(1L).getProbes()).containsExactly(true, true);
+    }
+
+    @Test
+    void finishesTheFileWhenInterruptedWhileWriting() throws Exception {
+        Path file = directory.resolve("jacoco.exec");
+        boolean[] probes = new boolean[800_000];
+        probes[probes.length - 1] = true;
+        ExecutionData[] classes = LongStream.range(0, 100).mapToObj(id -> new ExecutionData(id, "a/C" + id, probes))
+                .toArray(ExecutionData[]::new);
+        WorkerCoverage coverage = measured(file, classes);
+        AtomicBoolean interrupted = new AtomicBoolean();
+        Thread writer = Thread.ofPlatform().start(() -> {
+            coverage.write();
+            interrupted.set(Thread.interrupted());
+        });
+        while (writer.isAlive() && file.toFile().length() == 0) {
+            Thread.onSpinWait();
+        }
+        writer.interrupt();
+        writer.join();
+
+        assertThat(interrupted).as("interrupted before the write ended").isTrue();
+        assertThat(load(file).getExecutionDataStore().getContents()).hasSize(classes.length);
+    }
+
+    private WorkerCoverage measured(Path destination, ExecutionData... classes) throws IOException {
+        WorkerCoverage coverage = WorkerCoverage.of(List.of(agent("destfile=" + destination)), CLASSPATH).orElseThrow();
+        coverage.add("partition", Files.write(directory.resolve("worker.exec"), JacocoExecutionDataTest.file("worker", classes)));
+        return coverage;
+    }
+
+    private static List<Path> coverageFilesIn(Path root) throws IOException {
+        List<Path> found = new ArrayList<>();
+        try (var files = Files.walk(root)) {
+            for (Path file : files.filter(Files::isRegularFile).toList()) {
+                try (var input = Files.newInputStream(file)) {
+                    // The header of every JaCoCo file.
+                    if (Arrays.equals(input.readNBytes(3), new byte[] {0x01, (byte) 0xC0, (byte) 0xC0})) {
+                        found.add(file);
+                    }
+                }
+            }
+        }
+        return found;
     }
 
     private static String agent(String options) {
