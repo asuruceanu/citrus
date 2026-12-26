@@ -70,6 +70,7 @@ import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.DistributionSettings.OutputCaptureMode;
 import org.citrusframework.distribution.config.ForkedJvmOptions;
 import org.citrusframework.distribution.config.JacocoAgent;
+import org.citrusframework.distribution.config.TransferRetry;
 import org.citrusframework.distribution.config.QuarkusWorkspace;
 import org.citrusframework.distribution.model.InputPreparation;
 import org.citrusframework.distribution.model.ArtifactKind;
@@ -487,7 +488,7 @@ final class ForkedPartitionRunner implements PartitionRunner {
             }
             blobs.uploadMissing(outputs.stream().map(o -> o.artifact().sha256()).toList());
             if (coverageOptions != null) {
-                uploadCoverage(blobs, assignment, workspace).ifPresent(outputs::add);
+                uploadCoverage(blobs, assignment, workspace, testOutputAccepted.getAsBoolean()).ifPresent(outputs::add);
             }
             return new IsolatedPartitionRunner.PartitionExecutionResult(true, null, outputs, preparation)
                     .withTestOutput(testLogs, captureState);
@@ -531,43 +532,80 @@ final class ForkedPartitionRunner implements PartitionRunner {
      * Uploads the coverage data the child wrote on exit. Like a test log it belongs to one run, so the coordinator keeps
      * it only until the build has read it. Without it the build warns that its coverage is too low.
      */
-    private Optional<WorkspaceFileSet> uploadCoverage(PartitionBlobs blobs, PartitionAssignPayload assignment, Path workspace) {
-        ArtifactRef data = uploadTestLog(blobs, assignment, workspace.resolve(JacocoAgent.DATA_PATH), testOutputAccepted.getAsBoolean());
-        return Optional.ofNullable(data).map(ref -> new WorkspaceFileSet(JacocoAgent.DATA_PATH, ref));
+    static Optional<WorkspaceFileSet> uploadCoverage(PartitionBlobs blobs, PartitionAssignPayload assignment,
+                                                     Path workspace, boolean accepted) {
+        Path file = workspace.resolve(JacocoAgent.DATA_PATH);
+        String problem = coverageProblem(file, accepted).orElse(null);
+        try {
+            if (problem == null) {
+                return Optional.of(new WorkspaceFileSet(JacocoAgent.DATA_PATH, TransferRetry.retry(() ->
+                        blobs.uploadRunBlob(assignment.sessionId(), PartitionBlobs.COVERAGE_NAME, file))));
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            problem = "the upload was interrupted";
+        } catch (IOException | RuntimeException e) {
+            problem = "it could not be uploaded: " + e;
+        } finally {
+            deleteRunFile(file);
+        }
+        LOG.warn("Partition {}: no coverage data for the build: {}", assignment.partitionId(), problem);
+        blobs.coverageMissing(problem);
+        return Optional.empty();
+    }
+
+    /** Why there is no coverage data to upload, or empty when there is. */
+    static Optional<String> coverageProblem(Path file, boolean accepted) {
+        if (!accepted) {
+            return Optional.of("the coordinator does not accept files about a run; upgrade it");
+        }
+        try {
+            if (!Files.isRegularFile(file) || Files.size(file) == 0) {
+                return Optional.of("the test JVM wrote none; its JaCoCo agent failed, or the JVM did not exit within "
+                        + POST_RESULT_EXIT_WAIT_MS / 1_000 + " s after its last test and was killed");
+            }
+        } catch (IOException e) {
+            return Optional.of("it cannot be read: " + e);
+        }
+        return Optional.empty();
     }
 
     /**
-     * Uploads a file about the run, the child's test log or its coverage data, once the child is gone and deletes it.
-     * Returns {@code null} when there is none (nothing printed, capture off), the coordinator does not accept test logs
-     * ({@code accepted} is {@code false}: no request is made) or the upload fails: that never fails the partition.
+     * Uploads the child's test log once the child is gone and deletes it. Returns {@code null} when there is none
+     * (nothing printed, capture off), the coordinator does not accept test logs ({@code accepted} is {@code false}: no
+     * request is made) or the upload fails: that never fails the partition.
      */
-    private static ArtifactRef uploadTestLog(PartitionBlobs blobs, PartitionAssignPayload assignment,
-                                             Path testLog, boolean accepted) {
+    private static ArtifactRef uploadTestLog(PartitionBlobs blobs, PartitionAssignPayload assignment, Path testLog,
+                                             boolean accepted) {
         if (testLog == null) {
             return null;
         }
         try {
             if (!accepted) {
-                LOG.debug("Partition {}: the coordinator does not accept test output logs", assignment.partitionId());
+                LOG.debug("Partition {}: the coordinator does not accept test logs", assignment.partitionId());
                 return null;
             }
             if (!Files.isRegularFile(testLog) || Files.size(testLog) == 0) {
                 return null;
             }
-            return blobs.uploadTestLog(assignment.sessionId(), testLog);
+            return blobs.uploadRunBlob(assignment.sessionId(), PartitionBlobs.TEST_LOG_NAME, testLog);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            LOG.warn("Partition {}: {} not uploaded (interrupted)", assignment.partitionId(), testLog.getFileName());
+            LOG.warn("Partition {}: test log not uploaded (interrupted)", assignment.partitionId());
             return null;
         } catch (Exception e) {
-            LOG.warn("Partition {}: {} not uploaded: {}", assignment.partitionId(), testLog.getFileName(), e.toString());
+            LOG.warn("Partition {}: test log not uploaded: {}", assignment.partitionId(), e.toString());
             return null;
         } finally {
-            try {
-                Files.deleteIfExists(testLog);
-            } catch (IOException e) {
-                LOG.debug("Could not delete test output log {}", testLog, e);
-            }
+            deleteRunFile(testLog);
+        }
+    }
+
+    private static void deleteRunFile(Path file) {
+        try {
+            Files.deleteIfExists(file);
+        } catch (IOException e) {
+            LOG.debug("Could not delete {}", file, e);
         }
     }
 

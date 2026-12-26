@@ -38,6 +38,7 @@ import org.slf4j.LoggerFactory;
 /**
  * Stores the gzip test logs and the JaCoCo coverage data workers upload, one directory per session:
  * {@code <root>/<sessionId>/<sha256>.gz}.
+ * The {@code .gz} ending is kept for coverage data too, so that a new version finds the files of running sessions.
  * The blobs live apart from the {@link BlobCacheDirectory}, which never sees or evicts them. They are deleted when
  * the build downloads them, when their session finishes or is deleted, and on startup for sessions that are no
  * longer running. Every method does disk IO, so none may run on an event loop or under the coordinator's monitor.

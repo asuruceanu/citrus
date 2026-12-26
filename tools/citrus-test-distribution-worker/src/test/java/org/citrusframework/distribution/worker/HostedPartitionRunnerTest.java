@@ -677,7 +677,7 @@ class HostedPartitionRunnerTest {
                 PartitionBlobs blobs = new PartitionBlobs() {
                     public Path ensureCached(ArtifactRef ref, WorkerInputMetrics metrics) { throw new AssertionError("No inputs"); }
                     public void uploadMissing(List<String> digests) { assertThat(digests).isEmpty(); }
-                    public ArtifactRef uploadTestLog(String session, Path file) throws IOException {
+                    public ArtifactRef uploadRunBlob(String session, String name, Path file) throws IOException {
                         uploads.add(Files.readString(file));
                         if (uploadFails) throw new IOException("coordinator unavailable");
                         return coverage.artifact();
@@ -696,10 +696,50 @@ class HostedPartitionRunnerTest {
                 var outcome = runner.execute(assignment, CancellationToken.disabled(), event -> { });
                 assertThat(outcome.success()).as(outcome.errorMessage()).isEqualTo(measures);
                 if (measures) {
-                    assertThat(uploads).containsExactly("coverage");
+                    // One failed request must not cost the build its coverage.
+                    assertThat(uploads).hasSize(uploadFails ? 3 : 1).containsOnly("coverage");
                     assertThat(outcome.outputArtifacts()).isEqualTo(uploadFails ? List.of() : List.of(coverage));
                 }
             }
+        }
+    }
+
+    @Test
+    void warnsWithTheCauseWhenTheExecutorReturnsNoCoverage() throws Exception {
+        String result = DistributionJson.toJson(new IsolatedPartitionRunner.PartitionExecutionResult(true, null, List.of()));
+        PartitionBlobs blobs = new PartitionBlobs() {
+            public Path ensureCached(ArtifactRef ref, WorkerInputMetrics metrics) { throw new AssertionError("No inputs"); }
+            public void uploadMissing(List<String> digests) { assertThat(digests).isEmpty(); }
+            public ArtifactRef uploadRunBlob(String session, String name, Path file) { throw new AssertionError("Nothing to upload"); }
+        };
+        var problem = new AtomicReference<>("the agent failed\nforged line" + "x".repeat(10_000));
+        try (var cache = WorkerFileCache.open(work.resolve("cache"), false, 0); var warnings = new Warnings()) {
+            var runner = new HostedPartitionRunner(work, IMAGE, cache, blobs, ExecutorOptions.DEFAULT) {
+                @Override
+                Process startExecutor(String name, Path input, Path output, Path partitionWork) throws IOException {
+                    if (problem.get() != null) HostedPartitionRunner.writeCoverageProblem(output, problem.get());
+                    return new ProcessBuilder("sh", "-c", "printf '%s' \"$1\" > result.json; touch events.jsonl", "fixture", result)
+                            .directory(output.toFile()).start();
+                }
+            };
+            for (boolean measures : List.of(false, true)) {
+                var assignment = new PartitionAssignPayload("partition", "session", 1, List.of(),
+                        measures ? Map.of(JacocoAgent.OPTIONS_PROPERTY, "") : Map.of(), List.of());
+                assertThat(runner.execute(assignment, CancellationToken.disabled(), event -> { }).success()).isTrue();
+                if (measures) {
+                    assertThat(warnings.messages).singleElement().asString().contains("coverage", "partition", "the agent failed forged line")
+                            .satisfies(message -> assertThat(message.toString()).hasSizeLessThan(2_000));
+                } else {
+                    assertThat(warnings.messages).isEmpty();
+                }
+            }
+            // An executor image from before the reason was reported.
+            warnings.messages.clear();
+            problem.set(null);
+            var assignment = new PartitionAssignPayload("partition", "session", 1, List.of(),
+                    Map.of(JacocoAgent.OPTIONS_PROPERTY, ""), List.of());
+            assertThat(runner.execute(assignment, CancellationToken.disabled(), event -> { }).success()).isTrue();
+            assertThat(warnings.messages).singleElement().asString().contains("did not report why");
         }
     }
 
@@ -839,7 +879,7 @@ class HostedPartitionRunnerTest {
             public void uploadMissing(List<String> digests) throws IOException {
                 for (String id : digests) assertThat(cache.verifyOrInvalidate(id)).isRegularFile();
             }
-            public ArtifactRef uploadTestLog(String session, Path file) { throw new AssertionError("Unexpected log upload"); }
+            public ArtifactRef uploadRunBlob(String session, String name, Path file) { throw new AssertionError("Unexpected log upload"); }
         };
     }
 

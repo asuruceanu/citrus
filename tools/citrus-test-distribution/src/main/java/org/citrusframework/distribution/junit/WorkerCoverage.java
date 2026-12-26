@@ -28,10 +28,12 @@ import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 
 import org.citrusframework.distribution.cache.ClasspathPackager;
+import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.JacocoAgent;
 import org.citrusframework.distribution.model.ArtifactKind;
 import org.citrusframework.distribution.model.ArtifactRef;
@@ -43,7 +45,8 @@ import org.citrusframework.distribution.model.ArtifactRef;
  * reports, coverage rules and external quality gates read one file, as after a local run. The build's agent appends the
  * coverage of the tests that ran in this JVM when the JVM exits.
  * <p>
- * Missing data never fails the tests: it can only make coverage look lower than it is, and a warning says so.
+ * Missing data can only make coverage look lower than it is. A warning says so, and the build goes on unless it requires
+ * the coverage ({@link DistributionSettings#COVERAGE_REQUIRED_PROPERTY}).
  */
 final class WorkerCoverage {
 
@@ -53,32 +56,45 @@ final class WorkerCoverage {
 
     private final JacocoAgent agent;
     private final Path destination;
+    private final boolean required;
+    private final List<String> failures = new ArrayList<>();
     private final JacocoExecutionData merged = new JacocoExecutionData();
 
-    private WorkerCoverage(JacocoAgent agent) {
+    private WorkerCoverage(JacocoAgent agent, boolean required) {
         this.agent = agent;
+        this.required = required;
         // Relative paths start at the JVM's working directory, for the agent as well as here.
         this.destination = Path.of(agent.options().getOrDefault("destfile", "jacoco.exec")).toAbsolutePath();
     }
 
-    /** Coverage to collect for a test JVM started with {@code jvmArguments}, if it measures any into a shared file. */
-    static Optional<WorkerCoverage> of(List<String> jvmArguments) {
+    /**
+     * Coverage to collect for a test JVM started with {@code jvmArguments}, if it measures any into a shared file.
+     *
+     * @throws IllegalStateException if it measures coverage that cannot be collected although it is {@code required}
+     */
+    static Optional<WorkerCoverage> of(List<String> jvmArguments, boolean required) {
         Optional<JacocoAgent> agent = JacocoAgent.find(jvmArguments);
         if (agent.isEmpty()) {
             return Optional.empty();
         }
         String output = agent.get().options().getOrDefault("output", "file");
         if (!"file".equals(output)) {
-            LOG.log(System.Logger.Level.WARNING, "Code coverage of tests on workers is not collected: "
-                    + "the JaCoCo agent uses output={0}, only output=file is supported", output);
-            return Optional.empty();
+            return notCollected("the JaCoCo agent uses output=" + output + ", only output=file is supported", required);
         }
         if (!Boolean.parseBoolean(agent.get().options().getOrDefault("append", "true"))) {
-            LOG.log(System.Logger.Level.WARNING, "Code coverage of tests on workers is not collected: "
-                    + "with append=false the JaCoCo agent of this JVM would overwrite it. Remove append=false from the JaCoCo configuration");
-            return Optional.empty();
+            return notCollected("with append=false the JaCoCo agent of this JVM would overwrite it. "
+                    + "Remove append=false from the JaCoCo configuration", required);
         }
-        return Optional.of(new WorkerCoverage(agent.get()));
+        return Optional.of(new WorkerCoverage(agent.get(), required));
+    }
+
+    private static Optional<WorkerCoverage> notCollected(String reason, boolean required) {
+        String message = "Code coverage of tests on workers is not collected: " + reason;
+        if (required) {
+            throw new IllegalStateException(message);
+        }
+        LOG.log(System.Logger.Level.WARNING, message);
+        return Optional.empty();
     }
 
     /** What to measure, for the workers. */
@@ -103,8 +119,20 @@ final class WorkerCoverage {
     }
 
     void missing(String partitionId, String reason) {
-        LOG.log(System.Logger.Level.WARNING, "Reported code coverage will be too low: no coverage from partition {0} ({1})",
-                partitionId, reason);
+        tooLow("no coverage from partition " + partitionId + " (" + reason + ")", null);
+    }
+
+    /** Why the build must fail; always empty when it does not require the coverage. */
+    List<String> failures() {
+        return List.copyOf(failures);
+    }
+
+    private void tooLow(String reason, Exception cause) {
+        String message = "Reported code coverage will be too low: " + reason;
+        LOG.log(System.Logger.Level.WARNING, message, cause);
+        if (required) {
+            failures.add(message);
+        }
     }
 
     /** Appends the merged data to the build's file, or leaves that file as it was. */
@@ -120,8 +148,7 @@ final class WorkerCoverage {
             Files.createDirectories(destination.getParent());
             append(lockTimeout);
         } catch (IOException | RuntimeException e) {
-            LOG.log(System.Logger.Level.WARNING, "Reported code coverage will be too low: could not add the coverage from workers to "
-                    + destination, e);
+            tooLow("could not add the coverage from workers to " + destination + " (" + e.getMessage() + ")", e);
         }
     }
 
@@ -142,16 +169,24 @@ final class WorkerCoverage {
         }
     }
 
-    /** Waits for other processes, and for this JVM's own agent or another launcher, which the file lock refuses instead. */
+    /**
+     * Waits for whoever holds the lock: another process, or this JVM's own agent or another launcher, for which Java
+     * throws instead. Never blocks in the lock call itself, which would wait for another process without limit.
+     */
     private static FileLock lock(FileChannel channel, Duration timeout) throws IOException {
         long start = System.nanoTime();
         while (true) {
+            String holder = "another process";
             try {
-                return channel.lock();
-            } catch (OverlappingFileLockException e) {
-                if (System.nanoTime() - start >= timeout.toNanos()) {
-                    throw new IOException("the file is still locked in this JVM after " + timeout, e);
+                FileLock lock = channel.tryLock();
+                if (lock != null) {
+                    return lock;
                 }
+            } catch (OverlappingFileLockException e) {
+                holder = "this JVM";
+            }
+            if (System.nanoTime() - start >= timeout.toNanos()) {
+                throw new IOException("the file is still locked by " + holder + " after " + timeout);
             }
             try {
                 Thread.sleep(LOCK_RETRY_MS);

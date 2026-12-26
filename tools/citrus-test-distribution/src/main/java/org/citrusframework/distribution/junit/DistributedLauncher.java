@@ -49,6 +49,7 @@ import org.citrusframework.distribution.cache.BlobCacheDirectory;
 import org.citrusframework.distribution.cache.ClasspathPackager;
 import org.citrusframework.distribution.cache.WorkspacePackager;
 import org.citrusframework.distribution.config.PathRewriter;
+import org.citrusframework.distribution.config.TransferRetry;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.ForkedJvmOptions;
@@ -190,7 +191,6 @@ public class DistributedLauncher implements Launcher {
         // Inputs are packaged before the coordinator is contacted, so a missing required input fails fast.
         WorkspaceSettings workspace = WorkspaceSettings.resolve();
         List<String> testJvmOptions = ForkedJvmOptions.capture();
-        WorkerCoverage coverage = WorkerCoverage.of(ManagementFactory.getRuntimeMXBean().getInputArguments()).orElse(null);
 
         String coordinatorUrl = DistributionSettings.getCoordinatorUrl();
         boolean fallbackLocal = !managed && DistributionSettings.isFallbackLocal();
@@ -277,6 +277,9 @@ public class DistributedLauncher implements Launcher {
                 new LocalFallbackExecutor.LocalExecutionStats(0, 0, 0, 0L);
 
         try {
+            // Only now: tests that all run on this host, by selection or as fallback, need no coverage from workers.
+            WorkerCoverage coverage = WorkerCoverage.of(ManagementFactory.getRuntimeMXBean().getInputArguments(),
+                    DistributionSettings.isCoverageRequired()).orElse(null);
             Map<Path, String> mavenOutputs = mavenOutputDirectories();
             TestJvmClasspath launchClasspath = TestJvmClasspath.capture(
                     Stream.concat(workspace.additionalClasspath().stream(), olderJUnitLauncher().stream()).toList());
@@ -750,13 +753,13 @@ public class DistributedLauncher implements Launcher {
             }
             dir = Files.createTempDirectory("citrus-test-logs");
             Path gz = dir.resolve("test-logs.gz");
-            if (!client.downloadTestLog(sessionId, sha256, gz)) {
+            if (!client.downloadRunBlob(sessionId, sha256, gz)) {
                 LOG.log(System.Logger.Level.DEBUG, "Test log {0} of partition {1} is gone from the coordinator",
                         sha256, event.partitionId());
                 deleteDirectory(dir);
                 return new DownloadedTestLogs(new RemoteResultReplayer.PartitionLogs(null, state), null);
             }
-            client.deleteTestLog(sessionId, sha256);
+            client.deleteRunBlob(sessionId, sha256);
             TestLogReader reader;
             try {
                 reader = TestLogReader.index(gz, dir);
@@ -1294,13 +1297,14 @@ public class DistributedLauncher implements Launcher {
             outputs.remove(returned);
             Path download = null;
             try {
-                download = Files.createTempFile("citrus-coverage", ".exec");
+                Path target = Files.createTempFile("citrus-coverage", ".exec");
+                download = target;
                 String sha256 = returned.artifact().sha256();
-                if (!client.downloadTestLog(event.sessionId(), sha256, download)) {
+                if (!TransferRetry.retry(() -> client.downloadRunBlob(event.sessionId(), sha256, target))) {
                     coverage.missing(event.partitionId(), "it is gone from the coordinator");
                     return;
                 }
-                client.deleteTestLog(event.sessionId(), sha256);
+                client.deleteRunBlob(event.sessionId(), sha256);
                 coverage.add(event.partitionId(), download);
             } catch (IOException e) {
                 coverage.missing(event.partitionId(), e.toString());
@@ -1327,6 +1331,9 @@ public class DistributedLauncher implements Launcher {
         RuntimeException finish() {
             List<String> problems = new ArrayList<>(failures);
             committer.conflictError().ifPresent(problems::add);
+            if (coverage != null) {
+                problems.addAll(coverage.failures());
+            }
             if (!problems.isEmpty()) {
                 committer.discardStaging();
                 return new IllegalStateException("Distributed test execution failed; no outputs were written to the module:"
@@ -1336,6 +1343,9 @@ public class DistributedLauncher implements Launcher {
                 committer.commitOrRollback();
                 if (coverage != null) {
                     coverage.write();
+                    if (!coverage.failures().isEmpty()) {
+                        return new IllegalStateException(String.join(System.lineSeparator(), coverage.failures()));
+                    }
                 }
                 return null;
             } catch (IOException | RuntimeException e) {

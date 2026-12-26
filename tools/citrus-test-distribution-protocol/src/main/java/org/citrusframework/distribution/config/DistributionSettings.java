@@ -277,6 +277,9 @@ public final class DistributionSettings {
     public static final String OUTPUT_CAPTURE_PROPERTY = "citrus.test.distribution.output.capture";
     public static final String OUTPUT_CAPTURE_ENV = "CITRUS_DIST_OUTPUT_CAPTURE";
 
+    public static final String COVERAGE_REQUIRED_PROPERTY = "citrus.test.distribution.coverage.required";
+    public static final String COVERAGE_REQUIRED_ENV = "CITRUS_DIST_COVERAGE_REQUIRED";
+
     public static final String WORKER_FORK_JVM_ARGS_PROPERTY = "citrus.test.distribution.worker.forkJvmArgs";
     public static final String WORKER_FORK_JVM_ARGS_ENV = "CITRUS_DIST_WORKER_FORK_JVM_ARGS";
     public static final List<String> DEFAULT_FORK_JVM_ARGS = List.of();
@@ -481,6 +484,20 @@ public final class DistributionSettings {
     /** The configured output capture mode (system property, then environment variable, default {@code ALL}). */
     public static OutputCaptureMode getOutputCaptureMode() {
         return parseOutputCaptureMode(getString(OUTPUT_CAPTURE_PROPERTY, OUTPUT_CAPTURE_ENV, null));
+    }
+
+    /**
+     * Whether a build that measures code coverage fails when coverage from workers is missing (default {@code false}).
+     *
+     * @throws IllegalArgumentException for a value other than true or false, so that a typo cannot turn the check off
+     */
+    public static boolean isCoverageRequired() {
+        return isCoverageRequired(System::getProperty, System::getenv);
+    }
+
+    public static boolean isCoverageRequired(UnaryOperator<String> prop, UnaryOperator<String> env) {
+        String raw = getString(prop, env, COVERAGE_REQUIRED_PROPERTY, COVERAGE_REQUIRED_ENV, null);
+        return raw != null && parseBooleanStrict(raw, COVERAGE_REQUIRED_PROPERTY + " / " + COVERAGE_REQUIRED_ENV);
     }
 
     /**

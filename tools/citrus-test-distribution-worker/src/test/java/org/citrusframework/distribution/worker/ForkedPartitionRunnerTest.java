@@ -905,6 +905,7 @@ class ForkedPartitionRunnerTest {
             assertThat(measured.success()).as(measured.errorMessage()).isTrue();
             assertThat(measured.outputArtifacts()).singleElement().satisfies(output -> {
                 assertThat(output.relativePath()).isEqualTo(JacocoAgent.DATA_PATH);
+                assertThat(output.artifact().name()).isEqualTo(PartitionBlobs.COVERAGE_NAME);
                 assertThat(output.artifact().sizeBytes()).isPositive();
             });
             assertThat(workersOwn).as("the build's agent replaces the worker's").doesNotExist();
@@ -938,6 +939,60 @@ class ForkedPartitionRunnerTest {
 
             assertThat(result.success()).as(result.errorMessage()).isTrue();
             assertThat(result.outputArtifacts()).isEmpty();
+        }
+    }
+
+    @Test
+    void shouldSayWhyThereIsNoCoverage() throws Exception {
+        Path data = tempDir.resolve("jacoco.exec");
+        assertThat(ForkedPartitionRunner.coverageProblem(data, true)).get().asString().contains("wrote none");
+        Files.createFile(data);
+        assertThat(ForkedPartitionRunner.coverageProblem(data, true)).get().asString().contains("wrote none");
+        Files.writeString(data, "x");
+        assertThat(ForkedPartitionRunner.coverageProblem(data, true)).isEmpty();
+        assertThat(ForkedPartitionRunner.coverageProblem(data, false)).get().asString().contains("coordinator does not accept");
+    }
+
+    @Test
+    void shouldRetryTheCoverageUploadAndReportWhyItFailed() throws Exception {
+        var assignment = new PartitionAssignPayload("partition", "session", 1, List.of(), Map.of(), List.of());
+        Path data = tempDir.resolve(JacocoAgent.DATA_PATH);
+        for (int failures : List.of(1, 3)) {
+            Files.createDirectories(data.getParent());
+            Files.writeString(data, "x");
+            List<String> problems = new ArrayList<>();
+            var uploads = new java.util.concurrent.atomic.AtomicInteger();
+            PartitionBlobs blobs = new PartitionBlobs() {
+                public Path ensureCached(ArtifactRef artifact, WorkerInputMetrics metrics) { throw new AssertionError("No inputs"); }
+                public void uploadMissing(List<String> digests) { throw new AssertionError("No outputs"); }
+                public ArtifactRef uploadRunBlob(String session, String name, Path file) throws IOException {
+                    if (uploads.incrementAndGet() <= failures) throw new IOException("connection reset");
+                    return new ArtifactRef(name, "0".repeat(64), ArtifactKind.REGULAR_FILE, 1);
+                }
+                public void coverageMissing(String reason) { problems.add(reason); }
+            };
+
+            assertThat(ForkedPartitionRunner.uploadCoverage(blobs, assignment, tempDir, true).isPresent()).isEqualTo(failures == 1);
+
+            if (failures == 1) {
+                assertThat(problems).isEmpty();
+            } else {
+                assertThat(problems).singleElement().asString().contains("connection reset");
+            }
+            assertThat(data).doesNotExist();
+        }
+    }
+
+    @Test
+    void shouldNameTheFileThatCouldNotBeUploaded() throws Exception {
+        Path data = Files.writeString(tempDir.resolve("data"), "x");
+        try (StubCoordinator coordinator = new StubCoordinator(500)) {
+            DistributionWorkerConfig config = workerConfig(tempDir.resolve("worker-cache"), coordinator.url());
+            try (WorkerFileCache cache = WorkerFileCache.open(config.cacheDir(), false, 0);
+                 CoordinatorBlobClient blobs = new CoordinatorBlobClient(config, cache)) {
+                assertThatThrownBy(() -> blobs.uploadRunBlob("session", PartitionBlobs.COVERAGE_NAME, data))
+                        .hasMessageContaining("upload jacoco.exec").hasMessageContaining("HTTP 500");
+            }
         }
     }
 

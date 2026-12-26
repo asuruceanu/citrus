@@ -18,6 +18,7 @@ package org.citrusframework.distribution.junit;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.lang.management.ManagementFactory;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -36,6 +37,7 @@ import java.util.stream.LongStream;
 import io.vertx.core.net.PemKeyCertOptions;
 import org.citrusframework.distribution.annotations.LocalOnly;
 import org.citrusframework.distribution.config.DistributionSettings;
+import org.citrusframework.distribution.config.JacocoAgent;
 import org.citrusframework.distribution.coordinator.AuthenticatedTestCluster;
 import org.jacoco.agent.rt.RT;
 import org.jacoco.core.analysis.Analyzer;
@@ -49,6 +51,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 class WorkerCoverageTest {
 
@@ -115,11 +118,53 @@ class WorkerCoverageTest {
         }
     }
 
+    /** On a worker, puts a directory where the agent wants to write, so that no coverage data is left to return. */
+    static class LosesCoverageFixture {
+        @Test
+        void losesCoverage() throws IOException {
+            if (DistributionSettings.isWorkerRole()) {
+                Path data = Path.of(JacocoAgent.find(ManagementFactory.getRuntimeMXBean().getInputArguments()).orElseThrow()
+                        .options().get("destfile"));
+                Files.deleteIfExists(data);
+                Files.createDirectory(data);
+            }
+        }
+    }
+
+    /** A build whose worker returns no coverage. */
+    static final class LosingBuild {
+        public static void main(String[] args) {
+            assertThat(DistributedLauncherTest.run(LosesCoverageFixture.class).passed()).isEqualTo(1);
+        }
+    }
+
+    /** A build whose coverage file becomes unwritable after its own agent started. */
+    static final class UnwritableBuild {
+        public static void main(String[] args) throws IOException {
+            Path file = Path.of(JacocoAgent.find(ManagementFactory.getRuntimeMXBean().getInputArguments()).orElseThrow()
+                    .options().get("destfile"));
+            Files.deleteIfExists(file);
+            Files.createDirectory(file);
+            assertThat(DistributedLauncherTest.run(NegativeFixture.class).passed()).isEqualTo(1);
+        }
+    }
+
+    /** Another JVM that holds the file's lock until its input ends. */
+    static final class LockHolder {
+        public static void main(String[] args) throws IOException {
+            try (var channel = FileChannel.open(Path.of(args[0]), StandardOpenOption.WRITE); var ignored = channel.lock()) {
+                System.out.println("locked");
+                System.in.read();
+            }
+        }
+    }
+
     @Test
     void addsTheCoverageOfWorkersToTheFileOfTheBuildsOwnAgent() throws Exception {
         Path file = directory.resolve("module/target/jacoco.exec");
         try (var cluster = DistributedLauncherTest.Cluster.start(directory)) {
-            runBuild(cluster.coordinator().baseUrl(), file);
+            // Requiring the coverage changes nothing when all of it arrives.
+            assertThat(runBuild(cluster.coordinator().baseUrl(), "destfile=" + file, true, Build.class)).as(buildLog()).isZero();
             assertThat(coverageFilesIn(directory.resolve("coordinator-cache")))
                     .as("coverage belongs to one run, so the coordinator must not keep it").isEmpty();
         }
@@ -138,10 +183,55 @@ class WorkerCoverageTest {
         assertThat(side.getInstructionCounter().getStatus()).isEqualTo(ICounter.FULLY_COVERED);
     }
 
-    private void runBuild(String coordinator, Path file) throws Exception {
+    @Test
+    void failsTheBuildForMissingCoverageOnlyWhenItIsRequired() throws Exception {
+        String agentOptions = "destfile=" + directory.resolve("module/target/jacoco.exec");
+        try (var cluster = DistributedLauncherTest.Cluster.start(directory)) {
+            String coordinator = cluster.coordinator().baseUrl();
+            assertThat(runBuild(coordinator, agentOptions, false, LosingBuild.class)).as(buildLog()).isZero();
+
+            assertThat(runBuild(coordinator, agentOptions, true, LosingBuild.class)).as(buildLog()).isNotZero();
+            assertThat(buildLog()).contains("no coverage from partition");
+        }
+    }
+
+    @Test
+    void failsTheBuildWhenRequiredCoverageCannotBeCollected() throws Exception {
+        try (var cluster = DistributedLauncherTest.Cluster.start(directory)) {
+            assertThat(runBuild(cluster.coordinator().baseUrl(), "destfile=" + directory.resolve("jacoco.exec") + ",append=false",
+                    true, Build.class)).as(buildLog()).isNotZero();
+            assertThat(buildLog()).contains("IllegalStateException", "append=false");
+        }
+    }
+
+    @Test
+    void failsTheBuildWhenRequiredCoverageCannotBeWritten() throws Exception {
+        try (var cluster = DistributedLauncherTest.Cluster.start(directory)) {
+            String coordinator = cluster.coordinator().baseUrl();
+            assertThat(runBuild(coordinator, "destfile=" + directory.resolve("optional.exec"), false, UnwritableBuild.class))
+                    .as(buildLog()).isZero();
+
+            assertThat(runBuild(coordinator, "destfile=" + directory.resolve("required.exec"), true, UnwritableBuild.class))
+                    .as(buildLog()).isNotZero();
+            assertThat(buildLog()).contains("IllegalStateException", "could not add the coverage from workers");
+        }
+    }
+
+    @Test
+    void requiresNothingFromWorkersWhenTheBuildFallsBackToThisHost() throws Exception {
+        assertThat(runBuild("https://127.0.0.1:1", "destfile=" + directory.resolve("jacoco.exec") + ",append=false", true,
+                Build.class, "-D" + DistributionSettings.FALLBACK_LOCAL_PROPERTY + "=true")).as(buildLog()).isZero();
+    }
+
+    private String buildLog() throws IOException {
+        return Files.readString(directory.resolve("build.log"));
+    }
+
+    private int runBuild(String coordinator, String agentOptions, boolean coverageRequired, Class<?> main,
+                         String... jvmOptions) throws Exception {
         Path module = Files.createDirectories(directory.resolve("module"));
         List<String> command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                agent("destfile=" + file + ",includes=" + WorkerCoverageTest.class.getName() + "*"),
+                agent(agentOptions + ",includes=" + WorkerCoverageTest.class.getName() + "*"),
                 "-cp", System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"))));
         for (String credential : List.of(DistributionSettings.CI_CLIENT_ID_PROPERTY, DistributionSettings.CI_CLIENT_SECRET_PROPERTY)) {
             command.add("-D" + credential + "=" + System.getProperty(credential));
@@ -151,7 +241,12 @@ class WorkerCoverageTest {
                 "-D" + DistributionSettings.COORDINATOR_URL_PROPERTY + "=" + coordinator,
                 "-D" + DistributionSettings.FALLBACK_LOCAL_PROPERTY + "=false",
                 "-D" + DistributionSettings.BASEDIR_PROPERTY + "=" + module,
-                "-D" + DistributionSettings.MAX_PARTITION_SIZE_PROPERTY + "=1", Build.class.getName()));
+                "-D" + DistributionSettings.MAX_PARTITION_SIZE_PROPERTY + "=1",
+                // A second build knows how short the tests are and would keep them on the host.
+                "-D" + DistributionSettings.MIN_REMOTE_DURATION_MS_PROPERTY + "=0",
+                "-D" + DistributionSettings.COVERAGE_REQUIRED_PROPERTY + "=" + coverageRequired));
+        command.addAll(List.of(jvmOptions));
+        command.add(main.getName());
         Path log = directory.resolve("build.log");
         Process build = new ProcessBuilder(command).directory(module.toFile()).redirectErrorStream(true)
                 .redirectOutput(log.toFile()).start();
@@ -160,7 +255,7 @@ class WorkerCoverageTest {
         } finally {
             build.destroyForcibly();
         }
-        assertThat(build.exitValue()).as(Files.readString(log)).isZero();
+        return build.exitValue();
     }
 
     /** The coordinator's certificate exists only in this JVM. */
@@ -187,7 +282,7 @@ class WorkerCoverageTest {
         Path complete = Files.write(directory.resolve("complete.exec"), worker);
         Path cut = Files.write(directory.resolve("cut.exec"), Arrays.copyOf(worker, worker.length - 1));
 
-        WorkerCoverage coverage = WorkerCoverage.of(List.of(agent("destfile=" + file))).orElseThrow();
+        WorkerCoverage coverage = WorkerCoverage.of(List.of(agent("destfile=" + file)), false).orElseThrow();
         coverage.add("p1", cut);
         coverage.write();
         assertThat(load(file).getSessionInfoStore().getInfos()).as("nothing usable, nothing written").hasSize(1);
@@ -199,10 +294,10 @@ class WorkerCoverageTest {
 
     @Test
     void collectsNothingWhenTheBuildsAgentWouldNotKeepIt() {
-        assertThat(WorkerCoverage.of(List.of("-Xmx1g"))).isEmpty();
-        assertThat(WorkerCoverage.of(List.of(agent("output=tcpserver")))).isEmpty();
-        assertThat(WorkerCoverage.of(List.of(agent("destfile=x,append=false")))).isEmpty();
-        assertThat(WorkerCoverage.of(List.of(agent("destfile=x,append=true,output=file")))).isPresent();
+        assertThat(WorkerCoverage.of(List.of("-Xmx1g"), false)).isEmpty();
+        assertThat(WorkerCoverage.of(List.of(agent("output=tcpserver")), false)).isEmpty();
+        assertThat(WorkerCoverage.of(List.of(agent("destfile=x,append=false")), false)).isEmpty();
+        assertThat(WorkerCoverage.of(List.of(agent("destfile=x,append=true,output=file")), false)).isPresent();
     }
 
     @Test
@@ -231,6 +326,29 @@ class WorkerCoverageTest {
     }
 
     @Test
+    void givesUpOnALockHeldByAnotherProcess() throws Exception {
+        Path file = Files.write(directory.resolve("jacoco.exec"),
+                JacocoExecutionDataTest.file("earlier fork", new ExecutionData(1L, "a/A", new boolean[] {true, false})));
+        byte[] before = Files.readAllBytes(file);
+        WorkerCoverage coverage = measured(file, new ExecutionData(1L, "a/A", new boolean[] {false, true}));
+        Process holder = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(), "-cp",
+                System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
+                LockHolder.class.getName(), file.toString()).redirectError(ProcessBuilder.Redirect.INHERIT).start();
+        try {
+            assertThat(holder.inputReader().readLine()).isEqualTo("locked");
+
+            assertTimeoutPreemptively(Duration.ofSeconds(10), () -> coverage.write(Duration.ofMillis(200)));
+            assertThat(Files.size(file)).as("nothing written without the lock").isEqualTo(before.length);
+
+            holder.getOutputStream().close();
+            coverage.write(Duration.ofSeconds(30));
+        } finally {
+            holder.destroyForcibly().waitFor();
+        }
+        assertThat(load(file).getExecutionDataStore().get(1L).getProbes()).containsExactly(true, true);
+    }
+
+    @Test
     void finishesTheFileWhenInterruptedWhileWriting() throws Exception {
         Path file = directory.resolve("jacoco.exec");
         boolean[] probes = new boolean[800_000];
@@ -253,8 +371,23 @@ class WorkerCoverageTest {
         assertThat(load(file).getExecutionDataStore().getContents()).hasSize(classes.length);
     }
 
+    @Test
+    void reportsAFailedWriteOnlyWhenTheCoverageIsRequired() throws Exception {
+        // The file cannot be created below another file.
+        Path destination = Files.writeString(directory.resolve("file"), "").resolve("jacoco.exec");
+        Path data = Files.write(directory.resolve("worker.exec"),
+                JacocoExecutionDataTest.file("worker", new ExecutionData(1L, "a/A", new boolean[] {true})));
+        for (boolean required : List.of(false, true)) {
+            WorkerCoverage coverage = WorkerCoverage.of(List.of(agent("destfile=" + destination)), required).orElseThrow();
+            coverage.add("partition", data);
+            assertThat(coverage.failures()).isEmpty();
+            coverage.write();
+            assertThat(coverage.failures()).hasSize(required ? 1 : 0).allMatch(failure -> failure.contains("could not add the coverage"));
+        }
+    }
+
     private WorkerCoverage measured(Path destination, ExecutionData... classes) throws IOException {
-        WorkerCoverage coverage = WorkerCoverage.of(List.of(agent("destfile=" + destination))).orElseThrow();
+        WorkerCoverage coverage = WorkerCoverage.of(List.of(agent("destfile=" + destination)), false).orElseThrow();
         coverage.add("partition", Files.write(directory.resolve("worker.exec"), JacocoExecutionDataTest.file("worker", classes)));
         return coverage;
     }

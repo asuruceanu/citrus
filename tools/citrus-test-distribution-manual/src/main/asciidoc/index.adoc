@@ -377,6 +377,10 @@ TIP: Projects that do not use the Maven extension can add `org.citrusframework:c
 |`citrus.test.distribution.output.capture` / `CITRUS_DIST_OUTPUT_CAPTURE`
 |Which tests have their console output (stdout and stderr) captured on workers and shown in the build report and Web UI: `ALL`, `FAILED` or `NONE`. The build host reads the setting and sends it to the workers with each partition. See <<tools-test-distribution-output>>.
 |`ALL`
+
+|`citrus.test.distribution.coverage.required` / `CITRUS_DIST_COVERAGE_REQUIRED`
+|When `true`, a build that measures code coverage with JaCoCo fails if coverage from workers is missing, instead of logging a warning. Any value other than `true` or `false` is an error. See <<tools-test-distribution-coverage>>.
+|`false`
 |===
 
 Duration placement respects class and enclosing placement pins and capability requirements. Method, partial-class and dynamic source selections retain their original placement. Modules with private workspace inputs or outputs, external build directories, Quarkus bootstrap models or additional worker classpaths keep worker placement. A module with only an explicit worker fork can place short classes locally inside a Surefire or Failsafe fork. The build host runs the discovered tests directly and reports the results to an existing Maven reactor session, when present. Scheduling and the duration-based bypass use timing history scoped to the Maven root group ID and artifact ID. Set `citrus.test.distribution.projectKey` to distinguish builds that share coordinates. Older sessions without a project key retain their recorded timing history under their project name.
@@ -2719,6 +2723,10 @@ Keep these points in mind:
 * Only `output=file`, the default, is supported. With another output the build logs a warning.
 * If a worker returns no usable coverage data, the tests still count and the build logs
   `Reported code coverage will be too low` with the partition. Missing data can only lower the reported coverage.
+  The worker's log says why it had no data.
+* Set `citrus.test.distribution.coverage.required=true` to fail the build instead, in the root POM, on the command line or as
+  `CITRUS_DIST_COVERAGE_REQUIRED=true`. The build then also fails if the coverage cannot be written to `destfile`, or if the agent
+  uses `append=false` or another `output` and tests run on workers. Modules that run without the JaCoCo agent are not affected.
 * If a build fails because a partition crashed or outputs conflict, no coverage from workers is written.
 * Workers need the capability `citrus.workspace.jacoco.v1`. Upgrade older workers before you measure coverage: they are
   not given tests of such a build.
