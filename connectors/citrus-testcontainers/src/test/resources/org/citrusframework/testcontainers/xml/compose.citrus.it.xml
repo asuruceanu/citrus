@@ -21,20 +21,18 @@
   <actions>
     <testcontainers>
       <compose>
-        <up file="classpath:org/citrusframework/testcontainers/integration/compose/compose.yaml">
-          <exposedServices name="web-1" port="80"/>
-        </up>
+        <up file="classpath:org/citrusframework/testcontainers/integration/compose/compose.yaml"/>
       </compose>
     </testcontainers>
     <wait-for>
-      <http url="http://${CITRUS_TESTCONTAINERS_WEB_1_SERVICE_HOST}:${CITRUS_TESTCONTAINERS_WEB_1_SERVICE_PORT}"/>
+      <http url="http://localhost:8880"/>
     </wait-for>
-    <http client="http://${CITRUS_TESTCONTAINERS_WEB_1_SERVICE_HOST}:${CITRUS_TESTCONTAINERS_WEB_1_SERVICE_PORT}">
+    <http client="http://localhost:8880">
       <send-request>
         <GET/>
       </send-request>
     </http>
-    <http client="http://${CITRUS_TESTCONTAINERS_WEB_1_SERVICE_HOST}:${CITRUS_TESTCONTAINERS_WEB_1_SERVICE_PORT}">
+    <http client="http://localhost:8880">
       <receive-response>
         <response status="200" reason-phrase="OK">
           <body>

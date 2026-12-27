@@ -1,9 +1,6 @@
 # Kubernetes citrus-context.xml defines global variables
 connectors/citrus-kubernetes/src/test/resources/org/citrusframework/kubernetes/integration/KubernetesSendReceiveIT.xml variable:apiVersion variable:namespace
 
-# WebSocket citrus-context.xml exposes dynamically bound server ports as variables
-endpoints/citrus-websocket/src/test/resources/org/citrusframework/websocket/integration/WebSocketEndpoint_1_IT.xml variable:echoHttpServer.port
-
 # TestNG and Groovy global variables and properties
 runtime/citrus-groovy/src/test/resources/org/citrusframework/groovy/integration/variables/GlobalVariablesIT.xml variable:globalDate variable:globalGreeting variable:globalSum1 variable:globalSum2 variable:globalWelcomingText
 runtime/citrus-testng/src/test/resources/org/citrusframework/testng/integration/actions/GlobalPropertiesIT.xml variable:globalWelcomingText variable:project.name

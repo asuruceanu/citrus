@@ -17,21 +17,11 @@
     <citrus:variable name="project.name" value="Citrus WebSocket Integration Testing"/>
   </citrus:global-variables>
 
-  <!-- Expose dynamically bound server ports as test variables, e.g. ${echoHttpServer.port} -->
-  <bean class="org.citrusframework.websocket.integration.ExposeServerPortsBeforeTest">
-    <constructor-arg>
-      <list>
-        <ref bean="echoHttpServer"/>
-        <ref bean="echoHttpServer2"/>
-      </list>
-    </constructor-arg>
-  </bean>
-
   <!-- Test Listeners -->
   <bean class="org.citrusframework.report.MessageTracingTestListener"/>
 
   <citrus-websocket:server id="echoHttpServer"
-                           port="0"
+                           port="12080"
                            auto-start="true"
                            root-parent-context="true">
     <citrus-websocket:endpoints>
@@ -40,7 +30,7 @@
   </citrus-websocket:server>
 
   <citrus-websocket:server id="echoHttpServer2"
-                           port="0"
+                           port="13080"
                            auto-start="true"
                            root-parent-context="true">
     <citrus-websocket:endpoints>
@@ -51,7 +41,7 @@
   <citrus-websocket:endpoint id="webSocketEndpoint1" path="/websocket1"/>
   <citrus-websocket:endpoint id="webSocketEndpoint2" path="/websocket2"/>
 
-  <citrus-websocket:client id="webSocketClient1" url="ws://localhost:#{echoHttpServer.port}/websocket1"/>
-  <citrus-websocket:client id="webSocketClient2" url="ws://localhost:#{echoHttpServer2.port}/websocket2"/>
+  <citrus-websocket:client id="webSocketClient1" url="ws://localhost:12080/websocket1"/>
+  <citrus-websocket:client id="webSocketClient2" url="ws://localhost:13080/websocket2"/>
 
 </beans>
