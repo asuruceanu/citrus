@@ -58,6 +58,23 @@ class TestLaunchesTest {
     }
 
     @Test
+    void repeatsEveryShareAndMethodWhereItRanFirst() {
+        List<WorkUnitSpec> first = List.of(share("1/2"), share("2/2"), unit("pkg.A", "one"), unit("pkg.A", "two"));
+        int run = launches.start(first);
+        launches.placed(first, launches.localKeys(run, first, () -> Set.of("pkg.A#made[1/2]", "pkg.A#one")));
+
+        int rerun = launches.start(first);
+
+        assertThat(launches.localKeys(rerun, first, Set::of)).containsExactlyInAnyOrder("pkg.A#made[1/2]", "pkg.A#one");
+        List<WorkUnitSpec> whole = List.of(unit("pkg.A", null));
+        assertThat(launches.localKeys(rerun, whole, Set::of)).as("a part of the class ran on a worker").isEmpty();
+    }
+
+    private static WorkUnitSpec share(String share) {
+        return new WorkUnitSpec("pkg.A#made[" + share + "]", "pkg.A", "made", share, Map.of(), 0L);
+    }
+
+    @Test
     void executionsOfOneBuildAreCountedSeparately() {
         try {
             assertThat(TestLaunches.of("session", "module", "surefire").start(List.of(unit("pkg.A", null)))).isZero();

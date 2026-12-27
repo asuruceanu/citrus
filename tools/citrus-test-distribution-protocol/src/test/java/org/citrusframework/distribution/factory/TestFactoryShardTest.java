@@ -21,6 +21,7 @@ import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
@@ -90,6 +91,39 @@ class TestFactoryShardTest {
     }
 
     @Test
+    void rejectsABuildThatExcludesTheExtension() {
+        for (String exclude : List.of("*", "org.citrusframework.*", "other.Ext, *ShardExtension",
+                TestFactoryShardExtension.class.getName())) {
+            var request = detecting(exclude);
+            var failure = assertThrows(IllegalStateException.class, () -> new TestFactoryShard(1, 2).configure(request), exclude);
+            assertTrue(failure.getMessage().contains("junit.jupiter.extensions.autodetection.exclude"), failure.getMessage());
+        }
+        for (String exclude : List.of("", "other.*", "org.citrusframework", "org?citrusframework*")) {
+            new TestFactoryShard(1, 2).configure(detecting(exclude));
+        }
+    }
+
+    private static LauncherDiscoveryRequestBuilder detecting(String exclude) {
+        return LauncherDiscoveryRequestBuilder.request().configurationParameters(Map.of(
+                "junit.jupiter.extensions.autodetection.enabled", "true",
+                "junit.jupiter.extensions.autodetection.exclude", exclude));
+    }
+
+    /** Machines can list files in another order, and a build must still recognize a repeated test. */
+    @Test
+    void numbersTestsTheSameWhateverTheirOrder() {
+        for (int index = 1; index <= COUNT; index++) {
+            TestFactoryShard shard = new TestFactoryShard(index, COUNT);
+            assertEquals(numbers(run("stream", shard)), numbers(run("reversed", shard)));
+        }
+    }
+
+    private static Map<String, String> numbers(List<Result> results) {
+        return results.stream().collect(Collectors.toMap(Result::name,
+                result -> result.reportedId().substring(result.reportedId().lastIndexOf('/'))));
+    }
+
+    @Test
     void parsesItsOwnText() {
         assertEquals(new TestFactoryShard(2, 4), TestFactoryShard.parse(new TestFactoryShard(2, 4).toString()));
         for (String invalid : List.of("", "2", "0/4", "5/4", "a/b", "/")) {
@@ -149,6 +183,11 @@ class TestFactoryShardTest {
         @TestFactory
         Stream<DynamicNode> stream() {
             return tests().stream();
+        }
+
+        @TestFactory
+        Stream<DynamicNode> reversed() {
+            return tests().reversed().stream();
         }
 
         @TestFactory

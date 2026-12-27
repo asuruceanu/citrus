@@ -258,6 +258,9 @@ public interface DistributionStore extends AutoCloseable {
 
     Long firstSubmittedAt(String sessionId);
 
+    /** How often the build had repeated the tests of this partition when it submitted them; 0 is the first run. */
+    int findRerun(String sessionId, String partitionId);
+
     Optional<SubmitWorkResponse> findWorkSubmission(String sessionId, String submissionId);
 
     default long appendEvent(CoordinatorEvent event) {

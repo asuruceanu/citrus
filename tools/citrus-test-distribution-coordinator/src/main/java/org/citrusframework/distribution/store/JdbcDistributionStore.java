@@ -1771,6 +1771,24 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     @Override
+    public int findRerun(String sessionId, String partitionId) {
+        String sql = "SELECT response_json, request_json FROM dist_work_submissions WHERE session_id=? AND request_json IS NOT NULL";
+        try (Connection conn = connection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, sessionId);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    if (DistributionJson.fromJson(rs.getString(1), SubmitWorkResponse.class).partitionIds().contains(partitionId)) {
+                        return DistributionJson.fromJson(rs.getString(2), SubmitWorkRequest.class).rerun();
+                    }
+                }
+            }
+            return 0;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to read the rerun of partition " + partitionId, e);
+        }
+    }
+
+    @Override
     public Long firstSubmittedAt(String sessionId) {
         String sql = "SELECT recorded_at, response_json FROM dist_work_submissions WHERE session_id=? ORDER BY recorded_at, submission_id";
         try (Connection conn = connection(); PreparedStatement ps = conn.prepareStatement(sql)) {

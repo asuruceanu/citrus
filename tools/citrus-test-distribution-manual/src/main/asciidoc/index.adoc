@@ -411,7 +411,8 @@ Turn it on only for modules whose factories meet these conditions:
 
 * The factory creates tests with the same names on every machine. A name with a time or a random part can be missed or
   run twice.
-* The tests do not depend on each other. Tests of one share keep their order, but shares run on different workers.
+* The tests do not depend on each other. Shares run on different workers, and each share runs its tests sorted by name,
+  whatever order the factory creates them in. A share therefore starts only after the factory created all of its tests.
 * The other test methods of the class do not depend on each other either: they become separate work units too.
 
 Good to know:
@@ -423,7 +424,7 @@ Good to know:
 * The module needs a JUnit Jupiter version with the setting `junit.jupiter.extensions.autodetection.include`. With an
   older version, the build prints a warning and keeps the tests together.
 * CTD lets JUnit detect one extension, `org.citrusframework.distribution.factory.TestFactoryShardExtension`. If your
-  build excludes it from detection, the share fails with a message instead of running tests twice.
+  build turns on detection and excludes it, the share fails with a message before it runs any test.
 
 [[tools-test-distribution-reruns]]
 === Repeating failed tests
@@ -456,6 +457,9 @@ Limits:
 
 * A test method is the smallest unit. If one invocation of a parameterized or repeated method fails, all its invocations
   run again. If one test of a `@TestFactory` method fails, all tests of that method run again.
+* JUnit numbers the tests of a `@TestFactory` method in the order the method creates them, and Maven recognizes a
+  repeated test by this number. Create them in a fixed order, for example by sorting a list of files, because a rerun
+  can run on another machine. Factories split into shares (<<tools-test-distribution-factories>>) are sorted by CTD.
 * Counting flaky tests needs the Maven extension, which keeps all runs of a build in one session. With a manual JUnit
   setup, each rerun gets a session of its own and is not marked as flaky.
 * The coordinator and the build need a CTD version with this feature. With an older coordinator, a rerun of single tests

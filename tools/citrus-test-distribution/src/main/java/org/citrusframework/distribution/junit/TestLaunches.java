@@ -38,8 +38,18 @@ final class TestLaunches {
 
     /** How often each test class was launched. */
     private final Map<List<String>, Integer> launches = new HashMap<>();
-    /** Classes that ran on this machine although they could have run on a worker. */
-    private final Set<List<String>> placedLocally = new HashSet<>();
+    /** By test class: whether each part of it that could have run on a worker ran on this machine. */
+    private final Map<List<String>, Map<Part, Boolean>> placedLocally = new HashMap<>();
+
+    /** A method or share of a test factory; both are {@code null} for the whole class. */
+    private record Part(String method, String share) {
+
+        private static final Part WHOLE_CLASS = new Part(null, null);
+
+        private static Part of(WorkUnitSpec unit) {
+            return new Part(unit.methodName(), unit.testFactoryShard());
+        }
+    }
 
     /** The launches of one test plugin execution in a session. */
     static TestLaunches of(String sessionId, String moduleName, String execution) {
@@ -81,13 +91,21 @@ final class TestLaunches {
         }
         synchronized (this) {
             Set<String> local = new HashSet<>();
-            units.stream().filter(unit -> placedLocally.contains(testClass(unit))).forEach(unit -> local.add(unit.key()));
+            units.stream().filter(this::ranLocally).forEach(unit -> local.add(unit.key()));
             return local;
         }
     }
 
     synchronized void placed(List<WorkUnitSpec> units, Set<String> localKeys) {
-        units.stream().filter(unit -> localKeys.contains(unit.key())).forEach(unit -> placedLocally.add(testClass(unit)));
+        units.forEach(unit -> placedLocally.computeIfAbsent(testClass(unit), name -> new HashMap<>())
+                .putIfAbsent(Part.of(unit), localKeys.contains(unit.key())));
+    }
+
+    private boolean ranLocally(WorkUnitSpec unit) {
+        Map<Part, Boolean> parts = placedLocally.getOrDefault(testClass(unit), Map.of());
+        Boolean local = parts.getOrDefault(Part.of(unit), parts.get(Part.WHOLE_CLASS));
+        // A build can repeat a whole class that first ran in parts.
+        return local != null ? local : !parts.isEmpty() && !parts.containsValue(false);
     }
 
     private static List<String> testClass(WorkUnitSpec unit) {

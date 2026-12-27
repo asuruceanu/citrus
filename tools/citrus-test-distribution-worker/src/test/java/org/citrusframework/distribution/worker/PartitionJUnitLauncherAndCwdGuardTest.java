@@ -572,14 +572,16 @@ class PartitionJUnitLauncherAndCwdGuardTest {
         // Without this check every share would run all tests of the factory.
         Map<String, String> excluded = Map.of("junit.jupiter.extensions.autodetection.enabled", "true",
                 "junit.jupiter.extensions.autodetection.exclude", "*");
+        List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
         excluded.forEach(System::setProperty);
         try {
             PartitionJUnitLauncher.ExecutionSummary summary = PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1,
                     List.of(new WorkUnitSpec("factory[1/8]", FactoryFixture.class.getName(), "tests", "1/8", Map.of(), 0L)),
-                    getClass().getClassLoader(), CancellationToken.create(), event -> { });
+                    getClass().getClassLoader(), CancellationToken.create(), events::add);
 
             assertThat(summary.success()).isFalse();
-            assertThat(summary.errorMessage()).contains("factory[1/8]", "share of the tests");
+            assertThat(summary.errorMessage()).contains("share 1/8", "autodetection.exclude=*");
+            assertThat(events).as("no test ran").isEmpty();
         } finally {
             excluded.keySet().forEach(System::clearProperty);
         }

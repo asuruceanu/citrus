@@ -141,11 +141,16 @@ public final class LocalFallbackExecutor {
     static LocalExecutionStats executeTestPlanLocally(Launcher delegate, TestPlan testPlan, List<WorkUnitSpec> units,
                                                        TestExecutionListener[] additionalListeners,
                                                        Consumer<WorkerTestEventPayload> resultSink) {
-        Map<String, List<WorkUnitSpec>> unitsByClass = units.stream()
-                .collect(Collectors.groupingBy(WorkUnitSpec::className));
-        LocalExecutionStats stats = collectExecutions(units, additionalListeners, resultSink, () -> null,
-                (plan, identifier) -> resolvePlanUnit(plan, identifier, unitsByClass),
-                merged -> delegate.execute(testPlan, merged));
+        LocalExecutionStats stats;
+        if (units.stream().anyMatch(WorkUnitSpec::sharded)) {
+            stats = executeShares(delegate, testPlan, units, additionalListeners, resultSink);
+        } else {
+            Map<String, List<WorkUnitSpec>> unitsByClass = units.stream()
+                    .collect(Collectors.groupingBy(WorkUnitSpec::className));
+            stats = collectExecutions(units, additionalListeners, resultSink, () -> null,
+                    (plan, identifier) -> resolvePlanUnit(plan, identifier, unitsByClass),
+                    merged -> delegate.execute(testPlan, merged));
+        }
 
         String reportDir = System.getProperty(DistributionSettings.REPORT_DIR_PROPERTY);
         if (reportDir != null && !reportDir.isBlank()) {
@@ -158,6 +163,30 @@ public final class LocalFallbackExecutor {
             }
         }
         return stats;
+    }
+
+    /**
+     * Runs shares of test factories as they run beside other tests on workers. A rerun can run in either way, and the
+     * build and the coordinator recognize a repeated test only by the same name and id.
+     */
+    static LocalExecutionStats executeShares(Launcher delegate, TestPlan testPlan, List<WorkUnitSpec> units,
+                                             TestExecutionListener[] listeners,
+                                             Consumer<WorkerTestEventPayload> resultSink) {
+        RemoteResultReplayer replayer = new RemoteResultReplayer(testPlan, List.of(listeners), units);
+        for (TestExecutionListener listener : listeners) {
+            listener.testPlanExecutionStarted(testPlan);
+        }
+        try {
+            LocalExecutionStats stats = executeLocally(delegate, units,
+                    new TestExecutionListener[] {replayer.liveListener()}, resultSink);
+            replayer.localUnitsDone(units.stream().map(WorkUnitSpec::key).toList());
+            return stats;
+        } finally {
+            replayer.finishStartedContainers();
+            for (TestExecutionListener listener : listeners) {
+                listener.testPlanExecutionFinished(testPlan);
+            }
+        }
     }
 
     private record ExecutionUnit(String className, String key) {
@@ -186,17 +215,7 @@ public final class LocalFallbackExecutor {
             if (!unit.enclosingClassNames().equals(enclosing)) {
                 continue;
             }
-            if (unit.sharded()) {
-                // The plan runs the whole factory; each of its tests belongs to one of the shares.
-                if (method != null && matchesMethod(unit, method)) {
-                    boolean owner = TestFactoryShard.createdNode(plan, identifier)
-                            .map(node -> TestFactoryShard.parse(unit.testFactoryShard()).contains(node.getDisplayName()))
-                            .orElse(true);
-                    if (owner) {
-                        return new ExecutionUnit(className, unit.key());
-                    }
-                }
-            } else if (unit.methodName() == null || unit.methodName().isBlank()) {
+            if (unit.methodName() == null || unit.methodName().isBlank()) {
                 classKey = unit.key();
             } else if (method != null && matchesMethod(unit, method)) {
                 return new ExecutionUnit(className, unit.key());

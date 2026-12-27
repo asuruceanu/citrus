@@ -18,11 +18,14 @@ package org.citrusframework.distribution.model;
 
 import java.util.Map;
 
+import com.fasterxml.jackson.annotation.JsonAlias;
+
 public record WorkUnitSpec(
         String key,
         String className,
         String methodName,
-        String testFactoryShard,
+        // Protocol 1 named one source here. No worker accepts that as a share, so it refuses such work.
+        @JsonAlias("dynamicSourceName") String testFactoryShard,
         Map<String, String> requiredCapabilities,
         long estimatedDurationMs,
         java.util.List<String> enclosingClassNames,

@@ -268,8 +268,12 @@ public class DistributedLauncher implements Launcher {
             LOG.log(System.Logger.Level.WARNING, "Coordinator {0} unreachable ({1}); falling back to local execution", coordinatorUrl, e.getMessage());
             List<WorkUnitSpec> all = new ArrayList<>(extracted.localUnits());
             all.addAll(extracted.remoteUnits());
-            LocalFallbackExecutor.executeLocally(delegate, all,
-                    combineListeners(callListeners).toArray(TestExecutionListener[]::new));
+            TestExecutionListener[] listeners = combineListeners(callListeners).toArray(TestExecutionListener[]::new);
+            if (all.stream().anyMatch(WorkUnitSpec::sharded)) {
+                LocalFallbackExecutor.executeShares(delegate, testPlan, all, listeners, result -> { });
+            } else {
+                LocalFallbackExecutor.executeLocally(delegate, all, listeners);
+            }
             return;
         }
 

@@ -4935,6 +4935,31 @@ class SessionCoordinatorTest {
                 });
     }
 
+    @Test
+    void rerunResultThatArrivesAfterTheSessionFinishedStaysARerun() {
+        String session = newSession(1);
+        submit(session, "first", List.of(), List.of(), false, unit("pkg.Test"));
+        Worker worker = register("connection", "worker-a", WORKSPACE_CAPS);
+        var first = worker.lastAssignment();
+        send(worker, methodResult(first, "pkg.Test", "flaky", TestOutcomeStatus.FAILED));
+        worker.complete(first, first.attempt(), List.of());
+        submitRerun(session, "second", 1, unit("pkg.Test#flaky()"));
+        var second = worker.lastAssignment();
+        worker.complete(second, second.attempt(), List.of());
+        coordinator.completeSession(session, new CompleteSessionRequest(0, 0, 0, 0L));
+
+        worker.send(WorkerWsMessage.TEST_EVENTS, Map.of(WorkerWsMessage.DELIVERY_ID,
+                String.format("%019d", System.nanoTime()) + "-" + java.util.UUID.randomUUID(), "events",
+                List.of(DistributionJson.convert(methodResult(second, "pkg.Test#flaky()", "flaky", TestOutcomeStatus.PASSED), Map.class))));
+
+        assertThat(store.listTestExecutions(session)).filteredOn(result -> result.partitionId().equals(second.partitionId()))
+                .singleElement().satisfies(result -> {
+                    assertThat(result.rerun()).isEqualTo(1);
+                    assertThat(result.workUnitKey()).as("the test it repeats").isEqualTo("pkg.Test");
+                    assertThat(result.flaky()).isTrue();
+                });
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void rerunLostOnTheWorkerCanFinishLocally(boolean restart) {

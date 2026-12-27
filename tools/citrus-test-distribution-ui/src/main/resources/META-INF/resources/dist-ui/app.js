@@ -1920,7 +1920,7 @@ function renderSessionDetail() {
   const failures = countedResults(tests).filter(t => t.status === 'FAILED');
   const partitionFailures = collectPartitionFailures(partitions);
   const totalFailureItems = failures.length + partitionFailures.length;
-  const flakyRecoveredCount = new Set(tests.filter(t => t.flaky).map(testIdentity)).size;
+  const flakyRecoveredCount = new Set(tests.filter(t => t.flaky && t.status === 'PASSED').map(testIdentity)).size;
   const cachePct = session.totalBlobs > 0 ? Math.round((session.cachedBlobs / session.totalBlobs) * 100) : 0;
   const timing = sessionTiming(session, partitions, state.sessionDetail.firstSubmittedAt);
   const displayTime = (value, live) => value === null ? '—' : (live ? 'Live · ' : '') + formatDuration(value);

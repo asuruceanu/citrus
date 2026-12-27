@@ -37,6 +37,7 @@ class ReportedEndpointsTest {
     void collectsTheEndpointsATestPublishes() {
         ReportedEndpoints endpoints = new ReportedEndpoints();
         List<List<String>> collected = new ArrayList<>();
+        List<List<String>> afterwards = new ArrayList<>();
         LauncherFactory.create().execute(LauncherDiscoveryRequestBuilder.request()
                 .selectors(DiscoverySelectors.selectClass(Publishing.class)).build(), new TestExecutionListener() {
                     @Override
@@ -48,12 +49,13 @@ class ReportedEndpointsTest {
                     public void executionFinished(TestIdentifier test, TestExecutionResult result) {
                         if (test.isTest()) {
                             collected.add(endpoints.drain(test));
-                            assertEquals(List.of(), endpoints.drain(test));
+                            afterwards.add(endpoints.drain(test));
                         }
                     }
                 });
 
         assertEquals(List.of(List.of("orders", "invoices")), collected);
+        assertEquals(List.of(List.of()), afterwards, "forgotten once read");
     }
 
     static class Publishing {

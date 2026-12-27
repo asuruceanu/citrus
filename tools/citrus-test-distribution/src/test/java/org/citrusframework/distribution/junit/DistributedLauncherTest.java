@@ -32,6 +32,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -1656,9 +1657,8 @@ class DistributedLauncherTest {
         Class<?> factory = PlanMappingFixture.class;
         Class<?> nested = BasePlanFixture.NestedPlanFixture.class;
         List<WorkUnitSpec> units = List.of(
-                new WorkUnitSpec("first-share", factory.getName(), "firstFactory", "1/1", Map.of(), 0L),
-                new WorkUnitSpec("second-share-1", factory.getName(), "secondFactory", "1/2", Map.of(), 0L),
-                new WorkUnitSpec("second-share-2", factory.getName(), "secondFactory", "2/2", Map.of(), 0L),
+                new WorkUnitSpec("first-factory", factory.getName(), "firstFactory", null, Map.of(), 0L),
+                new WorkUnitSpec("second-factory", factory.getName(), "secondFactory", null, Map.of(), 0L),
                 new WorkUnitSpec("first-nested", nested.getName(), null, null, Map.of(), 0L,
                         List.of(FirstDerivedPlanFixture.class.getName())),
                 new WorkUnitSpec("second-nested", nested.getName(), null, null, Map.of(), 0L,
@@ -1673,15 +1673,14 @@ class DistributedLauncherTest {
                 }
         });
 
-        var selectedNested = LocalFallbackExecutor.executeLocally(launcher, units.subList(3, 5), new TestExecutionListener[0]);
+        var selectedNested = LocalFallbackExecutor.executeLocally(launcher, units.subList(2, 4), new TestExecutionListener[0]);
         assertThat(selectedNested.executions()).extracting(WorkerTestEventPayload::workUnitKey)
                 .containsExactlyInAnyOrder("first-nested", "second-nested");
 
         assertThat(runningPlans).singleElement().satisfies(running -> assertThat(running.getRoots()).isEqualTo(plan.getRoots()));
         assertThat(stats.passed()).isEqualTo(10);
         assertThat(stats.executions()).extracting(WorkerTestEventPayload::workUnitKey)
-                .contains("first-share", "first-nested", "second-nested")
-                .containsAnyOf("second-share-1", "second-share-2");
+                .contains("first-factory", "second-factory", "first-nested", "second-nested");
         assertThat(stats.executions())
                 .filteredOn(execution -> execution.testName().startsWith("test-")
                         || execution.className().equals(LocalPinnedFixture.class.getName()))
@@ -1703,6 +1702,56 @@ class DistributedLauncherTest {
                 .containsExactlyInAnyOrder("test-0", "test-1", "test-2", "test-3");
         assertThat(stats.executions()).extracting(WorkerTestEventPayload::uniqueId).doesNotHaveDuplicates();
         assertThat(stats.executions()).extracting(WorkerTestEventPayload::workUnitKey).contains("share-1", "share-2");
+    }
+
+    /** A build can run some tests on workers at first, and then repeat only those of this JVM. */
+    @Test
+    void shouldReportSharesTheSameWhetherOrNotOtherTestsRunOnWorkers() {
+        Launcher launcher = LauncherFactory.create();
+        TestPlan plan = launcher.discover(LauncherDiscoveryRequestBuilder.request()
+                .selectors(DiscoverySelectors.selectMethod(PlanMappingFixture.class, "manyFactory")).build());
+        String factory = PlanMappingFixture.class.getName();
+        List<WorkUnitSpec> shares = List.of(
+                new WorkUnitSpec("share-1", factory, "manyFactory", "1/2", Map.of(), 0L),
+                new WorkUnitSpec("share-2", factory, "manyFactory", "2/2", Map.of(), 0L));
+        Map<String, String> besideWorkers = new HashMap<>();
+        var replayer = new RemoteResultReplayer(plan, List.of(reportedNames(besideWorkers, new ArrayList<>())), shares);
+        var mixed = LocalFallbackExecutor.executeLocally(launcher, shares, new TestExecutionListener[] {replayer.liveListener()});
+
+        Map<String, String> alone = new HashMap<>();
+        List<String> plans = new ArrayList<>();
+        var local = LocalFallbackExecutor.executeTestPlanLocally(launcher, plan, shares,
+                new TestExecutionListener[] {reportedNames(alone, plans)});
+
+        assertThat(alone).as("names for the build").hasSize(4).isEqualTo(besideWorkers);
+        assertThat(plans).as("the build sees one run").containsExactly("started", "finished");
+        assertThat(ids(local)).as("ids for the coordinator").hasSize(4).isEqualTo(ids(mixed));
+    }
+
+    private static Map<String, String> ids(LocalFallbackExecutor.LocalExecutionStats stats) {
+        return stats.executions().stream().collect(java.util.stream.Collectors.toMap(
+                WorkerTestEventPayload::testName, WorkerTestEventPayload::uniqueId));
+    }
+
+    private static TestExecutionListener reportedNames(Map<String, String> names, List<String> plans) {
+        return new TestExecutionListener() {
+            @Override
+            public void testPlanExecutionStarted(TestPlan testPlan) {
+                plans.add("started");
+            }
+
+            @Override
+            public void testPlanExecutionFinished(TestPlan testPlan) {
+                plans.add("finished");
+            }
+
+            @Override
+            public void executionFinished(TestIdentifier id, TestExecutionResult result) {
+                if (id.isTest()) {
+                    names.put(id.getDisplayName(), id.getLegacyReportingName());
+                }
+            }
+        };
     }
 
     @Test

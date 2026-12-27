@@ -29,6 +29,24 @@ test('tests that run in a rerun replace the failed setup of their class', () => 
   expect(outcomes([result('one', 'PASSED'), setup('FAILED')])).toEqual(['one PASSED', 'A FAILED']);
 });
 
+test('a rerun of one share replaces the failed factory of every share', () => {
+  const factory = `${suite}/[test-factory:f()]`;
+  const share = (n, name, uniqueId, status, rerun) => ({ ...result(name, status, rerun), workUnitKey: `pkg.A#f[${n}/2]`, uniqueId });
+  const failed = [share(1, 'f', factory, 'FAILED', 0), share(2, 'f', factory, 'FAILED', 0)];
+  const passed = share(1, 'a', `${factory}/[dynamic-test:#1]`, 'PASSED', 1);
+  expect(outcomes([...failed, passed])).toEqual(['a PASSED']);
+  expect(outcomes([...failed, passed, share(2, 'f', factory, 'FAILED', 1)])).toEqual(['a PASSED', 'f FAILED']);
+});
+
+test('a late failure of an earlier run does not return to the class', () => {
+  expect(outcomes([setup('FAILED'), result('one', 'PASSED', 1), setup('FAILED')])).toEqual(['one PASSED']);
+});
+
+test('an earlier success counts when a retried rerun fails', () => {
+  expect(outcomes([result('one', 'PASSED'), result('one', 'PASSED', 1), result('one', 'FAILED', 1, 2)])).toEqual(['one PASSED']);
+  expect(outcomes([result('one', 'PASSED', 1), result('one', 'FAILED', 1, 2)])).toEqual(['one FAILED']);
+});
+
 test('names attempts and reruns', () => {
   expect(runLabel({ attempt: 2 })).toBe('#2');
   expect(runLabel({ attempt: 1, rerun: 1 })).toBe('rerun 1');

@@ -19,6 +19,7 @@ package org.citrusframework.distribution.factory;
 import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.Iterator;
 import java.util.Optional;
 import java.util.Spliterators;
@@ -45,7 +46,9 @@ public final class TestFactoryShardExtension implements InvocationInterceptor {
         return shard.isEmpty() || created == null ? created : (T) select(created, TestFactoryShard.parse(shard.get()));
     }
 
-    /** The nodes of {@code shard}; a result that is no test factory result is left for JUnit to reject. */
+    /**
+     * The nodes of {@code shard}, by name: machines can create them in another order, for example from a list of files,
+     * and JUnit numbers them in this order. A result that is no test factory result is left for JUnit to reject. */
     static Object select(Object created, TestFactoryShard shard) {
         Stream<?> nodes = switch (created) {
             case DynamicNode node -> Stream.of(node);
@@ -57,6 +60,7 @@ public final class TestFactoryShardExtension implements InvocationInterceptor {
             default -> null;
         };
         return nodes == null ? created
-                : nodes.filter(node -> !(node instanceof DynamicNode dynamic) || shard.contains(dynamic.getDisplayName()));
+                : nodes.filter(node -> !(node instanceof DynamicNode dynamic) || shard.contains(dynamic.getDisplayName()))
+                        .sorted(Comparator.comparing(node -> node instanceof DynamicNode dynamic ? dynamic.getDisplayName() : ""));
     }
 }

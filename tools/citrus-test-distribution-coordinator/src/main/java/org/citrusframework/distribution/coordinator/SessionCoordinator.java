@@ -2279,17 +2279,20 @@ public final class SessionCoordinator {
         SessionRuntime session = running ? getOrRehydrateSession(record.sessionId()) : null;
         var writes = new ArrayList<DistributionStore.TestEventWrite>(events.size());
         var keys = new ArrayList<String>(events.size());
-        int rerun = session == null ? 0 : session.rerunOf(record.partitionId());
+        int rerun = session == null ? store.findRerun(record.sessionId(), record.partitionId())
+                : session.rerunOf(record.partitionId());
+        // Without a running session, a late result of a rerun still belongs to the stored test that it repeats.
+        SessionTestResults results = session != null ? session.results : rerun > 0 ? storedResults(record.sessionId()) : null;
         for (var event : events) {
-            String workUnitKey = session == null ? event.workUnitKey()
-                    : session.results.workUnitKey(event.workUnitKey(), event.uniqueId(), rerun);
-            String key = session != null ? session.results.key(workUnitKey, event.className(), event.testName(), event.uniqueId())
+            String workUnitKey = results == null ? event.workUnitKey()
+                    : results.workUnitKey(event.workUnitKey(), event.uniqueId(), rerun);
+            String key = results != null ? results.key(workUnitKey, event.className(), event.testName(), event.uniqueId())
                     : TestExecutionIdentity.key(workUnitKey, event.className(), event.testName(), event.uniqueId());
             keys.add(key);
             TestExecutionRecord result = null;
             if (event.status() != TestOutcomeStatus.STARTED) {
-                boolean flaky = session != null
-                        && session.results.flaky(key, event.uniqueId(), event.status(), record.attempt(), rerun);
+                boolean flaky = results != null
+                        && results.flaky(key, event.uniqueId(), event.status(), record.attempt(), rerun);
                 String id = deliveryId == null ? UUID.randomUUID().toString() : deliveryId;
                 if (events.size() > 1) {
                     id += "-" + writes.size();
@@ -2314,6 +2317,12 @@ public final class SessionCoordinator {
         }
         return new TestEventBatch(deliveryId, events, keys, writes, live ? runtime : null, evt.partitionId(),
                 evt.attempt(), session, countsResults);
+    }
+
+    private SessionTestResults storedResults(String sessionId) {
+        SessionTestResults results = new SessionTestResults();
+        store.listTestExecutionsForRecovery(sessionId).forEach(results::record);
+        return results;
     }
 
     /** Phase 3 of {@link #handleTestEvents}, once the batch committed. Call under this monitor. */

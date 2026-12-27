@@ -101,6 +101,55 @@ class SessionTestResultsTest {
     }
 
     @Test
+    void rerunClearsTheFailedFactoryOfEveryShare() {
+        String factory = CLASS + "/[test-factory:f()]";
+        for (String unit : List.of("pkg.A#f[1/2]", "pkg.A#f[2/2]")) {
+            results.record(result(results, unit, "f", factory, FAILED, 1, 0));
+        }
+        assertTotals(0, 2);
+
+        var first = result(results, "pkg.A#f[1/2]", "a", factory + "/[dynamic-test:#1]", PASSED, 1, 1);
+        results.record(first);
+
+        // Share 2 may have no tests, so only its sibling can show that the factory ran again.
+        assertTotals(1, 0);
+        assertThat(first.flaky()).isTrue();
+        results.record(result(results, "pkg.A#f[2/2]", "f", factory, FAILED, 1, 1));
+        assertTotals(1, 1);
+    }
+
+    @Test
+    void lateFailureOfAnEarlierRunDoesNotReturnToTheClass() {
+        container(results, "pkg.A", 0);
+        report(results, "pkg.A", "one", PASSED, 1, 1);
+        assertTotals(1, 0);
+
+        container(results, "pkg.A", 0);
+        assertTotals(1, 0);
+
+        container(results, "pkg.A", 1);
+        assertTotals(1, 1);
+    }
+
+    @Test
+    void successOfAnEarlierRunCountsWhenARetriedRerunFails() {
+        report(results, "pkg.A", "one", PASSED, 1, 0);
+        report(results, "pkg.A", "one", PASSED, 1, 1);
+
+        assertThat(report(results, "pkg.A", "one", FAILED, 2, 1).flaky()).isTrue();
+
+        assertTotals(1, 0);
+        assertThat(results.nextAttempt(results.key("pkg.A", "pkg.A", "one", CLASS + "/[method:one()]"), 1)).isEqualTo(3);
+    }
+
+    @Test
+    void laterAttemptReplacesASuccessOfTheSameRun() {
+        report(results, "pkg.A", "one", PASSED, 1, 1);
+        report(results, "pkg.A", "one", FAILED, 2, 1);
+        assertTotals(0, 1);
+    }
+
+    @Test
     void pendingBatchSeesItsOwnFailuresAndLeavesTheStoredResultsAlone() {
         report(results, "pkg.A", "one", FAILED, 1, 0);
         var pending = results.pending();

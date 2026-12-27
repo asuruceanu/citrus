@@ -23,12 +23,24 @@ import java.util.Map;
 
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
+import org.citrusframework.distribution.factory.TestFactoryShard;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class ProtocolModelSerializationTest {
+
+    /** A coordinator can hold such work from before an upgrade. Without the selection, a worker would run every test. */
+    @Test
+    void keepsTheSelectionOfWorkFromProtocol1SoThatItIsRefused() {
+        WorkUnitSpec unit = DistributionJson.fromJson("""
+                {"key":"pkg.A#f[orders.yaml]","className":"pkg.A","methodName":"f","dynamicSourceName":"orders.yaml"}""",
+                WorkUnitSpec.class);
+
+        assertThat(unit.sharded()).isTrue();
+        assertThatThrownBy(() -> TestFactoryShard.parse(unit.testFactoryShard())).hasMessageContaining("orders.yaml");
+    }
 
     @Test
     void distinguishesMeasuredZeroFromMissingTiming() {

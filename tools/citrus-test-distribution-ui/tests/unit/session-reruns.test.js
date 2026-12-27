@@ -9,6 +9,10 @@ test('shows a test that passed in a rerun as flaky, not as failed', async () => 
   const tests = [
     { ...run, id: 'first', partitionId: 'part-1', status: 'FAILED', flaky: false, rerun: 0, errorMessage: 'boom' },
     { ...run, id: 'second', partitionId: 'part-2', status: 'PASSED', flaky: true, rerun: 1 },
+    { ...run, id: 'third', testName: 'other()', uniqueId: '[class:pkg.OrderTest]/[method:other()]', partitionId: 'part-1',
+      status: 'PASSED', flaky: false, rerun: 0 },
+    { ...run, id: 'fourth', testName: 'other()', uniqueId: '[class:pkg.OrderTest]/[method:other()]', partitionId: 'part-2',
+      status: 'FAILED', flaky: true, rerun: 1 },
   ];
   const responses = {
     '/api/v1/sessions?limit=500&completeGroups=true': [session],

@@ -16,7 +16,10 @@
 
 package org.citrusframework.distribution.factory;
 
+import java.util.Arrays;
 import java.util.Optional;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 import org.junit.platform.engine.ConfigurationParameters;
 import org.junit.platform.engine.UniqueId;
@@ -76,11 +79,19 @@ public record TestFactoryShard(int index, int count) {
         }
     }
 
-    /** Limits the run to this share, and keeps the extensions the build itself lets JUnit detect. */
+    /**
+     * Limits the run to this share, and keeps the extensions the build itself lets JUnit detect.
+     *
+     * @throws IllegalStateException if the build excludes the extension, because the run would not be limited
+     */
     public LauncherDiscoveryRequestBuilder configure(LauncherDiscoveryRequestBuilder request) {
         ConfigurationParameters configured = request.build().getConfigurationParameters();
         request.configurationParameter(PARAMETER, toString());
         if (configured.getBoolean(AUTODETECTION).orElse(false)) {
+            configured.get(AUTODETECTION_EXCLUDE).filter(TestFactoryShard::matchesExtension).ifPresent(exclude -> {
+                throw new IllegalStateException("Cannot run share " + this + " of a test factory: " + AUTODETECTION_EXCLUDE
+                        + "=" + exclude + " excludes " + EXTENSION);
+            });
             configured.get(AUTODETECTION_INCLUDE).filter(include -> !include.isBlank())
                     .ifPresent(include -> request.configurationParameter(AUTODETECTION_INCLUDE, include + "," + EXTENSION));
         } else {
@@ -89,6 +100,13 @@ public record TestFactoryShard(int index, int count) {
                     .configurationParameter(AUTODETECTION_EXCLUDE, "");
         }
         return request;
+    }
+
+    /** Whether one of the comma-separated patterns, in which {@code *} stands for any text, matches the extension. */
+    private static boolean matchesExtension(String patterns) {
+        return Arrays.stream(patterns.split(",")).map(String::trim).filter(pattern -> !pattern.isEmpty())
+                .anyMatch(pattern -> EXTENSION.matches(
+                        Arrays.stream(pattern.split("\\*", -1)).map(Pattern::quote).collect(Collectors.joining(".*"))));
     }
 
     /** Whether this share runs the test or container with this display name, created directly by the factory. */
