@@ -26,5 +26,18 @@ import org.citrusframework.distribution.model.ArtifactRef;
 interface PartitionBlobs {
     Path ensureCached(ArtifactRef artifact, WorkerInputMetrics metrics) throws IOException, InterruptedException;
     void uploadMissing(List<String> digests) throws IOException, InterruptedException;
-    ArtifactRef uploadTestLog(String sessionId, Path file) throws IOException, InterruptedException;
+    /** Name of an uploaded test log. */
+    String TEST_LOG_NAME = "test-logs.gz";
+    /** Name of uploaded JaCoCo execution data. */
+    String COVERAGE_NAME = "jacoco.exec";
+
+    /**
+     * Uploads a file about one run, a test log or coverage data, and returns its reference under {@code name}. The
+     * coordinator drops it once the build has read it.
+     */
+    ArtifactRef uploadRunBlob(String sessionId, String name, Path file) throws IOException, InterruptedException;
+
+    /** Called when the partition should return coverage data and does not, with the reason. */
+    default void coverageMissing(String reason) {
+    }
 }

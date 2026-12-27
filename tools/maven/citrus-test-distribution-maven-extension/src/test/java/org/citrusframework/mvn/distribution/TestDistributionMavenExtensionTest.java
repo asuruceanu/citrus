@@ -690,6 +690,67 @@ class TestDistributionMavenExtensionTest {
     }
 
     @Test
+    @ResourceLock(Resources.SYSTEM_PROPERTIES)
+    void shouldPassTheCoverageRequirementOfTheRootPomToTheTestJvms() throws Exception {
+        String key = "citrus.test.distribution.coverage.required";
+        for (String configured : List.of("true", "yes")) {
+            MavenProject project = createSampleProject("coverage", tempDir.resolve("coverage-" + configured));
+            MavenProject root = createSampleProject("root", tempDir);
+            root.setFile(tempDir.resolve("pom.xml").toFile());
+            root.getProperties().setProperty(key, configured);
+            Properties userProps = new Properties();
+            userProps.setProperty(DistributionSettings.ENABLED_PROPERTY, "true");
+            userProps.setProperty(DistributionSettings.COORDINATOR_URL_PROPERTY, "http://127.0.0.1:1");
+            MavenSession session = mockSession(List.of(project), userProps);
+            when(session.getAllProjects()).thenReturn(List.of(root, project));
+            var participant = new TestDistributionLifecycleParticipant();
+
+            if ("yes".equals(configured)) {
+                assertThatThrownBy(() -> participant.afterProjectsRead(session))
+                        .isInstanceOf(MavenExecutionException.class).hasMessageContaining(key);
+                continue;
+            }
+            participant.afterProjectsRead(session);
+            Xpp3Dom surefire = (Xpp3Dom) project.getBuild().getPluginsAsMap()
+                    .get("org.apache.maven.plugins:maven-surefire-plugin").getConfiguration();
+            assertThat(value(surefire.getChild("systemPropertyVariables"), key)).isEqualTo("true");
+        }
+    }
+
+    @Test
+    @ResourceLock(Resources.SYSTEM_PROPERTIES)
+    void shouldLetTheCommandLineDecideOnTheCoverageRequirementAndElseKeepThePluginsOwn() throws Exception {
+        String key = DistributionSettings.COVERAGE_REQUIRED_PROPERTY;
+        for (boolean commandLine : List.of(true, false)) {
+            MavenProject project = createSampleProject("coverage", tempDir.resolve("coverage-" + commandLine));
+            Xpp3Dom own = new Xpp3Dom(key);
+            own.setValue("true");
+            Xpp3Dom properties = new Xpp3Dom("systemPropertyVariables");
+            properties.addChild(own);
+            Xpp3Dom configuration = new Xpp3Dom("configuration");
+            configuration.addChild(properties);
+            var plugin = project.getBuild().getPluginsAsMap().get("org.apache.maven.plugins:maven-surefire-plugin");
+            plugin.setConfiguration(configuration);
+            MavenProject root = createSampleProject("root", tempDir);
+            root.setFile(tempDir.resolve("pom.xml").toFile());
+            Properties userProps = new Properties();
+            userProps.setProperty(DistributionSettings.ENABLED_PROPERTY, "true");
+            userProps.setProperty(DistributionSettings.COORDINATOR_URL_PROPERTY, "http://127.0.0.1:1");
+            if (commandLine) {
+                root.getProperties().setProperty(key, "true");
+                userProps.setProperty(key, "false");
+            }
+            MavenSession session = mockSession(List.of(project), userProps);
+            when(session.getAllProjects()).thenReturn(List.of(root, project));
+
+            new TestDistributionLifecycleParticipant().afterProjectsRead(session);
+
+            assertThat(value(((Xpp3Dom) plugin.getConfiguration()).getChild("systemPropertyVariables"), key))
+                    .isEqualTo(commandLine ? "false" : "true");
+        }
+    }
+
+    @Test
     void shouldTimeoutHungGitSubprocessWithinConfiguredBound() {
         long startNs = System.nanoTime();
         List<String> lines = GitDiffDetector.runBoundedCommand(tempDir, 150L, "sh", "-c", "sleep 10");

@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import org.citrusframework.distribution.config.DistributionSettings;
@@ -38,6 +39,8 @@ import org.citrusframework.distribution.model.TestOutcomeStatus;
 import org.citrusframework.distribution.worker.DistributionWorkerClient;
 import org.citrusframework.distribution.worker.DistributionWorkerConfig;
 import org.citrusframework.distribution.testsupport.PostgresTestDatabase;
+import org.jacoco.core.data.ExecutionData;
+import org.jacoco.core.tools.ExecFileLoader;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -258,6 +261,32 @@ class MavenRerunFailingTestsIT {
         assertThat(runsOf("flaky")).hasSize(2);
         assertThat(build.executions()).filteredOn(TestExecutionRecord::flaky).hasSize(3);
         assertPassed(build, 5);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void coverageOfSharesAndRerunsReachesTheBuild(boolean remote) throws Exception {
+        Path agent = toPath(org.jacoco.agent.rt.RT.class.getProtectionDomain().getCodeSource().getLocation());
+        Path data = directory.resolve("jacoco.exec");
+        Build build = build("test", "-Dtest=FactoryTest", "-Dsurefire.rerunFailingTestsCount=1",
+                "-DargLine=-javaagent:" + agent + "=destfile=" + data + ",includes=sample.*",
+                "-D" + DistributionSettings.COVERAGE_REQUIRED_PROPERTY + "=true",
+                "-D" + DistributionSettings.TEST_FACTORY_SHARDS_PROPERTY + "=4", remote ? "" : LOCAL_PLACEMENT);
+
+        assertThat(build.exitCode()).as(build.log()).isZero();
+        assertThat(runsOf("made-flaky")).hasSize(2).containsOnly(remote ? "worker" : "build");
+        assertPassed(build, 11);
+        ExecFileLoader execution = new ExecFileLoader();
+        execution.load(data.toFile());
+        assertThat(missedProbes(execution, "sample/FactoryTest")).isZero();
+        assertThat(missedProbes(execution, "sample/Runs")).as("only the constructor, which nothing calls").isEqualTo(1);
+    }
+
+    private static long missedProbes(ExecFileLoader execution, String className) {
+        ExecutionData recorded = execution.getExecutionDataStore().getContents().stream()
+                .filter(data -> data.getName().equals(className)).findFirst().orElseThrow();
+        boolean[] probes = recorded.getProbes();
+        return IntStream.range(0, probes.length).filter(i -> !probes[i]).count();
     }
 
     private static void assertPassed(Build build, int tests) {

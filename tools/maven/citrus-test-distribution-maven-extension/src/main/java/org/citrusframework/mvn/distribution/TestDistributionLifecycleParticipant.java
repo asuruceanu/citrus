@@ -96,6 +96,12 @@ public class TestDistributionLifecycleParticipant extends AbstractMavenLifecycle
         Properties mergedProps = reactorProperties(session, rootProperties);
         OptionalInt maxPartitionSize = DistributionSettings.findConfiguredMaxPartitionSize(
                 mergedProps::getProperty, System::getenv);
+        boolean coverageRequired;
+        try {
+            coverageRequired = DistributionSettings.isCoverageRequired(mergedProps::getProperty, System::getenv);
+        } catch (IllegalArgumentException e) {
+            throw new MavenExecutionException(e.getMessage(), e);
+        }
         int maxRetries = Integer.parseInt(resolveProperty(
                 session, DistributionSettings.MAX_RETRIES_PROPERTY,
                 Integer.toString(DistributionSettings.getMaxRetries())));
@@ -260,6 +266,11 @@ public class TestDistributionLifecycleParticipant extends AbstractMavenLifecycle
                 DistributionSettings.TEST_FACTORY_SHARDS_ENV)) {
             sharedProps.put(DistributionSettings.TEST_FACTORY_SHARDS_PROPERTY,
                     Integer.toString(DistributionSettings.getTestFactoryShards(mergedProps::getProperty, System::getenv)));
+        }
+        // Else the value a module sets in its own plugin configuration stays.
+        if (isConfigured(mergedProps, DistributionSettings.COVERAGE_REQUIRED_PROPERTY,
+                DistributionSettings.COVERAGE_REQUIRED_ENV)) {
+            sharedProps.put(DistributionSettings.COVERAGE_REQUIRED_PROPERTY, Boolean.toString(coverageRequired));
         }
         sharedProps.put(DistributionSettings.MAX_RETRIES_PROPERTY, Integer.toString(maxRetries));
         sharedProps.put(DistributionSettings.PROJECT_NAME_PROPERTY, projectName);
@@ -513,7 +524,8 @@ public class TestDistributionLifecycleParticipant extends AbstractMavenLifecycle
         Properties merged = new Properties(rootProperties);
         for (String key : List.of(DistributionSettings.MAX_PARTITION_SIZE_PROPERTY,
                 DistributionSettings.MIN_REMOTE_DURATION_MS_PROPERTY, DistributionSettings.MIN_REMOTE_COLD_UNITS_PROPERTY,
-                DistributionSettings.TEST_FACTORY_SHARDS_PROPERTY)) {
+                DistributionSettings.TEST_FACTORY_SHARDS_PROPERTY,
+                DistributionSettings.COVERAGE_REQUIRED_PROPERTY)) {
             String value = resolveProperty(session, key, null);
             if (value != null) {
                 merged.setProperty(key, value);

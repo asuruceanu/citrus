@@ -90,6 +90,18 @@ class DistributionSettingsAndPathRewriterTest {
     }
 
     @Test
+    void shouldResolveCoverageRequirementAndRejectTypos() {
+        String property = "citrus.test.distribution.coverage.required";
+        String env = "CITRUS_DIST_COVERAGE_REQUIRED";
+        UnaryOperator<String> unset = key -> null;
+        assertThat(DistributionSettings.isCoverageRequired(unset, unset)).isFalse();
+        assertThat(DistributionSettings.isCoverageRequired(unset, Map.of(env, "true")::get)).isTrue();
+        assertThat(DistributionSettings.isCoverageRequired(Map.of(property, "false")::get, Map.of(env, "true")::get)).isFalse();
+        assertThatThrownBy(() -> DistributionSettings.isCoverageRequired(Map.of(property, "ture")::get, unset))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining(property);
+    }
+
+    @Test
     void shouldResolveCoordinatorAgentPoolRequirement() {
         String property = "citrus.test.distribution.coordinator.requireAgentPool";
         String env = "CITRUS_DIST_COORDINATOR_REQUIRE_AGENT_POOL";

@@ -68,8 +68,8 @@ import tools.jackson.core.JacksonException;
 public class CoordinatorHttpClient {
 
     private static final System.Logger LOG = System.getLogger(CoordinatorHttpClient.class.getName());
-    /** The coordinator refuses log blobs above this size, so a larger download is not a test log. */
-    static final long MAX_TEST_LOG_BYTES = 64L * 1024L * 1024L;
+    /** The coordinator refuses test logs and coverage data above this size, so a larger download is neither. */
+    static final long MAX_RUN_BLOB_BYTES = 64L * 1024L * 1024L;
 
     private static final int MAX_TOKEN_EXCHANGE_ATTEMPTS = 4;
     private static final Duration COMMITTED_RESULT_REPLAY_TIMEOUT = Duration.ofSeconds(30);
@@ -360,11 +360,11 @@ public class CoordinatorHttpClient {
     }
 
     /**
-     * Streams a session's test log blob into {@code target} (created or truncated).
+     * Streams a file about a session's run, a test log or coverage data, into {@code target} (created or truncated).
      *
      * @return {@code false} when the coordinator no longer (or never) had the blob (HTTP 404)
      */
-    public boolean downloadTestLog(String sessionId, String sha256, Path target) throws IOException, InterruptedException {
+    public boolean downloadRunBlob(String sessionId, String sha256, Path target) throws IOException, InterruptedException {
         HttpResponse<InputStream> resp = httpClient.send(requestBuilder(testLogPath(sessionId, sha256))
                         .timeout(Duration.ofMinutes(2))
                         .GET()
@@ -375,7 +375,7 @@ public class CoordinatorHttpClient {
                 return false;
             }
             if (resp.statusCode() != 200) {
-                throw new IOException("Coordinator HTTP " + resp.statusCode() + " during downloadTestLog " + sha256);
+                throw new IOException("Coordinator HTTP " + resp.statusCode() + " during downloadRunBlob " + sha256);
             }
             // Bounded while streaming, like the coordinator's own upload limit for log blobs.
             try (java.io.OutputStream out = Files.newOutputStream(target)) {
@@ -384,8 +384,8 @@ public class CoordinatorHttpClient {
                 int read;
                 while ((read = body.read(buffer)) != -1) {
                     total += read;
-                    if (total > MAX_TEST_LOG_BYTES) {
-                        throw new IOException("Test log " + sha256 + " exceeds the maximum of " + MAX_TEST_LOG_BYTES + " bytes");
+                    if (total > MAX_RUN_BLOB_BYTES) {
+                        throw new IOException("Run blob " + sha256 + " exceeds the maximum of " + MAX_RUN_BLOB_BYTES + " bytes");
                     }
                     out.write(buffer, 0, read);
                 }
@@ -394,8 +394,8 @@ public class CoordinatorHttpClient {
         }
     }
 
-    /** Deletes a session's test log blob on the coordinator; best effort, a failure is only logged. */
-    public void deleteTestLog(String sessionId, String sha256) {
+    /** Deletes a test log or coverage data of a session on the coordinator; best effort, a failure is only logged. */
+    public void deleteRunBlob(String sessionId, String sha256) {
         try {
             HttpResponse<Void> resp = httpClient.send(requestBuilder(testLogPath(sessionId, sha256))
                             .timeout(optionalRequestTimeout)
@@ -403,12 +403,12 @@ public class CoordinatorHttpClient {
                             .build(),
                     HttpResponse.BodyHandlers.discarding());
             if (resp.statusCode() >= 300 && resp.statusCode() != 404) {
-                LOG.log(System.Logger.Level.DEBUG, "Coordinator HTTP {0} deleting test log {1}", resp.statusCode(), sha256);
+                LOG.log(System.Logger.Level.DEBUG, "Coordinator HTTP {0} deleting run blob {1}", resp.statusCode(), sha256);
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } catch (IOException | RuntimeException e) {
-            LOG.log(System.Logger.Level.DEBUG, "Could not delete test log {0}: {1}", sha256, e.toString());
+            LOG.log(System.Logger.Level.DEBUG, "Could not delete run blob {0}: {1}", sha256, e.toString());
         }
     }
 
