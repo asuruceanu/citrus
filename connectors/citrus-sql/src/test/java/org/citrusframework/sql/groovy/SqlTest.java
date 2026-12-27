@@ -16,7 +16,6 @@
 
 package org.citrusframework.sql.groovy;
 
-import org.citrusframework.testsupport.PostgresTestDatabase;
 import org.apache.commons.dbcp2.BasicDataSource;
 import org.citrusframework.TestCase;
 import org.citrusframework.TestCaseMetaInfo;
@@ -48,10 +47,10 @@ public class SqlTest extends AbstractGroovyActionDslTest {
 
     @BeforeAll
     public void setupDataSource() {
-        dataSource.setDriverClassName("org.postgresql.Driver");
-        dataSource.setUrl(PostgresTestDatabase.newDatabaseUrl());
-        dataSource.setUsername(PostgresTestDatabase.username());
-        dataSource.setPassword(PostgresTestDatabase.password());
+        dataSource.setDriverClassName("org.hsqldb.jdbcDriver");
+        dataSource.setUrl("jdbc:hsqldb:mem:sql-groovy-test");
+        dataSource.setUsername("sa");
+        dataSource.setPassword("");
 
         new JdbcTemplate(dataSource).update("create table message (id integer, text varchar(50))");
     }

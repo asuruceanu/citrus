@@ -23,16 +23,16 @@
   <!-- JDBC data sources -->
   <bean id="testDataSource" class="org.apache.commons.dbcp2.BasicDataSource" destroy-method="close">
     <property name="driverClassName">
-      <value>org.postgresql.Driver</value>
+      <value>${jdbc.driver}</value>
     </property>
     <property name="url">
-      <value>#{T(org.citrusframework.testsupport.PostgresTestDatabase).newDatabaseUrl()}</value>
+      <value>${jdbc.url}</value>
     </property>
     <property name="username">
-      <value>#{T(org.citrusframework.testsupport.PostgresTestDatabase).username()}</value>
+      <value>${db.user}</value>
     </property>
     <property name="password">
-      <value>#{T(org.citrusframework.testsupport.PostgresTestDatabase).password()}</value>
+      <value>${db.password}</value>
     </property>
     <property name="initialSize">
       <value>1</value>

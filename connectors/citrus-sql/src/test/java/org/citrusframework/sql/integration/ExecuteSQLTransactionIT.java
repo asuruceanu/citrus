@@ -28,7 +28,7 @@ import org.springframework.test.context.ContextConfiguration;
  * @since 2008
  */
 @CitrusSpringSupport
-@Isolated("ITs share the SQL suite tables")
+@Isolated("ITs share one HSQLDB in-memory database (jdbc:hsqldb:mem:test)")
 @ContextConfiguration(classes = CitrusSpringConfig.class)
 public class ExecuteSQLTransactionIT {
     @Test

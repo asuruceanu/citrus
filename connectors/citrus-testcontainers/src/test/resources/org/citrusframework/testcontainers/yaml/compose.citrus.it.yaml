@@ -7,18 +7,15 @@ actions:
       compose:
         up:
           file: "classpath:org/citrusframework/testcontainers/integration/compose/compose.yaml"
-          exposedServices:
-            - name: "web-1"
-              port: 80
   - waitFor:
       http:
-        url: "http://${CITRUS_TESTCONTAINERS_WEB_1_SERVICE_HOST}:${CITRUS_TESTCONTAINERS_WEB_1_SERVICE_PORT}"
+        url: "http://localhost:8880"
   - http:
-      client: "http://${CITRUS_TESTCONTAINERS_WEB_1_SERVICE_HOST}:${CITRUS_TESTCONTAINERS_WEB_1_SERVICE_PORT}"
+      client: "http://localhost:8880"
       sendRequest:
         GET: {}
   - http:
-      client: "http://${CITRUS_TESTCONTAINERS_WEB_1_SERVICE_HOST}:${CITRUS_TESTCONTAINERS_WEB_1_SERVICE_PORT}"
+      client: "http://localhost:8880"
       receiveResponse:
         response:
           status: "200"

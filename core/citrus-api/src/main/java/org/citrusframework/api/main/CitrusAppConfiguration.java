@@ -101,9 +101,8 @@ public class CitrusAppConfiguration extends TestRunConfiguration {
     public void setDefaultProperties() {
         super.setDefaultProperties();
 
-        String configuredClass = getConfigClass();
-        if (configuredClass != null) {
-            System.setProperty(CitrusSettings.DEFAULT_CONFIG_CLASS_PROPERTY, configuredClass);
+        if (getConfigClass() != null) {
+            System.setProperty(CitrusSettings.DEFAULT_CONFIG_CLASS_PROPERTY, getConfigClass());
         }
     }
 }

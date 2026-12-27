@@ -87,7 +87,7 @@ public final class JUnit4Helper {
      */
     public static List<FrameworkMethod> findInterceptedMethods(FrameworkMethod method, String type, String[] testNames,
                                        String testPackageName, String[] packagesToScan, String[] sources) {
-        List<CitrusFrameworkMethod> interceptedMethods = new ArrayList<>();
+        List<FrameworkMethod> interceptedMethods = new ArrayList<>();
 
         String packageName = method.getMethod().getDeclaringClass().getPackage().getName();
         if (StringUtils.hasText(testPackageName)) {
@@ -145,9 +145,6 @@ public final class JUnit4Helper {
             }
         }
 
-        if (interceptedMethods.size() > 1) {
-            interceptedMethods.forEach(CitrusFrameworkMethod::distinguishSource);
-        }
-        return new ArrayList<>(interceptedMethods);
+        return interceptedMethods;
     }
 }
