@@ -797,6 +797,7 @@ class HostedPartitionRunnerTest {
                         .map(ArtifactRef::sha256).distinct().count());
                 assertThat(events).anyMatch(e -> e.status().name().equals("PASSED"));
                 assertThat(result.outputArtifacts()).hasSize(outputs.size());
+                assertThat(result.testLogs()).as("log of the container").isNotNull();
             }
         }
     }
@@ -828,6 +829,7 @@ class HostedPartitionRunnerTest {
             assertThat(events).isNotEmpty().allMatch(event -> event.partitionId().equals(assignment.partitionId()))
                     .anyMatch(event -> event.status() == TestOutcomeStatus.PASSED);
             assertThat(result.outputArtifacts()).hasSize(1);
+            assertThat(result.testLogs()).as("log of the container").isNotNull();
             Path report = Files.createDirectory(work.resolve("result-" + marker));
             WorkspacePackager.materializeIntoDirectory(seeded, result.outputArtifacts().getFirst(), report);
             return Files.readString(report.resolve("target/report/passed"));
@@ -879,7 +881,10 @@ class HostedPartitionRunnerTest {
             public void uploadMissing(List<String> digests) throws IOException {
                 for (String id : digests) assertThat(cache.verifyOrInvalidate(id)).isRegularFile();
             }
-            public ArtifactRef uploadRunBlob(String session, String name, Path file) { throw new AssertionError("Unexpected log upload"); }
+            public ArtifactRef uploadRunBlob(String session, String name, Path file) throws IOException {
+                byte[] log = Files.readAllBytes(file);
+                return new ArtifactRef(name, ClasspathPackager.sha256Hex(log), ArtifactKind.REGULAR_FILE, log.length);
+            }
         };
     }
 

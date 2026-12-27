@@ -46,7 +46,7 @@ const STEPS = [
   },
   {
     badge: '6', title: 'Run and report',
-    text: 'The partition runs in a forked JVM. Each test’s outcome, the Citrus endpoints it used and its console output stream back. If heartbeats stop, the partition is requeued on another worker.',
+    text: 'The partition runs in a forked JVM. Each test’s outcome, the endpoints it reported and its console output stream back. If heartbeats stop, the partition is requeued on another worker.',
     parts: ['wk-exec', 'wk-stream', 'co-hub'], flows: ['flow-results', 'flow-heartbeat'],
   },
   {

@@ -18,11 +18,14 @@ package org.citrusframework.distribution.model;
 
 import java.util.Map;
 
+import com.fasterxml.jackson.annotation.JsonAlias;
+
 public record WorkUnitSpec(
         String key,
         String className,
         String methodName,
-        String dynamicSourceName,
+        // Protocol 1 named one source here. No worker accepts that as a share, so it refuses such work.
+        @JsonAlias("dynamicSourceName") String testFactoryShard,
         Map<String, String> requiredCapabilities,
         long estimatedDurationMs,
         java.util.List<String> enclosingClassNames,
@@ -30,6 +33,9 @@ public record WorkUnitSpec(
 ) {
 
     /**
+     * {@code testFactoryShard}: the share of the tests of a {@code @TestFactory} method to run, such as {@code 2/4}
+     * (see {@code TestFactoryShard}); {@code null} runs all tests of the method or class.
+     * <p>
      * {@code enclosingClassNames}: for a {@code @Nested} class (or a method of one), the classes enclosing it in the
      * host's test plan, outermost first. For a nested class inherited from a superclass this is the subclass, so the
      * worker selects it the same way (JUnit {@code selectNestedClass}) and reports the same unique ids.
@@ -39,15 +45,20 @@ public record WorkUnitSpec(
         enclosingClassNames = enclosingClassNames != null ? java.util.List.copyOf(enclosingClassNames) : java.util.List.of();
     }
 
-    public WorkUnitSpec(String key, String className, String methodName, String dynamicSourceName,
+    /** Whether this unit runs only a share of the tests of a {@code @TestFactory} method. */
+    public boolean sharded() {
+        return testFactoryShard != null && !testFactoryShard.isBlank();
+    }
+
+    public WorkUnitSpec(String key, String className, String methodName, String testFactoryShard,
                         Map<String, String> requiredCapabilities, long estimatedDurationMs,
                         java.util.List<String> enclosingClassNames) {
-        this(key, className, methodName, dynamicSourceName, requiredCapabilities, estimatedDurationMs,
+        this(key, className, methodName, testFactoryShard, requiredCapabilities, estimatedDurationMs,
                 enclosingClassNames, false);
     }
 
-    public WorkUnitSpec(String key, String className, String methodName, String dynamicSourceName,
+    public WorkUnitSpec(String key, String className, String methodName, String testFactoryShard,
                         Map<String, String> requiredCapabilities, long estimatedDurationMs) {
-        this(key, className, methodName, dynamicSourceName, requiredCapabilities, estimatedDurationMs, null);
+        this(key, className, methodName, testFactoryShard, requiredCapabilities, estimatedDurationMs, null);
     }
 }

@@ -158,6 +158,10 @@ public final class DistributionSettings {
     public static final String MIN_REMOTE_COLD_UNITS_ENV = "CITRUS_DIST_MIN_REMOTE_COLD_UNITS";
     public static final int DEFAULT_MIN_REMOTE_COLD_UNITS = 0;
 
+    public static final String TEST_FACTORY_SHARDS_PROPERTY = "citrus.test.distribution.testFactoryShards";
+    public static final String TEST_FACTORY_SHARDS_ENV = "CITRUS_DIST_TEST_FACTORY_SHARDS";
+    public static final int DEFAULT_TEST_FACTORY_SHARDS = 1;
+
     public static final String MAX_RETRIES_PROPERTY = "citrus.test.distribution.maxRetries";
     public static final String MAX_RETRIES_ENV = "CITRUS_DIST_MAX_RETRIES";
     public static final int DEFAULT_MAX_RETRIES = 1;
@@ -595,6 +599,16 @@ public final class DistributionSettings {
     public static int getMinRemoteColdUnits(UnaryOperator<String> prop, UnaryOperator<String> env) {
         String raw = getString(prop, env, MIN_REMOTE_COLD_UNITS_PROPERTY, MIN_REMOTE_COLD_UNITS_ENV, null);
         return Math.max(0, parseInt(raw, DEFAULT_MIN_REMOTE_COLD_UNITS));
+    }
+
+    /** Over how many work units the tests of a {@code @TestFactory} method are spread; 1 keeps them together. */
+    public static int getTestFactoryShards() {
+        return getTestFactoryShards(System::getProperty, System::getenv);
+    }
+
+    public static int getTestFactoryShards(UnaryOperator<String> prop, UnaryOperator<String> env) {
+        String raw = getString(prop, env, TEST_FACTORY_SHARDS_PROPERTY, TEST_FACTORY_SHARDS_ENV, null);
+        return Math.max(1, parseInt(raw, DEFAULT_TEST_FACTORY_SHARDS));
     }
 
     public static long getCoordinatorMinPartitionDurationMs() {

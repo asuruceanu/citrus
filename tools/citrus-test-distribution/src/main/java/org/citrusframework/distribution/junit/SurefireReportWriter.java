@@ -47,7 +47,7 @@ import org.citrusframework.distribution.model.WorkerTestEventPayload;
 public final class SurefireReportWriter {
 
     private static final System.Logger LOG = System.getLogger(SurefireReportWriter.class.getName());
-    private static final String DEFAULT_CLASS = "org.citrusframework.DistributedTests";
+    private static final String DEFAULT_CLASS = "org.citrusframework.distribution.DistributedTests";
 
     private final Map<String, List<Recorded>> byClass = new LinkedHashMap<>();
     private final Map<String, List<TestLogReader.Entry>> classOutput = new LinkedHashMap<>();

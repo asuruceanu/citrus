@@ -27,7 +27,7 @@
 
   <artifactId>citrus-test-distribution</artifactId>
   <name>Citrus :: Tools :: Test Distribution</name>
-  <description>Optional Citrus and JUnit Platform test discovery and distributed execution adapter</description>
+  <description>JUnit Platform test discovery and distributed execution adapter</description>
 
   <dependencies>
     <dependency>
@@ -36,9 +36,19 @@
       <version>${project.version}</version>
     </dependency>
     <dependency>
-      <groupId>org.citrusframework</groupId>
-      <artifactId>citrus-junit-jupiter</artifactId>
-      <version>${project.version}</version>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter-api</artifactId>
+      <scope>compile</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter-engine</artifactId>
+      <scope>compile</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter-params</artifactId>
+      <scope>compile</scope>
     </dependency>
     <dependency>
       <groupId>org.junit.platform</groupId>
@@ -80,20 +90,8 @@
       <scope>test</scope>
     </dependency>
     <dependency>
-      <groupId>org.citrusframework</groupId>
-      <artifactId>citrus-yaml</artifactId>
-      <version>${project.version}</version>
-      <scope>test</scope>
-    </dependency>
-    <dependency>
       <groupId>org.apache.logging.log4j</groupId>
       <artifactId>log4j-slf4j2-impl</artifactId>
-      <scope>test</scope>
-    </dependency>
-    <dependency>
-      <groupId>org.citrusframework</groupId>
-      <artifactId>citrus-test-support</artifactId>
-      <version>${project.version}</version>
       <scope>test</scope>
     </dependency>
     <dependency>

@@ -46,7 +46,7 @@ import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpServer;
 import io.vertx.core.http.ServerWebSocket;
-import org.citrusframework.testsupport.PostgresTestDatabase;
+import org.citrusframework.distribution.testsupport.PostgresTestDatabase;
 import org.citrusframework.distribution.coordinator.DistributionCoordinatorConfig;
 import org.citrusframework.distribution.coordinator.DistributionCoordinatorServer;
 import org.citrusframework.distribution.cache.BlobCacheDirectory;
@@ -272,7 +272,7 @@ class DistributionWorkerClientTest {
     void stopsWhenTheCoordinatorSpeaksAnotherProtocol() throws Exception {
         var acknowledgements = List.of(
                 Map.<String, Object>of("poolId", "pool1", "connectionCredential", "test-connection"),
-                Map.<String, Object>of("poolId", "pool1", "connectionCredential", "test-connection", "protocolVersion", 2,
+                Map.<String, Object>of("poolId", "pool1", "connectionCredential", "test-connection", "protocolVersion", ProtocolVersion.CURRENT + 1,
                         "version", "9.9.9"));
         for (var acknowledgement : acknowledgements) {
             try (var peer = new WorkerPeer(); var worker = new DistributionWorkerClient(peer.config(tempDir))) {

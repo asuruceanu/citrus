@@ -23,12 +23,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
-import org.citrusframework.TestActionRunner;
-import org.citrusframework.annotations.CitrusEndpoint;
-import org.citrusframework.annotations.CitrusResource;
-import org.citrusframework.annotations.CitrusTest;
 import org.citrusframework.distribution.config.DistributionSettings;
+import org.citrusframework.distribution.config.ReportedEndpoints;
+import org.citrusframework.distribution.factory.TestFactoryShard;
 import org.citrusframework.distribution.config.DistributionSettings.WorkerCwdCheckMode;
 import org.citrusframework.distribution.config.DistributionSettings.WorkerForkMode;
 import org.citrusframework.distribution.model.FailureOutput;
@@ -39,15 +39,11 @@ import org.citrusframework.distribution.model.TestOutcomeStatus;
 import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.model.WorkerTestEventPayload;
 import org.citrusframework.distribution.workspace.WorkspaceLease;
-import org.citrusframework.dsl.TestActionSupport;
-import org.citrusframework.endpoint.Endpoint;
-import org.citrusframework.endpoint.direct.annotation.DirectEndpointConfig;
-import org.citrusframework.junit.jupiter.CitrusSupport;
-import org.citrusframework.message.DefaultMessageQueue;
-import org.citrusframework.message.MessageQueue;
-import org.citrusframework.spi.BindToRegistry;
+import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestFactory;
 import org.junit.jupiter.api.TestInfo;
+import org.junit.jupiter.api.TestReporter;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.platform.engine.CancellationToken;
 
@@ -141,9 +137,6 @@ class PartitionJUnitLauncherAndCwdGuardTest {
             assertThat(Path.of(basedir)).isDirectory();
             assertThat(Path.of(basedir, "target")).isDirectory();
             assertThat(Path.of(basedir).getParent().getFileName().toString()).startsWith("cdist-");
-            assertThat(System.getProperty("citrus.report.directory")).isEqualTo(Path.of(basedir, "target/citrus-reports").toString());
-            assertThat(System.getProperty("citrus.message.trace.directory"))
-                    .isEqualTo(Path.of(basedir, "custom/traces").toString());
             assertThat(System.getProperty("custom.dir")).isEqualTo(basedir + java.io.File.separator + "conf");
             String ticket = System.getProperty(WorkspaceLease.TICKET_PROPERTY);
             assertThat(ticket).isNotBlank();
@@ -356,24 +349,6 @@ class PartitionJUnitLauncherAndCwdGuardTest {
     }
 
     @Test
-    void shouldKeepReportDirectoriesInsideTheWorkspace() {
-        Path workspace = tempDir.resolve("cdist-x/workspace");
-        Map<String, String> escaping = IsolatedPartitionRunner.partitionOverrides(
-                Map.of("citrus.report.directory", "../../outside"), workspace);
-        assertThat(escaping.get("citrus.report.directory"))
-                .as("a relative path escaping the workspace falls back to the default")
-                .isEqualTo(workspace.resolve("target/citrus-reports").toString());
-
-        Map<String, String> absolute = IsolatedPartitionRunner.partitionOverrides(
-                Map.of("citrus.report.directory", tempDir.resolve("abs").toString()), workspace);
-        assertThat(absolute.get("citrus.report.directory")).isEqualTo(tempDir.resolve("abs").toString());
-
-        Map<String, String> nested = IsolatedPartitionRunner.partitionOverrides(
-                Map.of("citrus.message.trace.directory", "logs/../traces"), workspace);
-        assertThat(nested.get("citrus.message.trace.directory")).isEqualTo(workspace.resolve("traces").toString());
-    }
-
-    @Test
     void shouldFailFastOnInvalidWorkerSetting() {
         String previous = System.getProperty(DistributionSettings.WORKER_CWD_CHECK_PROPERTY);
         System.setProperty(DistributionSettings.WORKER_CWD_CHECK_PROPERTY, "sometimes");
@@ -417,13 +392,12 @@ class PartitionJUnitLauncherAndCwdGuardTest {
     }
 
     @Test
-    void shouldRedirectBasedirReportsAndExpandWorkspaceTokenPerPartition() {
+    void shouldRedirectBasedirAndExpandWorkspaceTokenPerPartition() {
         String outerBasedir = System.getProperty("basedir");
         List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
         IsolatedPartitionRunner.PartitionExecutionResult result = runner(WorkerCwdCheckMode.FAIL).execute(
                 assignment(Map.of(
                         "custom.dir", DistributionSettings.WORKSPACE_TOKEN + "/conf",
-                        "citrus.message.trace.directory", "custom/traces",
                         WorkspaceLease.ENABLED_PROPERTY, "true"),
                         unit(WorkspaceFixture.class, "checkRedirectedProperties")),
                 CancellationToken.create(), events::add);
@@ -434,7 +408,6 @@ class PartitionJUnitLauncherAndCwdGuardTest {
                 .satisfies(e -> assertThat(e.status()).as(e.errorMessage()).isEqualTo(TestOutcomeStatus.PASSED));
         assertThat(System.getProperty("basedir")).as("restores the enclosing JVM's basedir")
                 .isEqualTo(outerBasedir);
-        assertThat(System.getProperty("citrus.report.directory")).isNull();
         assertThat(System.getProperty("custom.dir")).isNull();
         assertThat(System.getProperty(WorkspaceLease.TICKET_PROPERTY)).isNull();
     }
@@ -535,98 +508,83 @@ class PartitionJUnitLauncherAndCwdGuardTest {
         assertThat(custom.capabilities()).as("explicit opt-out is kept").containsEntry(DistributionSettings.WORKSPACE_CAPABILITY_KEY, "false");
     }
 
-    @CitrusSupport
-    public static class CitrusEndpointsFixture implements TestActionSupport {
-
-        @CitrusEndpoint(name = "ordersHttp")
-        @DirectEndpointConfig(queueName = "orders.queue")
-        @BindToRegistry(name = "ordersHttp")
-        private Endpoint ordersEndpoint;
-
-        @CitrusEndpoint(name = "auditKafka")
-        @DirectEndpointConfig(queueName = "audit.queue")
-        @BindToRegistry(name = "auditKafka")
-        private Endpoint auditEndpoint;
-
-        @CitrusEndpoint(name = "billingSoap")
-        @DirectEndpointConfig(queueName = "billing.queue")
-        @BindToRegistry(name = "billingSoap")
-        private Endpoint billingEndpoint;
-
-        @BindToRegistry(name = "orders.queue")
-        public MessageQueue ordersQueue() {
-            return new DefaultMessageQueue("orders.queue");
-        }
-
-        @BindToRegistry(name = "audit.queue")
-        public MessageQueue auditQueue() {
-            return new DefaultMessageQueue("audit.queue");
-        }
-
-        @BindToRegistry(name = "billing.queue")
-        public MessageQueue billingQueue() {
-            return new DefaultMessageQueue("billing.queue");
+    public static class EndpointsFixture {
+        @Test
+        void orders(TestReporter reporter) {
+            reporter.publishEntry(ReportedEndpoints.ENTRY_KEY, "ordersHttp");
+            reporter.publishEntry(ReportedEndpoints.ENTRY_KEY, "auditKafka");
         }
 
         @Test
-        @CitrusTest
-        void shouldProcessOrder(@CitrusResource TestActionRunner runner) {
-            runner.run(send(ordersEndpoint).message().body("order-1"));
-            runner.run(receive(ordersEndpoint).message().body("order-1"));
-            runner.run(sequential().actions(
-                    send("auditKafka").message().body("audit-1"),
-                    receive("auditKafka").message().body("audit-1")
-            ));
+        void billingFails(TestReporter reporter) {
+            reporter.publishEntry(ReportedEndpoints.ENTRY_KEY, "billingSoap");
+            throw new AssertionError("boom");
         }
 
         @Test
-        @CitrusTest
-        void shouldChargeBilling(@CitrusResource TestActionRunner runner) {
-            runner.run(send(billingEndpoint).message().body("invoice-1"));
-            runner.run(receive(billingEndpoint).message().body("invoice-1"));
-        }
-
-        @Test
-        @CitrusTest
-        void shouldNotCaptureUnexecutedTrailingActionInFailedContainer(@CitrusResource TestActionRunner runner) {
-            runner.run(sequential().actions(
-                    send(ordersEndpoint).message().body("before-boom"),
-                    fail("boom"),
-                    send("unexecutedQueue").message().body("never-reached")
-            ));
+        void silent() {
         }
     }
 
     @Test
-    void shouldCaptureCitrusEndpointsPerTestFromDirectAndContainerActions() {
+    void shouldReportTheEndpointsEachTestPublishes() {
         List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
-        PartitionJUnitLauncher.ExecutionSummary summary = PartitionJUnitLauncher.executeWorkUnits(
-                "p-citrus",
-                "s-citrus",
-                1,
-                List.of(
-                        unit(CitrusEndpointsFixture.class, "shouldProcessOrder"),
-                        unit(CitrusEndpointsFixture.class, "shouldChargeBilling"),
-                        unit(CitrusEndpointsFixture.class, "shouldNotCaptureUnexecutedTrailingActionInFailedContainer"),
-                        unit(OverloadedFixture.class, "named()")
-                ),
-                getClass().getClassLoader(),
-                CancellationToken.create(),
-                events::add
-        );
+        PartitionJUnitLauncher.ExecutionSummary summary = PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1,
+                List.of(classUnit(EndpointsFixture.class)), getClass().getClassLoader(), CancellationToken.create(), events::add);
 
         assertThat(summary.success()).as(summary.errorMessage()).isTrue();
-        List<WorkerTestEventPayload> completed = finished(events);
-        assertThat(completed).hasSize(4);
-        assertThat(completed.get(0).testName()).startsWith("shouldProcessOrder");
-        assertThat(completed.get(0).endpoints()).containsExactly("ordersHttp", "auditKafka");
-        assertThat(completed.get(1).testName()).startsWith("shouldChargeBilling");
-        assertThat(completed.get(1).endpoints()).containsExactly("billingSoap");
-        assertThat(completed.get(2).testName()).startsWith("shouldNotCaptureUnexecutedTrailingActionInFailedContainer");
-        assertThat(completed.get(2).status()).isEqualTo(TestOutcomeStatus.FAILED);
-        assertThat(completed.get(2).endpoints()).containsExactly("ordersHttp");
-        assertThat(completed.get(3).testName()).isEqualTo("named()");
-        assertThat(completed.get(3).endpoints()).isEmpty();
+        assertThat(finished(events)).extracting(WorkerTestEventPayload::testName, WorkerTestEventPayload::endpoints)
+                .containsExactlyInAnyOrder(
+                        org.assertj.core.groups.Tuple.tuple("orders(TestReporter)", List.of("ordersHttp", "auditKafka")),
+                        org.assertj.core.groups.Tuple.tuple("billingFails(TestReporter)", List.of("billingSoap")),
+                        org.assertj.core.groups.Tuple.tuple("silent()", List.of()));
+    }
+
+    public static class FactoryFixture {
+        @TestFactory
+        Stream<DynamicTest> tests() {
+            return IntStream.range(0, 5).mapToObj(i -> DynamicTest.dynamicTest("test-" + i, () -> { }));
+        }
+    }
+
+    @Test
+    void shouldRunEveryTestOfAFactoryInExactlyOneShare() {
+        int count = 8;
+        List<WorkUnitSpec> shares = IntStream.rangeClosed(1, count)
+                .mapToObj(index -> new TestFactoryShard(index, count).toString())
+                .map(shard -> new WorkUnitSpec("factory[" + shard + "]", FactoryFixture.class.getName(), "tests", shard,
+                        Map.of(), 0L)).toList();
+        List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
+        PartitionJUnitLauncher.ExecutionSummary summary = PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1,
+                shares, getClass().getClassLoader(), CancellationToken.create(), events::add);
+
+        assertThat(summary.success()).as("shares without tests are fine: %s", summary.errorMessage()).isTrue();
+        assertThat(finished(events)).extracting(WorkerTestEventPayload::testName)
+                .containsExactlyInAnyOrder("test-0", "test-1", "test-2", "test-3", "test-4");
+        assertThat(finished(events)).allSatisfy(event -> assertThat(shares.stream()
+                .filter(unit -> unit.key().equals(event.workUnitKey())).findFirst().orElseThrow().testFactoryShard())
+                .satisfies(shard -> assertThat(TestFactoryShard.parse(shard).contains(event.testName())).isTrue()));
+        assertThat(finished(events)).extracting(WorkerTestEventPayload::uniqueId).doesNotHaveDuplicates();
+    }
+
+    @Test
+    void shouldFailAShareWhenTheBuildKeepsJUnitFromLimitingIt() {
+        // Without this check every share would run all tests of the factory.
+        Map<String, String> excluded = Map.of("junit.jupiter.extensions.autodetection.enabled", "true",
+                "junit.jupiter.extensions.autodetection.exclude", "*");
+        List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
+        excluded.forEach(System::setProperty);
+        try {
+            PartitionJUnitLauncher.ExecutionSummary summary = PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1,
+                    List.of(new WorkUnitSpec("factory[1/8]", FactoryFixture.class.getName(), "tests", "1/8", Map.of(), 0L)),
+                    getClass().getClassLoader(), CancellationToken.create(), events::add);
+
+            assertThat(summary.success()).isFalse();
+            assertThat(summary.errorMessage()).contains("share 1/8", "autodetection.exclude=*");
+            assertThat(events).as("no test ran").isEmpty();
+        } finally {
+            excluded.keySet().forEach(System::clearProperty);
+        }
     }
 
     private IsolatedPartitionRunner runner(WorkerCwdCheckMode mode) {

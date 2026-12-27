@@ -24,7 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
-import org.citrusframework.testsupport.PostgresTestDatabase;
+import org.citrusframework.distribution.testsupport.PostgresTestDatabase;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.DistributionSettings.WorkerForkMode;
 import org.citrusframework.distribution.coordinator.DistributionCoordinatorConfig;

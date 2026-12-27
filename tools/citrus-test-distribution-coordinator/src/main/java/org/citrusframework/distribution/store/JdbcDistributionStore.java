@@ -236,7 +236,7 @@ public class JdbcDistributionStore implements DistributionStore {
                         col("status", "VARCHAR(32)"), col("duration_ms", "BIGINT"), col("attempt", "INT"),
                         col("flaky", "BOOLEAN"), col("error_message", "VARCHAR(4096)"), col("stack_trace", longText),
                         col("endpoints_json", "VARCHAR(4096)"), col("recorded_at", "BIGINT"),
-                        col("unique_id", "VARCHAR(1024)"), col("identity_json", longText)));
+                        col("unique_id", "VARCHAR(1024)"), col("identity_json", longText), col("rerun", "INT")));
         // A failed test's output is saved once; the upsert only keeps a repeated write from failing its batch.
         this.upsertFailureOutputSql = UpsertStatement.sql(dialect, "dist_test_failure_output",
                 List.of(col("execution_id", "VARCHAR(64)")),
@@ -1771,6 +1771,24 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     @Override
+    public int findRerun(String sessionId, String partitionId) {
+        String sql = "SELECT response_json, request_json FROM dist_work_submissions WHERE session_id=? AND request_json IS NOT NULL";
+        try (Connection conn = connection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, sessionId);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    if (DistributionJson.fromJson(rs.getString(1), SubmitWorkResponse.class).partitionIds().contains(partitionId)) {
+                        return DistributionJson.fromJson(rs.getString(2), SubmitWorkRequest.class).rerun();
+                    }
+                }
+            }
+            return 0;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to read the rerun of partition " + partitionId, e);
+        }
+    }
+
+    @Override
     public Long firstSubmittedAt(String sessionId) {
         String sql = "SELECT recorded_at, response_json FROM dist_work_submissions WHERE session_id=? ORDER BY recorded_at, submission_id";
         try (Connection conn = connection(); PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -2035,7 +2053,7 @@ public class JdbcDistributionStore implements DistributionStore {
 
     private static final String INSERT_TEST = "INSERT INTO dist_test_executions (id, session_id, partition_id, worker_id, " +
                 "work_unit_key, class_name, test_name, status, duration_ms, attempt, flaky, error_message, " +
-                "stack_trace, endpoints_json, recorded_at, unique_id, identity_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                "stack_trace, endpoints_json, recorded_at, unique_id, identity_json, rerun) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
     private static void bindTestExecution(PreparedStatement ps, TestExecutionRecord t) throws SQLException {
         ps.setString(1, t.id());
@@ -2055,6 +2073,7 @@ public class JdbcDistributionStore implements DistributionStore {
         ps.setLong(15, t.recordedAt());
         ps.setString(16, truncate(t.uniqueId(), 1024));
         ps.setString(17, encodeTestIdentity(t));
+        ps.setInt(18, t.rerun());
     }
 
     private static final int TEST_DISPLAY_FIELD_LIMIT = 512;
@@ -2063,7 +2082,8 @@ public class JdbcDistributionStore implements DistributionStore {
     }
 
     private static String encodeTestIdentity(TestExecutionRecord result) {
-        if (!clipsTestIdentity(result.workUnitKey()) && !clipsTestIdentity(result.className())
+        // The receipt of a rerun names the work unit that ran, which can differ from the stored one.
+        if (result.rerun() == 0 && !clipsTestIdentity(result.workUnitKey()) && !clipsTestIdentity(result.className())
                 && !clipsTestIdentity(result.testName())) {
             return null;
         }
@@ -2522,7 +2542,7 @@ public class JdbcDistributionStore implements DistributionStore {
         return new TestExecutionRecord(stored.id(), stored.sessionId(), stored.partitionId(), stored.workerId(),
                 identity.workUnitKey(), identity.className(), identity.testName(),
                 stored.status(), stored.durationMs(), stored.attempt(), stored.flaky(), stored.errorMessage(),
-                stored.stackTrace(), stored.endpoints(), stored.recordedAt(), stored.uniqueId());
+                stored.stackTrace(), stored.endpoints(), stored.recordedAt(), stored.uniqueId(), stored.rerun());
     }
 
     private static String receiptText(Map<String, Object> original, String field, String stored) {
@@ -2547,7 +2567,8 @@ public class JdbcDistributionStore implements DistributionStore {
                 rs.getString("stack_trace"),
                 decodeEndpoints(id, rs.getString("endpoints_json")),
                 rs.getLong("recorded_at"),
-                rs.getString("unique_id")
+                rs.getString("unique_id"),
+                rs.getInt("rerun")
         );
     }
 
@@ -2686,6 +2707,7 @@ public class JdbcDistributionStore implements DistributionStore {
      * Group remote rows by attempt and keep local and sessionless rows separate.
      * In scoped PostgreSQL history, one index probe per session gives its upper bound.
      * Blank legacy session IDs still represent independent observations, one per result.
+     * Only first runs count: a rerun repeats a few tests of the class, or adds to the time the class takes once.
      *
      * @param lateral whether to use the scoped PostgreSQL form
      * @param keyExpression the SQL expression for the work unit key, a parameter or a column
@@ -2701,7 +2723,7 @@ public class JdbcDistributionStore implements DistributionStore {
                             SELECT id, COALESCE(recorded_at, 0) AS upper_at
                             FROM dist_test_executions
                             WHERE work_unit_key = %1$s AND session_id = s.session_id
-                              AND (status IN ('PASSED', 'FAILED') OR (partition_id = 'local' AND status = 'SKIPPED'))
+                              AND rerun = 0 AND (status IN ('PASSED', 'FAILED') OR (partition_id = 'local' AND status = 'SKIPPED'))
                             ORDER BY COALESCE(recorded_at, 0) DESC
                             LIMIT CASE WHEN TRIM(s.session_id) = '' THEN NULL ELSE 1 END
                         ) e
@@ -2715,7 +2737,7 @@ public class JdbcDistributionStore implements DistributionStore {
                           AND (CAST(? AS VARCHAR(1024)) IS NULL OR session_id IN (
                               SELECT session_id FROM dist_sessions
                               WHERE COALESCE(history_scope, CONCAT('name:', project_name)) = ?))
-                          AND (status IN ('PASSED', 'FAILED') OR (partition_id = 'local' AND status = 'SKIPPED'))
+                          AND rerun = 0 AND (status IN ('PASSED', 'FAILED') OR (partition_id = 'local' AND status = 'SKIPPED'))
                         GROUP BY CASE WHEN TRIM(COALESCE(session_id, '')) = '' THEN 0 ELSE 1 END,
                                  CASE WHEN TRIM(COALESCE(session_id, '')) = '' THEN id ELSE session_id END
                         """.formatted(keyExpression);
@@ -2742,13 +2764,13 @@ public class JdbcDistributionStore implements DistributionStore {
                            unique_id, class_name, test_name, duration_ms, recorded_at
                     FROM dist_test_executions
                     WHERE work_unit_key = %2$s
-                      AND (status IN ('PASSED', 'FAILED') OR (partition_id = 'local' AND status = 'SKIPPED'))
+                      AND rerun = 0 AND (status IN ('PASSED', 'FAILED') OR (partition_id = 'local' AND status = 'SKIPPED'))
                     UNION ALL
                     SELECT 1 AS candidate_kind, session_id AS candidate_id, id, session_id, partition_id, status, attempt,
                            unique_id, class_name, test_name, duration_ms, recorded_at
                     FROM dist_test_executions
                     WHERE work_unit_key = %2$s
-                      AND (status IN ('PASSED', 'FAILED') OR (partition_id = 'local' AND status = 'SKIPPED'))
+                      AND rerun = 0 AND (status IN ('PASSED', 'FAILED') OR (partition_id = 'local' AND status = 'SKIPPED'))
                 ) e ON e.candidate_kind = c.candidate_kind AND e.candidate_id = c.candidate_id
                 GROUP BY c.candidate_id, c.candidate_kind, c.upper_at, COALESCE(e.attempt, 1),
                          CASE WHEN e.partition_id = 'local' OR c.candidate_kind = 0 THEN e.id END
@@ -2957,7 +2979,7 @@ public class JdbcDistributionStore implements DistributionStore {
     public List<TestHistorySummary> listTestHistory(int limit) {
         // The slowest groups are cut off inside the CTE, so the latest status is only read for those. The group
         // columns make the cut deterministic when averages tie. Rows of one group sharing the newest recorded_at
-        // arrive ordered by attempt, then id, and the last one wins.
+        // arrive ordered by rerun, then attempt, then id, and the last one wins.
         String sql = """
                 WITH scoped_tests AS (
                     SELECT e.*, s.project_name,
@@ -2980,7 +3002,8 @@ public class JdbcDistributionStore implements DistributionStore {
                     AND COALESCE(e.work_unit_key, '') = COALESCE(t.work_unit_key, '')
                     AND COALESCE(e.class_name, '') = COALESCE(t.class_name, '')
                     AND COALESCE(e.test_name, '') = COALESCE(t.test_name, '') AND e.recorded_at = t.last_at
-                ORDER BY t.avg_ms DESC, t.project_scope, t.work_unit_key, t.class_name, t.test_name, e.attempt, e.id
+                ORDER BY t.avg_ms DESC, t.project_scope, t.work_unit_key, t.class_name, t.test_name,
+                         e.rerun, e.attempt, e.id
                 """;
         Map<String, TestHistorySummary> history = new java.util.LinkedHashMap<>();
         try (Connection conn = connection();
@@ -3025,7 +3048,7 @@ public class JdbcDistributionStore implements DistributionStore {
                                                    String testName, int limit) {
         String sql = """
                 SELECT e.session_id, s.git_branch, s.git_commit, p.module_name, e.worker_id,
-                       e.status, e.duration_ms, e.attempt, e.flaky, e.recorded_at
+                       e.status, e.duration_ms, e.attempt, e.flaky, e.recorded_at, e.rerun
                 FROM dist_test_executions e
                 LEFT JOIN dist_sessions s ON e.session_id = s.session_id
                 LEFT JOIN dist_partitions p ON e.partition_id = p.partition_id
@@ -3033,7 +3056,7 @@ public class JdbcDistributionStore implements DistributionStore {
                 WHERE COALESCE(e.work_unit_key, '') = ? AND COALESCE(e.class_name, '') = ?
                       AND COALESCE(e.test_name, '') = ?
                       AND COALESCE(s.history_scope, CONCAT('name:', COALESCE(s.project_name, ''))) = ?
-                ORDER BY e.recorded_at DESC NULLS LAST, e.attempt DESC, e.id
+                ORDER BY e.recorded_at DESC NULLS LAST, e.rerun DESC, e.attempt DESC, e.id
                 """;
         List<TestHistoryRun> runs = new ArrayList<>();
         try (Connection conn = connection();
@@ -3048,7 +3071,7 @@ public class JdbcDistributionStore implements DistributionStore {
                     runs.add(new TestHistoryRun(rs.getString("session_id"), rs.getString("git_branch"),
                             rs.getString("git_commit"), rs.getString("module_name"), rs.getString("worker_id"),
                             TestOutcomeStatus.valueOf(rs.getString("status")), rs.getLong("duration_ms"),
-                            rs.getInt("attempt"), rs.getBoolean("flaky"), rs.getLong("recorded_at")));
+                            rs.getInt("attempt"), rs.getBoolean("flaky"), rs.getLong("recorded_at"), rs.getInt("rerun")));
                 }
             }
             return runs;

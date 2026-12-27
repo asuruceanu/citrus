@@ -30,11 +30,12 @@ import java.util.concurrent.TimeUnit;
 
 import org.citrusframework.distribution.annotations.RemoteOnly;
 import org.citrusframework.distribution.coordinator.AuthenticatedTestCluster;
-import org.citrusframework.testsupport.PostgresTestDatabase;
+import org.citrusframework.distribution.testsupport.PostgresTestDatabase;
 import org.citrusframework.distribution.coordinator.DistributionCoordinatorServer;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.model.CreateSessionRequest;
+import org.citrusframework.distribution.model.TestExecutionRecord;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
@@ -256,11 +257,20 @@ class DistributedLauncherHostedIT {
                     String remoteKey = RemoteSampleFixture.class.getName();
                     assertThat(client.findHistoricalDurations(List.of(remoteKey), 10, "key:managed-fixture").orElseThrow().get(remoteKey))
                             .isBetween(0L, 4999L);
+                    // A resumed build starts a new test JVM. In the same JVM this would be a rerun of failed tests.
+                    TestLaunches.reset();
                     assertThat(run(LocalPinnedFixture.class, DistributedLauncherTest.AtThresholdFixture.class, RemoteSampleFixture.class))
                             .isEqualTo(new Outcome(3, 0));
                     assertThat(RemoteSampleFixture.EXECUTED_ON_LAUNCHER_HOST).isFalse();
                     assertThat(server.store().listPartitions(session.sessionId())).isEqualTo(originalPartitions);
                     assertThat(run(SiblingFailingFixture.class)).isEqualTo(new Outcome(0, 1));
+                    // The same JVM launches the failed test again: another container runs it.
+                    assertThat(run(SiblingFailingFixture.class)).isEqualTo(new Outcome(0, 1));
+                    var failures = server.store().listTestExecutions(session.sessionId()).stream()
+                            .filter(e -> SiblingFailingFixture.class.getName().equals(e.className())).toList();
+                    assertThat(failures).extracting(TestExecutionRecord::rerun).containsExactlyInAnyOrder(0, 1);
+                    assertThat(failures).extracting(TestExecutionRecord::partitionId).doesNotHaveDuplicates().doesNotContain("local");
+                    assertThat(server.store().findSession(session.sessionId()).orElseThrow().failedTests()).isEqualTo(1);
                 }
                 assertThat(server.store().findSession(session.sessionId()).orElseThrow().submissionOrigin()).isEqualTo(origin);
                 assertThat(server.store().listPartitions(session.sessionId())).allMatch(p -> ("worker-" + id).equals(p.workerId()));

@@ -88,7 +88,7 @@ def verify(directory):
             return {"Authorization": "Bearer " + json.loads(body)["access_token"], "Content-Type": "application/json"}
         bearer = authorize()
         status, body = public("/api/v1/sessions", b'{"projectName":"Retained verification run"}',
-                              headers={**bearer, "X-CTD-Protocol": "1"})
+                              headers={**bearer, "X-CTD-Protocol": "2"})
         assert status == 201
         run = "/api/v1/sessions/" + json.loads(body)["sessionId"]
         contents = b"persistent local blob"

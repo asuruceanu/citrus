@@ -16,19 +16,19 @@
 
 package org.citrusframework.distribution.junit;
 
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
-import org.citrusframework.api.main.TestRunConfiguration;
 import org.citrusframework.distribution.annotations.RemoteOnly;
 import org.citrusframework.distribution.config.DistributionSettings;
-import org.citrusframework.junit.jupiter.JUnitJupiterEngine;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junit.platform.engine.discovery.DiscoverySelectors;
+import org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder;
+import org.junit.platform.launcher.core.LauncherFactory;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -36,7 +36,7 @@ class IndependentJupiterEnginePlacementTest {
 
     @Test
     @ResourceLock(Resources.SYSTEM_PROPERTIES)
-    void independentCitrusEngineStillRequiresAWorkerDuringAnotherLocalRun() throws Exception {
+    void independentLauncherStillRequiresAWorkerDuringAnotherLocalRun() throws Exception {
         Map<String, String> systemProperties = Map.of(
                 "junit.platform.launcher.interceptors.enabled", "true",
                 DistributionSettings.ENABLED_PROPERTY, "true",
@@ -46,17 +46,14 @@ class IndependentJupiterEnginePlacementTest {
         var previous = new java.util.HashMap<String, String>();
         systemProperties.forEach((key, value) -> previous.put(key, System.setProperty(key, value)));
 
-        var config = new TestRunConfiguration();
-        config.setPackages(List.of(getClass().getPackageName()));
-        config.setIncludes(new String[] { "^.*RemoteOnlyEngineFixture$" });
-        config.setVerbose(false);
-        config.setReset(false);
+        var request = LauncherDiscoveryRequestBuilder.request()
+                .selectors(DiscoverySelectors.selectClass(RemoteOnlyEngineFixture.class)).build();
 
         try (var executor = Executors.newSingleThreadExecutor()) {
             executor.submit(() -> { }).get(5, TimeUnit.SECONDS);
 
             DistributionLauncherInterceptor.runLocally(() ->
-                    assertThatThrownBy(() -> executor.submit(() -> new JUnitJupiterEngine(config).run())
+                    assertThatThrownBy(() -> executor.submit(() -> LauncherFactory.create().execute(request))
                             .get(5, TimeUnit.SECONDS))
                             .isInstanceOf(ExecutionException.class)
                             .hasCauseInstanceOf(IllegalStateException.class)

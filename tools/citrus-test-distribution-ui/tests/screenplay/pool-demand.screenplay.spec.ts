@@ -84,7 +84,7 @@ it('an on-demand pool offers no limits', async ({ coordinator: c, actorCalled, p
 /** Calls the coordinator as the signed-in administrator, the way a build or another tab would. */
 async function asAdministrator(page: Page, url: string) {
   const { csrfToken } = await (await page.request.get(url + '/api/account')).json();
-  const headers = { 'X-CSRF-Token': csrfToken, 'X-CTD-Protocol': '1' };
+  const headers = { 'X-CSRF-Token': csrfToken, 'X-CTD-Protocol':'2' };
   const send = async (method: string, path: string, data: unknown) => {
     const response = await page.request.fetch(url + path, { method, headers, data });
     it.expect(response.ok(), method + ' ' + path + ' returned ' + response.status()).toBe(true);

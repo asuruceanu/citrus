@@ -52,7 +52,7 @@ final class ForkAssignmentFile {
                 writeText(out, unit.key());
                 writeText(out, unit.className());
                 writeText(out, unit.methodName());
-                writeText(out, unit.dynamicSourceName());
+                writeText(out, unit.testFactoryShard());
                 writeMap(out, unit.requiredCapabilities());
                 out.writeLong(unit.estimatedDurationMs());
                 out.writeInt(unit.enclosingClassNames().size());

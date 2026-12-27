@@ -34,8 +34,18 @@ public record TestExecutionRecord(
         String stackTrace,
         List<String> endpoints,
         long recordedAt,
-        String uniqueId
+        String uniqueId,
+        int rerun
 ) {
+
+    /** Execution in the first run of a test. {@code rerun} counts how often the build has repeated it after a failure. */
+    public TestExecutionRecord(String id, String sessionId, String partitionId, String workerId, String workUnitKey,
+                               String className, String testName, TestOutcomeStatus status, long durationMs,
+                               int attempt, boolean flaky, String errorMessage, String stackTrace,
+                               List<String> endpoints, long recordedAt, String uniqueId) {
+        this(id, sessionId, partitionId, workerId, workUnitKey, className, testName, status, durationMs, attempt, flaky,
+                errorMessage, stackTrace, endpoints, recordedAt, uniqueId, 0);
+    }
 
     /** Execution without a JUnit unique id (reported by older workers and launchers). */
     public TestExecutionRecord(String id, String sessionId, String partitionId, String workerId, String workUnitKey,

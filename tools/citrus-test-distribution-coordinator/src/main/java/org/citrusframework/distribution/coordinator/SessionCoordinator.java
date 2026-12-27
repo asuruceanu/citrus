@@ -39,6 +39,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.ToIntFunction;
 import java.util.function.UnaryOperator;
+import java.util.stream.Stream;
 
 import org.citrusframework.distribution.config.ProtocolVersion;
 import org.citrusframework.distribution.TestExecutionIdentity;
@@ -268,7 +269,11 @@ public final class SessionCoordinator {
         Map<String, Set<String>> previousWorkers = new HashMap<>();
         Map<String, Map<String, PartitionRecord>> latest = new HashMap<>();
         List<PartitionRuntime> interrupted = new ArrayList<>();
+        List<RecoverableWork> reruns = new ArrayList<>();
         for (RecoverableWork work : store.listRecoverableWork()) {
+            if (work.request().rerun() > 0) {
+                reruns.add(work);
+            }
             Map<String, PartitionRecord> records = latest.computeIfAbsent(work.sessionId(), sessionId -> {
                 Map<String, PartitionRecord> byId = new HashMap<>();
                 for (PartitionRecord record : store.listPartitions(sessionId)) {
@@ -296,6 +301,12 @@ public final class SessionCoordinator {
             }
         }
         latest.keySet().forEach(this::getOrRehydrateSession);
+        for (RecoverableWork work : reruns) {
+            SessionRuntime session = getOrRehydrateSession(work.sessionId());
+            if (session != null) {
+                session.restoreRerun(work);
+            }
+        }
         latest.keySet().forEach(this::restoreLendingPreferences);
         for (PartitionRuntime runtime : interrupted) {
             restoreInFlightTests(runtime);
@@ -330,7 +341,9 @@ public final class SessionCoordinator {
             if ("test.event".equals(event.type()) && partition.partitionId().equals(event.partitionId())
                     && intField(event.data(), "attempt") == partition.attempt()) {
                 WorkerTestEventPayload test = DistributionJson.convert(event.data(), WorkerTestEventPayload.class);
-                String key = session.testKey(test.workUnitKey(), test.className(), test.testName(), test.uniqueId());
+                String workUnitKey = session.results.workUnitKey(test.workUnitKey(), test.uniqueId(),
+                        session.rerunOf(partition.partitionId()));
+                String key = session.results.key(workUnitKey, test.className(), test.testName(), test.uniqueId());
                 if (test.status() == TestOutcomeStatus.STARTED) {
                     runtime.inFlightTestKeys.add(key);
                 } else {
@@ -550,7 +563,6 @@ public final class SessionCoordinator {
 
         session.cachedBlobs += Math.max(0, request.cachedBlobs());
         session.uploadedBlobs += Math.max(0, request.uploadedBlobs());
-        session.submittedUnitCount += units.size();
         List<String> inputPaths = request.inputArtifacts().stream()
                 .map(WorkspaceFileSet::relativePath)
                 .toList();
@@ -611,6 +623,7 @@ public final class SessionCoordinator {
                         "workUnits", units.size(),
                         "cachedBlobs", request.cachedBlobs(),
                         "uploadedBlobs", request.uploadedBlobs()));
+        session.addSubmission(request, partitionIds);
         for (PartitionRuntime runtime : runtimes) {
             partitions.put(runtime.record.partitionId(), runtime);
             session.partitionIds.add(runtime.record.partitionId());
@@ -629,6 +642,18 @@ public final class SessionCoordinator {
         if (request == null) {
             return 0;
         }
+        int recorded = recordLocalTests(session, request);
+        // A result of a rerun is stored under the work unit it repeats. A lost partition names its own work units.
+        Stream.concat(request.executions().stream(), request.deliveries().stream().map(ReportLocalTestsRequest.Delivery::execution))
+                .filter(test -> test.status() != null && test.status() != TestOutcomeStatus.STARTED)
+                .map(WorkerTestEventPayload::workUnitKey)
+                .filter(key -> key != null && !key.isBlank())
+                .forEach(session.locallyExecutedWorkUnitKeys::add);
+        return recorded;
+    }
+
+    private int recordLocalTests(SessionRuntime session, ReportLocalTestsRequest request) {
+        String sessionId = session.record.sessionId();
         if (request.batch()) {
             return reportLocalTestBatch(session, request);
         }
@@ -654,10 +679,8 @@ public final class SessionCoordinator {
         }
         int recorded = 0;
         for (WorkerTestEventPayload evt : completed) {
-            String testKey = session.testKey(evt.workUnitKey(), evt.className(), evt.testName(), evt.uniqueId());
             var write = prepareLocalTestEvent(sessionId, workerId, evt,
-                    deliveryId == null ? UUID.randomUUID().toString() : deliveryId,
-                    session.nextAttemptFor(testKey), session.failedOrInterruptedTests.contains(testKey));
+                    deliveryId == null ? UUID.randomUUID().toString() : deliveryId, session.results);
             eventHub.publish("test.event", sessionId, "local", workerId, write.event().data(),
                     write.result().id(), write.result(), List.of(), write.output());
             recordLocalTest(session, write.result());
@@ -684,27 +707,15 @@ public final class SessionCoordinator {
         String sessionId = session.record.sessionId();
         String worker = request.workerId();
         Set<String> delivered = reconcileLocalDeliveries(session, worker, ids);
-        var identity = session.testIdentities.copy();
-        Map<String, TestExecutionRecord> staged = new HashMap<>();
-        Set<String> stagedFailures = new HashSet<>();
+        SessionTestResults pending = session.results.pending();
         List<DistributionStore.TestEventWrite> writes = new ArrayList<>();
         for (var delivery : deliveries) {
             String id = delivery.id();
             if (delivered.contains(id)) {
                 continue;
             }
-            var test = delivery.execution();
-            String key = identity.resolve(test.workUnitKey(), test.className(), test.testName(), test.uniqueId(),
-                    value -> staged.containsKey(value) || session.latestExecutionsByTest.containsKey(value));
-            var previous = staged.get(key);
-            int attempt = previous == null ? session.nextAttemptFor(key) : previous.attempt() + 1;
-            boolean previouslyFailed = stagedFailures.contains(key) || session.failedOrInterruptedTests.contains(key);
-            var write = prepareLocalTestEvent(sessionId, worker, test, id, attempt, previouslyFailed);
-            String trackingKey = "|#".equals(key) ? id : key;
-            staged.put(trackingKey, write.result());
-            if (test.status() == TestOutcomeStatus.FAILED) {
-                stagedFailures.add(trackingKey);
-            }
+            var write = prepareLocalTestEvent(sessionId, worker, delivery.execution(), id, pending);
+            pending.record(write.result());
             writes.add(write);
         }
         if (!writes.isEmpty()) {
@@ -716,12 +727,15 @@ public final class SessionCoordinator {
     }
 
     private DistributionStore.TestEventWrite prepareLocalTestEvent(
-            String sessionId, String workerId, WorkerTestEventPayload evt, String id, int attempt, boolean previouslyFailed) {
-        boolean flaky = attempt > 1 && evt.status() == TestOutcomeStatus.PASSED && previouslyFailed;
+            String sessionId, String workerId, WorkerTestEventPayload evt, String id, SessionTestResults results) {
+        String workUnitKey = results.workUnitKey(evt.workUnitKey(), evt.uniqueId(), evt.rerun());
+        String key = results.key(workUnitKey, evt.className(), evt.testName(), evt.uniqueId());
+        int attempt = results.nextAttempt(key, evt.rerun());
+        boolean flaky = results.flaky(key, evt.uniqueId(), evt.status(), attempt, evt.rerun());
         long timestamp = now();
-        var result = new TestExecutionRecord(id, sessionId, "local", workerId, evt.workUnitKey(), evt.className(),
+        var result = new TestExecutionRecord(id, sessionId, "local", workerId, workUnitKey, evt.className(),
                 evt.testName(), evt.status(), evt.durationMs(), attempt, flaky, evt.errorMessage(), evt.stackTrace(),
-                evt.endpoints() != null ? evt.endpoints() : List.of(), timestamp, evt.uniqueId());
+                evt.endpoints() != null ? evt.endpoints() : List.of(), timestamp, evt.uniqueId(), evt.rerun());
         // Captured output is saved separately and stays out of history and broadcasts.
         @SuppressWarnings("unchecked")
         Map<String, Object> data = DistributionJson.convert(evt.withoutOutput(), Map.class);
@@ -773,7 +787,7 @@ public final class SessionCoordinator {
         if (session.appliedLocalResults.contains(result.id())) {
             return false;
         }
-        session.recordExecution(result);
+        session.results.record(result);
         if (result.workUnitKey() != null && !result.workUnitKey().isBlank()) {
             session.locallyExecutedWorkUnitKeys.add(result.workUnitKey());
         }
@@ -2265,22 +2279,28 @@ public final class SessionCoordinator {
         SessionRuntime session = running ? getOrRehydrateSession(record.sessionId()) : null;
         var writes = new ArrayList<DistributionStore.TestEventWrite>(events.size());
         var keys = new ArrayList<String>(events.size());
+        int rerun = session == null ? store.findRerun(record.sessionId(), record.partitionId())
+                : session.rerunOf(record.partitionId());
+        // Without a running session, a late result of a rerun still belongs to the stored test that it repeats.
+        SessionTestResults results = session != null ? session.results : rerun > 0 ? storedResults(record.sessionId()) : null;
         for (var event : events) {
-            String key = session != null ? session.testKey(event.workUnitKey(), event.className(), event.testName(), event.uniqueId())
-                    : TestExecutionIdentity.key(event.workUnitKey(), event.className(), event.testName(), event.uniqueId());
+            String workUnitKey = results == null ? event.workUnitKey()
+                    : results.workUnitKey(event.workUnitKey(), event.uniqueId(), rerun);
+            String key = results != null ? results.key(workUnitKey, event.className(), event.testName(), event.uniqueId())
+                    : TestExecutionIdentity.key(workUnitKey, event.className(), event.testName(), event.uniqueId());
             keys.add(key);
             TestExecutionRecord result = null;
             if (event.status() != TestOutcomeStatus.STARTED) {
-                boolean flaky = record.attempt() > 1 && event.status() == TestOutcomeStatus.PASSED
-                        && session != null && session.failedOrInterruptedTests.contains(key);
+                boolean flaky = results != null
+                        && results.flaky(key, event.uniqueId(), event.status(), record.attempt(), rerun);
                 String id = deliveryId == null ? UUID.randomUUID().toString() : deliveryId;
                 if (events.size() > 1) {
                     id += "-" + writes.size();
                 }
                 result = new TestExecutionRecord(id, record.sessionId(), record.partitionId(), conn.workerId,
-                        event.workUnitKey(), event.className(), event.testName(), event.status(), event.durationMs(),
+                        workUnitKey, event.className(), event.testName(), event.status(), event.durationMs(),
                         record.attempt(), flaky, event.errorMessage(), event.stackTrace(),
-                        event.endpoints() == null ? List.of() : event.endpoints(), now(), event.uniqueId());
+                        event.endpoints() == null ? List.of() : event.endpoints(), now(), event.uniqueId(), rerun);
             }
             // The output is saved in its own table, never in the event history or the result row.
             @SuppressWarnings("unchecked")
@@ -2297,6 +2317,12 @@ public final class SessionCoordinator {
         }
         return new TestEventBatch(deliveryId, events, keys, writes, live ? runtime : null, evt.partitionId(),
                 evt.attempt(), session, countsResults);
+    }
+
+    private SessionTestResults storedResults(String sessionId) {
+        SessionTestResults results = new SessionTestResults();
+        store.listTestExecutionsForRecovery(sessionId).forEach(results::record);
+        return results;
     }
 
     /** Phase 3 of {@link #handleTestEvents}, once the batch committed. Call under this monitor. */
@@ -2322,7 +2348,7 @@ public final class SessionCoordinator {
                 }
                 var result = batch.writes().get(i).result();
                 if (result != null && session != null) {
-                    session.recordExecution(result);
+                    session.results.record(result);
                     summaryChanged = true;
                 }
             }
@@ -2640,7 +2666,7 @@ public final class SessionCoordinator {
         pr.record = next;
         pr.activeConnectionId = null;
         if (session != null) {
-            session.failedOrInterruptedTests.addAll(interrupted);
+            session.results.addInterrupted(interrupted);
         }
         pr.inFlightTestKeys.clear();
         return true;
@@ -2813,7 +2839,7 @@ public final class SessionCoordinator {
             capabilities.putAll(unit.requiredCapabilities());
         }
         capabilities.put(DistributionSettings.WORKSPACE_CAPABILITY_KEY, "true");
-        return new WorkUnitSpec(unit.key(), unit.className(), unit.methodName(), unit.dynamicSourceName(),
+        return new WorkUnitSpec(unit.key(), unit.className(), unit.methodName(), unit.testFactoryShard(),
                 capabilities, unit.estimatedDurationMs(), unit.enclosingClassNames(), unit.isolated());
     }
 
@@ -3151,10 +3177,11 @@ public final class SessionCoordinator {
         if (session == null || session.record.status() != SessionStatus.RUNNING) {
             return;
         }
-        int executedTests = session.passed + session.failed + session.skipped;
+        SessionTestResults results = session.results;
+        int executedTests = results.passed() + results.failed() + results.skipped();
         SessionSummary summary = new SessionSummary(
-                Math.max(session.submittedUnitCount, executedTests), session.passed, session.failed, session.skipped,
-                session.cachedBlobs + session.uploadedBlobs, session.cachedBlobs, session.serialDurationMs, 0L);
+                Math.max(session.submittedUnitCount, executedTests), results.passed(), results.failed(), results.skipped(),
+                session.cachedBlobs + session.uploadedBlobs, session.cachedBlobs, results.serialDurationMs(), 0L);
         // Recorded before it is submitted, so readers that overlay it never see an older stored summary.
         latestRunningSummaries.put(session.record.sessionId(), summary);
         summaryWriter.submit(session.record.sessionId(), summary);
@@ -3177,7 +3204,7 @@ public final class SessionCoordinator {
         int recordedLocalSkipped = 0;
         long recordedLocalSerialMs = 0L;
 
-        for (TestExecutionRecord exec : session.latestExecutionsByTest.values()) {
+        for (TestExecutionRecord exec : session.results.counted()) {
             long dur = Math.max(0L, exec.durationMs());
             serialMs += dur;
             boolean isLocal = "local".equals(exec.partitionId());
@@ -3261,19 +3288,26 @@ public final class SessionCoordinator {
             if ("local".equals(exec.partitionId())) {
                 recordLocalTest(rehydrated, exec);
             } else {
-                rehydrated.recordExecution(exec);
+                rehydrated.results.record(exec);
             }
         }
         store.replayEvents(sessionId, 0, 0, event -> {
             Object interrupted = event.data().get("interruptedTestKeys");
             if (interrupted instanceof List<?> keys) {
-                keys.stream().filter(String.class::isInstance).map(String.class::cast)
-                        .forEach(rehydrated.failedOrInterruptedTests::add);
+                rehydrated.results.addInterrupted(keys.stream()
+                        .filter(String.class::isInstance).map(String.class::cast).toList());
+            }
+            if ("test.event".equals(event.type()) && "local".equals(event.partitionId())) {
+                String workUnitKey = stringField(event.data(), "workUnitKey");
+                if (workUnitKey != null && !workUnitKey.isBlank()) {
+                    rehydrated.locallyExecutedWorkUnitKeys.add(workUnitKey);
+                }
             }
         });
         sessions.put(sessionId, rehydrated);
-        if (record.passedTests() != rehydrated.passed || record.failedTests() != rehydrated.failed
-                || record.skippedTests() != rehydrated.skipped || record.serialDurationMs() != rehydrated.serialDurationMs) {
+        if (record.passedTests() != rehydrated.results.passed() || record.failedTests() != rehydrated.results.failed()
+                || record.skippedTests() != rehydrated.results.skipped()
+                || record.serialDurationMs() != rehydrated.results.serialDurationMs()) {
             refreshRunningSessionSummary(rehydrated);
         }
         return rehydrated;
@@ -3307,9 +3341,9 @@ public final class SessionCoordinator {
         private final String historyScope;
         private String selectedPoolId;
         private final List<String> partitionIds = new ArrayList<>();
-        private final Set<String> failedOrInterruptedTests = new HashSet<>();
-        private final Map<String, TestExecutionRecord> latestExecutionsByTest = new LinkedHashMap<>();
-        private final TestExecutionIdentity testIdentities = new TestExecutionIdentity();
+        private final SessionTestResults results = new SessionTestResults();
+        /** Partitions of tests that the build repeats after a failure, with the number of the rerun. */
+        private final Map<String, Integer> rerunsByPartition = new HashMap<>();
         private final Set<String> locallyExecutedWorkUnitKeys = new HashSet<>();
         private final Set<String> appliedLocalResults = new HashSet<>();
         private int cachedBlobs;
@@ -3317,10 +3351,6 @@ public final class SessionCoordinator {
         private long previousShardWallMs = -1;
         private int submittedUnitCount;
         private int reportedLocalTestCount;
-        private int passed;
-        private int failed;
-        private int skipped;
-        private long serialDurationMs;
         /** Test-event batches with results that are being written or not yet applied; guarded by the coordinator. */
         private int pendingResultBatches;
 
@@ -3333,42 +3363,22 @@ public final class SessionCoordinator {
             this.historyScope = historyScope;
         }
 
-        private String testKey(String workUnitKey, String className, String testName, String uniqueId) {
-            return testIdentities.resolve(workUnitKey, className, testName, uniqueId, latestExecutionsByTest::containsKey);
+        private int rerunOf(String partitionId) {
+            return rerunsByPartition.getOrDefault(partitionId, 0);
         }
 
-        private int nextAttemptFor(String key) {
-            TestExecutionRecord previous = latestExecutionsByTest.get(key);
-            return previous == null ? 1 : previous.attempt() + 1;
+        private void restoreRerun(RecoverableWork work) {
+            addSubmission(work.request(), work.response().partitionIds());
+            // Restoring the session counted the work units of all its partitions.
+            submittedUnitCount -= work.request().workUnits() == null ? 0 : work.request().workUnits().size();
         }
 
-        private void recordExecution(TestExecutionRecord exec) {
-            String key = testKey(exec.workUnitKey(), exec.className(), exec.testName(), exec.uniqueId());
-            if ("|#".equals(key)) {
-                key = exec.id();
-            }
-            if (exec.status() == TestOutcomeStatus.FAILED) {
-                failedOrInterruptedTests.add(key);
-            }
-            TestExecutionRecord previous = latestExecutionsByTest.get(key);
-            if (previous == null
-                    || exec.attempt() > previous.attempt()
-                    || (exec.attempt() == previous.attempt() && exec.recordedAt() >= previous.recordedAt())) {
-                if (previous != null) {
-                    adjustTotals(previous, -1);
-                }
-                latestExecutionsByTest.put(key, exec);
-                adjustTotals(exec, 1);
-            }
-        }
-
-        private void adjustTotals(TestExecutionRecord result, int delta) {
-            serialDurationMs += delta * Math.max(0L, result.durationMs());
-            switch (result.status()) {
-                case PASSED -> passed += delta;
-                case FAILED -> failed += delta;
-                case SKIPPED -> skipped += delta;
-                case STARTED -> { }
+        /** Tests that the build repeats are not further tests of the session. */
+        private void addSubmission(SubmitWorkRequest request, List<String> submittedPartitions) {
+            if (request.rerun() > 0) {
+                submittedPartitions.forEach(id -> rerunsByPartition.put(id, request.rerun()));
+            } else {
+                submittedUnitCount += request.workUnits() == null ? 0 : request.workUnits().size();
             }
         }
     }

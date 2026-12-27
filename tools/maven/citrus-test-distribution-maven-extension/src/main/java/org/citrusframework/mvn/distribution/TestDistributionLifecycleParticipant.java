@@ -262,6 +262,11 @@ public class TestDistributionLifecycleParticipant extends AbstractMavenLifecycle
             sharedProps.put(DistributionSettings.MIN_REMOTE_COLD_UNITS_PROPERTY,
                     Integer.toString(DistributionSettings.getMinRemoteColdUnits(mergedProps::getProperty, System::getenv)));
         }
+        if (isConfigured(mergedProps, DistributionSettings.TEST_FACTORY_SHARDS_PROPERTY,
+                DistributionSettings.TEST_FACTORY_SHARDS_ENV)) {
+            sharedProps.put(DistributionSettings.TEST_FACTORY_SHARDS_PROPERTY,
+                    Integer.toString(DistributionSettings.getTestFactoryShards(mergedProps::getProperty, System::getenv)));
+        }
         // Else the value a module sets in its own plugin configuration stays.
         if (isConfigured(mergedProps, DistributionSettings.COVERAGE_REQUIRED_PROPERTY,
                 DistributionSettings.COVERAGE_REQUIRED_ENV)) {
@@ -519,6 +524,7 @@ public class TestDistributionLifecycleParticipant extends AbstractMavenLifecycle
         Properties merged = new Properties(rootProperties);
         for (String key : List.of(DistributionSettings.MAX_PARTITION_SIZE_PROPERTY,
                 DistributionSettings.MIN_REMOTE_DURATION_MS_PROPERTY, DistributionSettings.MIN_REMOTE_COLD_UNITS_PROPERTY,
+                DistributionSettings.TEST_FACTORY_SHARDS_PROPERTY,
                 DistributionSettings.COVERAGE_REQUIRED_PROPERTY)) {
             String value = resolveProperty(session, key, null);
             if (value != null) {

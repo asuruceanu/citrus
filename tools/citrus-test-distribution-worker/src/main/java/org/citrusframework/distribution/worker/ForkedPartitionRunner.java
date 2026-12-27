@@ -310,8 +310,9 @@ final class ForkedPartitionRunner implements PartitionRunner {
                     : DistributionJson.fromJson(jvmLayoutJson, ForkedJvmOptions.Layout.class);
             List<Path> classpath = new ArrayList<>();
             String sharedRoot = System.getenv("CITRUS_DIST_SHARED_INPUTS_DIR");
+            String sharedModule = System.getenv("CITRUS_DIST_SHARED_INPUTS_MODULE");
             Path privateInputs = fork.partitionRoot.resolve("base-inputs");
-            if ("citrus-base".equals(assignment.moduleName()) && sharedRoot != null && !sharedRoot.isBlank()
+            if (sharedModule != null && sharedModule.equals(assignment.moduleName()) && sharedRoot != null && !sharedRoot.isBlank()
                     && quarkus == null && SharedBaseInputs.supports(classpathArtifacts)) {
                 synchronized (fork.cleanupMonitor) {
                     if (jvmStopping) {
@@ -839,8 +840,8 @@ final class ForkedPartitionRunner implements PartitionRunner {
     }
 
     /**
-     * The child's working directory: the host test JVM's working directory relative to its module (for Citrus'
-     * Surefire setup {@code target}), reproduced inside the workspace; the workspace root when empty.
+     * The child's working directory: the host test JVM's working directory relative to its module (for example
+     * {@code target}), reproduced inside the workspace; the workspace root when empty.
      *
      * @throws IllegalArgumentException if the relative path is unsafe
      */
@@ -857,7 +858,7 @@ final class ForkedPartitionRunner implements PartitionRunner {
     }
 
     /**
-     * Fixed system properties of every child JVM. The worker role keeps Citrus' own launcher interceptor passive in
+     * Fixed system properties of every child JVM. The worker role keeps the distribution's own launcher interceptor passive in
      * the child; launcher interceptors are not switched off, since modules enable them for their frameworks (e.g.
      * {@code quarkus-junit5-config}), exactly as Surefire runs them.
      */

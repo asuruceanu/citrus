@@ -62,7 +62,9 @@ import org.citrusframework.distribution.workspace.WorkspaceLease;
 import org.jacoco.agent.rt.RT;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.MethodOrderer;
+import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestFactory;
 import org.junit.jupiter.api.TestMethodOrder;
 import org.junit.jupiter.api.condition.DisabledOnOs;
 import org.junit.jupiter.api.condition.OS;
@@ -1018,6 +1020,11 @@ class ForkedPartitionRunnerTest {
         void fails() {
             throw new AssertionError("expected failure");
         }
+
+        @TestFactory
+        Stream<DynamicTest> made() {
+            return Stream.of("made-a", "made-b", "made-c").map(name -> DynamicTest.dynamicTest(name, () -> { }));
+        }
     }
 
     @ParameterizedTest
@@ -1033,18 +1040,20 @@ class ForkedPartitionRunnerTest {
             DistributionWorkerConfig config = workerConfig(tempDir.resolve("worker-cache"), coordinator.url());
             BlobCacheDirectory cache = new BlobCacheDirectory(config.cacheDir());
             List<Path> classpath = Stream.concat(Stream.of(testClasses), junit.stream()).toList();
-            // A unit with a dynamic source runs in a JUnit execution of its own.
-            WorkUnitSpec single = new WorkUnitSpec("single", PlainFixture.class.getName(), null, "source", Map.of(), 0L);
+            // Every share of a test factory runs in a JUnit execution of its own.
+            WorkUnitSpec first = new WorkUnitSpec("first", OlderJUnitFixture.class.getName(), "made", "1/2", Map.of(), 0L);
+            WorkUnitSpec second = new WorkUnitSpec("second", OlderJUnitFixture.class.getName(), "made", "2/2", Map.of(), 0L);
             List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
 
             var result = new ForkedPartitionRunner(config).execute(assignmentOf(cache, Map.of(), List.of(), List.of(), classpath,
-                    unit(OlderJUnitFixture.class, "runsWithTheModulesPlatform"), unit(OlderJUnitFixture.class, "fails"), single),
+                    unit(OlderJUnitFixture.class, "runsWithTheModulesPlatform"), unit(OlderJUnitFixture.class, "fails"), first, second),
                     CancellationToken.create(), events::add);
 
             assertThat(result.success()).as(result.errorMessage()).isTrue();
             assertThat(finishedEvent(events, "runsWithTheModulesPlatform()").status()).isEqualTo(TestOutcomeStatus.PASSED);
             assertThat(finishedEvent(events, "fails()").status()).isEqualTo(TestOutcomeStatus.FAILED);
-            assertThat(finishedEvent(events, "passes()").status()).isEqualTo(TestOutcomeStatus.PASSED);
+            assertThat(events).filteredOn(event -> event.testName().startsWith("made-") && event.status() == TestOutcomeStatus.PASSED)
+                    .extracting(WorkerTestEventPayload::testName).containsExactlyInAnyOrder("made-a", "made-b", "made-c");
         }
     }
 

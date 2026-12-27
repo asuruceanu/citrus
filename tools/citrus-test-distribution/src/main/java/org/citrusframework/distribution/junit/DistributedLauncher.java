@@ -167,10 +167,19 @@ public class DistributedLauncher implements Launcher {
             return;
         }
 
+        String externalSessionId = System.getProperty(DistributionSettings.SESSION_ID_PROPERTY);
+        boolean ownsSession = externalSessionId == null || externalSessionId.isBlank();
+        String moduleName = System.getProperty(DistributionSettings.MODULE_NAME_PROPERTY, "default");
+        String execution = System.getProperty(DistributionSettings.MAVEN_TEST_EXECUTION_PROPERTY);
+        // Without a shared session every launch reports to its own one, so there is no earlier result to repeat.
+        TestLaunches launches = ownsSession ? new TestLaunches() : TestLaunches.of(externalSessionId, moduleName, execution);
+        List<WorkUnitSpec> launched = new ArrayList<>(discovered.localUnits());
+        launched.addAll(discovered.remoteUnits());
+        int rerun = launches.start(launched);
+
         String selectedPool = System.getProperty(DistributionSettings.POOL_ID_PROPERTY);
         boolean managed = selectedPool != null && !selectedPool.isBlank();
         if (discovered.remoteUnits().isEmpty()) {
-            String sharedSessionId = System.getProperty(DistributionSettings.SESSION_ID_PROPERTY);
             var localClient = new CoordinatorHttpClient(DistributionSettings.getCoordinatorUrl(),
                     DistributionSettings.ciClientId(), DistributionSettings.ciClientSecret(), DistributionSettings.getConnectTimeoutMs());
             if (managed) {
@@ -180,7 +189,7 @@ public class DistributedLauncher implements Launcher {
                     LOG.log(System.Logger.Level.WARNING, "Owner credentials unavailable for local result delivery", e);
                 }
             }
-            var delivery = new LocalResultDelivery(localClient, sharedSessionId, "local-host");
+            var delivery = new LocalResultDelivery(localClient, externalSessionId, "local-host", rerun);
             delivery.flush();
             LocalFallbackExecutor.executeLocally(delegate, discovered.localUnits(),
                     combineListeners(callListeners).toArray(TestExecutionListener[]::new), delivery);
@@ -194,8 +203,6 @@ public class DistributedLauncher implements Launcher {
 
         String coordinatorUrl = DistributionSettings.getCoordinatorUrl();
         boolean fallbackLocal = !managed && DistributionSettings.isFallbackLocal();
-        String externalSessionId = System.getProperty(DistributionSettings.SESSION_ID_PROPERTY);
-        boolean ownsSession = externalSessionId == null || externalSessionId.isBlank();
 
         CoordinatorHttpClient client = new CoordinatorHttpClient(
                 coordinatorUrl, DistributionSettings.ciClientId(), DistributionSettings.ciClientSecret(), DistributionSettings.getConnectTimeoutMs());
@@ -210,15 +217,14 @@ public class DistributedLauncher implements Launcher {
             projectKey = "workspace:" + ClasspathPackager.sha256Hex(
                     workspace.hostBaseDir().toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
         }
-        String moduleName = System.getProperty(DistributionSettings.MODULE_NAME_PROPERTY, "default");
-        String execution = System.getProperty(DistributionSettings.MAVEN_TEST_EXECUTION_PROPERTY);
-        String submission = submissionId(ownsSession ? null : externalSessionId, moduleName, discovered.remoteUnits());
+        String submission = submissionId(ownsSession ? null : externalSessionId, moduleName, discovered.remoteUnits(), rerun);
         String scope = DistributionSettings.historyScope(projectKey, projectName);
-        Supplier<Set<String>> chooseLocal = () ->
-                durationLocalKeys(discovered, workspace, client, scope, managed);
+        Supplier<Set<String>> chooseLocal = () -> launches.localKeys(rerun, discovered.remoteUnits(),
+                () -> durationLocalKeys(discovered, workspace, client, scope, managed));
         Set<String> localKeys = !ownsSession && execution != null && !execution.isBlank()
                 ? LocalResultDelivery.rememberPlacement(client, externalSessionId, submission, chooseLocal)
                 : chooseLocal.get();
+        launches.placed(discovered.remoteUnits(), localKeys);
         List<WorkUnitSpec> local = new ArrayList<>(discovered.localUnits());
         List<WorkUnitSpec> remote = new ArrayList<>();
         for (WorkUnitSpec unit : discovered.remoteUnits()) {
@@ -230,7 +236,7 @@ public class DistributedLauncher implements Launcher {
             throw new IllegalStateException("Citrus Test Distribution interrupted before test execution");
         }
         if (extracted.remoteUnits().isEmpty()) {
-            var delivery = new LocalResultDelivery(client, externalSessionId, "local-host");
+            var delivery = new LocalResultDelivery(client, externalSessionId, "local-host", rerun);
             delivery.flush();
             LocalFallbackExecutor.executeTestPlanLocally(delegate, testPlan, extracted.localUnits(),
                     combineListeners(callListeners).toArray(TestExecutionListener[]::new), delivery);
@@ -262,8 +268,12 @@ public class DistributedLauncher implements Launcher {
             LOG.log(System.Logger.Level.WARNING, "Coordinator {0} unreachable ({1}); falling back to local execution", coordinatorUrl, e.getMessage());
             List<WorkUnitSpec> all = new ArrayList<>(extracted.localUnits());
             all.addAll(extracted.remoteUnits());
-            LocalFallbackExecutor.executeLocally(delegate, all,
-                    combineListeners(callListeners).toArray(TestExecutionListener[]::new));
+            TestExecutionListener[] listeners = combineListeners(callListeners).toArray(TestExecutionListener[]::new);
+            if (all.stream().anyMatch(WorkUnitSpec::sharded)) {
+                LocalFallbackExecutor.executeShares(delegate, testPlan, all, listeners, result -> { });
+            } else {
+                LocalFallbackExecutor.executeLocally(delegate, all, listeners);
+            }
             return;
         }
 
@@ -326,7 +336,7 @@ public class DistributedLauncher implements Launcher {
                     // Exactly one side can claim this permit: the worker POST or cancellation after local failure.
                     AtomicBoolean maySubmit = new AtomicBoolean(true);
                     Callable<SubmitWorkResponse> remoteSubmission = () -> prepareAndSubmit(
-                            client, activeSessionId, submission, moduleName, managed, workspace, testJvmOptions, coverage,
+                            client, activeSessionId, submission, rerun, moduleName, managed, workspace, testJvmOptions, coverage,
                             launchClasspath, jvmLayout, mavenOutputs, properties, extracted.remoteUnits(), maySubmit);
                     SubmitWorkResponse submitted;
                     if (extracted.localUnits().isEmpty()) {
@@ -336,7 +346,7 @@ public class DistributedLauncher implements Launcher {
                         try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
                             Future<SubmitWorkResponse> submissionTask = executor.submit(remoteSubmission);
                             try {
-                                var localDelivery = new LocalResultDelivery(client, sessionId, "local-host");
+                                var localDelivery = new LocalResultDelivery(client, sessionId, "local-host", rerun);
                                 localStats = LocalFallbackExecutor.executeLocally(delegate, extracted.localUnits(),
                                         new TestExecutionListener[] {replayer.liveListener()}, localDelivery);
                                 if (retainedLogs != null) localStats.executions().forEach(reportWriter::record);
@@ -365,7 +375,7 @@ public class DistributedLauncher implements Launcher {
                             throw new IllegalStateException("Remote partitions were lost: " + lostUnits.size());
                         }
                         LOG.log(System.Logger.Level.WARNING, "Executing {0} lost remote work unit(s) locally", lostUnits.size());
-                        var fallbackDelivery = new LocalResultDelivery(client, sessionId, "local-fallback");
+                        var fallbackDelivery = new LocalResultDelivery(client, sessionId, "local-fallback", rerun);
                         fallbackDelivery.flush();
                         lostStats = LocalFallbackExecutor.executeLocally(delegate, lostUnits,
                                 new TestExecutionListener[] {replayer.liveListener()}, fallbackDelivery);
@@ -486,7 +496,7 @@ public class DistributedLauncher implements Launcher {
     }
 
     private static SubmitWorkResponse prepareAndSubmit(
-            CoordinatorHttpClient client, String sessionId, String submission, String moduleName, boolean managed,
+            CoordinatorHttpClient client, String sessionId, String submission, int rerun, String moduleName, boolean managed,
             WorkspaceSettings workspace, List<String> testJvmOptions, WorkerCoverage coverage, TestJvmClasspath launchClasspath,
             ForkedJvmOptions.Layout jvmLayout, Map<Path, String> mavenOutputs, Map<String, String> properties,
             List<WorkUnitSpec> selectedUnits, AtomicBoolean maySubmit) throws IOException, InterruptedException {
@@ -544,7 +554,7 @@ public class DistributedLauncher implements Launcher {
                     workspace.outputPaths(),
                     workspace.forkWorkspace() || requireFork || olderJUnitLauncher().isPresent(),
                     workspace.partitionPolicy(),
-                    workspace.workingDirectory(), notice == null ? null : notice.submission));
+                    workspace.workingDirectory(), notice == null ? null : notice.submission, rerun));
         }
     }
 
@@ -926,7 +936,7 @@ public class DistributedLauncher implements Launcher {
     private static WorkUnitSpec requireCapabilities(WorkUnitSpec unit, Map<String, String> required) {
         Map<String, String> capabilities = new LinkedHashMap<>(unit.requiredCapabilities());
         required.forEach(capabilities::putIfAbsent);
-        return new WorkUnitSpec(unit.key(), unit.className(), unit.methodName(), unit.dynamicSourceName(), capabilities,
+        return new WorkUnitSpec(unit.key(), unit.className(), unit.methodName(), unit.testFactoryShard(), capabilities,
                 unit.estimatedDurationMs(), unit.enclosingClassNames(), unit.isolated());
     }
 
@@ -955,7 +965,7 @@ public class DistributedLauncher implements Launcher {
         if (requireJvmLayout) {
             capabilities.put(ForkedJvmOptions.LAYOUT_CAPABILITY, "true");
         }
-        return new WorkUnitSpec(unit.key(), unit.className(), unit.methodName(), unit.dynamicSourceName(), capabilities,
+        return new WorkUnitSpec(unit.key(), unit.className(), unit.methodName(), unit.testFactoryShard(), capabilities,
                 unit.estimatedDurationMs(), unit.enclosingClassNames(),
                 IsolatedTestLock.requiresIsolation(unit, Thread.currentThread().getContextClassLoader()));
     }
@@ -984,14 +994,21 @@ public class DistributedLauncher implements Launcher {
             "basedir", "localRepository", "env", "PID"
     );
 
-    private static String submissionId(String reactorSessionId, String moduleName, List<WorkUnitSpec> work) {
+    /**
+     * The same submission gets the same id when an interrupted build is resumed, so finished work is not repeated. A
+     * rerun of failed tests asks for new work and gets its own id.
+     */
+    private static String submissionId(String reactorSessionId, String moduleName, List<WorkUnitSpec> work, int rerun) {
         String execution = System.getProperty(DistributionSettings.MAVEN_TEST_EXECUTION_PROPERTY);
         if (reactorSessionId == null || execution == null || execution.isBlank()) {
             return UUID.randomUUID().toString();
         }
-        String identity = DistributionJson.toJson(List.of(reactorSessionId, moduleName, execution,
+        List<Object> identity = new ArrayList<>(List.of(reactorSessionId, moduleName, execution,
                 work.stream().map(WorkUnitSpec::key).sorted().toList()));
-        return UUID.nameUUIDFromBytes(identity.getBytes(StandardCharsets.UTF_8)).toString();
+        if (rerun > 0) {
+            identity.add(rerun);
+        }
+        return UUID.nameUUIDFromBytes(DistributionJson.toJson(identity).getBytes(StandardCharsets.UTF_8)).toString();
     }
 
     private static Map<String, String> collectPropagatedProperties() {

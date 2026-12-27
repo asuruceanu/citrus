@@ -27,8 +27,8 @@ RUN --mount=type=cache,target=/root/.m2,sharing=locked \
 
 FROM build AS playwright-cli
 RUN --mount=type=cache,target=/root/.m2,sharing=locked \
-    ./mvnw -B -ntp -pl connectors/citrus-playwright -am install -DskipTests -Dmaven.source.skip=true -Dmaven.javadoc.skip=true \
-    && ./mvnw -B -ntp -pl connectors/citrus-playwright dependency:copy-dependencies \
+    ./mvnw -B -ntp -f tools/citrus-test-distribution/docker/playwright-cli/pom.xml dependency:copy-dependencies \
+      -Dplaywright.version="$(sed -n 's:.*<playwright.version>\(.*\)</playwright.version>.*:\1:p' pom.xml)" \
       -DincludeScope=runtime -DoutputDirectory=/opt/playwright-cli
 
 FROM eclipse-temurin:21-jdk-jammy AS runtime

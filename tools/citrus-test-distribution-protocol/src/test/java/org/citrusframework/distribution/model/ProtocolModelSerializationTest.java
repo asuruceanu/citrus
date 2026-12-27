@@ -23,12 +23,24 @@ import java.util.Map;
 
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
+import org.citrusframework.distribution.factory.TestFactoryShard;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class ProtocolModelSerializationTest {
+
+    /** A coordinator can hold such work from before an upgrade. Without the selection, a worker would run every test. */
+    @Test
+    void keepsTheSelectionOfWorkFromProtocol1SoThatItIsRefused() {
+        WorkUnitSpec unit = DistributionJson.fromJson("""
+                {"key":"pkg.A#f[orders.yaml]","className":"pkg.A","methodName":"f","dynamicSourceName":"orders.yaml"}""",
+                WorkUnitSpec.class);
+
+        assertThat(unit.sharded()).isTrue();
+        assertThatThrownBy(() -> TestFactoryShard.parse(unit.testFactoryShard())).hasMessageContaining("orders.yaml");
+    }
 
     @Test
     void distinguishesMeasuredZeroFromMissingTiming() {
@@ -409,5 +421,23 @@ class ProtocolModelSerializationTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Invalid value 'x' for " + DistributionSettings.OUTPUT_CAPTURE_PROPERTY
                         + " - expected one of ALL, FAILED, NONE");
+    }
+
+    @Test
+    void carriesTheRerunNumberAndDefaultsToTheFirstRun() {
+        var event = new WorkerTestEventPayload("local", "session", 1, "unit", "pkg.Tests", "test",
+                TestOutcomeStatus.PASSED, 1L, null, null, List.of(), "uid");
+        assertThat(event.rerun()).isZero();
+        assertThat(DistributionJson.toJson(event)).as("older coordinators see the message they know").doesNotContain("rerun");
+        var repeated = DistributionJson.fromJson(DistributionJson.toJson(event.withRerun(2)), WorkerTestEventPayload.class);
+        assertThat(repeated).isEqualTo(event.withRerun(2));
+        assertThat(repeated.withoutOutput().rerun()).isEqualTo(2);
+        assertThat(DistributionJson.fromJson(DistributionJson.toJson(event), WorkerTestEventPayload.class)).isEqualTo(event);
+
+        var submission = DistributionJson.fromJson("""
+                {"submissionId":"s","moduleName":"m","cachedBlobs":0,"uploadedBlobs":0,"forkWorkspace":false}""",
+                SubmitWorkRequest.class);
+        assertThat(submission.rerun()).isZero();
+        assertThat(DistributionJson.toJson(submission)).doesNotContain("rerun");
     }
 }

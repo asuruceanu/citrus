@@ -93,7 +93,8 @@ service that publishes a host port.
 
 Each worker stores downloaded test artifacts in its own writable container storage at
 `/var/lib/citrus/cache`. Stopping and resuming the same container preserves its identity and cache.
-For the local `citrus-base` experiment, both slots share preparation of compiled class and resource directories.
+Set `CITRUS_DIST_SHARED_INPUTS_MODULE` to the artifact ID of one Maven module to let both slots share the preparation of
+its compiled class and resource directories. It is off by default.
 The worker verifies and unpacks one snapshot for a session and input set. Every partition gets private writable
 copies and starts its own test JVM. A different input set, such as the Failsafe classpath, needs fresh preparation.
 JARs still use the slot's cache. The waterfall shows one **Inputs** lane per worker and measures each partition's
@@ -218,9 +219,8 @@ The script discovers the coordinator port for the selected Compose project. Set
 
 The runner disables local fallback when the coordinator is unreachable or a partition is lost.
 It sets the local duration and cold-start thresholds to zero so eligible tests can be sent to workers.
-The worker image includes Chromium and its Linux libraries for `citrus-playwright`. The image build
-uses the Playwright Java version resolved from the checkout. Both worker slots use the installed browser.
-The `citrus-cucumber-playwright` step tests also support worker execution.
+The worker image includes Chromium and its Linux libraries for Playwright tests. The image build
+uses the Playwright Java version that the root `pom.xml` sets. Both worker slots use the installed browser.
 Placement rules such as `@LocalOnly` and `@AgentRequirement` still apply. Tests that need external
 services or tools require them in the environment where they execute.
 
@@ -328,7 +328,7 @@ The Dockerfile uses these flags while building the images.
 | `-DskipTests` | Skips test execution during packaging. The test runner also uses this for prerequisites. |
 | `-Dmaven.source.skip=true` | Skips source JAR generation. The test runner also skips it during test runs. |
 | `-Dmaven.javadoc.skip=true` | Skips Javadoc JAR generation. The test runner also skips it during test runs. |
-| `-DincludeScope=runtime` | In the `playwright-cli` stage, copies the runtime dependencies of `connectors/citrus-playwright`. |
+| `-DincludeScope=runtime` | In the `playwright-cli` stage, copies Playwright and its runtime dependencies. |
 | `-DoutputDirectory=/opt/playwright-cli` | Places them where the worker stage runs the Playwright CLI to install Chromium. They are not copied into the image. |
 
 The runner uses `-Dmaven.repo.local=<directory>` for its checkout-local repository. Its test run does not

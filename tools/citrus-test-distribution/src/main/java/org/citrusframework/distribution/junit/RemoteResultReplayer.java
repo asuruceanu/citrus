@@ -27,8 +27,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 import org.citrusframework.distribution.logs.TestLogReader;
+import org.citrusframework.distribution.factory.TestFactoryShard;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
 import org.citrusframework.distribution.model.TestOutputState;
 import org.citrusframework.distribution.model.WorkerTestEventPayload;
@@ -196,10 +198,17 @@ final class RemoteResultReplayer {
      */
     TestExecutionListener liveListener() {
         return new TestExecutionListener() {
+            private TestFactoryShard shard;
+
+            @Override
+            public void testPlanExecutionStarted(TestPlan running) {
+                shard = TestFactoryShard.of(running).orElse(null);
+            }
+
             @Override
             public void executionStarted(TestIdentifier local) {
                 synchronized (RemoteResultReplayer.this) {
-                    TestIdentifier id = resolveLocal(local);
+                    TestIdentifier id = resolveLocal(local, shard);
                     startAncestors(id);
                     if (id.isContainer()) {
                         startContainer(id);
@@ -212,7 +221,7 @@ final class RemoteResultReplayer {
             @Override
             public void executionSkipped(TestIdentifier local, String reason) {
                 synchronized (RemoteResultReplayer.this) {
-                    TestIdentifier id = resolveLocal(local);
+                    TestIdentifier id = resolveLocal(local, shard);
                     startAncestors(id);
                     if (id.isContainer()) {
                         if (startedContainers.add(id.getUniqueId()) && finishedContainers.add(id.getUniqueId())) {
@@ -227,7 +236,7 @@ final class RemoteResultReplayer {
             @Override
             public void executionFinished(TestIdentifier local, TestExecutionResult result) {
                 synchronized (RemoteResultReplayer.this) {
-                    TestIdentifier id = resolveLocal(local);
+                    TestIdentifier id = resolveLocal(local, shard);
                     if (id.isContainer()) {
                         // Successful containers close with their class; a failure (e.g. @BeforeAll) is reported now.
                         if (result.getStatus() != TestExecutionResult.Status.SUCCESSFUL
@@ -247,7 +256,7 @@ final class RemoteResultReplayer {
             @Override
             public void reportingEntryPublished(TestIdentifier local, org.junit.platform.engine.reporting.ReportEntry entry) {
                 synchronized (RemoteResultReplayer.this) {
-                    TestIdentifier id = resolveLocal(local);
+                    TestIdentifier id = resolveLocal(local, shard);
                     listeners.forEach(l -> l.reportingEntryPublished(id, entry));
                 }
             }
@@ -259,8 +268,8 @@ final class RemoteResultReplayer {
         unitsDone(unitKeys);
     }
 
-    private TestIdentifier resolveLocal(TestIdentifier local) {
-        UniqueId uniqueId = local.getUniqueIdObject();
+    private TestIdentifier resolveLocal(TestIdentifier local, TestFactoryShard shard) {
+        UniqueId uniqueId = shard == null ? local.getUniqueIdObject() : UniqueId.parse(shard.reportedId(local));
         Optional<TestIdentifier> inPlan = findInPlan(uniqueId);
         if (inPlan.isPresent()) {
             return inPlan.get();
@@ -268,7 +277,7 @@ final class RemoteResultReplayer {
         String className = local.getSource().orElse(null) instanceof MethodSource ms ? ms.getClassName()
                 : local.getSource().orElse(null) instanceof ClassSource cs ? cs.getClassName() : null;
         return synthesize(new WorkerTestEventPayload("local", null, 1, null, className, local.getDisplayName(),
-                TestOutcomeStatus.STARTED, 0L, null, null, List.of(), local.getUniqueId()), uniqueId);
+                TestOutcomeStatus.STARTED, 0L, null, null, List.of(), uniqueId.toString()), uniqueId, local.getType());
     }
 
     private void unitsDone(java.util.Collection<String> unitKeys) {
@@ -528,6 +537,11 @@ final class RemoteResultReplayer {
     }
 
     private TestIdentifier synthesize(WorkerTestEventPayload payload, UniqueId uniqueId) {
+        return synthesize(payload, uniqueId, org.junit.platform.engine.TestDescriptor.Type.TEST);
+    }
+
+    private TestIdentifier synthesize(WorkerTestEventPayload payload, UniqueId uniqueId,
+                                      org.junit.platform.engine.TestDescriptor.Type type) {
         String className = payload.className() != null ? payload.className() : "DistributedTest";
         String testName = payload.testName() != null ? payload.testName() : payload.workUnitKey();
         Optional<TestIdentifier> parent = Optional.empty();
@@ -545,11 +559,26 @@ final class RemoteResultReplayer {
                 : parent.map(TestIdentifier::getUniqueIdObject)
                         .orElseGet(() -> UniqueId.forEngine("junit-jupiter").append("class", className))
                         .append("remote-test", testName);
-        SyntheticDescriptor descriptor = new SyntheticDescriptor(id, testName, ClassSource.from(className),
-                org.junit.platform.engine.TestDescriptor.Type.TEST);
+        // JUnit gives a test made at run time the source of its method and the name method()[index]. Surefire tells tests
+        // apart by these: without them it takes all tests of a class for runs of one test, and a rerun of a failed
+        // test then passes the build as soon as another one passes.
+        TestSource source = parent.flatMap(TestIdentifier::getSource).filter(MethodSource.class::isInstance)
+                .orElseGet(() -> ClassSource.from(className));
+        String legacyName = testName;
+        if (uniqueId != null && parent.isPresent() && source instanceof MethodSource) {
+            legacyName = parent.get().getLegacyReportingName() + invocationIndexes(uniqueId, parent.get().getUniqueIdObject());
+        }
+        SyntheticDescriptor descriptor = new SyntheticDescriptor(id, testName, source, type, legacyName);
         parent.ifPresent(p -> descriptor.setParent(new SyntheticDescriptor(p.getUniqueIdObject(),
-                p.getDisplayName(), p.getSource().orElse(null), org.junit.platform.engine.TestDescriptor.Type.CONTAINER)));
+                p.getDisplayName(), p.getSource().orElse(null), org.junit.platform.engine.TestDescriptor.Type.CONTAINER,
+                p.getLegacyReportingName())));
         return TestIdentifier.from(descriptor);
+    }
+
+    /** For example {@code [2][1]} for the first test in the second container that a method made. */
+    private static String invocationIndexes(UniqueId test, UniqueId method) {
+        return test.getSegments().stream().skip(method.getSegments().size())
+                .map(segment -> "[" + segment.getValue().replace("#", "") + "]").collect(Collectors.joining());
     }
 
     private Optional<TestIdentifier> findByName(String className, String testName) {
@@ -618,10 +647,17 @@ final class RemoteResultReplayer {
 
     private static final class SyntheticDescriptor extends AbstractTestDescriptor {
         private final Type type;
+        private final String legacyReportingName;
 
-        SyntheticDescriptor(UniqueId uniqueId, String displayName, TestSource source, Type type) {
+        SyntheticDescriptor(UniqueId uniqueId, String displayName, TestSource source, Type type, String legacyReportingName) {
             super(uniqueId, displayName, source);
             this.type = type;
+            this.legacyReportingName = legacyReportingName;
+        }
+
+        @Override
+        public String getLegacyReportingName() {
+            return legacyReportingName;
         }
 
         @Override

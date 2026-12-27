@@ -45,18 +45,21 @@ public final class LocalResultDelivery implements Consumer<WorkerTestEventPayloa
     private final CoordinatorHttpClient client;
     private final String sessionId;
     private final String workerId;
+    private final int rerun;
     private final ResultJournal journal;
 
-    LocalResultDelivery(CoordinatorHttpClient client, String sessionId, String workerId) {
+    /** @param rerun how often the build has repeated the reported tests after a failure; 0 is the first run */
+    LocalResultDelivery(CoordinatorHttpClient client, String sessionId, String workerId, int rerun) {
         this.client = client;
         this.sessionId = sessionId;
         this.workerId = workerId;
+        this.rerun = rerun;
         String execution = System.getProperty(DistributionSettings.MAVEN_TEST_EXECUTION_PROPERTY, System.getProperty("user.dir"));
         this.journal = sessionId == null || sessionId.isBlank() ? null : new ResultJournal(
                 sessionDirectory(client, sessionId).resolve(key(workerId + "\n" + execution)));
     }
 
-    @jdk.jfr.Name("org.citrusframework.LocalTestStart")
+    @jdk.jfr.Name("org.citrusframework.distribution.LocalTestStart")
     @jdk.jfr.Label("Local JUnit test started")
     @jdk.jfr.StackTrace(false)
     static final class LocalTestStart extends jdk.jfr.Event {
@@ -97,7 +100,7 @@ public final class LocalResultDelivery implements Consumer<WorkerTestEventPayloa
     public void accept(WorkerTestEventPayload event) {
         if (journal != null) {
             @SuppressWarnings("unchecked")
-            Map<String, Object> data = DistributionJson.convert(event, Map.class);
+            Map<String, Object> data = DistributionJson.convert(event.withRerun(rerun), Map.class);
             data.put(LOCAL_WORKER_ID, workerId);
             journal.persist(WorkerWsMessage.TEST_EVENT, data);
         }
