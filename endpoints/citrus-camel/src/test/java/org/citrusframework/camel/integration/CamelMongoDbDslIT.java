@@ -19,6 +19,7 @@ package org.citrusframework.camel.integration;
 import com.mongodb.client.MongoClient;
 import org.citrusframework.annotations.CitrusTestSource;
 import org.citrusframework.api.common.TestLoader;
+import org.citrusframework.distribution.annotations.AgentRequirement;
 import org.citrusframework.junit.jupiter.CitrusSupport;
 import org.citrusframework.spi.BindToRegistry;
 import org.junit.jupiter.api.Test;
@@ -27,6 +28,7 @@ import org.junit.jupiter.api.condition.EnabledIf;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.parallel.Isolated;
 
+@AgentRequirement(key = "docker")
 @CitrusSupport
 @Isolated("Uses shared Testcontainers MongoDB instance")
 // Windows: MongoDB ITs need Linux containers via Testcontainers (tracked in #2323).

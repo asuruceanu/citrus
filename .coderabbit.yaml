@@ -1,0 +1,33 @@
+# CodeRabbit configuration for the Citrus fork.
+# Docs: https://docs.coderabbit.ai/reference/configuration
+# Paste `@coderabbitai configuration` as a PR comment to see the resolved config.
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+
+language: "en-US"
+
+# Public repository: CodeRabbit OSS plan, reviews stay free.
+enable_free_tier: true
+
+reviews:
+  # quiet = only critical findings, chill = balanced (default), assertive = thorough.
+  profile: "chill"
+
+  # Walkthrough + summary at the top of every PR.
+  high_level_summary: true
+  poem: false
+  review_status: true
+
+  # Review every new PR and every incremental push.
+  auto_review:
+    enabled: true
+    drafts: false
+
+  # Citrus-specific noise: never review build output or the user-guide manual sources.
+  path_filters:
+    - "!**/target/**"
+    - "!src/manual/**"
+    - "!.idea/**"
+    - "!**/.DS_Store"
+
+chat:
+  auto_reply: true

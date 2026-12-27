@@ -29,6 +29,7 @@ on:
   push:
     branches:
       - main
+      - incubator/test-distribution
     paths-ignore:
       - '**.adoc'
       - '**.md'
@@ -49,6 +50,57 @@ concurrency:
 # within a shard `-T 1C` runs modules concurrently on one runner, so tests must
 # take an OS-assigned port (port 0) or a dynamic one instead of a fixed port.
 jobs:
+  distribution-browser:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: tools/citrus-test-distribution-ui/package-lock.json
+      - name: Cache Maven wrapper jar
+        id: mvnw-jar
+        uses: actions/cache@v5
+        with:
+          # Same cache as the compile job: without it, mvnw downloads the jar quietly and a failed
+          # download only surfaces as "Could not find or load main class MavenWrapperMain".
+          path: .mvn/wrapper/maven-wrapper.jar
+          key: ${{ runner.os }}-mvnw-jar-${{ hashFiles('.mvn/wrapper/maven-wrapper.properties') }}
+      - name: Fetch Maven wrapper jar
+        if: steps.mvnw-jar.outputs.cache-hit != 'true'
+        run: >-
+          curl --fail --silent --show-error --location
+          --retry 5 --retry-all-errors --retry-delay 15
+          -o .mvn/wrapper/maven-wrapper.jar
+          https://repo.maven.apache.org/maven2/org/apache/maven/wrapper/maven-wrapper/3.3.4/maven-wrapper-3.3.4.jar
+      - name: Package the coordinator and its test launcher
+        run: ./mvnw -B -ntp -pl tools/citrus-test-distribution-coordinator -am package -DskipTests
+      - name: Verify dashboard and authentication journeys
+        working-directory: tools/citrus-test-distribution-ui
+        run: |
+          npm ci
+          npm test
+          npx playwright install --with-deps chromium
+          npm run test:e2e
+      - name: Verify hosted worker slot startup and drain
+        run: bash tools/citrus-test-distribution/docker/tests/worker-slots.sh
+      - name: Verify TLS, pool provisioning and worker transfers in Compose
+        run: python3 tools/citrus-test-distribution/docker/tests/authentication.py
+      - uses: actions/upload-artifact@v6
+        if: failure()
+        with:
+          name: distribution-browser-diagnostics
+          path: tools/citrus-test-distribution-ui/target/playwright-results/**/coordinator*.log
+          if-no-files-found: ignore
+          retention-days: 7
   compile:
     name: compile
     runs-on: ubuntu-latest
@@ -69,9 +121,19 @@ jobs:
           # gitflow-incremental-builder diffs this branch against origin/main,
           # so it needs real history rather than the default shallow clone.
           fetch-depth: 0
-      - name: Fetch main for incremental build
+      - name: Fetch base branch for incremental build
+        id: fetch_base
         if: github.event_name == 'pull_request'
-        run: git fetch --no-tags origin main:refs/remotes/origin/main
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if git ls-remote --exit-code --heads origin "${BASE_REF}" >/dev/null 2>&1; then
+            git fetch --no-tags origin "${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+            echo "gib_ref=refs/remotes/origin/${BASE_REF}" >> "$GITHUB_OUTPUT"
+          else
+            git fetch --no-tags origin main:refs/remotes/origin/main
+            echo "gib_ref=refs/remotes/origin/main" >> "$GITHUB_OUTPUT"
+          fi
       - name: Cache Maven cache
         uses: actions/cache@v5
         with:
@@ -113,8 +175,10 @@ jobs:
           ./mvnw --ignore-transitive-repositories --no-transfer-progress -T 1C install -DskipTests
           -Dmaven.javadoc.skip=true -Dmaven.source.skip=true
           ${MAVEN_PROFILES:+"$MAVEN_PROFILES"}
+          ${GIB_REF_ARG:+"$GIB_REF_ARG"}
         env:
           MAVEN_PROFILES: ${{ github.event_name == 'pull_request' && '-Pgib' || '' }}
+          GIB_REF_ARG: ${{ github.event_name == 'pull_request' && format('-Dgib.referenceBranch={0}', steps.fetch_base.outputs.gib_ref) || '' }}
       - name: Show modules selected by the incremental build
         if: github.event_name == 'pull_request'
         run: cat target/gib-impacted-modules.log || echo "no impacted-modules log (full build)"
@@ -196,6 +260,9 @@ jobs:
           restore-keys: ${{ runner.os }}-playwright
       - name: Download installed Citrus artifacts
         uses: actions/download-artifact@v7
+        env:
+          # download-artifact calls the deprecated Buffer() (actions/download-artifact#484, still in v8).
+          NODE_OPTIONS: --disable-warning=DEP0005
         with:
           name: citrus-artifacts
       - name: Unpack installed Citrus artifacts
@@ -212,6 +279,11 @@ jobs:
 
           jbang --version
           jbang jdk install 21 "$JAVA_HOME_21_X64"
+      - name: Prepare the reactor JBang CLI for connector tests
+        if: contains(matrix.modules, 'citrus-jbang-connector')
+        run: |
+          ./mvnw -B -ntp -pl tools/jbang -am install -DskipTests -Dmaven.javadoc.skip=true -Dmaven.source.skip=true
+          echo "CITRUS_JBANG_APP=$GITHUB_WORKSPACE/tools/jbang/src/main/java/main/CitrusJBang.java" >> "$GITHUB_ENV"
       - name: Set up JBang cache
         # The Camel CLI tests launch JBang, which downloads the CLI from Maven
         # Central; `camel run` then downloads the components of a route. The
@@ -263,10 +335,12 @@ jobs:
         # by `compile`. --fail-at-end keeps testing the rest of the shard after
         # a failure so the report collects all of them. Javadoc and source
         # jars are skipped as in `compile`.
+        # Only citrus-playwright defines playwright-runtimes; Maven warns when
+        # a requested profile is missing from every module in the shard.
         run: >-
           ./mvnw --ignore-transitive-repositories --no-transfer-progress --fail-at-end -T 1C verify
           -Dmaven.javadoc.skip=true -Dmaven.source.skip=true
-          -Pplaywright-runtimes -pl "${{ matrix.modules }}"
+          ${{ contains(matrix.modules, 'citrus-playwright') && '-Pplaywright-runtimes' || '' }} -pl "${{ matrix.modules }}"
       - name: Upload test reports
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v6
@@ -296,6 +370,9 @@ jobs:
         uses: actions/checkout@v6
       - name: Download test reports
         uses: actions/download-artifact@v7
+        env:
+          # download-artifact calls the deprecated Buffer() (actions/download-artifact#484, still in v8).
+          NODE_OPTIONS: --disable-warning=DEP0005
         with:
           pattern: test-reports-*
           # One folder per shard, so equally named report files cannot overwrite each other.
@@ -325,13 +402,14 @@ jobs:
   # so this name must not change. It keeps meaning "compiled and tested".
   build:
     name: build
-    needs: [compile, test]
+    needs: [compile, test, distribution-browser]
     if: always()
     runs-on: ubuntu-latest
     permissions: {}
     steps:
       - name: Check build result
         run: |
+          [ "${{ needs.distribution-browser.result }}" = "success" ] || exit 1
           echo "compile: ${{ needs.compile.result }}, test: ${{ needs.test.result }}"
           [ "${{ needs.compile.result }}" = "success" ] || exit 1
           # `skipped` means the incremental build selected no module with tests.

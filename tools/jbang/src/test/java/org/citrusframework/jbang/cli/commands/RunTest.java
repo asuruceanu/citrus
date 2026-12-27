@@ -30,6 +30,7 @@ import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.citrusframework.CitrusInstanceManager;
 import org.citrusframework.CitrusVersion;
+import org.citrusframework.distribution.annotations.RemoteOnly;
 import org.citrusframework.jbang.cli.CitrusJBangMain;
 import org.citrusframework.jbang.cli.LoggingSupport;
 import org.citrusframework.jbang.cli.config.ConfigKeys;
@@ -41,6 +42,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 
 @ResourceLock("citrus-jbang-run")
+@RemoteOnly(reason = "Verifies nested JUnit launches in a worker JVM")
 public class RunTest extends CommandTest {
 
     @Test

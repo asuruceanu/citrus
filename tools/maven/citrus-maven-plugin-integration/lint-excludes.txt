@@ -23,6 +23,9 @@ endpoints/citrus-zookeeper/src/test/resources/org/citrusframework/zookeeper/yaml
 endpoints/citrus-zookeeper/src/test/resources/org/citrusframework/zookeeper/yaml/zookeeper-extract-no-variable.citrus.it.yaml
 endpoints/citrus-zookeeper/src/test/resources/org/citrusframework/zookeeper/yaml/zookeeper-unknown.citrus.it.yaml
 
+# The XML loader reads exposedServices, but the XML schema declares exposedService
+connectors/citrus-testcontainers/src/test/resources/org/citrusframework/testcontainers/xml/compose.citrus.it.xml
+
 # Lint diagnostic and skip tests
 tools/lint/src/test/resources/parity/OrderTest.citrus.yaml
 tools/lint/src/test/resources/parity/PaymentTest.xml

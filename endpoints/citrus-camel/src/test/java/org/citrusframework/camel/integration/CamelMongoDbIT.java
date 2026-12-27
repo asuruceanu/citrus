@@ -42,6 +42,7 @@ import org.citrusframework.TestCaseRunner;
 import org.citrusframework.annotations.CitrusResource;
 import org.citrusframework.annotations.CitrusTest;
 import org.citrusframework.camel.message.CamelMessageHeaders;
+import org.citrusframework.distribution.annotations.AgentRequirement;
 import org.citrusframework.exceptions.CitrusRuntimeException;
 import org.citrusframework.json.dsl.JsonPathSupport;
 import org.citrusframework.junit.jupiter.CitrusSupport;
@@ -70,6 +71,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * User-oriented integration tests verifying full MongoDB operation coverage via {@code citrus-camel}
  * with transparent JSON / JsonPath validation and variable extraction.
  */
+@AgentRequirement(key = "docker")
 @CitrusSupport
 @Isolated("Uses shared Testcontainers MongoDB instance")
 // Windows: MongoDB ITs need Linux containers via Testcontainers (tracked in #2323).

@@ -45,7 +45,7 @@ import org.springframework.test.context.ContextConfiguration;
  * compose with the pre-existing validation paths.
  */
 @CitrusSpringSupport
-@Isolated("ITs share one HSQLDB in-memory database (jdbc:hsqldb:mem:test)")
+@Isolated("ITs share the SQL suite tables")
 @ContextConfiguration(classes = CitrusSpringConfig.class)
 public class SqlResultSetValidatorJavaIT implements TestActionSupport {
 

@@ -30,6 +30,9 @@ import org.junit.jupiter.api.Test;
 
 public class SendEventIT extends AbstractKnativeIT implements TestActionSupport {
 
+    /** Generous for a loaded worker; a passing run replies in milliseconds. */
+    private static final long EVENT_TIMEOUT_MS = 10_000L;
+
     @BindToRegistry
     public HttpServer knativeBroker = HttpEndpoints.http()
             .server()
@@ -51,6 +54,7 @@ public class SendEventIT extends AbstractKnativeIT implements TestActionSupport 
                 .send()
                 .fork(true)
                 .brokerUrl("http://localhost:%d".formatted(knativeBroker.getPort()))
+                .timeout(EVENT_TIMEOUT_MS)
                 .eventData("Hello Knative broker"));
 
         runner.then(

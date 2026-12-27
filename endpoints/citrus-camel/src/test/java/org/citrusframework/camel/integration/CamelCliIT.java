@@ -22,8 +22,6 @@ import org.citrusframework.annotations.CitrusTest;
 import org.citrusframework.dsl.TestActionSupport;
 import org.citrusframework.junit.jupiter.CitrusSupport;
 import org.citrusframework.spi.Resources;
-import org.citrusframework.util.TestUtils;
-import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.DisabledOnOs;
 import org.junit.jupiter.api.condition.OS;
@@ -38,9 +36,6 @@ public class CamelCliIT implements TestActionSupport {
     @Test
     @CitrusTest(name = "RunIntegration_SourceCode_IT")
     public void runIntegrationWithSourceCodeIT(@CitrusResource TestCaseRunner runner) {
-        Assumptions.assumeTrue(TestUtils.isNetworkReachable(),
-                "Test skipped because network is not reachable. We are probably running behind a proxy and JBang download is not possible.");
-
         runner.given(doFinally().actions(
                 catchException().actions(camel().cli().stop().integration("hello"))
         ));
@@ -70,9 +65,6 @@ public class CamelCliIT implements TestActionSupport {
     @Test
     @CitrusTest(name = "CmdSendMessage_IT")
     public void cmdSendMessageIT(@CitrusResource TestCaseRunner runner) {
-        Assumptions.assumeTrue(TestUtils.isNetworkReachable(),
-                "Test skipped because network is not reachable. We are probably running behind a proxy and JBang download is not possible.");
-
         runner.given(doFinally().actions(
                 catchException().actions(camel().cli().stop().integration("echo"))
         ));
@@ -133,9 +125,6 @@ public class CamelCliIT implements TestActionSupport {
     @Test
     @CitrusTest(name = "RunIntegration_Resource_IT")
     public void runIntegrationWithResourceIT(@CitrusResource TestCaseRunner runner) {
-        Assumptions.assumeTrue(TestUtils.isNetworkReachable(),
-                "Test skipped because network is not reachable. We are probably running behind a proxy and JBang download is not possible.");
-
         runner.given(doFinally().actions(
             catchException().actions(camel().cli().stop().integration("route"))
         ));

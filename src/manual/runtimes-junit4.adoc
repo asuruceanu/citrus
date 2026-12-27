@@ -71,6 +71,12 @@ NOTE: The `TestActionSupport` interface brings quite a lot of methods. In case y
 
 NOTE: For those of you who are not able to use the `TestActionSupport` or other API interfaces the *TestNGCitrusSupport* and *JUnit4CitrusSupport* base classes also provide a method called `actions()` that provides access to the test actions Java DSL API.
 
+NOTE: A test method annotated with `@CitrusTestSource` that loads several test sources (several names, sources or a
+package scan) reports one JUnit test per source. Each test is named after the method followed by the source in
+brackets, for example `run[com.example.Order_IT]`, so reports and result history can tell the sources apart. A method
+with one source keeps its plain method name. To select one source of such a method with Maven, match the bracketed
+name, for example `-Dtest='OrderTest#run*'`.
+
 [[junit4-parallel]]
 === Run tests in parallel
 
