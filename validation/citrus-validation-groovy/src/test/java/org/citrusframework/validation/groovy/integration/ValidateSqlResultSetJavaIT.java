@@ -19,7 +19,6 @@ package org.citrusframework.validation.groovy.integration;
 import javax.sql.DataSource;
 
 import org.citrusframework.TestActionRunner;
-import org.citrusframework.distribution.annotations.AgentRequirement;
 import org.citrusframework.dsl.TestActionSupport;
 import org.citrusframework.annotations.CitrusResource;
 import org.citrusframework.annotations.CitrusTest;
@@ -33,7 +32,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 
 @Isolated
-@AgentRequirement(key = "docker")
 @CitrusSpringSupport
 @ContextConfiguration(classes = {CitrusSpringConfig.class})
 public class ValidateSqlResultSetJavaIT implements TestActionSupport {

@@ -16,7 +16,6 @@
 
 package org.citrusframework.sql.xml;
 
-import org.citrusframework.testsupport.PostgresTestDatabase;
 import org.citrusframework.TestCase;
 import org.citrusframework.TestCaseMetaInfo;
 import org.citrusframework.sql.actions.ExecutePLSQLAction;
@@ -41,10 +40,10 @@ public class PlsqlTest extends AbstractXmlActionTest {
 
     @BeforeAll
     public void setupDataSource() {
-        dataSource.setDriverClassName("org.postgresql.Driver");
-        dataSource.setUrl(PostgresTestDatabase.newDatabaseUrl());
-        dataSource.setUsername(PostgresTestDatabase.username());
-        dataSource.setPassword(PostgresTestDatabase.password());
+        dataSource.setDriverClassName("org.hsqldb.jdbcDriver");
+        dataSource.setUrl("jdbc:hsqldb:mem:plsql-xml-test");
+        dataSource.setUsername("sa");
+        dataSource.setPassword("");
     }
 
     @Test
