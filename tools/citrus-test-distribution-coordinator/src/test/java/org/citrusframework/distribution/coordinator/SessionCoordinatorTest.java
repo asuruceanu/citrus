@@ -1444,6 +1444,45 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void anOnDemandBuildGoesOnWhenOnlyItsSecondWorkerLacksTheRunnerContract() {
+        String session = newSession(1);
+        var key = AgentPoolRegistry.issueKey("pool", "", 1);
+        store.insertAgentPool(new AgentPoolRecord("pool", "Managed", Map.of(), 1, 1, 1), key.stored(),
+                new JdbcWorkerReservationStore.Configuration("example-provider", Map.of(), Map.of(), 2, 600_000));
+        long now = fixtureClock.get();
+        var ledger = store.workerReservations();
+        ledger.bindSession(session, "pool", 1, "launcher", "verifier", now + 60_000, now);
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder().clock(fixtureClock::get)
+                .poolUseGrants(Map.of("pool", Set.of("launcher"))).build(), store, hub);
+        demand(session, "one", CONTRACT_1);
+        demand(session, "two", CONTRACT_1);
+
+        List<Worker> workers = new ArrayList<>();
+        for (var capabilities : List.of(CONTRACT_1, CONTRACT_2)) {
+            String name = "w" + workers.size();
+            store.provisioningAudit().open(name, "pool", session, "launcher", "DEMAND", now);
+            assertThat(ledger.reserve(name, session, name, "ACCEPTED", Map.of(), now)).isTrue();
+            assertThat(ledger.claimDispatch(name, now)).isTrue();
+            ledger.observe(name, "queued-" + name, new WorkerReservation.Result(WorkerReservation.State.QUEUED, name, "",
+                    Instant.ofEpochMilli(now)));
+            assertThat(ledger.authorizeRegistration(name, "pool", name, "1", SessionService.digest(name), now + 60_000, now)).isTrue();
+            var worker = new Worker(name);
+            coordinator.registerBoundWorker(name, new SessionCoordinator.WorkerBinding("pool", key.stored().metadata().keyId()),
+                    new WorkerRegisterPayload(name, "host", "1", "pool", null, capabilities, null, false, null, name, session, name,
+                            RegistrationKeyCrypto.generateSecret().sha256Hex()), worker.received::add, () -> {});
+            assertThat(worker.messagesOfType(WorkerWsMessage.WORKER_REGISTERED)).hasSize(1);
+            workers.add(worker);
+        }
+        Worker matching = workers.getFirst();
+        var first = matching.lastAssignment();
+        matching.complete(first, first.attempt(), List.of());
+
+        assertThat(matching.assignments()).hasSize(2);
+        assertThat(workers.getLast().assignments()).isEmpty();
+        assertThat(ledger.placement(session).closed()).isFalse();
+    }
+
+    @Test
     void aPoolScaledToZeroStillGrowsAfterTheRunnerContractChanged() {
         useControlledClock(false);
         var pool = scalingPool("A", 1, 0, 20);
