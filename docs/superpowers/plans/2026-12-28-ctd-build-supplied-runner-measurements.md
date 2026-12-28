@@ -46,3 +46,22 @@ then 10 measured runs. The table is over all 50 measured runs of a version.
 | After | 361 ms | 360 ms | 365 ms | 356 ms | 362 ms |
 
 **Machine.** The same, with a lower load (load average about 9), so these times are not comparable with the table above.
+
+## Downloads when builds bring different runners
+
+What one worker downloaded for three Maven builds, one after the other. The first and third build sent the same runner,
+the second another version of it. The worker started with an empty cache.
+
+| Build | Files downloaded | Bytes | Time (median) | Fastest | Slowest | Files already in the cache |
+|---|---|---|---|---|---|---|
+| First | 18 | 5,030,460 | 196 ms | 190 ms | 199 ms | 2 |
+| Second, another runner | 1 | 39,339 | 4 ms | 3 ms | 4 ms | 19 |
+| Third, the first runner again | 0 | 0 | 0 ms | 0 ms | 0 ms | 20 |
+
+The first build downloads everything a partition needs: the test classes, their libraries and the runner. Two of its files are
+listed twice, on the test classpath and with the runner, so they count as cached. Another runner costs one small download.
+
+**How.** `TwoRunnerVersionsIT`, three runs, each with a new worker and a new cache. The numbers are the partition timing that the
+coordinator records. Every build ran the same three small tests.
+
+**Machine.** The same. Worker and coordinator ran on it together, so the times contain no real network. Load average about 12 to 16.

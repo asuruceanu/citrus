@@ -17,14 +17,10 @@
 package org.citrusframework.mvn.distribution;
 
 import java.io.IOException;
-import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.KeyStore;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
-import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
@@ -99,7 +95,7 @@ class MavenRerunFailingTestsIT {
                 .build());
         worker.start();
         assertThat(worker.awaitRegistration(10, TimeUnit.SECONDS)).isTrue();
-        trustStore = trustCoordinatorAndPublicCas(cluster.resolve("trust.p12"));
+        trustStore = SampleMavenBuild.trustCoordinatorAndPublicCas(cluster.resolve("trust.p12"));
     }
 
     @AfterAll
@@ -118,18 +114,8 @@ class MavenRerunFailingTestsIT {
 
     @BeforeEach
     void copyProject() throws Exception {
-        project = Files.createDirectory(directory.resolve("project"));
+        project = SampleMavenBuild.copyProject(directory.resolve("project"));
         runs = Files.createDirectory(directory.resolve("runs"));
-        Path source = Path.of(MavenRerunFailingTestsIT.class.getResource("/rerun-project/pom.xml").toURI()).getParent();
-        try (Stream<Path> files = Files.walk(source)) {
-            for (Path file : files.filter(Files::isRegularFile).toList()) {
-                Path target = project.resolve(source.relativize(file).toString());
-                Files.createDirectories(target.getParent());
-                Files.copy(file, target);
-            }
-        }
-        // Maven takes the directory that holds .mvn as the project root.
-        Files.createDirectory(project.resolve(".mvn"));
     }
 
     @ParameterizedTest
@@ -266,7 +252,7 @@ class MavenRerunFailingTestsIT {
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void coverageOfSharesAndRerunsReachesTheBuild(boolean remote) throws Exception {
-        Path agent = toPath(org.jacoco.agent.rt.RT.class.getProtectionDomain().getCodeSource().getLocation());
+        Path agent = SampleMavenBuild.locate(org.jacoco.agent.rt.RT.class);
         Path data = directory.resolve("jacoco.exec");
         Build build = build("test", "-Dtest=FactoryTest", "-Dsurefire.rerunFailingTestsCount=1",
                 "-DargLine=-javaagent:" + agent + "=destfile=" + data + ",includes=sample.*",
@@ -302,76 +288,11 @@ class MavenRerunFailingTestsIT {
 
     private Build build(String... arguments) throws Exception {
         String projectKey = directory.getFileName().toString();
-        boolean windows = System.getProperty("os.name").startsWith("Windows");
-        List<String> command = new ArrayList<>(List.of(
-                Path.of(System.getProperty("ctd.it.maven.home"), "bin", windows ? "mvn.cmd" : "mvn").toString(), "-B", "-ntp",
-                "-Dmaven.ext.class.path=" + extensionClasspath(),
-                "-Djavax.net.ssl.trustStore=" + trustStore, "-Djavax.net.ssl.trustStorePassword=changeit",
-                "-Dsample.runs=" + runs,
-                "-D" + DistributionSettings.ENABLED_PROPERTY + "=true",
-                "-D" + DistributionSettings.COORDINATOR_URL_PROPERTY + "=" + coordinator.baseUrl(),
-                "-D" + DistributionSettings.FALLBACK_LOCAL_PROPERTY + "=false",
-                "-D" + DistributionSettings.PROJECT_KEY_PROPERTY + "=" + projectKey));
-        String localRepository = System.getProperty("localRepository");
-        if (localRepository != null) {
-            command.add("-Dmaven.repo.local=" + localRepository);
-        }
-        Stream.of(arguments).filter(argument -> !argument.isEmpty()).forEach(command::add);
-
-        Path log = directory.resolve("build.log");
-        ProcessBuilder builder = new ProcessBuilder(command).directory(project.toFile())
-                .redirectErrorStream(true).redirectOutput(log.toFile());
-        builder.environment().keySet().removeIf(name -> name.startsWith("MAVEN_") || name.startsWith("CITRUS_DIST_"));
-        builder.environment().put("JAVA_HOME", System.getProperty("java.home"));
-        builder.environment().put("CITRUS_DIST_CI_CLIENT_ID", identity.clientId);
-        builder.environment().put("CITRUS_DIST_CI_CLIENT_SECRET", identity.clientSecret);
-        Process process = builder.start();
-        try {
-            assertThat(process.waitFor(3, TimeUnit.MINUTES)).as("Maven build ended").isTrue();
-        } finally {
-            process.descendants().forEach(ProcessHandle::destroyForcibly);
-            process.destroyForcibly();
-        }
-        String output = Files.readString(log);
+        var result = new SampleMavenBuild(coordinator.baseUrl(), identity, trustStore, SampleMavenBuild.extensionClasspath())
+                .run(project, projectKey, Stream.concat(Stream.of("-Dsample.runs=" + runs), Stream.of(arguments)).toList());
         var session = coordinator.store().listSessions(1).getFirst();
-        return new Build(process.exitValue(), output, session, coordinator.store().listTestExecutions(session.sessionId()),
+        return new Build(result.exitCode(), result.log(), session, coordinator.store().listTestExecutions(session.sessionId()),
                 coordinator.store().listTestHistory(1000).stream()
                         .filter(test -> ("key:" + projectKey).equals(test.projectScope())).toList());
-    }
-
-    /** The extension as this build compiled it, with the libraries Maven would resolve for it. */
-    private static String extensionClasspath() {
-        return Stream.concat(
-                        Stream.of(TestDistributionLifecycleParticipant.class, org.junit.platform.launcher.Launcher.class,
-                                org.junit.platform.engine.TestEngine.class, org.junit.platform.commons.JUnitException.class,
-                                org.opentest4j.TestAbortedException.class)
-                                .map(type -> type.getProtectionDomain().getCodeSource().getLocation())
-                                .map(MavenRerunFailingTestsIT::toPath),
-                        TestDistributionLifecycleParticipant.resolveInterceptorClasspathJars().stream())
-                .distinct().map(Path::toString).collect(Collectors.joining(java.io.File.pathSeparator));
-    }
-
-    private static Path toPath(URL location) {
-        try {
-            return Path.of(location.toURI());
-        } catch (java.net.URISyntaxException e) {
-            throw new IllegalStateException(e);
-        }
-    }
-
-    /** Maven uses the trust store for its repositories too, so it keeps the public CAs. */
-    private static Path trustCoordinatorAndPublicCas(Path target) throws Exception {
-        AuthenticatedTestCluster.writeTrustStore(target);
-        char[] password = "changeit".toCharArray();
-        KeyStore trust = KeyStore.getInstance(target.toFile(), password);
-        KeyStore publicCas = KeyStore.getInstance(
-                Path.of(System.getProperty("java.home"), "lib", "security", "cacerts").toFile(), password);
-        for (String alias : java.util.Collections.list(publicCas.aliases())) {
-            trust.setCertificateEntry(alias, publicCas.getCertificate(alias));
-        }
-        try (var out = Files.newOutputStream(target)) {
-            trust.store(out, password);
-        }
-        return target;
     }
 }
