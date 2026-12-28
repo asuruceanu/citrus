@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 
 import org.citrusframework.distribution.testsupport.PostgresTestDatabase;
 import org.citrusframework.distribution.cache.ClasspathPackager;
@@ -41,10 +42,12 @@ import org.citrusframework.distribution.model.ArtifactRef;
 import org.citrusframework.distribution.model.BuildSessionResponse;
 import org.citrusframework.distribution.model.CreateSessionRequest;
 import org.citrusframework.distribution.model.HistoricalUsageResponse;
+import org.citrusframework.distribution.model.PartitionPolicy;
 import org.citrusframework.distribution.model.PartitionState;
 import org.citrusframework.distribution.model.PoolUsageSeries;
 import org.citrusframework.distribution.model.RegistrationKeyRecord;
 import org.citrusframework.distribution.model.SessionDetailResponse;
+import org.citrusframework.distribution.model.RunnerBundle;
 import org.citrusframework.distribution.model.SubmitWorkRequest;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
 import org.citrusframework.distribution.model.WorkUnitSpec;
@@ -211,18 +214,20 @@ class AgentPoolLifecycleIT {
                 Class.forName("org.junit.jupiter.engine.JupiterTestEngine"))) {
             var artifact = ClasspathPackager.packagePath(Path.of(anchor.getProtectionDomain()
                     .getCodeSource().getLocation().toURI()));
-            var upload = AuthenticatedTestCluster.stage(AuthenticatedTestCluster.forUri(URI.create(baseUrl)).stagingCache(),
-                    artifact.ref().sha256(), artifact.bytes());
-            assertThat(upload.statusCode()).isEqualTo(201);
+            upload(artifact);
             classpath.add(artifact.ref());
+        }
+        var runner = SuppliedRunner.create();
+        for (var file : runner.files()) {
+            upload(file);
         }
 
         Path release = tempDir.resolve("release");
-        String first = submit(classpath, release, "first");
+        String first = submit(classpath, runner.bundle(), release, "first");
         String second;
         try {
             awaitRunning(first, HIGH_WORKER, "first");
-            second = submit(classpath, release, "second");
+            second = submit(classpath, runner.bundle(), release, "second");
             awaitRunning(second, LOW_WORKER, "second");
             await(() -> {
                 var usage = get("/usage?window=1h&filter=docker", HistoricalUsageResponse.class);
@@ -246,15 +251,22 @@ class AgentPoolLifecycleIT {
         }
     }
 
-    private String submit(List<ArtifactRef> classpath, Path release, String label) throws Exception {
+    private void upload(ClasspathPackager.PackagedArtifact artifact) throws Exception {
+        var upload = AuthenticatedTestCluster.stage(AuthenticatedTestCluster.forUri(URI.create(baseUrl)).stagingCache(),
+                artifact.ref().sha256(), artifact.bytes());
+        assertThat(upload.statusCode()).isEqualTo(201);
+    }
+
+    private String submit(List<ArtifactRef> classpath, RunnerBundle runner, Path release, String label) throws Exception {
         var created = request("POST", "/sessions", new CreateSessionRequest("pool-it", "main", null, List.of(), 1, 0), 201);
         String session = "/sessions/" + DistributionJson.fromJson(created, BuildSessionResponse.class).sessionId();
         String fixture = BlockingFixture.class.getName();
         var unit = new WorkUnitSpec(fixture + "#hold", fixture, "hold", null, DOCKER, 500L);
-        AuthenticatedTestCluster.declare(api(session+"/cache").toString(),classpath.stream().map(ArtifactRef::sha256).toList());
+        AuthenticatedTestCluster.declare(api(session+"/cache").toString(),Stream.concat(classpath.stream(), runner.all().stream())
+                .map(ArtifactRef::sha256).toList());
         request("POST", session + "/work", new SubmitWorkRequest(label, "pool-it", classpath,
                 Map.of("pool.it.release", release.toString(), "pool.it.started", tempDir.resolve(label).toString()),
-                List.of(unit), 0, 1), 200);
+                List.of(unit), 0, 1, List.of(), List.of(), false, PartitionPolicy.LPT, "", null, 0, runner), 200);
         return session;
     }
 

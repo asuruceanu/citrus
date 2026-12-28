@@ -59,6 +59,7 @@ import org.citrusframework.distribution.cache.BlobCacheDirectory;
 import org.citrusframework.distribution.cache.ClasspathPackager;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
+import org.citrusframework.distribution.config.RunnerContract;
 import org.citrusframework.distribution.workspace.WorkspaceLease;
 import org.citrusframework.distribution.model.ArtifactRef;
 import org.citrusframework.distribution.model.CreateSessionRequest;
@@ -184,11 +185,13 @@ class DistributedLauncherTest {
 
             String sessionId = cluster.createSession();
             // A sibling module on the same reactor session: two partitions whose test class the worker does not find.
+            RunnerBundle runner = uploadRunner(cluster.client, sessionId);
             cluster.client.submitWork(sessionId, new SubmitWorkRequest("sibling-1", "sibling", List.of(), Map.of(),
-                    List.of(unit(SiblingFailingFixture.class)), 0, 0));
+                    List.of(unit(SiblingFailingFixture.class)), 0, 0, List.of(), List.of(), false, PartitionPolicy.LPT,
+                    "", null, 0, runner));
             cluster.client.submitWork(sessionId, new SubmitWorkRequest("sibling-2", "sibling", List.of(), Map.of(),
                     List.of(new WorkUnitSpec("missing", "org.example.Missing", null, null, Map.of(), 0L)), 0, 0,
-                    List.of(), List.of("target/citrus-docs"), true, PartitionPolicy.LPT));
+                    List.of(), List.of("target/citrus-docs"), true, PartitionPolicy.LPT, "", null, 0, runner));
             // A succeeding sibling partition that writes a different file under the same output path.
             cluster.client.submitWork(sessionId, cluster.siblingWithOutputs(sessionId, SiblingOutputFixture.class));
 
@@ -606,7 +609,8 @@ class DistributedLauncherTest {
                 classpath.add(packaged.ref());
             }
             return new SubmitWorkRequest("sibling-3", "sibling", classpath, Map.of(), List.of(unit(fixture)), 0, 0,
-                    List.of(), List.of("target/citrus-docs"), true, PartitionPolicy.LPT);
+                    List.of(), List.of("target/citrus-docs"), true, PartitionPolicy.LPT, "", null, 0,
+                    uploadRunner(client, sessionId));
         }
 
         String createSession() throws Exception {
@@ -618,6 +622,24 @@ class DistributedLauncherTest {
             workers.forEach(DistributionWorkerClient::close);
             coordinator.close();
         }
+    }
+
+    /** The test runner of a build whose module has no libraries of its own. */
+    private static RunnerBundle uploadRunner(CoordinatorHttpClient client, String sessionId) throws Exception {
+        RunnerPackage runner = RunnerPackage.resolve(List.of(), DistributedLauncherTest.class.getClassLoader());
+        List<List<ArtifactRef>> uploaded = new ArrayList<>();
+        for (List<Path> files : List.of(runner.artifacts(), runner.libraries())) {
+            List<ArtifactRef> refs = new ArrayList<>();
+            for (Path file : files) {
+                ClasspathPackager.PackagedArtifact packaged = ClasspathPackager.packagePath(file);
+                if (!client.findMissingDigests(sessionId, List.of(packaged.ref().sha256())).isEmpty()) {
+                    client.uploadArtifact(sessionId, packaged);
+                }
+                refs.add(packaged.ref());
+            }
+            uploaded.add(refs);
+        }
+        return new RunnerBundle(RunnerContract.CURRENT, uploaded.getFirst(), uploaded.getLast());
     }
 
     @Test
@@ -2099,7 +2121,7 @@ class DistributedLauncherTest {
                 Set<String> partitions = Set.copyOf(client.submitWork(sessionId, new SubmitWorkRequest(
                         "warm-2", "default", classpath, Map.of(), List.of(unit(WarmCacheFixture.class)),
                         classpath.size() + 1, 0, workspace.inputArtifacts(), List.of(), true, PartitionPolicy.LPT,
-                        workspace.workingDirectory())).partitionIds());
+                        workspace.workingDirectory(), null, 0, uploadRunner(client, sessionId))).partitionIds());
 
                 List<String> testStatuses = new CopyOnWriteArrayList<>();
                 List<String> partitionStates = new CopyOnWriteArrayList<>();

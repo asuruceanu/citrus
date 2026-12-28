@@ -62,10 +62,10 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.junit.platform.engine.CancellationToken;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.citrusframework.distribution.worker.SuppliedRunner.execute;
 
 class CoordinatorBlobClientCacheTest {
 
@@ -344,17 +344,18 @@ class CoordinatorBlobClientCacheTest {
                 };
             });
             ForkedPartitionRunner runner = new ForkedPartitionRunner(config, cache, blobs);
-            PartitionAssignPayload assignment = new PartitionAssignPayload("p-" + UUID.randomUUID(), "s1", 1,
-                    classpath(packaged), Map.of(), List.of(unit(TrivialFixture.class, "passes")));
+            PartitionAssignPayload assignment = SuppliedRunner.assign(new PartitionAssignPayload("p-" + UUID.randomUUID(), "s1", 1,
+                    classpath(packaged), Map.of(), List.of(unit(TrivialFixture.class, "passes"))),
+                    SuppliedRunner.create().bundle());
 
-            PartitionExecutionResult failed = runner.execute(assignment, CancellationToken.create(), e -> { });
+            PartitionExecutionResult failed = execute(runner, assignment, new CancellationSignal(), e -> { });
             assertThat(failed.success()).isFalse();
             assertThat(failed.errorMessage()).contains("No space left on device");
             assertNothingStored(cache);
 
             diskFull.set(false);
             List<WorkerTestEventPayload> events = new ArrayList<>();
-            PartitionExecutionResult recovered = runner.execute(assignment, CancellationToken.create(), events::add);
+            PartitionExecutionResult recovered = execute(runner, assignment, new CancellationSignal(), events::add);
             assertThat(recovered.success()).as(recovered.errorMessage()).isTrue();
             assertThat(events).anySatisfy(e -> assertThat(e.status()).isEqualTo(TestOutcomeStatus.PASSED));
             assertThat(new BlobCacheDirectory(cache.rootDir()).resolveBlobPath(packaged.ref().sha256())).exists();
@@ -387,9 +388,10 @@ class CoordinatorBlobClientCacheTest {
              CoordinatorBlobClient blobs = new CoordinatorBlobClient(config, cache);
              ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
             ForkedPartitionRunner runner = new ForkedPartitionRunner(config, cache, blobs);
-            PartitionAssignPayload assignment = new PartitionAssignPayload("p-stall", "s1", 1,
-                    classpath(classes), Map.of(), List.of(unit(TrivialFixture.class, "passes")));
-            var execution = executor.submit(() -> runner.execute(assignment, CancellationToken.create(), e -> { }));
+            PartitionAssignPayload assignment = SuppliedRunner.assign(new PartitionAssignPayload("p-stall", "s1", 1,
+                    classpath(classes), Map.of(), List.of(unit(TrivialFixture.class, "passes"))),
+                    SuppliedRunner.create().bundle());
+            var execution = executor.submit(() -> execute(runner, assignment, new CancellationSignal(), e -> { }));
             try {
                 var failed = execution.get(5, TimeUnit.SECONDS);
                 assertThat(failed.success()).isFalse();
@@ -401,7 +403,7 @@ class CoordinatorBlobClientCacheTest {
             }
 
             serve(withJupiter(classes));
-            var recovered = runner.execute(assignment, CancellationToken.create(), e -> { });
+            var recovered = execute(runner, assignment, new CancellationSignal(), e -> { });
             assertThat(recovered.success()).as(recovered.errorMessage()).isTrue();
             assertThat(tmpFiles(cache)).isEmpty();
         }
@@ -507,15 +509,16 @@ class CoordinatorBlobClientCacheTest {
             assertNothingStored(cache);
 
             ForkedPartitionRunner runner = new ForkedPartitionRunner(config, cache, blobs);
-            PartitionAssignPayload assignment = new PartitionAssignPayload("p-enospc", "s1", 1,
-                    classpath(classes), Map.of(), List.of(unit(TrivialFixture.class, "passes")));
-            var failed = runner.execute(assignment, CancellationToken.create(), e -> { });
+            PartitionAssignPayload assignment = SuppliedRunner.assign(new PartitionAssignPayload("p-enospc", "s1", 1,
+                    classpath(classes), Map.of(), List.of(unit(TrivialFixture.class, "passes"))),
+                    SuppliedRunner.create().bundle());
+            var failed = execute(runner, assignment, new CancellationSignal(), e -> { });
             assertThat(failed.success()).isFalse();
             assertThat(failed.errorMessage()).contains("No space left on device");
             assertNothingStored(cache);
 
             blobs.tempFileOpener(Files::newOutputStream);
-            var recovered = runner.execute(assignment, CancellationToken.create(), e -> { });
+            var recovered = execute(runner, assignment, new CancellationSignal(), e -> { });
             assertThat(recovered.success()).as(recovered.errorMessage()).isTrue();
             assertThat(tmpFiles(cache)).isEmpty();
         }
@@ -549,12 +552,13 @@ class CoordinatorBlobClientCacheTest {
              CoordinatorBlobClient blobs = new CoordinatorBlobClient(config, cache)) {
             ForkedPartitionRunner runner = new ForkedPartitionRunner(config, cache, blobs);
             for (int run = 0; run < 2; run++) {
-                PartitionAssignPayload assignment = new PartitionAssignPayload("p-" + UUID.randomUUID(), "s1", 1,
-                        classpath(classes, jar), Map.of(), List.of(unit(JarResourceFixture.class, "readsJarResource")));
-                PartitionExecutionResult result = runner.execute(assignment, CancellationToken.create(), e -> { });
+                PartitionAssignPayload assignment = SuppliedRunner.assign(new PartitionAssignPayload("p-" + UUID.randomUUID(), "s1", 1,
+                        classpath(classes, jar), Map.of(), List.of(unit(JarResourceFixture.class, "readsJarResource"))),
+                    SuppliedRunner.create().bundle());
+                PartitionExecutionResult result = execute(runner, assignment, new CancellationSignal(), e -> { });
                 assertThat(result.success()).as(result.errorMessage()).isTrue();
             }
-            assertThat(blobGets).as("downloaded once").hasValue(4);
+            assertThat(blobGets).as("downloaded once").hasValue(4 + SuppliedRunner.create().files().size());
             assertThat(hashes).as("downloads are verified while stored, warm blobs are never re-hashed").hasValue(0);
         }
     }
@@ -571,10 +575,10 @@ class CoordinatorBlobClientCacheTest {
         AtomicLong usable = new AtomicLong(Long.MAX_VALUE);
         try (WorkerFileCache cache = WorkerFileCache.open(cacheDir, true, 1L, p -> usable.get(), Clock.systemUTC());
              CoordinatorBlobClient blobs = new CoordinatorBlobClient(config, cache)) {
-            PartitionAssignPayload assignment = new PartitionAssignPayload("p-" + UUID.randomUUID(), "s1", 1,
-                    classpath(classes, jar), Map.of(), List.of(unit(JarResourceFixture.class, "readsJarResource")));
-            PartitionExecutionResult result = new ForkedPartitionRunner(config, cache, blobs)
-                    .execute(assignment, CancellationToken.create(), e -> { });
+            PartitionAssignPayload assignment = SuppliedRunner.assign(new PartitionAssignPayload("p-" + UUID.randomUUID(), "s1", 1,
+                    classpath(classes, jar), Map.of(), List.of(unit(JarResourceFixture.class, "readsJarResource"))),
+                    SuppliedRunner.create().bundle());
+            PartitionExecutionResult result = execute(new ForkedPartitionRunner(config, cache, blobs), assignment, new CancellationSignal(), e -> { });
             assertThat(result.success()).as(result.errorMessage()).isTrue();
 
             Path jarBlob = new BlobCacheDirectory(cache.rootDir()).resolveBlobPath(jar.ref().sha256());
@@ -614,9 +618,11 @@ class CoordinatorBlobClientCacheTest {
         return all.toArray(ClasspathPackager.PackagedArtifact[]::new);
     }
 
-    private void serve(ClasspathPackager.PackagedArtifact... artifacts) {
+    /** Serves {@code artifacts} and the test runner. */
+    private void serve(ClasspathPackager.PackagedArtifact... artifacts) throws IOException {
         Map<String, byte[]> blobsBySha = new java.util.HashMap<>();
-        for (ClasspathPackager.PackagedArtifact artifact : artifacts) {
+        for (ClasspathPackager.PackagedArtifact artifact : Stream.concat(Stream.of(artifacts),
+                SuppliedRunner.create().files().stream()).toList()) {
             blobsBySha.put(artifact.ref().sha256(), artifact.bytes());
         }
         blobHandler = exchange -> {

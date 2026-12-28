@@ -34,6 +34,7 @@ import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.ForkedJvmOptions;
 import org.citrusframework.distribution.config.JacocoAgent;
 import org.citrusframework.distribution.config.QuarkusWorkspace;
+import org.citrusframework.distribution.config.RunnerContract;
 import org.citrusframework.distribution.scheduler.CapabilityMatcher;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -113,6 +114,7 @@ public final class DistributionWorkerConfig {
         caps.putIfAbsent(ForkedJvmOptions.CAPABILITY, "true");
         caps.putIfAbsent(ForkedJvmOptions.LAYOUT_CAPABILITY, "true");
         caps.putIfAbsent(JacocoAgent.CAPABILITY, "true");
+        RunnerContract.SUPPORTED.forEach(contract -> caps.putIfAbsent(RunnerContract.capability(contract), "true"));
         this.capabilities = hosted == null ? Collections.unmodifiableMap(caps)
                 : hostedCapabilities(builder.capabilities, executorOptions.memoryMb());
         this.heartbeatIntervalMs = builder.heartbeatIntervalMs;
@@ -149,6 +151,7 @@ public final class DistributionWorkerConfig {
         caps.put(ForkedJvmOptions.CAPABILITY, "true");
         caps.put(ForkedJvmOptions.LAYOUT_CAPABILITY, "true");
         caps.put(JacocoAgent.CAPABILITY, "true");
+        RunnerContract.SUPPORTED.forEach(contract -> caps.put(RunnerContract.capability(contract), "true"));
         List<String> ignored = new ArrayList<>();
         detectedAndDeclared.forEach((key, value) -> {
             if (HOSTED_DETECTED_KEYS.contains(key) || CapabilityMatcher.isWorkerReported(key)) {

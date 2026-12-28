@@ -27,12 +27,16 @@ import java.util.Map;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.RunnerContract;
 import org.citrusframework.distribution.model.PartitionAssignPayload;
+import org.citrusframework.distribution.model.WorkerTestEventPayload;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import tools.jackson.databind.node.ObjectNode;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Compares the worker with the recorded files of contract 1, which the runner's own tests read too. */
 class RunRequestFileTest {
@@ -67,6 +71,35 @@ class RunRequestFileTest {
                         new RunResult(true, null, 4, new RunResult.Timing(120L, 30L, 25L, 3L)),
                         new RunResult(false, "Test class not found: \"λ\"\nC:\\temp", 0,
                                 new RunResult.Timing(null, null, 0L, null)));
+    }
+
+    @Test
+    void forwardsTheRecordedEventsUnchanged() throws Exception {
+        List<String> events = recorded("event.txt").lines().map(line -> line.substring(RunnerContract.EVENT.length())).toList();
+        assertThat(events).isNotEmpty();
+        for (String event : events) {
+            var ids = DistributionJson.fromJson(event, WorkerTestEventPayload.class);
+            var assignment = new PartitionAssignPayload(ids.partitionId(), ids.sessionId(), ids.attempt(), List.of(), Map.of(), List.of());
+
+            var forwarded = TestEventMessage.parse(event, assignment);
+
+            assertThat(DistributionJson.mapper().readTree(DistributionJson.toJson(forwarded.fields())))
+                    .isEqualTo(DistributionJson.mapper().readTree(event));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "{\"partitionId\":\"other\",\"sessionId\":\"s\",\"attempt\":1,\"status\":\"PASSED\"}",
+            "{\"partitionId\":\"p\",\"sessionId\":\"other\",\"attempt\":1,\"status\":\"PASSED\"}",
+            "{\"partitionId\":\"p\",\"sessionId\":\"s\",\"attempt\":2,\"status\":\"PASSED\"}",
+            "{\"partitionId\":\"p\",\"sessionId\":\"s\",\"status\":\"PASSED\"}",
+            "{\"partitionId\":\"p\",\"sessionId\":\"s\",\"attempt\":1,\"status\":null}",
+            "{\"partitionId\":\"p\",\"sessionId\":\"s\",\"attempt\":1}",
+            "null"})
+    void refusesAnEventOfAnotherAttemptOrWithoutAStatus(String event) {
+        var assignment = new PartitionAssignPayload("p", "s", 1, List.of(), Map.of(), List.of());
+        assertThatThrownBy(() -> TestEventMessage.parse(event, assignment)).isInstanceOf(IOException.class);
     }
 
     private static String recorded(String name) throws IOException {

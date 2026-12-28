@@ -71,6 +71,7 @@ import org.citrusframework.distribution.model.PartitionPolicy;
 import org.citrusframework.distribution.model.PartitionState;
 import org.citrusframework.distribution.model.SessionDetailResponse;
 import org.citrusframework.distribution.model.SessionStatus;
+import org.citrusframework.distribution.model.RunnerBundle;
 import org.citrusframework.distribution.model.SubmitWorkRequest;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
 import org.citrusframework.distribution.model.WorkUnitSpec;
@@ -614,8 +615,8 @@ class DistributionWorkerClientTest {
                 var replayed = peer.nextMessage(WorkerWsMessage.TEST_EVENT);
                 assertThat(replayed.payload()).doesNotContainKey("output").containsEntry("errorMessage", "boom");
                 assertThat(worker.acceptsTestOutput()).isFalse();
-                assertThat(DistributionWorkerClient.forCoordinator(List.of(failed), false))
-                        .singleElement().satisfies(e -> assertThat(e.output()).isNull());
+                assertThat(DistributionWorkerClient.forCoordinator(List.of(new TestEventMessage(event)), false))
+                        .singleElement().satisfies(e -> assertThat(e.fields()).doesNotContainKey("output").containsEntry("errorMessage", "boom"));
 
                 socket.close((short) 1012, "upgrade");
                 var upgraded = peer.nextSocket();
@@ -625,8 +626,8 @@ class DistributionWorkerClientTest {
                 assertThat(worker.awaitRegistration(2, TimeUnit.SECONDS)).isTrue();
                 assertThat(peer.nextMessage(WorkerWsMessage.TEST_EVENT).payload()).containsKey("output");
                 assertThat(worker.acceptsTestOutput()).isTrue();
-                assertThat(DistributionWorkerClient.forCoordinator(List.of(failed), true))
-                        .singleElement().satisfies(e -> assertThat(e.output()).isEqualTo(output));
+                assertThat(DistributionWorkerClient.forCoordinator(List.of(new TestEventMessage(event)), true))
+                        .containsExactly(new TestEventMessage(event));
             }
         }
     }
@@ -651,8 +652,21 @@ class DistributionWorkerClientTest {
                 var register = peer.nextMessage(WorkerWsMessage.WORKER_REGISTER);
                 assertThat((Map<String, Object>) register.payload().get("capabilities"))
                         .containsEntry("docker", "true").containsEntry("team", "payments")
-                        .containsEntry("memoryMb", "6144").containsEntry("citrus-worker", "true");
+                        .containsEntry("memoryMb", "6144").containsEntry("citrus-worker", "true")
+                        .containsEntry("citrus.workspace.runner.v1", "true");
             }
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void registrationReportsTheRunnerContractsThatTheWorkerSupports() throws Exception {
+        try (var peer = new WorkerPeer(); var worker = new DistributionWorkerClient(peer.config(tempDir.resolve("cache")))) {
+            worker.start();
+            peer.nextSocket();
+            var register = peer.nextMessage(WorkerWsMessage.WORKER_REGISTER);
+            assertThat((Map<String, Object>) register.payload().get("capabilities"))
+                    .containsEntry("citrus.workspace.runner.v1", "true").doesNotContainKey("citrus.workspace.runner.v2");
         }
     }
 
@@ -729,6 +743,7 @@ class DistributionWorkerClientTest {
                 assertThat(worker.awaitRegistration(5, TimeUnit.SECONDS)).isTrue();
 
                 List<ArtifactRef> classpath = testClasspath(coordinator);
+                RunnerBundle runner = uploadRunner(coordinator);
 
                 HttpResponse<String> createResp = postJson(
                         coordinator.baseUrl() + "/api/v1/sessions",
@@ -751,7 +766,15 @@ class DistributionWorkerClientTest {
                         Map.of("sample.custom.prop", "hello-remote"),
                         List.of(unit),
                         0,
-                        1);
+                        1,
+                        List.of(),
+                        List.of(),
+                        false,
+                        PartitionPolicy.LPT,
+                        "",
+                        null,
+                        0,
+                        runner);
                 HttpResponse<String> submitResp = postJson(
                         coordinator.baseUrl() + "/api/v1/sessions/" + session.sessionId() + "/work",
                         "worker-secret",
@@ -764,8 +787,9 @@ class DistributionWorkerClientTest {
                 assertThat(detail.partitions().get(0).state()).isEqualTo(PartitionState.COMPLETED);
                 var timing = detail.partitions().getFirst().timing();
                 assertThat(timing).isNotNull();
-                assertThat(timing.downloadBytes()).isEqualTo(classpath.stream().mapToLong(ArtifactRef::sizeBytes).sum());
-                assertThat(timing.downloads()).isEqualTo(classpath.size());
+                assertThat(timing.downloadBytes()).isEqualTo(Stream.concat(classpath.stream(), runner.all().stream())
+                        .mapToLong(ArtifactRef::sizeBytes).sum());
+                assertThat(timing.downloads()).isEqualTo(classpath.size() + runner.all().size());
                 assertThat(timing.cacheHits()).isZero();
                 assertThat(timing.reusedJvm()).isFalse();
                 assertThat(timing.executorStartupMs()).isPositive();
@@ -833,6 +857,7 @@ class DistributionWorkerClientTest {
                 assertThat(workerBeta.awaitRegistration(5, TimeUnit.SECONDS)).isTrue();
 
                 List<ArtifactRef> classpath = testClasspath(coordinator);
+                RunnerBundle runner = uploadRunner(coordinator);
 
                 HttpResponse<String> createResp = postJson(
                         coordinator.baseUrl() + "/api/v1/sessions",
@@ -865,7 +890,15 @@ class DistributionWorkerClientTest {
                                 Map.of("custom.tenant.id", "alpha"),
                                 List.of(alphaUnit),
                                 0,
-                                1));
+                                1,
+                                List.of(),
+                                List.of(),
+                                false,
+                                PartitionPolicy.LPT,
+                                "",
+                                null,
+                                0,
+                                runner));
                 HttpResponse<String> submitBeta = postJson(
                         coordinator.baseUrl() + "/api/v1/sessions/" + session.sessionId() + "/work",
                         "worker-secret",
@@ -876,7 +909,15 @@ class DistributionWorkerClientTest {
                                 Map.of("custom.tenant.id", "beta"),
                                 List.of(betaUnit),
                                 1,
-                                0));
+                                0,
+                                List.of(),
+                                List.of(),
+                                false,
+                                PartitionPolicy.LPT,
+                                "",
+                                null,
+                                0,
+                                runner));
                 assertThat(submitAlpha.statusCode()).isEqualTo(200);
                 assertThat(submitBeta.statusCode()).isEqualTo(200);
 
@@ -940,6 +981,7 @@ class DistributionWorkerClientTest {
              var executor = Executors.newVirtualThreadPerTaskExecutor()) {
             Path sharedCache = tempDir.resolve("shared-worker-cache");
             List<ArtifactRef> classpath = testClasspath(coordinator);
+            RunnerBundle runner = uploadRunner(coordinator);
             Path started = tempDir.resolve("shared.started");
             Path release = tempDir.resolve("shared.release");
             WorkUnitSpec blockedUnit = unit(BlockingPartitionFixture.class, "shouldWaitOnWorker");
@@ -954,7 +996,7 @@ class DistributionWorkerClientTest {
                     try {
                         awaitFile(started);
                         assertThat(partition.isDone()).isFalse();
-                        assertThat(worker1.blobClient().downloadRequests()).isEqualTo(classpath.size());
+                        assertThat(worker1.blobClient().downloadRequests()).isEqualTo(classpath.size() + runner.all().size());
                         assertThatThrownBy(worker2::start)
                                 .isInstanceOf(IllegalStateException.class)
                                 .hasMessageContaining("--cache-dir");
@@ -982,8 +1024,8 @@ class DistributionWorkerClientTest {
         byte[] expected = new byte[1024];
         ArtifactRef artifact = new ArtifactRef("stalled.jar", ClasspathPackager.sha256Hex(expected),
                 ArtifactKind.REGULAR_FILE, expected.length);
-        PartitionAssignPayload assignment = new PartitionAssignPayload("stalled-partition", "s1", 1,
-                List.of(artifact), Map.of(), List.of(unit(SampleRemoteTest.class, "shouldPassOnWorker")));
+        PartitionAssignPayload assignment = SuppliedRunner.assign(new PartitionAssignPayload("stalled-partition", "s1", 1,
+                List.of(artifact), Map.of(), List.of(unit(SampleRemoteTest.class, "shouldPassOnWorker"))), SuppliedRunner.NO_FILES);
         @SuppressWarnings("unchecked")
         Map<String, Object> payload = DistributionJson.convert(assignment, Map.class);
         String assignmentMessage = DistributionJson.toJson(new WorkerWsMessage(WorkerWsMessage.PARTITION_ASSIGN, payload));
@@ -1162,6 +1204,14 @@ class DistributionWorkerClientTest {
                 upload(coordinator, packageClassesOf(Class.forName("org.junit.jupiter.engine.JupiterTestEngine"))).ref());
     }
 
+    private RunnerBundle uploadRunner(DistributionCoordinatorServer coordinator) throws Exception {
+        SuppliedRunner runner = SuppliedRunner.create();
+        for (ClasspathPackager.PackagedArtifact file : runner.files()) {
+            upload(coordinator, file);
+        }
+        return runner.bundle();
+    }
+
     private static ClasspathPackager.PackagedArtifact packageClassesOf(Class<?> anchor) throws Exception {
         return ClasspathPackager.packagePath(Paths.get(anchor.getProtectionDomain().getCodeSource().getLocation().toURI()));
     }
@@ -1192,7 +1242,7 @@ class DistributionWorkerClientTest {
         HttpResponse<String> submit = postJson(coordinator.baseUrl() + "/api/v1/sessions/" + session.sessionId() + "/work",
                 "worker-secret", new SubmitWorkRequest("sub-" + System.nanoTime(), "cache-module", classpath, properties,
                         List.of(unit), 0, classpath.size(), inputs, outputs, !inputs.isEmpty() || !outputs.isEmpty(),
-                        PartitionPolicy.LPT));
+                        PartitionPolicy.LPT, "", null, 0, uploadRunner(coordinator)));
         assertThat(submit.statusCode()).isEqualTo(200);
         long deadline = System.currentTimeMillis() + 60_000L;
         while (System.currentTimeMillis() < deadline) {
@@ -1269,6 +1319,7 @@ class DistributionWorkerClientTest {
         if (payload instanceof SubmitWorkRequest work) {
             var digests = new java.util.ArrayList<String>();
             work.classpathArtifacts().forEach(artifact -> digests.add(artifact.sha256()));
+            work.runner().all().forEach(artifact -> digests.add(artifact.sha256()));
             work.inputArtifacts().forEach(input -> digests.add(input.artifact().sha256()));
             AuthenticatedTestCluster.declare(url.substring(0,url.lastIndexOf('/'))+"/cache",digests);
         }

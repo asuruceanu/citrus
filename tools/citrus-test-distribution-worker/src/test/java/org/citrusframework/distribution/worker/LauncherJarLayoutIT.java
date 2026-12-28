@@ -19,27 +19,23 @@ package org.citrusframework.distribution.worker;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.jar.Attributes;
 import java.util.jar.JarFile;
 import java.util.stream.Stream;
 
-import org.citrusframework.distribution.config.RunnerContract;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * Checks the packaged layout after {@code package}: {@code target/<artifactId>.jar} is a thin launcher whose manifest
- * points to {@code lib/}. The test runner is a {@code lib/} jar without a {@code Class-Path}, so partition JVMs that put
- * that jar on their classpath do not also get every worker library.
+ * points to {@code lib/}.
  */
 class LauncherJarLayoutIT {
 
     private static final String ARTIFACT_ID = "citrus-test-distribution-worker";
-    private static final String RUNNER_MAIN = RunnerContract.MAIN_CLASS.replace('.', '/') + ".class";
 
     private final Path target = Path.of(System.getProperty("basedir", ".")).resolve("target");
 
@@ -60,21 +56,20 @@ class LauncherJarLayoutIT {
         }
     }
 
+    /** Both come from the build, so a copy here could only hide that a build sent none. */
     @Test
-    void runnerJarHasNoClassPath() throws IOException {
-        List<Path> withRunner = new ArrayList<>();
+    void libHoldsNeitherJUnitNorTheTestRunner() throws IOException {
+        List<Path> jars;
         try (Stream<Path> libs = Files.list(target.resolve("lib"))) {
-            for (Path lib : libs.filter(path -> path.toString().endsWith(".jar")).toList()) {
-                try (JarFile jar = new JarFile(lib.toFile())) {
-                    if (jar.getEntry(RUNNER_MAIN) != null) {
-                        withRunner.add(lib);
-                        assertThat(jar.getManifest().getMainAttributes().getValue(Attributes.Name.CLASS_PATH))
-                                .as("Class-Path of %s", lib).isNull();
-                    }
-                }
+            jars = libs.filter(path -> path.toString().endsWith(".jar")).toList();
+        }
+        assertThat(jars).isNotEmpty();
+        for (Path lib : jars) {
+            try (JarFile jar = new JarFile(lib.toFile())) {
+                assertThat(jar.stream().map(entry -> entry.getName())).as(lib.toString())
+                        .noneMatch(name -> name.startsWith("org/junit/")
+                                || name.startsWith("org/citrusframework/distribution/runner/"));
             }
         }
-        assertThat(withRunner).singleElement().satisfies(path ->
-                assertThat(path.getFileName().toString()).startsWith("citrus-test-distribution-runner-"));
     }
 }

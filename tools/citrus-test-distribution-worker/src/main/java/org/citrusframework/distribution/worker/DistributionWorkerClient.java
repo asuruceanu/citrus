@@ -48,9 +48,7 @@ import org.citrusframework.distribution.model.WorkerHeartbeatPayload;
 import org.citrusframework.distribution.model.WorkerRegisterPayload;
 import org.citrusframework.distribution.model.WorkerRejectedPayload;
 import org.citrusframework.distribution.model.WorkerRenewPayload;
-import org.citrusframework.distribution.model.WorkerTestEventPayload;
 import org.citrusframework.distribution.model.WorkerWsMessage;
-import org.junit.platform.engine.CancellationToken;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -540,23 +538,21 @@ public final class DistributionWorkerClient implements AutoCloseable {
      * The events as the coordinator may receive them: without captured output for one that did not advertise
      * {@link WorkerWsMessage#TEST_OUTPUT}, whose WebSocket frame limit a failed test's output could exceed.
      */
-    static List<WorkerTestEventPayload> forCoordinator(List<WorkerTestEventPayload> events, boolean outputAccepted) {
+    static List<TestEventMessage> forCoordinator(List<TestEventMessage> events, boolean outputAccepted) {
         return outputAccepted ? events
-                : events.stream().map(event -> event.output() == null ? event : event.withoutOutput()).toList();
+                : events.stream().map(TestEventMessage::withoutOutput).toList();
     }
 
-    private void sendTestEvent(WorkerTestEventPayload event) {
-        @SuppressWarnings("unchecked")
-        Map<String, Object> data = DistributionJson.convert(forCoordinator(List.of(event), supportsTestOutput).getFirst(),
-                Map.class);
-        sendDurable(WorkerWsMessage.TEST_EVENT, data);
+    private void sendTestEvent(TestEventMessage event) {
+        sendDurable(WorkerWsMessage.TEST_EVENT, forCoordinator(List.of(event), supportsTestOutput).getFirst().fields());
     }
 
-    private void sendTestEvents(List<WorkerTestEventPayload> events) {
+    private void sendTestEvents(List<TestEventMessage> events) {
         if (events.size() == 1) {
             sendTestEvent(events.getFirst());
         } else {
-            sendDurable(WorkerWsMessage.TEST_EVENTS, Map.of("events", forCoordinator(events, supportsTestOutput)));
+            sendDurable(WorkerWsMessage.TEST_EVENTS, Map.of("events",
+                    forCoordinator(events, supportsTestOutput).stream().map(TestEventMessage::fields).toList()));
         }
     }
 
@@ -591,7 +587,8 @@ public final class DistributionWorkerClient implements AutoCloseable {
             case WorkerWsMessage.RESULT_ACK -> resultOutbox.acknowledge(
                     (String) message.payload().get(WorkerWsMessage.DELIVERY_ID));
             case WorkerWsMessage.PARTITION_ASSIGN -> {
-                PartitionAssignPayload assign = DistributionJson.convert(message.payload(), PartitionAssignPayload.class);
+                WorkerAssignment work = WorkerAssignment.from(message.payload());
+                PartitionAssignPayload assign = work.payload();
                 if (closed.get()) {
                     return;
                 }
@@ -603,7 +600,7 @@ public final class DistributionWorkerClient implements AutoCloseable {
                     return;
                 }
                 ActiveAssignmentTracker.Assignment assignment = assignments.start(assign.partitionId(), assign.attempt());
-                CancellationToken token = assignment.token();
+                CancellationSignal cancellation = assignment.cancellation();
                 PartitionRunner runner = hostedRunner != null ? hostedRunner : forkedRunner;
                 if (runner == null) {
                     LOG.warn("Worker {} rejects partition {}: not started", config.workerId(), assign.partitionId());
@@ -619,9 +616,9 @@ public final class DistributionWorkerClient implements AutoCloseable {
                                 "sessionId", assign.sessionId(),
                                 "attempt", assign.attempt()));
                         var timing = new WorkerAttemptTiming();
-                        PartitionExecutionResult result = token.isCancellationRequested()
+                        PartitionExecutionResult result = cancellation.isCancellationRequested()
                                 ? new PartitionExecutionResult(false, "Partition cancelled before it started")
-                                : runner.execute(assign, token, supportsEventBatches
+                                : runner.execute(work, cancellation, supportsEventBatches
                                     ? (ForkedPartitionRunner.BatchSink) this::sendTestEvents : this::sendTestEvent, timing);
                         PartitionCompletedPayload completed = new PartitionCompletedPayload(assign.partitionId(),
                                 assign.sessionId(), assign.attempt(), result.success(), result.errorMessage(),

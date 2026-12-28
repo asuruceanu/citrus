@@ -27,13 +27,13 @@ class ActiveAssignmentTrackerTest {
         ActiveAssignmentTracker tracker = new ActiveAssignmentTracker();
         ActiveAssignmentTracker.Assignment first = tracker.start("p1", 1);
         assertThat(tracker.cancel("p1", 1)).isTrue();
-        assertThat(first.token().isCancellationRequested()).isTrue();
+        assertThat(first.cancellation().isCancellationRequested()).isTrue();
 
         ActiveAssignmentTracker.Assignment second = tracker.start("p1", 2);
         tracker.finish(first);
 
         assertThat(tracker.activePartitionId()).as("retry stays active, so heartbeats keep naming it").isEqualTo("p1");
-        assertThat(second.token().isCancellationRequested()).isFalse();
+        assertThat(second.cancellation().isCancellationRequested()).isFalse();
 
         tracker.finish(second);
         assertThat(tracker.activePartitionId()).isNull();
@@ -46,10 +46,10 @@ class ActiveAssignmentTrackerTest {
 
         assertThat(tracker.cancel("p2", 2)).isFalse();
         assertThat(tracker.cancel("p1", 1)).isFalse();
-        assertThat(active.token().isCancellationRequested()).isFalse();
+        assertThat(active.cancellation().isCancellationRequested()).isFalse();
 
         assertThat(tracker.cancel(null, 0)).as("legacy cancel without ids cancels the active attempt").isTrue();
-        assertThat(active.token().isCancellationRequested()).isTrue();
+        assertThat(active.cancellation().isCancellationRequested()).isTrue();
         assertThat(new ActiveAssignmentTracker().cancel("p1", 1)).isFalse();
     }
 
