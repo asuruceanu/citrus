@@ -68,6 +68,7 @@ import org.citrusframework.distribution.model.PartitionPolicy;
 import org.citrusframework.distribution.model.PartitionState;
 import org.citrusframework.distribution.model.RegistrationKeyRecord;
 import org.citrusframework.distribution.model.ReportLocalTestsRequest;
+import org.citrusframework.distribution.model.RunnerBundle;
 import org.citrusframework.distribution.model.SessionDetailResponse;
 import org.citrusframework.distribution.model.SessionStatus;
 import org.citrusframework.distribution.model.SubmitWorkRequest;
@@ -1592,6 +1593,175 @@ class DistributionCoordinatorServerTest {
             assertThat(response.statusCode()).isEqualTo(400);
             assertThat(response.body()).contains("\"error\"").contains("os");
         }
+    }
+
+    @Test
+    void submissionWithRunnerFileOfAnotherCallerIsRefused() throws Exception {
+        try (var server = new DistributionCoordinatorServer(blobConfig(tempDir.resolve("runner-staging-cache"), "runner-staging"))) {
+            AuthenticatedTestCluster.start(server);
+            String caller = AuthenticatedTestCluster.forUri(URI.create(server.baseUrl())).bearer;
+            String otherCaller = anotherCaller(server);
+            byte[] content = randomBytes(64);
+            ArtifactRef file = jar("runner.jar", content);
+            stage(server, otherCaller, createSession(server, otherCaller), content);
+            String sessionId = createSession(server, caller);
+
+            HttpResponse<String> classpath = submit(server, caller, sessionId, work("classpath", List.of(file), null));
+            HttpResponse<String> artifact = submit(server, caller, sessionId,
+                    work("artifact", List.of(), new RunnerBundle(1, List.of(file), List.of())));
+            HttpResponse<String> library = submit(server, caller, sessionId,
+                    work("library", List.of(), new RunnerBundle(1, List.of(), List.of(file))));
+
+            assertThat(classpath.statusCode()).as(classpath.body()).isEqualTo(409);
+            assertThat(artifact.statusCode()).as(artifact.body()).isEqualTo(classpath.statusCode());
+            assertThat(library.statusCode()).as(library.body()).isEqualTo(classpath.statusCode());
+            assertThat(server.store().listPartitions(sessionId)).isEmpty();
+
+            stage(server, caller, sessionId, content);
+            HttpResponse<String> staged = submit(server, caller, sessionId,
+                    work("staged", List.of(), new RunnerBundle(1, List.of(file), List.of(file))));
+            assertThat(staged.statusCode()).as(staged.body()).isEqualTo(200);
+        }
+    }
+
+    @Test
+    void submissionWithARunnerThatOmitsItsFileListsIsAccepted() throws Exception {
+        try (var server = new DistributionCoordinatorServer(blobConfig(tempDir.resolve("runner-lists-cache"), "runner-lists"))) {
+            AuthenticatedTestCluster.start(server);
+            String caller = AuthenticatedTestCluster.forUri(URI.create(server.baseUrl())).bearer;
+            Map<String, Object> request = new java.util.HashMap<>(DistributionJson.fromJson(
+                    DistributionJson.toJson(work("no-lists", List.of(), null)), JSON_OBJECT));
+            request.put("runner", Map.of("contract", 1));
+
+            HttpResponse<String> response = submit(server, caller, createSession(server, caller), request);
+
+            assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+        }
+    }
+
+    @Test
+    void workerMayDownloadTheRunnerOfItsPartitionOnly() throws Exception {
+        try (var server = new DistributionCoordinatorServer(blobConfig(tempDir.resolve("runner-download-cache"), "runner-download"))) {
+            AuthenticatedTestCluster.start(server);
+            String caller = AuthenticatedTestCluster.forUri(URI.create(server.baseUrl())).bearer;
+            byte[] ownArtifact = randomBytes(64);
+            byte[] ownLibrary = randomBytes(65);
+            byte[] otherArtifact = randomBytes(66);
+            byte[] otherLibrary = randomBytes(67);
+
+            WsCollector own = new WsCollector();
+            WebSocket ownSocket = connectWorker(server.wsUrl(), own, new WorkerRegisterPayload("runner-own", "host", Map.of()));
+            String ownCredential = (String) own.nextMessage().payload().get("connectionCredential");
+            submitWithRunner(server, caller, ownArtifact, ownLibrary);
+            PartitionAssignPayload assignment = nextAssignment(own);
+
+            WsCollector other = new WsCollector();
+            connectWorker(server.wsUrl(), other, new WorkerRegisterPayload("runner-other", "host", Map.of()));
+            String otherCredential = (String) other.nextMessage().payload().get("connectionCredential");
+            submitWithRunner(server, caller, otherArtifact, otherLibrary);
+            nextAssignment(other);
+
+            for (byte[] content : List.of(ownArtifact, ownLibrary)) {
+                HttpResponse<byte[]> allowed = download(server, ownCredential, content);
+                assertThat(allowed.statusCode()).isEqualTo(200);
+                assertThat(allowed.body()).isEqualTo(content);
+                assertThat(download(server, otherCredential, content).statusCode()).isEqualTo(403);
+            }
+            for (byte[] content : List.of(otherArtifact, otherLibrary)) {
+                assertThat(download(server, otherCredential, content).statusCode()).isEqualTo(200);
+                assertThat(download(server, ownCredential, content).statusCode()).isEqualTo(403);
+            }
+
+            sendWs(ownSocket, WorkerWsMessage.PARTITION_COMPLETED, DistributionJson.fromJson(DistributionJson.toJson(
+                    new PartitionCompletedPayload(assignment.partitionId(), assignment.sessionId(), assignment.attempt(),
+                            true, null, List.of())), JSON_OBJECT));
+            awaitPartitionState(server, assignment.sessionId(), PartitionState.COMPLETED);
+            assertThat(download(server, ownCredential, ownArtifact).statusCode())
+                    .as("the worker no longer holds the partition").isEqualTo(403);
+        }
+    }
+
+    private void submitWithRunner(DistributionCoordinatorServer server, String bearer, byte[] artifact, byte[] library)
+            throws Exception {
+        String sessionId = createSession(server, bearer);
+        stage(server, bearer, sessionId, artifact);
+        stage(server, bearer, sessionId, library);
+        HttpResponse<String> response = submit(server, bearer, sessionId, work("runner", List.of(),
+                new RunnerBundle(1, List.of(jar("runner.jar", artifact)), List.of(jar("library.jar", library)))));
+        assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+    }
+
+    private static PartitionAssignPayload nextAssignment(WsCollector worker) throws InterruptedException {
+        WorkerWsMessage message = worker.nextMessage();
+        assertThat(message.type()).isEqualTo(WorkerWsMessage.PARTITION_ASSIGN);
+        return DistributionJson.convert(message.payload(), PartitionAssignPayload.class);
+    }
+
+    private static void awaitPartitionState(DistributionCoordinatorServer server, String sessionId, PartitionState state)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (server.store().listPartitions(sessionId).getLast().state() != state && System.nanoTime() < deadline) {
+            Thread.sleep(20);
+        }
+        assertThat(server.store().listPartitions(sessionId).getLast().state()).isEqualTo(state);
+    }
+
+    private HttpResponse<byte[]> download(DistributionCoordinatorServer server, String credential, byte[] content) throws Exception {
+        return httpClient.send(HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/cache/blobs/"
+                        + ClasspathPackager.sha256Hex(content))).header("Authorization", "Bearer " + credential).build(),
+                HttpResponse.BodyHandlers.ofByteArray());
+    }
+
+    private static ArtifactRef jar(String name, byte[] content) {
+        return new ArtifactRef(name, ClasspathPackager.sha256Hex(content), ArtifactKind.JAR, content.length);
+    }
+
+    private static SubmitWorkRequest work(String submissionId, List<ArtifactRef> classpath, RunnerBundle runner) {
+        return new SubmitWorkRequest(submissionId, "module", classpath, Map.of(),
+                List.of(new WorkUnitSpec("probe", "Probe", null, null, Map.of(), 1L)), 0, 0, List.of(), List.of(), false,
+                PartitionPolicy.LPT, "", null, 0, runner);
+    }
+
+    /** The access token of a second API credential, which owns its own sessions and staged files. */
+    private String anotherCaller(DistributionCoordinatorServer server) throws Exception {
+        var created = DistributionJson.mapper().readTree(postJson(server.baseUrl() + "/api/account/api-credentials",
+                Map.of("name", "Other build", "scopeMode", "INHERIT_USER")).body());
+        String basic = java.util.Base64.getEncoder().encodeToString((created.get("clientId").asString() + ":"
+                + created.get("clientSecret").asString()).getBytes(StandardCharsets.UTF_8));
+        HttpResponse<String> token = httpClient.send(HttpRequest.newBuilder(URI.create(server.baseUrl() + "/token"))
+                .header("Authorization", "Basic " + basic).header("Content-Type", "application/x-www-form-urlencoded")
+                .POST(HttpRequest.BodyPublishers.ofString("grant_type=client_credentials")).build(),
+                HttpResponse.BodyHandlers.ofString());
+        return DistributionJson.mapper().readTree(token.body()).get("access_token").asString();
+    }
+
+    private String createSession(DistributionCoordinatorServer server, String bearer) throws Exception {
+        HttpResponse<String> created = postAs(bearer, server.baseUrl() + "/api/v1/sessions",
+                new CreateSessionRequest("citrus", "main", "abc", List.of(), 1, 1));
+        assertThat(created.statusCode()).as(created.body()).isEqualTo(201);
+        return DistributionJson.fromJson(created.body(), BuildSessionResponse.class).sessionId();
+    }
+
+    private void stage(DistributionCoordinatorServer server, String bearer, String sessionId, byte[] content) throws Exception {
+        String cache = server.baseUrl() + "/api/v1/sessions/" + sessionId + "/cache";
+        String sha256 = ClasspathPackager.sha256Hex(content);
+        assertThat(postAs(bearer, cache + "/missing", new MissingDigestsRequest(List.of(sha256))).statusCode()).isEqualTo(200);
+        assertThat(httpClient.send(HttpRequest.newBuilder(URI.create(cache + "/blobs/" + sha256))
+                .header("Authorization", "Bearer " + bearer).PUT(HttpRequest.BodyPublishers.ofByteArray(content)).build(),
+                HttpResponse.BodyHandlers.discarding()).statusCode()).isBetween(200, 201);
+    }
+
+    private HttpResponse<String> submit(DistributionCoordinatorServer server, String bearer, String sessionId, Object work)
+            throws Exception {
+        return postAs(bearer, server.baseUrl() + "/api/v1/sessions/" + sessionId + "/work", work);
+    }
+
+    private HttpResponse<String> postAs(String bearer, String url, Object body) throws Exception {
+        return httpClient.send(HttpRequest.newBuilder(URI.create(url)).header("Authorization", "Bearer " + bearer)
+                .header("Content-Type", "application/json")
+                .header(ProtocolVersion.PROTOCOL_HEADER, Integer.toString(ProtocolVersion.CURRENT))
+                .POST(HttpRequest.BodyPublishers.ofString(DistributionJson.toJson(body))).build(),
+                HttpResponse.BodyHandlers.ofString());
     }
 
     @Test

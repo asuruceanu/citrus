@@ -60,6 +60,7 @@ import org.citrusframework.distribution.model.PoolDemand;
 import org.citrusframework.distribution.model.ReportLocalTestsRequest;
 import org.citrusframework.distribution.model.FailureOutput;
 import org.citrusframework.distribution.model.OutputChunk;
+import org.citrusframework.distribution.model.RunnerBundle;
 import org.citrusframework.distribution.model.TestLogRecord;
 import org.citrusframework.distribution.model.SessionStatus;
 import org.citrusframework.distribution.model.SessionSummary;
@@ -1312,6 +1313,45 @@ class SessionCoordinatorTest {
         submit(sessionId, "sub-plain", List.of(), List.of(), false, unit("plain.C"));
         assertThat(legacy.assignments()).singleElement()
                 .satisfies(a -> assertThat(a.workUnits()).extracting(WorkUnitSpec::key).containsExactly("plain.C"));
+    }
+
+    @Test
+    void assignmentCarriesTheSubmittedRunner() {
+        String sessionId = newSession(1);
+        Worker worker = register("conn-1", "worker-1", Map.of());
+        RunnerBundle runner = runnerBundle();
+
+        submitWithRunner(sessionId, runner);
+
+        assertThat(worker.lastAssignment().runner()).isEqualTo(runner);
+
+        Worker next = register("conn-2", "worker-2", Map.of());
+        submitWithRunner(newSession(1), null);
+        assertThat(next.lastAssignment().runner()).as("a build may send no runner").isNull();
+    }
+
+    @Test
+    void assignmentAfterACoordinatorRestartCarriesTheRunner() {
+        String sessionId = newSession(1);
+        register("conn-1", "worker-1", Map.of());
+        RunnerBundle runner = runnerBundle();
+        submitWithRunner(sessionId, runner);
+
+        restart();
+        Worker recovered = register("conn-2", "worker-1", Map.of());
+
+        assertThat(recovered.lastAssignment().attempt()).isEqualTo(2);
+        assertThat(recovered.lastAssignment().runner()).isEqualTo(runner);
+    }
+
+    private static RunnerBundle runnerBundle() {
+        return new RunnerBundle(1, List.of(new ArtifactRef("runner.jar", "a".repeat(64), ArtifactKind.JAR, 10L)),
+                List.of(new ArtifactRef("library.jar", "b".repeat(64), ArtifactKind.JAR, 20L)));
+    }
+
+    private void submitWithRunner(String sessionId, RunnerBundle runner) {
+        coordinator.submitWork(sessionId, new SubmitWorkRequest("sub-runner", "module", List.of(), Map.of(),
+                List.of(unit("runner.A")), 0, 0, List.of(), List.of(), false, PartitionPolicy.LPT, "", null, 0, runner));
     }
 
     @Test

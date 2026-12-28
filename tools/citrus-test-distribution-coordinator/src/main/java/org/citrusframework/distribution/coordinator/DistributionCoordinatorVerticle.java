@@ -652,6 +652,7 @@ public final class DistributionCoordinatorVerticle extends AbstractVerticle {
             var inputs = new ArrayList<String>();
             if (req.classpathArtifacts() != null) req.classpathArtifacts().forEach(ref -> inputs.add(ref.sha256()));
             req.inputArtifacts().forEach(file -> inputs.add(file.artifact().sha256()));
+            if (req.runner() != null) req.runner().all().forEach(ref -> inputs.add(ref.sha256()));
             return coordinator.submitWork(sessionId, req, () -> verifyOwner(ctx), () -> {
                 if (caller.machine()) {
                     access.staging.requireReady(caller.bearerHash(), sessionId, inputs, blobCache::contains);

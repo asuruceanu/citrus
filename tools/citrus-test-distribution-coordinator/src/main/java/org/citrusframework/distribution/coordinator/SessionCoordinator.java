@@ -66,6 +66,7 @@ import org.citrusframework.distribution.model.PartitionState;
 import org.citrusframework.distribution.model.PoolDemand;
 import org.citrusframework.distribution.model.RegistrationKeyRecord;
 import org.citrusframework.distribution.model.ReportLocalTestsRequest;
+import org.citrusframework.distribution.model.RunnerBundle;
 import org.citrusframework.distribution.model.SessionDetailResponse;
 import org.citrusframework.distribution.model.SessionStatus;
 import org.citrusframework.distribution.model.SessionSummary;
@@ -1898,8 +1899,7 @@ public final class SessionCoordinator {
                 if (method.equals("PUT") && transfer.equals(conn.outputAssignment) && conn.declaredOutputs.contains(digest)) {
                     return transfer;
                 }
-                if (method.equals("GET") && (partition.classpathArtifacts.stream().anyMatch(a -> digest.equals(a.sha256()))
-                        || partition.inputArtifacts.stream().anyMatch(a -> digest.equals(a.artifact().sha256())))) {
+                if (method.equals("GET") && partition.needsFile(digest)) {
                     return transfer;
                 }
             }
@@ -2738,7 +2738,7 @@ public final class SessionCoordinator {
                     pr.inputArtifacts,
                     pr.outputPaths,
                     pr.forkWorkspace,
-                    pr.workingDirectory, pr.moduleName
+                    pr.workingDirectory, pr.moduleName, pr.runner
             );
             @SuppressWarnings("unchecked")
             Map<String, Object> payloadMap = DistributionJson.convert(assignPayload, Map.class);
@@ -3396,6 +3396,8 @@ public final class SessionCoordinator {
         private final List<String> outputPaths;
         private final boolean forkWorkspace;
         private final String workingDirectory;
+        /** The build's test runner; {@code null} when the build sent none. */
+        private final RunnerBundle runner;
         private final int maxRetries;
         private int retriesUsed;
         private long lastProgressAt;
@@ -3422,7 +3424,15 @@ public final class SessionCoordinator {
             this.outputPaths = request.outputPaths();
             this.forkWorkspace = request.forkWorkspace();
             this.workingDirectory = request.workingDirectory();
+            this.runner = request.runner();
             this.maxRetries = maxRetries;
+        }
+
+        /** True for the files that the worker running this partition may download. */
+        private boolean needsFile(String digest) {
+            return classpathArtifacts.stream().anyMatch(a -> digest.equals(a.sha256()))
+                    || inputArtifacts.stream().anyMatch(a -> digest.equals(a.artifact().sha256()))
+                    || (runner != null && runner.all().stream().anyMatch(a -> digest.equals(a.sha256())));
         }
 
         private PartitionRecord buildRecord(String workerId,
