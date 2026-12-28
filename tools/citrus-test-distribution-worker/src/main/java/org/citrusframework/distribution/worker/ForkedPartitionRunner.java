@@ -221,9 +221,9 @@ final class ForkedPartitionRunner implements PartitionRunner {
     }
 
     @Override
-    public IsolatedPartitionRunner.PartitionExecutionResult execute(PartitionAssignPayload assignment,
-                                                                    CancellationToken cancellationToken,
-                                                                    Consumer<WorkerTestEventPayload> eventSink, WorkerAttemptTiming timing) {
+    public PartitionExecutionResult execute(PartitionAssignPayload assignment,
+                                            CancellationToken cancellationToken,
+                                            Consumer<WorkerTestEventPayload> eventSink, WorkerAttemptTiming timing) {
         if (jvmStopping || stopping || cancelled(cancellationToken)) {
             return cancelledResult();
         }
@@ -236,7 +236,7 @@ final class ForkedPartitionRunner implements PartitionRunner {
                     config.forkTempDir());
         } catch (RuntimeException e) {
             LOG.warn("Forked partition {} failed: cannot open the worker cache", assignment.partitionId(), e);
-            return new IsolatedPartitionRunner.PartitionExecutionResult(false,
+            return new PartitionExecutionResult(false,
                     e.getMessage() != null ? e.getMessage() : e.getClass().getName());
         }
         try (cache; CoordinatorBlobClient blobs = new CoordinatorBlobClient(config, cache)) {
@@ -248,11 +248,11 @@ final class ForkedPartitionRunner implements PartitionRunner {
      * Runs the partition. Classpath and input digests are pinned before the first download, output digests as they
      * are staged; all pins are held until the child's process tree is gone and the outputs are uploaded.
      */
-    private IsolatedPartitionRunner.PartitionExecutionResult execute(PartitionAssignPayload assignment,
-                                                                     CancellationToken cancellationToken,
-                                                                     Consumer<WorkerTestEventPayload> eventSink,
-                                                                     WorkerFileCache cache,
-                                                                     PartitionBlobs blobs, WorkerAttemptTiming timing) {
+    private PartitionExecutionResult execute(PartitionAssignPayload assignment,
+                                             CancellationToken cancellationToken,
+                                             Consumer<WorkerTestEventPayload> eventSink,
+                                             WorkerFileCache cache,
+                                             PartitionBlobs blobs, WorkerAttemptTiming timing) {
         ActiveFork fork = new ActiveFork();
         Lock startLock = JVM_FORK_START_FENCE.readLock();
         startLock.lock();
@@ -287,8 +287,8 @@ final class ForkedPartitionRunner implements PartitionRunner {
                 if (jvmStopping) {
                     return cancelledResult();
                 }
-                fork.workspace = cache.createWorkspace(true,
-                        IsolatedPartitionRunner.workspaceLeaseRequested(assignment.systemProperties()));
+                fork.workspace = cache.createWorkspace(
+                        PartitionWorkspaceProperties.workspaceLeaseRequested(assignment.systemProperties()));
                 fork.partitionRoot = fork.workspace.root();
                 fork.tmpDir = fork.workspace.childTmpDir();
                 workspace = Files.createDirectories(fork.partitionRoot.resolve("workspace"));
@@ -389,7 +389,7 @@ final class ForkedPartitionRunner implements PartitionRunner {
             new SecureRandom().nextBytes(secret);
             String token = HexFormat.of().formatHex(secret);
             Map<String, String> properties = new LinkedHashMap<>(
-                    IsolatedPartitionRunner.workspaceOverrides(assignment.systemProperties(), workspace));
+                    PartitionWorkspaceProperties.workspaceOverrides(assignment.systemProperties(), workspace));
             properties.remove(QuarkusWorkspace.PROPERTY);
             properties.remove(ForkedJvmOptions.LAYOUT_PROPERTY);
             String optionsJson = properties.remove(ForkedJvmOptions.PROPERTY);
@@ -408,7 +408,7 @@ final class ForkedPartitionRunner implements PartitionRunner {
                 properties.put(QuarkusWorkspace.MODEL_PROPERTY, quarkusModel.toString());
                 properties.put(QuarkusWorkspace.MODEL_FORMAT_PROPERTY, "json");
             }
-            IsolatedPartitionRunner.addWorkspaceLeaseTicket(properties, fork.workspace);
+            PartitionWorkspaceProperties.addWorkspaceLeaseTicket(properties, fork.workspace);
             properties.put(DistributionSettings.ROLE_PROPERTY, DistributionSettings.ROLE_WORKER);
             byte[] requestBytes = ForkAssignmentFile.encode(new ForkedPartitionMain.ForkRequest(assignment.partitionId(),
                     assignment.sessionId(), assignment.attempt(), token, properties, assignment.workUnits(),
@@ -465,7 +465,7 @@ final class ForkedPartitionRunner implements PartitionRunner {
                 String diagnostic = crashDiagnostic(fork);
                 fork.killAll();
                 // The crashed child's partial log still holds every test it flushed.
-                return new IsolatedPartitionRunner.PartitionExecutionResult(false, diagnostic, List.of(), preparation)
+                return new PartitionExecutionResult(false, diagnostic, List.of(), preparation)
                         .withTestOutput(uploadTestLog(blobs, assignment, testLog, testOutputAccepted.getAsBoolean()), captureState);
             }
             awaitExit(fork, POST_RESULT_EXIT_WAIT_MS);
@@ -473,7 +473,7 @@ final class ForkedPartitionRunner implements PartitionRunner {
             fork.killAll();
             ArtifactRef testLogs = uploadTestLog(blobs, assignment, testLog, testOutputAccepted.getAsBoolean());
             if (!summary.success()) {
-                return new IsolatedPartitionRunner.PartitionExecutionResult(false, summary.errorMessage(), List.of(), preparation)
+                return new PartitionExecutionResult(false, summary.errorMessage(), List.of(), preparation)
                         .withTestOutput(testLogs, captureState);
             }
 
@@ -491,14 +491,14 @@ final class ForkedPartitionRunner implements PartitionRunner {
             if (coverageOptions != null) {
                 uploadCoverage(blobs, assignment, workspace, testOutputAccepted.getAsBoolean()).ifPresent(outputs::add);
             }
-            return new IsolatedPartitionRunner.PartitionExecutionResult(true, null, outputs, preparation)
+            return new PartitionExecutionResult(true, null, outputs, preparation)
                     .withTestOutput(testLogs, captureState);
         } catch (Throwable t) {
             if (t instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
             }
             LOG.warn("Forked partition {} failed", assignment.partitionId(), t);
-            return new IsolatedPartitionRunner.PartitionExecutionResult(false,
+            return new PartitionExecutionResult(false,
                     t.getMessage() != null ? t.getMessage() : t.getClass().getName(), List.of(), preparation);
         } finally {
             try {
@@ -666,8 +666,8 @@ final class ForkedPartitionRunner implements PartitionRunner {
         return target;
     }
 
-    private static IsolatedPartitionRunner.PartitionExecutionResult cancelledResult() {
-        return new IsolatedPartitionRunner.PartitionExecutionResult(false, "Partition cancelled");
+    private static PartitionExecutionResult cancelledResult() {
+        return new PartitionExecutionResult(false, "Partition cancelled");
     }
 
     /**

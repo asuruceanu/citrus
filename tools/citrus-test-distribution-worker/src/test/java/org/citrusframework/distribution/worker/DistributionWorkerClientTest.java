@@ -26,7 +26,6 @@ import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.nio.file.attribute.FileTime;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -46,6 +45,14 @@ import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpServer;
 import io.vertx.core.http.ServerWebSocket;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.LoggerContext;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.LoggerConfig;
+import org.apache.logging.log4j.core.config.Property;
+import org.assertj.core.api.InstanceOfAssertFactories;
 import org.citrusframework.distribution.testsupport.PostgresTestDatabase;
 import org.citrusframework.distribution.coordinator.DistributionCoordinatorConfig;
 import org.citrusframework.distribution.coordinator.DistributionCoordinatorServer;
@@ -92,6 +99,9 @@ class DistributionWorkerClientTest {
         // These clients register with test coordinators, independently of the outer worker's pool identity.
         return new DistributionWorkerConfig.Builder(new Properties(), Map.of()).poolId("pool1").registrationKeyId("key1").registrationKey("test-key");
     }
+
+    private static final Map<String, String> REMOVED_SETTINGS = Map.of(DistributionSettings.WORKER_FORK_MODE_PROPERTY, "AUTO",
+            DistributionSettings.WORKER_CWD_CHECK_PROPERTY, "FAIL");
 
     @TempDir
     Path tempDir;
@@ -377,16 +387,19 @@ class DistributionWorkerClientTest {
              var executor = Executors.newVirtualThreadPerTaskExecutor();
              DistributionWorkerClient worker = new DistributionWorkerClient(
                      workerConfig("worker-drain", coordinator, tempDir.resolve("drain-cache")).build())) {
-            ClasspathPackager.PackagedArtifact packaged = upload(coordinator, packageClassesOf(DrainBlockingFixture.class));
+            List<ArtifactRef> classpath = testClasspath(coordinator);
+            Path started = tempDir.resolve("drain.started");
+            Path release = tempDir.resolve("drain.release");
             var drainRequested = new CompletableFuture<Void>();
             worker.onDrainRequested(() -> drainRequested.complete(null));
             worker.start();
             assertThat(worker.awaitRegistration(5, TimeUnit.SECONDS)).isTrue();
 
-            var partition = executor.submit(() -> runPartition(coordinator, List.of(packaged.ref()),
-                    unit(DrainBlockingFixture.class, "shouldWaitOnWorker"), List.of(), List.of()));
+            var partition = executor.submit(() -> runPartition(coordinator, classpath,
+                    Map.of("fixture.started", started.toString(), "fixture.release", release.toString()),
+                    unit(BlockingPartitionFixture.class, "shouldWaitOnWorker"), List.of(), List.of()));
             try {
-                assertThat(DrainBlockingFixture.STARTED.await(10, TimeUnit.SECONDS)).isTrue();
+                awaitFile(started);
                 HttpResponse<String> drain = httpClient.send(
                         AuthenticatedTestCluster.request(URI.create(coordinator.baseUrl() + "/api/v1/workers/worker-drain/drain"))
 
@@ -396,7 +409,7 @@ class DistributionWorkerClientTest {
                 drainRequested.get(5, TimeUnit.SECONDS);
                 assertThat(partition.isDone()).as("the running test is not cancelled").isFalse();
             } finally {
-                DrainBlockingFixture.RELEASE.countDown();
+                Files.createFile(release);
             }
             assertCompleted(partition.get(15, TimeUnit.SECONDS));
             worker.drain(5, TimeUnit.SECONDS);
@@ -408,15 +421,14 @@ class DistributionWorkerClientTest {
         var executor = Executors.newVirtualThreadPerTaskExecutor();
         DistributionCoordinatorServer coordinator = startCoordinator("worker_drain_lost_");
         try (DistributionWorkerClient worker = new DistributionWorkerClient(
-                workerConfig("worker-drain-lost", coordinator, tempDir.resolve("drain-lost-cache"))
-                        .forkMode(DistributionSettings.WorkerForkMode.ALWAYS).build())) {
-            ClasspathPackager.PackagedArtifact packaged = upload(coordinator, packageClassesOf(SleepingForkFixture.class));
+                workerConfig("worker-drain-lost", coordinator, tempDir.resolve("drain-lost-cache")).build())) {
+            List<ArtifactRef> classpath = testClasspath(coordinator);
             var drainRequested = new CompletableFuture<Void>();
             worker.onDrainRequested(() -> drainRequested.complete(null));
             worker.start();
             assertThat(worker.awaitRegistration(5, TimeUnit.SECONDS)).isTrue();
 
-            executor.submit(() -> runPartition(coordinator, List.of(packaged.ref()),
+            executor.submit(() -> runPartition(coordinator, classpath,
                     unit(SleepingForkFixture.class, "shouldSleepForAMinute"), List.of(), List.of()));
             awaitWorkerState(coordinator, "worker-drain-lost", "BUSY");
             // Give the forked JVM time to start its test.
@@ -465,21 +477,110 @@ class DistributionWorkerClientTest {
         }
     }
 
-    public static class DrainBlockingFixture {
-        private static final CountDownLatch STARTED = new CountDownLatch(1);
-        private static final CountDownLatch RELEASE = new CountDownLatch(1);
-
+    /** Reports the process it runs in. */
+    public static class ProcessIdFixture {
         @Test
-        void shouldWaitOnWorker() throws Exception {
-            // The fixture runs in a child-first loader; use the host copy to share the test's latches.
-            ClassLoader.getSystemClassLoader().loadClass(getClass().getName()).getMethod("awaitRelease").invoke(null);
+        void writeProcessId() throws Exception {
+            Files.writeString(Path.of(System.getProperty("fixture.pid")), Long.toString(ProcessHandle.current().pid()));
         }
+    }
 
-        public static void awaitRelease() throws InterruptedException {
-            STARTED.countDown();
-            if (!RELEASE.await(15, TimeUnit.SECONDS)) {
-                throw new AssertionError("test did not release the partition");
+    public static class WorkingFolderFixture {
+        @Test
+        void writeIntoWorkingFolder() throws Exception {
+            Files.writeString(Path.of("written-by-a-test.txt"), "written by a test");
+        }
+    }
+
+    @Test
+    void workerConfiguredWithAutoRunsEveryPartitionInItsOwnProcess() throws Exception {
+        Path pid = tempDir.resolve("test.pid");
+        try (DistributionCoordinatorServer coordinator = startCoordinator("worker_auto_");
+             DistributionWorkerClient worker = new DistributionWorkerClient(connectedTo(coordinator, "worker-auto",
+                     tempDir.resolve("auto-cache"), builderWith(Map.of(DistributionSettings.WORKER_FORK_MODE_PROPERTY, "AUTO")))
+                     .build())) {
+            worker.start();
+            assertThat(worker.awaitRegistration(5, TimeUnit.SECONDS)).isTrue();
+
+            assertCompleted(runPartition(coordinator, testClasspath(coordinator), Map.of("fixture.pid", pid.toString()),
+                    unit(ProcessIdFixture.class, "writeProcessId"), List.of(), List.of()));
+        }
+        assertThat(Long.parseLong(Files.readString(pid))).isNotEqualTo(ProcessHandle.current().pid());
+    }
+
+    @Test
+    void writingIntoTheWorkingFolderPasses() throws Exception {
+        try (DistributionCoordinatorServer coordinator = startCoordinator("worker_cwd_");
+             DistributionWorkerClient worker = new DistributionWorkerClient(connectedTo(coordinator, "worker-cwd",
+                     tempDir.resolve("cwd-cache"), builderWith(REMOVED_SETTINGS)).build())) {
+            worker.start();
+            assertThat(worker.awaitRegistration(5, TimeUnit.SECONDS)).isTrue();
+
+            assertCompleted(runPartition(coordinator, testClasspath(coordinator), Map.of(),
+                    unit(WorkingFolderFixture.class, "writeIntoWorkingFolder"), List.of(), List.of()));
+        }
+        assertThat(Path.of("written-by-a-test.txt")).as("the worker's own folder stays clean").doesNotExist();
+    }
+
+    @Test
+    void workerWarnsOnceAboutRemovedSettings() {
+        assertThat(warningsOfAWorkerWith(REMOVED_SETTINGS)).singleElement(InstanceOfAssertFactories.STRING)
+                .contains(DistributionSettings.WORKER_FORK_MODE_PROPERTY, "AUTO", DistributionSettings.WORKER_CWD_CHECK_PROPERTY);
+        assertThat(warningsOfAWorkerWith(Map.of(DistributionSettings.WORKER_FORK_MODE_PROPERTY, "ALWAYS"))).isEmpty();
+    }
+
+    @Test
+    void unknownForkModeIsRefused() {
+        assertThatThrownBy(() -> builderWith(Map.of(DistributionSettings.WORKER_FORK_MODE_PROPERTY, "SOMETIMES")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(DistributionSettings.WORKER_FORK_MODE_PROPERTY).hasMessageContaining("SOMETIMES");
+    }
+
+    /** Warnings about worker settings while a worker with {@code settings} is configured and started. */
+    private List<String> warningsOfAWorkerWith(Map<String, String> settings) {
+        List<String> warnings = new java.util.concurrent.CopyOnWriteArrayList<>();
+        var appender = new AbstractAppender("removed-settings", null, null, true, Property.EMPTY_ARRAY) {
+            @Override
+            public void append(LogEvent event) {
+                String message = event.getMessage().getFormattedMessage();
+                if (event.getLevel() == Level.WARN && message.contains("citrus.test.distribution.worker.")) {
+                    warnings.add(message);
+                }
             }
+        };
+        appender.start();
+        LoggerContext context = (LoggerContext) LogManager.getContext(DistributionWorkerClient.class.getClassLoader(), false);
+        String name = DistributionWorkerClient.class.getPackageName();
+        LoggerConfig logger = new LoggerConfig(name, Level.WARN, false);
+        logger.addAppender(appender, Level.WARN, null);
+        context.getConfiguration().addLogger(name, logger);
+        context.updateLoggers();
+        try (var worker = new DistributionWorkerClient(builderWith(settings).poolId("pool1").registrationKeyId("key1")
+                .registrationKey("test-key").coordinatorUrl("https://127.0.0.1:9").cacheDir(tempDir.resolve("warn-cache")).build())) {
+            worker.start();
+        } finally {
+            context.getConfiguration().removeLogger(name);
+            context.updateLoggers();
+            appender.stop();
+        }
+        return warnings;
+    }
+
+    /** A builder that reads {@code settings} as the worker's system properties. */
+    private static DistributionWorkerConfig.Builder builderWith(Map<String, String> settings) {
+        Map<String, String> previous = new java.util.HashMap<>();
+        settings.keySet().forEach(name -> previous.put(name, System.getProperty(name)));
+        settings.forEach(System::setProperty);
+        try {
+            return new DistributionWorkerConfig.Builder(System.getProperties(), Map.of());
+        } finally {
+            previous.forEach((name, value) -> {
+                if (value == null) {
+                    System.clearProperty(name);
+                } else {
+                    System.setProperty(name, value);
+                }
+            });
         }
     }
 
@@ -620,7 +721,6 @@ class DistributionWorkerClientTest {
                     .registrationKey(AuthenticatedTestCluster.pool(coordinator, Map.of("zone","eu-central")).generatedKey().secretKey())
 
                     .cacheDir(tempDir.resolve("worker-cache"))
-                    .forkMode(DistributionSettings.WorkerForkMode.AUTO) // exercises the shared worker JVM
                     .addCapabilitiesCsv("zone=eu-central")
                     .build();
 
@@ -628,13 +728,7 @@ class DistributionWorkerClientTest {
                 worker.start();
                 assertThat(worker.awaitRegistration(5, TimeUnit.SECONDS)).isTrue();
 
-                // Package test-classes directory as DIRECTORY_ZIP and upload to coordinator cache
-                Path testClassesDir = Paths.get(SampleRemoteTest.class.getProtectionDomain().getCodeSource().getLocation().toURI());
-                ClasspathPackager.PackagedArtifact packaged = ClasspathPackager.packagePath(testClassesDir);
-
-                HttpResponse<String> uploadResp = AuthenticatedTestCluster.stage(
-                        AuthenticatedTestCluster.forUri(URI.create(coordinator.baseUrl())).stagingCache(),packaged.ref().sha256(),packaged.bytes());
-                assertThat(uploadResp.statusCode()).isEqualTo(201);
+                List<ArtifactRef> classpath = testClasspath(coordinator);
 
                 HttpResponse<String> createResp = postJson(
                         coordinator.baseUrl() + "/api/v1/sessions",
@@ -653,7 +747,7 @@ class DistributionWorkerClientTest {
                 SubmitWorkRequest submitReq = new SubmitWorkRequest(
                         "sub-worker-1",
                         "worker-test",
-                        List.of(packaged.ref()),
+                        classpath,
                         Map.of("sample.custom.prop", "hello-remote"),
                         List.of(unit),
                         0,
@@ -670,11 +764,11 @@ class DistributionWorkerClientTest {
                 assertThat(detail.partitions().get(0).state()).isEqualTo(PartitionState.COMPLETED);
                 var timing = detail.partitions().getFirst().timing();
                 assertThat(timing).isNotNull();
-                assertThat(timing.downloadBytes()).isEqualTo(packaged.bytes().length);
-                assertThat(timing.downloads()).isOne();
+                assertThat(timing.downloadBytes()).isEqualTo(classpath.stream().mapToLong(ArtifactRef::sizeBytes).sum());
+                assertThat(timing.downloads()).isEqualTo(classpath.size());
                 assertThat(timing.cacheHits()).isZero();
-                assertThat(timing.reusedJvm()).isTrue();
-                assertThat(timing.executorStartupMs()).isZero();
+                assertThat(timing.reusedJvm()).isFalse();
+                assertThat(timing.executorStartupMs()).isPositive();
                 assertThat(timing.junitStartupMs()).isNotNegative();
                 assertThat(timing.executionMs()).isEqualTo(timing.testSumMs());
                 assertThat(timing.reportingMs()).isNotNegative();
@@ -720,7 +814,6 @@ class DistributionWorkerClientTest {
                     .registrationKey(AuthenticatedTestCluster.pool(coordinator).generatedKey().secretKey())
 
                     .cacheDir(tempDir.resolve("worker-alpha-cache"))
-                    .forkMode(DistributionSettings.WorkerForkMode.AUTO) // exercises the shared worker JVM
                     .build();
             DistributionWorkerConfig betaConfig = testWorkerBuilder()
                     .workerId("worker-beta")
@@ -730,7 +823,6 @@ class DistributionWorkerClientTest {
                     .registrationKey(AuthenticatedTestCluster.pool(coordinator).generatedKey().secretKey())
 
                     .cacheDir(tempDir.resolve("worker-beta-cache"))
-                    .forkMode(DistributionSettings.WorkerForkMode.AUTO) // exercises the shared worker JVM
                     .build();
 
             try (DistributionWorkerClient workerAlpha = new DistributionWorkerClient(alphaConfig);
@@ -740,12 +832,7 @@ class DistributionWorkerClientTest {
                 assertThat(workerAlpha.awaitRegistration(5, TimeUnit.SECONDS)).isTrue();
                 assertThat(workerBeta.awaitRegistration(5, TimeUnit.SECONDS)).isTrue();
 
-                Path testClassesDir = Paths.get(AlphaTenantRemoteTest.class.getProtectionDomain().getCodeSource().getLocation().toURI());
-                ClasspathPackager.PackagedArtifact packaged = ClasspathPackager.packagePath(testClassesDir);
-
-                HttpResponse<String> uploadResp = AuthenticatedTestCluster.stage(
-                        AuthenticatedTestCluster.forUri(URI.create(coordinator.baseUrl())).stagingCache(),packaged.ref().sha256(),packaged.bytes());
-                assertThat(uploadResp.statusCode()).isEqualTo(201);
+                List<ArtifactRef> classpath = testClasspath(coordinator);
 
                 HttpResponse<String> createResp = postJson(
                         coordinator.baseUrl() + "/api/v1/sessions",
@@ -774,7 +861,7 @@ class DistributionWorkerClientTest {
                         new SubmitWorkRequest(
                                 "sub-alpha",
                                 "module-alpha",
-                                List.of(packaged.ref()),
+                                classpath,
                                 Map.of("custom.tenant.id", "alpha"),
                                 List.of(alphaUnit),
                                 0,
@@ -785,7 +872,7 @@ class DistributionWorkerClientTest {
                         new SubmitWorkRequest(
                                 "sub-beta",
                                 "module-beta",
-                                List.of(packaged.ref()),
+                                classpath,
                                 Map.of("custom.tenant.id", "beta"),
                                 List.of(betaUnit),
                                 1,
@@ -823,22 +910,28 @@ class DistributionWorkerClientTest {
         }
     }
 
+    /** Says that it runs and waits until it may finish, through files both processes see. */
     public static class BlockingPartitionFixture {
-        private static final CountDownLatch STARTED = new CountDownLatch(1);
-        private static final CountDownLatch RELEASE = new CountDownLatch(1);
-
         @Test
         void shouldWaitOnWorker() throws Exception {
-            // The fixture runs in a child-first loader; use the host copy to share the test's latches.
-            ClassLoader.getSystemClassLoader().loadClass(getClass().getName()).getMethod("awaitRelease").invoke(null);
-        }
-
-        public static void awaitRelease() throws InterruptedException {
-            STARTED.countDown();
-            if (!RELEASE.await(15, TimeUnit.SECONDS)) {
-                throw new AssertionError("test did not release the partition");
+            Files.createFile(Path.of(System.getProperty("fixture.started")));
+            Path release = Path.of(System.getProperty("fixture.release"));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+            while (!Files.exists(release)) {
+                if (System.nanoTime() >= deadline) {
+                    throw new AssertionError("test did not release the partition");
+                }
+                Thread.sleep(20);
             }
         }
+    }
+
+    private static void awaitFile(Path file) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+        while (!Files.exists(file) && System.nanoTime() < deadline) {
+            Thread.sleep(20);
+        }
+        assertThat(file).exists();
     }
 
     @Test
@@ -846,26 +939,29 @@ class DistributionWorkerClientTest {
         try (DistributionCoordinatorServer coordinator = startCoordinator("worker_shared_cache_");
              var executor = Executors.newVirtualThreadPerTaskExecutor()) {
             Path sharedCache = tempDir.resolve("shared-worker-cache");
-            ClasspathPackager.PackagedArtifact packaged = upload(coordinator, packageClassesOf(BlockingPartitionFixture.class));
+            List<ArtifactRef> classpath = testClasspath(coordinator);
+            Path started = tempDir.resolve("shared.started");
+            Path release = tempDir.resolve("shared.release");
             WorkUnitSpec blockedUnit = unit(BlockingPartitionFixture.class, "shouldWaitOnWorker");
 
             try (DistributionWorkerClient worker2 = new DistributionWorkerClient(workerConfig("worker-two", coordinator, sharedCache).build())) {
                 try (DistributionWorkerClient worker1 = new DistributionWorkerClient(workerConfig("worker-one", coordinator, sharedCache).build())) {
                     worker1.start();
                     assertThat(worker1.awaitRegistration(5, TimeUnit.SECONDS)).isTrue();
-                    var partition = executor.submit(() -> runPartition(coordinator, List.of(packaged.ref()), blockedUnit,
-                            List.of(), List.of()));
+                    var partition = executor.submit(() -> runPartition(coordinator, classpath,
+                            Map.of("fixture.started", started.toString(), "fixture.release", release.toString()),
+                            blockedUnit, List.of(), List.of()));
                     try {
-                        assertThat(BlockingPartitionFixture.STARTED.await(10, TimeUnit.SECONDS)).isTrue();
+                        awaitFile(started);
                         assertThat(partition.isDone()).isFalse();
-                        assertThat(worker1.blobClient().downloadRequests()).isEqualTo(1);
+                        assertThat(worker1.blobClient().downloadRequests()).isEqualTo(classpath.size());
                         assertThatThrownBy(worker2::start)
                                 .isInstanceOf(IllegalStateException.class)
                                 .hasMessageContaining("--cache-dir");
                         assertThat(worker2.isConnected()).isFalse();
                         assertThat(worker1.isConnected()).isTrue();
                     } finally {
-                        BlockingPartitionFixture.RELEASE.countDown();
+                        Files.createFile(release);
                     }
                     assertCompleted(partition.get(10, TimeUnit.SECONDS));
                 }
@@ -873,9 +969,9 @@ class DistributionWorkerClientTest {
                 worker2.start();
                 assertThat(worker2.awaitRegistration(5, TimeUnit.SECONDS)).isTrue();
                 WorkUnitSpec warmUnit = unit(SampleRemoteTest.class, "shouldPassOnWorker");
-                assertCompleted(runPartition(coordinator, List.of(packaged.ref()), warmUnit, List.of(), List.of()));
+                assertCompleted(runPartition(coordinator, classpath, warmUnit, List.of(), List.of()));
                 assertThat(worker2.blobClient().downloadRequests())
-                        .as("warm blob reused, no blob GET issued to the coordinator").isZero();
+                        .as("warm blobs reused, no blob GET issued to the coordinator").isZero();
             }
         }
     }
@@ -910,7 +1006,6 @@ class DistributionWorkerClientTest {
                     .coordinatorUrl("https://127.0.0.1:" + coordinator.actualPort())
                     .cacheDir(cacheDir)
                     .cacheCleanup(false)
-                    .forkMode(DistributionSettings.WorkerForkMode.AUTO)
                     .build();
             try (DistributionWorkerClient worker = new DistributionWorkerClient(config)) {
                 worker.start();
@@ -928,7 +1023,7 @@ class DistributionWorkerClientTest {
     }
 
     @Test
-    void shouldKeepClasspathInputsAndOutputsPinnedUnderZeroFreeSpaceAndAllowCacheInsideUserDir() throws Exception {
+    void shouldKeepClasspathInputsAndOutputsPinnedUnderZeroFreeSpace() throws Exception {
         try (DistributionCoordinatorServer coordinator = startCoordinator("worker_pinned_")) {
             Path cacheDir = tempDir.resolve("pressure-cache");
             BlobCacheDirectory seededStore = new BlobCacheDirectory(cacheDir);
@@ -940,10 +1035,7 @@ class DistributionWorkerClientTest {
 
             // Test classes (archive) and the JUnit Jupiter jars (named jars): without pins, each download would evict
             // the previously published classpath entries.
-            List<ArtifactRef> classpath = new ArrayList<>();
-            classpath.add(upload(coordinator, packageClassesOf(DistributionWorkerClientTest.class)).ref());
-            classpath.add(upload(coordinator, packageClassesOf(Test.class)).ref());
-            classpath.add(upload(coordinator, packageClassesOf(Class.forName("org.junit.jupiter.engine.JupiterTestEngine"))).ref());
+            List<ArtifactRef> classpath = testClasspath(coordinator);
             assertThat(classpath).extracting(ArtifactRef::kind).contains(ArtifactKind.JAR);
 
             BlobCacheDirectory hostCache = new BlobCacheDirectory(tempDir.resolve("host-cache"));
@@ -974,36 +1066,6 @@ class DistributionWorkerClientTest {
                 worker.drain(5, TimeUnit.SECONDS);
             }
         }
-
-        // A cache inside the worker's working directory, directly or through a link, is not a CWD violation.
-        Path cwd = Files.createDirectories(tempDir.resolve("worker-cwd"));
-        Path realCache = Files.createDirectories(cwd.resolve("cache"));
-        Path link = tempDir.resolve("cache-link");
-        Files.createSymbolicLink(link, realCache);
-        Path plainCacheDir = cwd.resolve("plain-cache");
-        for (Path configured : List.of(link, plainCacheDir)) {
-            try (WorkerFileCache cache = WorkerFileCache.open(configured, true, 0L)) {
-                Files.setLastModifiedTime(cache.rootDir(), FileTime.fromMillis(System.currentTimeMillis() - 60_000L));
-                IsolatedPartitionRunner.WorkingDirectorySnapshot before =
-                        IsolatedPartitionRunner.WorkingDirectorySnapshot.take(cwd, configured, cache.rootDir());
-                IsolatedPartitionRunner.WorkingDirectorySnapshot unexcluded =
-                        IsolatedPartitionRunner.WorkingDirectorySnapshot.take(cwd);
-
-                byte[] jar = ("jar for " + configured).getBytes(java.nio.charset.StandardCharsets.UTF_8);
-                String sha = ClasspathPackager.sha256Hex(jar);
-                Path tmp = cache.newDownloadTempFile();
-                Files.write(tmp, jar);
-                Path stored = cache.promoteDownload(sha, tmp);
-                cache.materializeForClasspath(new ArtifactRef("lib.jar", sha, ArtifactKind.JAR, jar.length), stored,
-                        tempDir.resolve("partition"));
-
-                assertThat(unexcluded.changedEntries(IsolatedPartitionRunner.WorkingDirectorySnapshot.take(cwd)))
-                        .as("the cache write is visible without exclusion").isNotEmpty();
-                assertThat(before.changedEntries(
-                        IsolatedPartitionRunner.WorkingDirectorySnapshot.take(cwd, configured, cache.rootDir())))
-                        .as("cache writes are excluded for %s", configured).isEmpty();
-            }
-        }
     }
 
     @Test
@@ -1014,7 +1076,6 @@ class DistributionWorkerClientTest {
                 .cacheDir(tempDir.resolve("close-latency-cache"))
                 .cacheCleanup(true)
                 .cacheFreeSpaceBufferBytes(Long.MAX_VALUE / 2)
-                .cwdCheckMode(DistributionSettings.WorkerCwdCheckMode.OFF)
                 .build();
         DistributionWorkerClient client = new DistributionWorkerClient(config);
         CountDownLatch evicting = new CountDownLatch(1);
@@ -1078,18 +1139,27 @@ class DistributionWorkerClientTest {
     }
 
     private static DistributionWorkerConfig.Builder workerConfig(String workerId, DistributionCoordinatorServer coordinator, Path cacheDir) {
-        return testWorkerBuilder()
+        return connectedTo(coordinator, workerId, cacheDir, testWorkerBuilder());
+    }
+
+    private static DistributionWorkerConfig.Builder connectedTo(DistributionCoordinatorServer coordinator, String workerId,
+                                                                Path cacheDir, DistributionWorkerConfig.Builder builder) {
+        return builder
                 .workerId(workerId)
                 .coordinatorUrl(coordinator.baseUrl())
-                    .poolId(AuthenticatedTestCluster.pool(coordinator).pool().poolId())
-                    .registrationKeyId(AuthenticatedTestCluster.pool(coordinator).generatedKey().metadata().keyId())
-                    .registrationKey(AuthenticatedTestCluster.pool(coordinator).generatedKey().secretKey())
-
+                .poolId(AuthenticatedTestCluster.pool(coordinator).pool().poolId())
+                .registrationKeyId(AuthenticatedTestCluster.pool(coordinator).generatedKey().metadata().keyId())
+                .registrationKey(AuthenticatedTestCluster.pool(coordinator).generatedKey().secretKey())
                 .cacheDir(cacheDir)
                 .cacheCleanup(true)
-                .cacheFreeSpaceBufferBytes(0L)
-                .cwdCheckMode(DistributionSettings.WorkerCwdCheckMode.OFF)
-                .forkMode(DistributionSettings.WorkerForkMode.AUTO);
+                .cacheFreeSpaceBufferBytes(0L);
+    }
+
+    /** The test classes, the JUnit Jupiter API and its engine, uploaded: what a test process needs from the build. */
+    private List<ArtifactRef> testClasspath(DistributionCoordinatorServer coordinator) throws Exception {
+        return List.of(upload(coordinator, packageClassesOf(DistributionWorkerClientTest.class)).ref(),
+                upload(coordinator, packageClassesOf(Test.class)).ref(),
+                upload(coordinator, packageClassesOf(Class.forName("org.junit.jupiter.engine.JupiterTestEngine"))).ref());
     }
 
     private static ClasspathPackager.PackagedArtifact packageClassesOf(Class<?> anchor) throws Exception {
@@ -1110,11 +1180,17 @@ class DistributionWorkerClientTest {
 
     private SessionDetailResponse runPartition(DistributionCoordinatorServer coordinator, List<ArtifactRef> classpath, WorkUnitSpec unit,
                                                List<WorkspaceFileSet> inputs, List<String> outputs) throws Exception {
+        return runPartition(coordinator, classpath, Map.of(), unit, inputs, outputs);
+    }
+
+    private SessionDetailResponse runPartition(DistributionCoordinatorServer coordinator, List<ArtifactRef> classpath,
+                                               Map<String, String> properties, WorkUnitSpec unit,
+                                               List<WorkspaceFileSet> inputs, List<String> outputs) throws Exception {
         BuildSessionResponse session = DistributionJson.fromJson(postJson(coordinator.baseUrl() + "/api/v1/sessions",
                 "worker-secret", new CreateSessionRequest("citrus", "main", "1234567", List.of(), 4, 1)).body(),
                 BuildSessionResponse.class);
         HttpResponse<String> submit = postJson(coordinator.baseUrl() + "/api/v1/sessions/" + session.sessionId() + "/work",
-                "worker-secret", new SubmitWorkRequest("sub-" + System.nanoTime(), "cache-module", classpath, Map.of(),
+                "worker-secret", new SubmitWorkRequest("sub-" + System.nanoTime(), "cache-module", classpath, properties,
                         List.of(unit), 0, classpath.size(), inputs, outputs, !inputs.isEmpty() || !outputs.isEmpty(),
                         PartitionPolicy.LPT));
         assertThat(submit.statusCode()).isEqualTo(200);
@@ -1154,7 +1230,7 @@ class DistributionWorkerClientTest {
     }
 
     private SessionDetailResponse awaitPartitionsCompletion(String baseUrl, String token, String sessionId, int expectedPartitions) throws Exception {
-        long deadline = System.currentTimeMillis() + 10_000L;
+        long deadline = System.currentTimeMillis() + 60_000L;
         while (System.currentTimeMillis() < deadline) {
             SessionDetailResponse detail = fetchDetail(baseUrl, token, sessionId);
             if (detail.partitions().size() >= expectedPartitions
@@ -1168,7 +1244,7 @@ class DistributionWorkerClientTest {
     }
 
     private SessionDetailResponse awaitPartitionCompletion(String baseUrl, String token, String sessionId) throws Exception {
-        long deadline = System.currentTimeMillis() + 10_000L;
+        long deadline = System.currentTimeMillis() + 60_000L;
         while (System.currentTimeMillis() < deadline) {
             SessionDetailResponse detail = fetchDetail(baseUrl, token, sessionId);
             if (!detail.partitions().isEmpty()

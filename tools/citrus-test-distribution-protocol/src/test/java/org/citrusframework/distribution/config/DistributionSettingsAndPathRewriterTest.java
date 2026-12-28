@@ -329,12 +329,19 @@ class DistributionSettingsAndPathRewriterTest {
         assertThatThrownBy(() -> DistributionSettings.parseWorkerForkMode("never"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining(DistributionSettings.WORKER_FORK_MODE_PROPERTY);
+    }
 
-        assertThat(DistributionSettings.parseWorkerCwdCheckMode(null)).isEqualTo(DistributionSettings.WorkerCwdCheckMode.FAIL);
-        assertThat(DistributionSettings.parseWorkerCwdCheckMode("Warn")).isEqualTo(DistributionSettings.WorkerCwdCheckMode.WARN);
-        assertThatThrownBy(() -> DistributionSettings.parseWorkerCwdCheckMode("ignore"))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining(DistributionSettings.WORKER_CWD_CHECK_PROPERTY);
+    @Test
+    void shouldNameRemovedWorkerSettingsFromPropertiesAndEnvironment() {
+        assertThat(DistributionSettings.removedWorkerSettings(name -> null, name -> null)).isEmpty();
+        assertThat(DistributionSettings.removedWorkerSettings(
+                Map.of(DistributionSettings.WORKER_FORK_MODE_PROPERTY, "always")::get, name -> null)).isEmpty();
+        assertThat(DistributionSettings.removedWorkerSettings(name -> null, Map.of(
+                "CITRUS_DIST_WORKER_FORK_MODE", "auto", "CITRUS_DIST_WORKER_CWD_CHECK", "warn")::get)).containsExactly(
+                "citrus.test.distribution.worker.forkMode / CITRUS_DIST_WORKER_FORK_MODE=AUTO",
+                "citrus.test.distribution.worker.cwdCheck / CITRUS_DIST_WORKER_CWD_CHECK=warn");
+        assertThatThrownBy(() -> DistributionSettings.removedWorkerSettings(name -> null,
+                Map.of("CITRUS_DIST_WORKER_FORK_MODE", "never")::get)).isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
@@ -548,10 +555,6 @@ class DistributionSettingsAndPathRewriterTest {
         assertThat(DistributionSettings.WORKER_CWD_CHECK_PROPERTY).isEqualTo("citrus.test.distribution.worker.cwdCheck");
         assertThat(DistributionSettings.WorkerForkMode.values())
                 .containsExactly(DistributionSettings.WorkerForkMode.AUTO, DistributionSettings.WorkerForkMode.ALWAYS);
-        assertThat(DistributionSettings.WorkerCwdCheckMode.values()).containsExactly(
-                DistributionSettings.WorkerCwdCheckMode.FAIL,
-                DistributionSettings.WorkerCwdCheckMode.WARN,
-                DistributionSettings.WorkerCwdCheckMode.OFF);
         assertThat(ArtifactKind.valueOf("REGULAR_FILE")).isEqualTo(ArtifactKind.REGULAR_FILE);
     }
 

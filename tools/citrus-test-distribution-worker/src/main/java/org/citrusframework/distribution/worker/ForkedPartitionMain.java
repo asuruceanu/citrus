@@ -109,7 +109,7 @@ public final class ForkedPartitionMain {
                 AtomicInteger events = new AtomicInteger();
                 PartitionJUnitLauncher.ExecutionSummary summary = PartitionJUnitLauncher.executeWorkUnits(
                         request.partitionId(), request.sessionId(), request.attempt(), request.workUnits(),
-                        ClassLoader.getSystemClassLoader(), null, event -> {
+                        ClassLoader.getSystemClassLoader(), event -> {
                             events.incrementAndGet();
                             sendQuietly(out, EVENT + ForkEventJson.event(event));
                         }, capture.hooks());

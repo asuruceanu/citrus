@@ -1,0 +1,27 @@
+# Build-supplied test runner: measurements
+
+## One small partition: inside the worker against its own process
+
+Measured before the in-process mode was removed, on commit `7156008ed7`.
+
+| Mode | Median | Fastest | Slowest |
+|---|---|---|---|
+| `AUTO`, inside the worker's process | 267 ms | 219 ms | 390 ms |
+| `ALWAYS`, in its own process | 571 ms | 363 ms | 786 ms |
+
+A separate process adds about 300 ms to a partition.
+
+**What was measured.** The time from handing the partition to the runner until its result, for one partition with one
+empty test. Both runners shared one worker process and one file cache. All files were already in the cache, and
+nothing was uploaded.
+
+**How.** Three rounds, each in a new worker process: 3 warm-up runs per mode, then 10 measured runs per mode, `AUTO` and
+`ALWAYS` in turn. The table is over all 30 measured runs of a mode.
+
+| Median of a round | 1 | 2 | 3 |
+|---|---|---|---|
+| `AUTO` | 252 ms | 289 ms | 261 ms |
+| `ALWAYS` | 466 ms | 659 ms | 572 ms |
+
+**Machine.** Apple M4 Max, 14 cores, 36 GiB memory, Java 25.0.2. Other programs kept the machine busy (load average 26 to 37),
+so the rounds differ. Compare later measurements with a round taken under a similar load.

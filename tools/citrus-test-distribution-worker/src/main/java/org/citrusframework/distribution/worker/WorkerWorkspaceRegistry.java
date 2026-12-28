@@ -140,22 +140,22 @@ final class WorkerWorkspaceRegistry {
         }
     }
 
-    Workspace create(boolean forked, boolean leased) throws IOException {
+    Workspace create(boolean leased) throws IOException {
         Map<Long, Instant> baselineProcesses = null;
-        if (forked && !leased) {
+        if (!leased) {
             try {
                 baselineProcesses = WorkspaceReferences.captureMacOsBaselineProcesses();
             } catch (RuntimeException e) {
                 LOG.debug("Could not capture baseline processes for a forked partition workspace", e);
             }
         }
-        Workspace workspace = reserve(forked, baselineProcesses);
+        Workspace workspace = reserve(baselineProcesses);
         try {
             Path root = workspace.root();
             Files.createDirectory(root, privatePermissions("rwx------"));
             workspace.rootIdentity = DirectoryIdentity.of(root);
             writeOwnerFile(root, workspace.record.token());
-            if (forked && !workspace.record.shortTempKey().isEmpty()) {
+            if (!workspace.record.shortTempKey().isEmpty()) {
                 Path shortTemp = shortTempBase.resolve("cdtmp-" + workspace.id);
                 try {
                     Files.createDirectory(shortTemp, privatePermissions("rwx------"));
@@ -173,7 +173,7 @@ final class WorkerWorkspaceRegistry {
                     }
                 }
             }
-            if (forked && workspace.record.shortTempKey().isEmpty()) {
+            if (workspace.record.shortTempKey().isEmpty()) {
                 Files.createDirectory(workspace.childTmpDir(), privatePermissions("rwx------"));
             }
             if (leased) {
@@ -192,7 +192,7 @@ final class WorkerWorkspaceRegistry {
         }
     }
 
-    private Workspace reserve(boolean forked, Map<Long, Instant> baselineProcesses) throws IOException {
+    private Workspace reserve(Map<Long, Instant> baselineProcesses) throws IOException {
         for (;;) {
             String id = randomHex(7).substring(0, 13);
             Path entry = journal.resolve(id);
@@ -201,7 +201,7 @@ final class WorkerWorkspaceRegistry {
             } catch (FileAlreadyExistsException ignored) {
                 continue;
             }
-            Record record = new Record(randomHex(16), tempKey, forked ? shortTempKey : "", processScope,
+            Record record = new Record(randomHex(16), tempKey, shortTempKey, processScope,
                     worker, linuxWorkerStart, false, LaunchState.PREPARING, null);
             try {
                 writeRecord(entry, record);
@@ -213,7 +213,7 @@ final class WorkerWorkspaceRegistry {
                 }
                 throw e;
             }
-            return new Workspace(id, record, forked, baselineProcesses);
+            return new Workspace(id, record, baselineProcesses);
         }
     }
 
@@ -495,17 +495,15 @@ final class WorkerWorkspaceRegistry {
 
     final class Workspace implements AutoCloseable {
         private final String id;
-        private final boolean forked;
         private final Map<Long, Instant> baselineProcesses;
         private Record record;
         private ProcessHandle child;
         private DirectoryIdentity rootIdentity;
         private DirectoryIdentity shortTempIdentity;
 
-        private Workspace(String id, Record record, boolean forked, Map<Long, Instant> baselineProcesses) {
+        private Workspace(String id, Record record, Map<Long, Instant> baselineProcesses) {
             this.id = id;
             this.record = record;
-            this.forked = forked;
             this.baselineProcesses = baselineProcesses;
         }
 
@@ -518,9 +516,6 @@ final class WorkerWorkspaceRegistry {
         }
 
         Path childTmpDir() {
-            if (!forked) {
-                throw new IllegalStateException("This workspace has no child JVM");
-            }
             return record.shortTempKey().isEmpty() ? root().resolve("t") : childTempBase.resolve("cdtmp-" + id);
         }
 
@@ -549,7 +544,7 @@ final class WorkerWorkspaceRegistry {
             if (record.state() == LaunchState.LAUNCHING || (child != null && child.isAlive())) {
                 return;
             }
-            int maxAttempts = forked ? 5 : 1;
+            int maxAttempts = 5;
             for (int attempt = 1; ; attempt++) {
                 try {
                     removeOwnedDirectories(id, record, rootIdentity, shortTempIdentity, false, baselineProcesses);

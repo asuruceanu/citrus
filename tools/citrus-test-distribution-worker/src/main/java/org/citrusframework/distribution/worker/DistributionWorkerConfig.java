@@ -34,8 +34,6 @@ import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.ForkedJvmOptions;
 import org.citrusframework.distribution.config.JacocoAgent;
 import org.citrusframework.distribution.config.QuarkusWorkspace;
-import org.citrusframework.distribution.config.DistributionSettings.WorkerCwdCheckMode;
-import org.citrusframework.distribution.config.DistributionSettings.WorkerForkMode;
 import org.citrusframework.distribution.scheduler.CapabilityMatcher;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -83,10 +81,8 @@ public final class DistributionWorkerConfig {
     private final long heartbeatIntervalMs;
     private final long reconnectDelayMs;
     private final Duration blobReadIdleTimeout;
-    private final WorkerForkMode forkMode;
     private final Duration drainTimeout;
     private final List<String> forkJvmArgs;
-    private final WorkerCwdCheckMode cwdCheckMode;
     private final Path forkTempDir;
 
     private DistributionWorkerConfig(Builder builder) {
@@ -122,12 +118,14 @@ public final class DistributionWorkerConfig {
         this.heartbeatIntervalMs = builder.heartbeatIntervalMs;
         this.reconnectDelayMs = builder.reconnectDelayMs;
         this.blobReadIdleTimeout = builder.blobReadIdleTimeout;
-        this.forkMode = builder.forkMode;
         this.drainTimeout = builder.drainTimeout != null ? builder.drainTimeout
                 : DistributionSettings.getWorkerDrainTimeout();
         this.forkJvmArgs = List.copyOf(builder.forkJvmArgs);
-        this.cwdCheckMode = builder.cwdCheckMode;
         this.forkTempDir = builder.forkTempDir;
+        if (!builder.removedSettings.isEmpty()) {
+            LOG.warn("Ignoring removed worker settings {}: every partition runs in its own process. Remove them from the "
+                    + "worker's configuration", builder.removedSettings);
+        }
     }
 
     /**
@@ -251,14 +249,6 @@ public final class DistributionWorkerConfig {
         return reconnectDelayMs;
     }
 
-    /**
-     * Whether partitions always run in a forked child JVM ({@link WorkerForkMode#ALWAYS}) or only when they need a
-     * workspace ({@link WorkerForkMode#AUTO}, default).
-     */
-    public WorkerForkMode forkMode() {
-        return forkMode;
-    }
-
     /** How long a stopped worker waits for its running batch to finish before cancelling it. */
     public Duration drainTimeout() {
         return drainTimeout;
@@ -278,13 +268,6 @@ public final class DistributionWorkerConfig {
      */
     public List<String> forkJvmArgs() {
         return forkJvmArgs;
-    }
-
-    /**
-     * How in-process partitions react to writes into the worker's working directory.
-     */
-    public WorkerCwdCheckMode cwdCheckMode() {
-        return cwdCheckMode;
     }
 
     /**
@@ -322,15 +305,13 @@ public final class DistributionWorkerConfig {
         private Duration blobReadIdleTimeout = Duration.ofSeconds(60);
         /** {@code null} means "resolve from settings when the config is built". */
         private Duration drainTimeout;
-        private WorkerForkMode forkMode = DistributionSettings.parseWorkerForkMode(DistributionSettings.getString(
-                DistributionSettings.WORKER_FORK_MODE_PROPERTY, DistributionSettings.WORKER_FORK_MODE_ENV, null));
         private List<String> forkJvmArgs = DistributionSettings.parseForkJvmArgs(DistributionSettings.getString(
                 DistributionSettings.WORKER_FORK_JVM_ARGS_PROPERTY, DistributionSettings.WORKER_FORK_JVM_ARGS_ENV, null));
         private Path forkTempDir;
-        private WorkerCwdCheckMode cwdCheckMode = DistributionSettings.parseWorkerCwdCheckMode(DistributionSettings.getString(
-                DistributionSettings.WORKER_CWD_CHECK_PROPERTY, DistributionSettings.WORKER_CWD_CHECK_ENV, null));
+        private final List<String> removedSettings;
 
         Builder(Properties properties, Map<String, String> environment) {
+            removedSettings = DistributionSettings.removedWorkerSettings(properties::getProperty, environment::get);
             workerId = DistributionSettings.resolveWorkerId(properties, environment);
             poolId = DistributionSettings.resolveWorkerPool(properties, environment);
             registrationKeyId = DistributionSettings.resolveWorkerRegistrationKeyId(properties, environment);
@@ -503,13 +484,6 @@ public final class DistributionWorkerConfig {
             return this;
         }
 
-        public Builder forkMode(WorkerForkMode forkMode) {
-            if (forkMode != null) {
-                this.forkMode = forkMode;
-            }
-            return this;
-        }
-
         public Builder forkJvmArgs(List<String> forkJvmArgs) {
             if (forkJvmArgs != null) {
                 this.forkJvmArgs = List.copyOf(forkJvmArgs);
@@ -519,13 +493,6 @@ public final class DistributionWorkerConfig {
 
         Builder forkTempDir(Path forkTempDir) {
             this.forkTempDir = forkTempDir;
-            return this;
-        }
-
-        public Builder cwdCheckMode(WorkerCwdCheckMode cwdCheckMode) {
-            if (cwdCheckMode != null) {
-                this.cwdCheckMode = cwdCheckMode;
-            }
             return this;
         }
 

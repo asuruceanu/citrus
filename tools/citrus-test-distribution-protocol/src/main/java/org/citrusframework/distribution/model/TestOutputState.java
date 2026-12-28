@@ -27,7 +27,10 @@ public enum TestOutputState {
     EMPTY,
     /** The batch's failure-output budget was used up; the output is only in the Surefire report. */
     BUDGET_EXCEEDED,
-    /** The test ran inside the worker's own process ({@code forkMode=AUTO}), where output is not captured. */
+    /**
+     * The test ran inside the worker's own process, where output was not captured. Workers no longer do that, so only
+     * results recorded by an earlier version have this state.
+     */
     NOT_CAPTURED_IN_WORKER,
     /** Output capture is turned off for the build. */
     DISABLED

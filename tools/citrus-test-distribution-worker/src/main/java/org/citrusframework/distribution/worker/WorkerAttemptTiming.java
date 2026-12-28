@@ -31,11 +31,6 @@ final class WorkerAttemptTiming {
     private boolean hosted;
     private PartitionTiming child;
 
-    void reuseJvm() {
-        reusedJvm = true;
-        startupMs = 0L;
-    }
-
     void launching() {
         reusedJvm = false;
         launchStart = System.nanoTime();

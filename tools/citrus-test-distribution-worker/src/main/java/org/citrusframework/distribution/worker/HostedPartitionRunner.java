@@ -52,7 +52,6 @@ import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.JacocoAgent;
 import org.citrusframework.distribution.config.TransferRetry;
 import org.citrusframework.distribution.model.*;
-import org.citrusframework.distribution.worker.IsolatedPartitionRunner.PartitionExecutionResult;
 import org.junit.platform.engine.CancellationToken;
 
 /**

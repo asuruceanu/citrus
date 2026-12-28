@@ -31,14 +31,11 @@ interface PartitionRunner {
      * Runs {@code assignment}, streaming test events to {@code eventSink}, and stops early once
      * {@code cancellationToken} is cancelled.
      */
-    default IsolatedPartitionRunner.PartitionExecutionResult execute(PartitionAssignPayload assignment,
-                                                             CancellationToken cancellationToken,
-                                                             Consumer<WorkerTestEventPayload> eventSink) {
+    default PartitionExecutionResult execute(PartitionAssignPayload assignment, CancellationToken cancellationToken,
+                                             Consumer<WorkerTestEventPayload> eventSink) {
         return execute(assignment, cancellationToken, eventSink, new WorkerAttemptTiming());
     }
 
-    IsolatedPartitionRunner.PartitionExecutionResult execute(PartitionAssignPayload assignment,
-                                                             CancellationToken cancellationToken,
-                                                             Consumer<WorkerTestEventPayload> eventSink,
-                                                             WorkerAttemptTiming timing);
+    PartitionExecutionResult execute(PartitionAssignPayload assignment, CancellationToken cancellationToken,
+                                     Consumer<WorkerTestEventPayload> eventSink, WorkerAttemptTiming timing);
 }

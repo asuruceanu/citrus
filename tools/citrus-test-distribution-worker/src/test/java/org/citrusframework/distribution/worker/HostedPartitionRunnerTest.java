@@ -512,7 +512,7 @@ class HostedPartitionRunnerTest {
         Path shared = Files.createDirectories(work.resolve("shared").resolve("tmp"));
         var config = HostedPartitionRunner.executorConfig(work.resolve("cache"), shared.toString());
         try (var cache = HostedPartitionRunner.openExecutorCache(config);
-             var workspace = cache.createWorkspace(true)) {
+             var workspace = cache.createWorkspace()) {
             // The registry's temp directory for a forked JVM, moved from this test's folder to the executor's.
             Path forkTemp = workspace.childTmpDir();
             assertThat(forkTemp.getParent()).isEqualTo(shared.toRealPath());
@@ -530,7 +530,7 @@ class HostedPartitionRunnerTest {
         var config = HostedPartitionRunner.executorConfig(work.resolve("cache"), shared.toString());
         assertThat(config.forkTempDir()).isEqualTo(shared);
         try (var cache = HostedPartitionRunner.openExecutorCache(config);
-             var workspace = cache.createWorkspace(true)) {
+             var workspace = cache.createWorkspace()) {
             assertThat(workspace.childTmpDir()).startsWith(shared.toRealPath());
             assertThat(workspace.childTmpDir()).isDirectory();
             // The launcher's Docker runs as another user and must read files a test bind-mounts from its temp
@@ -546,7 +546,7 @@ class HostedPartitionRunnerTest {
             var off = HostedPartitionRunner.executorConfig(work.resolve("cache-off"), unset);
             assertThat(off.forkTempDir()).isNull();
             try (var cache = HostedPartitionRunner.openExecutorCache(off);
-                 var workspace = cache.createWorkspace(true)) {
+                 var workspace = cache.createWorkspace()) {
                 assertThat(workspace.childTmpDir().getParent()).isEqualTo(Path.of("/tmp"));
                 // The shared system temp directory keeps forked temp directories private.
                 assertThat(Files.getPosixFilePermissions(workspace.childTmpDir()))
@@ -668,7 +668,7 @@ class HostedPartitionRunnerTest {
         String digest = ClasspathPackager.sha256Hex("coverage".getBytes(StandardCharsets.UTF_8));
         var coverage = new WorkspaceFileSet(JacocoAgent.DATA_PATH,
                 new ArtifactRef("jacoco.exec", digest, ArtifactKind.REGULAR_FILE, 8));
-        String result = DistributionJson.toJson(new IsolatedPartitionRunner.PartitionExecutionResult(true, null, List.of(coverage)));
+        String result = DistributionJson.toJson(new PartitionExecutionResult(true, null, List.of(coverage)));
         for (boolean measures : List.of(true, false)) {
             var assignment = new PartitionAssignPayload("partition", "session", 1, List.of(),
                     measures ? Map.of(JacocoAgent.OPTIONS_PROPERTY, "") : Map.of(), List.of());
@@ -706,7 +706,7 @@ class HostedPartitionRunnerTest {
 
     @Test
     void warnsWithTheCauseWhenTheExecutorReturnsNoCoverage() throws Exception {
-        String result = DistributionJson.toJson(new IsolatedPartitionRunner.PartitionExecutionResult(true, null, List.of()));
+        String result = DistributionJson.toJson(new PartitionExecutionResult(true, null, List.of()));
         PartitionBlobs blobs = new PartitionBlobs() {
             public Path ensureCached(ArtifactRef ref, WorkerInputMetrics metrics) { throw new AssertionError("No inputs"); }
             public void uploadMissing(List<String> digests) { assertThat(digests).isEmpty(); }

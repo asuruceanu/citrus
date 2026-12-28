@@ -16,45 +16,43 @@
 
 package org.citrusframework.distribution.worker;
 
-import java.io.IOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
-import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.ReportedEndpoints;
 import org.citrusframework.distribution.factory.TestFactoryShard;
-import org.citrusframework.distribution.config.DistributionSettings.WorkerCwdCheckMode;
-import org.citrusframework.distribution.config.DistributionSettings.WorkerForkMode;
 import org.citrusframework.distribution.model.FailureOutput;
-import org.citrusframework.distribution.model.PartitionAssignPayload;
 import org.citrusframework.distribution.model.TestFailureKind;
 import org.citrusframework.distribution.model.TestOutputState;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
 import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.model.WorkerTestEventPayload;
-import org.citrusframework.distribution.workspace.WorkspaceLease;
+import org.citrusframework.distribution.workspace.IsolatedTestLock;
 import org.junit.jupiter.api.DynamicTest;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestFactory;
 import org.junit.jupiter.api.TestInfo;
 import org.junit.jupiter.api.TestReporter;
 import org.junit.jupiter.api.io.TempDir;
-import org.junit.platform.engine.CancellationToken;
+import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-class PartitionJUnitLauncherAndCwdGuardTest {
-
-    private static final String PROBE_FILE_PROPERTY = "cwd.probe.file";
-
-    @TempDir
-    Path tempDir;
+class PartitionJUnitLauncherTest {
 
     /** Not run by Surefire directly (nested class); executed through the launcher. */
     public static class OverloadedFixture {
@@ -105,15 +103,6 @@ class PartitionJUnitLauncherAndCwdGuardTest {
         }
     }
 
-    /** Prints and fails. */
-    public static class FailingTestFixture {
-        @Test
-        void fails() {
-            System.out.println("in-process output");
-            throw new AssertionError("nope");
-        }
-    }
-
     /** Has no tests at all. */
     public static class NoTestsFixture {
         void helper() {
@@ -128,38 +117,12 @@ class PartitionJUnitLauncherAndCwdGuardTest {
         }
     }
 
-    /** Writes a file into the worker's CWD when asked to, and checks the per-partition property redirection. */
-    public static class WorkspaceFixture {
-        @Test
-        void checkRedirectedProperties() throws IOException {
-            String basedir = System.getProperty("basedir");
-            assertThat(basedir).endsWith("workspace");
-            assertThat(Path.of(basedir)).isDirectory();
-            assertThat(Path.of(basedir, "target")).isDirectory();
-            assertThat(Path.of(basedir).getParent().getFileName().toString()).startsWith("cdist-");
-            assertThat(System.getProperty("custom.dir")).isEqualTo(basedir + java.io.File.separator + "conf");
-            String ticket = System.getProperty(WorkspaceLease.TICKET_PROPERTY);
-            assertThat(ticket).isNotBlank();
-            try (WorkspaceLease lease = WorkspaceLease.acquire(Path.of(ticket))) {
-                assertThat(lease.workspace()).isEqualTo(Path.of(basedir));
-            }
-        }
-
-        @Test
-        void writeProbeIntoWorkingDirectory() throws Exception {
-            String probe = System.getProperty(PROBE_FILE_PROPERTY);
-            if (probe != null) {
-                Files.writeString(Path.of("").toAbsolutePath().resolve(probe), "written by a test");
-            }
-        }
-    }
-
     @Test
     void shouldSelectOverloadedMethodByParameterTypes() {
         List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
         PartitionJUnitLauncher.ExecutionSummary summary = PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 3,
                 List.of(unit(OverloadedFixture.class, "named(org.junit.jupiter.api.TestInfo)")),
-                getClass().getClassLoader(), CancellationToken.create(), events::add);
+                getClass().getClassLoader(), events::add);
 
         assertThat(summary.success()).isTrue();
         assertThat(finished(events)).singleElement().satisfies(e -> {
@@ -171,7 +134,7 @@ class PartitionJUnitLauncherAndCwdGuardTest {
 
         events.clear();
         PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1, List.of(unit(OverloadedFixture.class, "named()")),
-                getClass().getClassLoader(), CancellationToken.create(), events::add);
+                getClass().getClassLoader(), events::add);
         assertThat(finished(events)).singleElement().satisfies(e -> {
             assertThat(e.testName()).isEqualTo("named()");
             assertThat(e.uniqueId()).as("JUnit unique id lets the host replay into its own test plan")
@@ -187,7 +150,7 @@ class PartitionJUnitLauncherAndCwdGuardTest {
         WorkUnitSpec noArgs = unit(OverloadedFixture.class, "named");
         List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
         PartitionJUnitLauncher.ExecutionSummary summary = PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1,
-                List.of(withInfo, noArgs), getClass().getClassLoader(), CancellationToken.create(), events::add);
+                List.of(withInfo, noArgs), getClass().getClassLoader(), events::add);
 
         assertThat(summary.success()).as(summary.errorMessage()).isTrue();
         assertThat(finished(events)).extracting(WorkerTestEventPayload::testName, WorkerTestEventPayload::workUnitKey)
@@ -202,7 +165,7 @@ class PartitionJUnitLauncherAndCwdGuardTest {
         for (int i = 0; i < 5; i++) {
             List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
             PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1, List.of(unit(OverloadedFixture.class, "named")),
-                    getClass().getClassLoader(), CancellationToken.create(), events::add);
+                    getClass().getClassLoader(), events::add);
             assertThat(finished(events)).singleElement().satisfies(e -> assertThat(e.testName()).isEqualTo("named()"));
         }
     }
@@ -211,7 +174,7 @@ class PartitionJUnitLauncherAndCwdGuardTest {
     void shouldResolveBareNameToAnInheritedNoArgumentOverload() {
         List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
         PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1, List.of(unit(InheritedOverloadFixture.class, "named")),
-                getClass().getClassLoader(), CancellationToken.create(), events::add);
+                getClass().getClassLoader(), events::add);
         assertThat(finished(events)).singleElement().satisfies(e -> assertThat(e.testName()).isEqualTo("named()"));
     }
 
@@ -219,7 +182,7 @@ class PartitionJUnitLauncherAndCwdGuardTest {
     void shouldReportContainerFailureBeforeAnyTestAsFailedEvent() {
         List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
         PartitionJUnitLauncher.ExecutionSummary summary = PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1,
-                List.of(unit(FailingSetupFixture.class, null)), getClass().getClassLoader(), CancellationToken.create(), events::add);
+                List.of(unit(FailingSetupFixture.class, null)), getClass().getClassLoader(), events::add);
 
         assertThat(summary.success()).isTrue();
         assertThat(finished(events)).singleElement().satisfies(e -> {
@@ -236,7 +199,7 @@ class PartitionJUnitLauncherAndCwdGuardTest {
         List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
         var summary = PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1,
                 List.of(unit(AbortedSetupFixture.class, null), unit(OverloadedFixture.class, "named()")),
-                getClass().getClassLoader(), CancellationToken.create(), events::add);
+                getClass().getClassLoader(), events::add);
 
         assertThat(summary.success()).as(summary.errorMessage()).isTrue();
         assertThat(finished(events)).filteredOn(e -> e.className().equals(AbortedSetupFixture.class.getName()))
@@ -247,72 +210,9 @@ class PartitionJUnitLauncherAndCwdGuardTest {
     }
 
     @Test
-    void inProcessRunReportsNotCapturedInWorker() {
-        var timing = new WorkerAttemptTiming();
-        IsolatedPartitionRunner.PartitionExecutionResult captured = runner(WorkerCwdCheckMode.OFF).execute(
-                assignment(Map.of(), unit(OverloadedFixture.class, "named()")), CancellationToken.create(), e -> { }, timing);
-        var measured = timing.snapshot();
-        assertThat(measured.downloadBytes()).isZero();
-        assertThat(measured.downloads()).isZero();
-        assertThat(measured.cacheHits()).isZero();
-        assertThat(measured.preparationMs()).isNotNegative();
-        assertThat(measured.reusedJvm()).isTrue();
-        assertThat(measured.executorStartupMs()).isZero();
-        assertThat(measured.junitStartupMs()).isNotNegative();
-        assertThat(measured.executionMs()).isNotNegative();
-        assertThat(measured.testSumMs()).isNotNegative();
-        assertThat(measured.reportingMs()).isNotNegative();
-        assertThat(captured.success()).as(captured.errorMessage()).isTrue();
-        assertThat(captured.outputCapture()).isEqualTo(TestOutputState.NOT_CAPTURED_IN_WORKER);
-        assertThat(captured.testLogs()).isNull();
-
-        IsolatedPartitionRunner.PartitionExecutionResult disabled = runner(WorkerCwdCheckMode.OFF).execute(
-                assignment(Map.of(DistributionSettings.OUTPUT_CAPTURE_PROPERTY, "NONE"),
-                        unit(OverloadedFixture.class, "named()")), CancellationToken.create(), e -> { });
-        assertThat(disabled.success()).as(disabled.errorMessage()).isTrue();
-        assertThat(disabled.outputCapture()).isEqualTo(TestOutputState.DISABLED);
-        assertThat(disabled.testLogs()).isNull();
-    }
-
-    @Test
-    void inProcessFailedTestCarriesNotCapturedState() {
-        // The fixture prints in this JVM: keep it out of the module build's own output.
-        java.io.PrintStream originalOut = System.out;
-        java.io.ByteArrayOutputStream printed = new java.io.ByteArrayOutputStream();
-        System.setOut(new java.io.PrintStream(printed, true, java.nio.charset.StandardCharsets.UTF_8));
-        try {
-            assertInProcessFailedTestCarriesNotCapturedState();
-        } finally {
-            System.setOut(originalOut);
-        }
-        assertThat(printed.toString(java.nio.charset.StandardCharsets.UTF_8)).contains("in-process output");
-    }
-
-    private void assertInProcessFailedTestCarriesNotCapturedState() {
-        List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
-        IsolatedPartitionRunner.PartitionExecutionResult result = runner(WorkerCwdCheckMode.OFF).execute(
-                assignment(Map.of(), unit(FailingTestFixture.class, "fails")), CancellationToken.create(), events::add);
-
-        assertThat(result.success()).as(result.errorMessage()).isTrue();
-        assertThat(finished(events)).singleElement().satisfies(e -> {
-            assertThat(e.status()).isEqualTo(TestOutcomeStatus.FAILED);
-            assertThat(e.failureKind()).isEqualTo(TestFailureKind.ASSERTION);
-            assertThat(e.output()).isEqualTo(FailureOutput.of(TestOutputState.NOT_CAPTURED_IN_WORKER));
-        });
-        assertThat(events).filteredOn(e -> e.status() == TestOutcomeStatus.STARTED)
-                .allSatisfy(e -> assertThat(e.output()).isNull());
-
-        List<WorkerTestEventPayload> disabled = new CopyOnWriteArrayList<>();
-        runner(WorkerCwdCheckMode.OFF).execute(assignment(Map.of(DistributionSettings.OUTPUT_CAPTURE_PROPERTY, "none"),
-                unit(FailingTestFixture.class, "fails")), CancellationToken.create(), disabled::add);
-        assertThat(finished(disabled)).singleElement().satisfies(e ->
-                assertThat(e.output()).isEqualTo(FailureOutput.of(TestOutputState.DISABLED)));
-    }
-
-    @Test
     void shouldFailWorkUnitThatMatchesNoTestsButAcceptSkippedContainers() {
         PartitionJUnitLauncher.ExecutionSummary empty = PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1,
-                List.of(unit(NoTestsFixture.class, null)), getClass().getClassLoader(), CancellationToken.create(), e -> { });
+                List.of(unit(NoTestsFixture.class, null)), getClass().getClassLoader(), e -> { });
         assertThat(empty.success()).isFalse();
         assertThat(empty.timing().startupMs()).isNull();
         assertThat(empty.timing().executionMs()).isNull();
@@ -323,7 +223,7 @@ class PartitionJUnitLauncherAndCwdGuardTest {
         List<WorkerTestEventPayload> unresolved = new CopyOnWriteArrayList<>();
         PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1,
                 List.of(unit(OverloadedFixture.class, "named(java.lang.String)")),
-                getClass().getClassLoader(), CancellationToken.create(), unresolved::add);
+                getClass().getClassLoader(), unresolved::add);
         assertThat(finished(unresolved)).as("an unresolvable selector surfaces as the engine's discovery failure")
                 .singleElement().satisfies(e -> {
                     assertThat(e.status()).isEqualTo(TestOutcomeStatus.FAILED);
@@ -333,14 +233,14 @@ class PartitionJUnitLauncherAndCwdGuardTest {
         List<WorkerTestEventPayload> uncaptured = new CopyOnWriteArrayList<>();
         PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1,
                 List.of(unit(OverloadedFixture.class, "named(java.lang.String)")),
-                getClass().getClassLoader(), CancellationToken.create(), uncaptured::add,
+                getClass().getClassLoader(), uncaptured::add,
                 PartitionJUnitLauncher.uncapturedOutput(TestOutputState.DISABLED));
         assertThat(finished(uncaptured)).as("an engine-level failure states why it carries no output")
                 .singleElement().satisfies(e -> assertThat(e.output()).isEqualTo(FailureOutput.of(TestOutputState.DISABLED)));
 
         List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
         PartitionJUnitLauncher.ExecutionSummary disabled = PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1,
-                List.of(unit(DisabledFixture.class, null)), getClass().getClassLoader(), CancellationToken.create(), events::add);
+                List.of(unit(DisabledFixture.class, null)), getClass().getClassLoader(), events::add);
         assertThat(disabled.success()).as(disabled.errorMessage()).isTrue();
         assertThat(finished(events)).singleElement().satisfies(e -> {
             assertThat(e.status()).isEqualTo(TestOutcomeStatus.SKIPPED);
@@ -349,28 +249,10 @@ class PartitionJUnitLauncherAndCwdGuardTest {
     }
 
     @Test
-    void shouldFailFastOnInvalidWorkerSetting() {
-        String previous = System.getProperty(DistributionSettings.WORKER_CWD_CHECK_PROPERTY);
-        System.setProperty(DistributionSettings.WORKER_CWD_CHECK_PROPERTY, "sometimes");
-        try {
-            org.assertj.core.api.Assertions.assertThatThrownBy(DistributionWorkerConfig::builder)
-                    .isInstanceOf(IllegalArgumentException.class)
-                    .hasMessageContaining(DistributionSettings.WORKER_CWD_CHECK_PROPERTY)
-                    .hasMessageContaining("sometimes");
-        } finally {
-            if (previous == null) {
-                System.clearProperty(DistributionSettings.WORKER_CWD_CHECK_PROPERTY);
-            } else {
-                System.setProperty(DistributionSettings.WORKER_CWD_CHECK_PROPERTY, previous);
-            }
-        }
-    }
-
-    @Test
     void shouldReportMissingTestClassAsFailedExecution() {
         PartitionJUnitLauncher.ExecutionSummary summary = PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1,
                 List.of(new WorkUnitSpec("missing", "org.example.DoesNotExist", null, null, Map.of(), 0L)),
-                getClass().getClassLoader(), CancellationToken.create(), e -> { });
+                getClass().getClassLoader(), e -> { });
         assertThat(summary.success()).isFalse();
         assertThat(summary.errorMessage()).contains("org.example.DoesNotExist");
     }
@@ -381,7 +263,7 @@ class PartitionJUnitLauncherAndCwdGuardTest {
         PartitionJUnitLauncher.ExecutionSummary summary = PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1,
                 List.of(new WorkUnitSpec("missing", "org.example.DoesNotExist", null, null, Map.of(), 0L),
                         unit(OverloadedFixture.class, "named()")),
-                getClass().getClassLoader(), CancellationToken.create(), events::add);
+                getClass().getClassLoader(), events::add);
 
         assertThat(finished(events)).singleElement().satisfies(e -> {
             assertThat(e.testName()).isEqualTo("named()");
@@ -389,123 +271,6 @@ class PartitionJUnitLauncherAndCwdGuardTest {
         });
         assertThat(summary.success()).isFalse();
         assertThat(summary.errorMessage()).isEqualTo("Test class not found: org.example.DoesNotExist");
-    }
-
-    @Test
-    void shouldRedirectBasedirAndExpandWorkspaceTokenPerPartition() {
-        String outerBasedir = System.getProperty("basedir");
-        List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
-        IsolatedPartitionRunner.PartitionExecutionResult result = runner(WorkerCwdCheckMode.FAIL).execute(
-                assignment(Map.of(
-                        "custom.dir", DistributionSettings.WORKSPACE_TOKEN + "/conf",
-                        WorkspaceLease.ENABLED_PROPERTY, "true"),
-                        unit(WorkspaceFixture.class, "checkRedirectedProperties")),
-                CancellationToken.create(), events::add);
-
-        assertThat(result.success()).as(result.errorMessage()).isTrue();
-        assertThat(result.outputArtifacts()).isEmpty();
-        assertThat(finished(events)).singleElement()
-                .satisfies(e -> assertThat(e.status()).as(e.errorMessage()).isEqualTo(TestOutcomeStatus.PASSED));
-        assertThat(System.getProperty("basedir")).as("restores the enclosing JVM's basedir")
-                .isEqualTo(outerBasedir);
-        assertThat(System.getProperty("custom.dir")).isNull();
-        assertThat(System.getProperty(WorkspaceLease.TICKET_PROPERTY)).isNull();
-    }
-
-    @Test
-    void shouldDetectUndeclaredWorkerCwdWriteWithoutDeletingExistingOrCreatedFiles() throws Exception {
-        Path cwd = Path.of("").toAbsolutePath();
-        Path existing = Files.writeString(cwd.resolve("cdist-existing-" + UUID.randomUUID() + ".txt"), "pre-existing");
-        String probeName = "cdist-probe-" + UUID.randomUUID() + ".txt";
-        Path probe = cwd.resolve(probeName);
-        try {
-            IsolatedPartitionRunner.PartitionExecutionResult failed = runner(WorkerCwdCheckMode.FAIL).execute(
-                    assignment(Map.of(PROBE_FILE_PROPERTY, probeName), unit(WorkspaceFixture.class, "writeProbeIntoWorkingDirectory")),
-                    CancellationToken.create(), e -> { });
-
-            assertThat(failed.success()).isFalse();
-            assertThat(failed.errorMessage())
-                    .contains(probeName)
-                    .contains("citrus.test.distribution.fork=true")
-                    .contains("citrus.test.distribution.outputs");
-            assertThat(probe).as("detected file is never deleted").hasContent("written by a test");
-            assertThat(existing).as("pre-existing file is never touched").hasContent("pre-existing");
-
-            Files.delete(probe);
-            IsolatedPartitionRunner.PartitionExecutionResult warned = runner(WorkerCwdCheckMode.WARN).execute(
-                    assignment(Map.of(PROBE_FILE_PROPERTY, probeName), unit(WorkspaceFixture.class, "writeProbeIntoWorkingDirectory")),
-                    CancellationToken.create(), e -> { });
-            assertThat(warned.success()).isTrue();
-            assertThat(probe).exists();
-
-            Files.delete(probe);
-            IsolatedPartitionRunner.PartitionExecutionResult unchecked = runner(WorkerCwdCheckMode.OFF).execute(
-                    assignment(Map.of(PROBE_FILE_PROPERTY, probeName), unit(WorkspaceFixture.class, "writeProbeIntoWorkingDirectory")),
-                    CancellationToken.create(), e -> { });
-            assertThat(unchecked.success()).isTrue();
-
-            Files.delete(probe);
-            IsolatedPartitionRunner.PartitionExecutionResult clean = runner(WorkerCwdCheckMode.FAIL).execute(
-                    assignment(Map.of(), unit(WorkspaceFixture.class, "writeProbeIntoWorkingDirectory")),
-                    CancellationToken.create(), e -> { });
-            assertThat(clean.success()).as(clean.errorMessage()).isTrue();
-        } finally {
-            Files.deleteIfExists(probe);
-            Files.deleteIfExists(existing);
-        }
-    }
-
-    @Test
-    void shouldIgnoreChangesToPreExistingTopLevelFilesSuchAsTheWorkersOwnLog() throws Exception {
-        Path root = Files.createDirectories(tempDir.resolve("worker-cwd"));
-        Path log = Files.writeString(root.resolve("worker.log"), "start\n");
-        Files.createDirectories(root.resolve("target"));
-        IsolatedPartitionRunner.WorkingDirectorySnapshot before = IsolatedPartitionRunner.WorkingDirectorySnapshot.take(root);
-
-        Files.writeString(log, "more log lines\n", java.nio.file.StandardOpenOption.APPEND);
-        log.toFile().setLastModified(System.currentTimeMillis() + 5_000);
-        Files.writeString(root.resolve("new-file.txt"), "x");
-        Files.writeString(root.resolve("target/written.txt"), "x");
-
-        assertThat(before.changedEntries(IsolatedPartitionRunner.WorkingDirectorySnapshot.take(root)))
-                .containsExactly("new-file.txt", "target" + java.io.File.separator + "written.txt");
-    }
-
-    @Test
-    void shouldStillFlagWritesIntoPreExistingTopLevelDirectories() throws Exception {
-        Path root = Files.createDirectories(tempDir.resolve("worker-cwd-dirs"));
-        Path scratch = Files.createDirectories(root.resolve(".citrus-jbang"));
-        scratch.toFile().setLastModified(System.currentTimeMillis() - 60_000);
-        IsolatedPartitionRunner.WorkingDirectorySnapshot before = IsolatedPartitionRunner.WorkingDirectorySnapshot.take(root);
-
-        Files.writeString(scratch.resolve("run.log"), "x");
-
-        assertThat(before.changedEntries(IsolatedPartitionRunner.WorkingDirectorySnapshot.take(root)))
-                .containsExactly(".citrus-jbang");
-    }
-
-    @Test
-    void shouldExposeForkAndCwdSettingsAndAdvertiseWorkspaceCapability() {
-        DistributionWorkerConfig defaults = DistributionWorkerConfig.builder().cacheDir(tempDir).build();
-        assertThat(defaults.forkMode()).isEqualTo(WorkerForkMode.ALWAYS);
-        assertThat(defaults.cwdCheckMode()).isEqualTo(WorkerCwdCheckMode.FAIL);
-        // The worker can supply child JVM options through its launch environment.
-        String configuredArgs = DistributionSettings.getString(DistributionSettings.WORKER_FORK_JVM_ARGS_PROPERTY,
-                DistributionSettings.WORKER_FORK_JVM_ARGS_ENV, null);
-        assertThat(defaults.forkJvmArgs()).isEqualTo(DistributionSettings.parseForkJvmArgs(configuredArgs));
-        assertThat(defaults.capabilities()).containsEntry(DistributionSettings.WORKSPACE_CAPABILITY_KEY, "true");
-
-        DistributionWorkerConfig custom = DistributionWorkerConfig.builder()
-                .cacheDir(tempDir)
-                .forkMode(WorkerForkMode.AUTO)
-                .cwdCheckMode(WorkerCwdCheckMode.WARN)
-                .forkJvmArgs(List.of("-Xmx1g"))
-                .addCapabilitiesCsv(DistributionSettings.WORKSPACE_CAPABILITY_KEY + "=false")
-                .build();
-        assertThat(custom.forkMode()).isEqualTo(WorkerForkMode.AUTO);
-        assertThat(custom.cwdCheckMode()).isEqualTo(WorkerCwdCheckMode.WARN);
-        assertThat(custom.forkJvmArgs()).containsExactly("-Xmx1g");
-        assertThat(custom.capabilities()).as("explicit opt-out is kept").containsEntry(DistributionSettings.WORKSPACE_CAPABILITY_KEY, "false");
     }
 
     public static class EndpointsFixture {
@@ -530,7 +295,7 @@ class PartitionJUnitLauncherAndCwdGuardTest {
     void shouldReportTheEndpointsEachTestPublishes() {
         List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
         PartitionJUnitLauncher.ExecutionSummary summary = PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1,
-                List.of(classUnit(EndpointsFixture.class)), getClass().getClassLoader(), CancellationToken.create(), events::add);
+                List.of(classUnit(EndpointsFixture.class)), getClass().getClassLoader(), events::add);
 
         assertThat(summary.success()).as(summary.errorMessage()).isTrue();
         assertThat(finished(events)).extracting(WorkerTestEventPayload::testName, WorkerTestEventPayload::endpoints)
@@ -556,7 +321,7 @@ class PartitionJUnitLauncherAndCwdGuardTest {
                         Map.of(), 0L)).toList();
         List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
         PartitionJUnitLauncher.ExecutionSummary summary = PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1,
-                shares, getClass().getClassLoader(), CancellationToken.create(), events::add);
+                shares, getClass().getClassLoader(), events::add);
 
         assertThat(summary.success()).as("shares without tests are fine: %s", summary.errorMessage()).isTrue();
         assertThat(finished(events)).extracting(WorkerTestEventPayload::testName)
@@ -577,7 +342,7 @@ class PartitionJUnitLauncherAndCwdGuardTest {
         try {
             PartitionJUnitLauncher.ExecutionSummary summary = PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1,
                     List.of(new WorkUnitSpec("factory[1/8]", FactoryFixture.class.getName(), "tests", "1/8", Map.of(), 0L)),
-                    getClass().getClassLoader(), CancellationToken.create(), events::add);
+                    getClass().getClassLoader(), events::add);
 
             assertThat(summary.success()).isFalse();
             assertThat(summary.errorMessage()).contains("share 1/8", "autodetection.exclude=*");
@@ -585,17 +350,6 @@ class PartitionJUnitLauncherAndCwdGuardTest {
         } finally {
             excluded.keySet().forEach(System::clearProperty);
         }
-    }
-
-    private IsolatedPartitionRunner runner(WorkerCwdCheckMode mode) {
-        return new IsolatedPartitionRunner(DistributionWorkerConfig.builder()
-                .cacheDir(tempDir.resolve("cache"))
-                .cwdCheckMode(mode)
-                .build());
-    }
-
-    private static PartitionAssignPayload assignment(Map<String, String> systemProperties, WorkUnitSpec unit) {
-        return new PartitionAssignPayload("p-" + UUID.randomUUID(), "s1", 1, List.of(), systemProperties, List.of(unit));
     }
 
     @Test
@@ -610,7 +364,7 @@ class PartitionJUnitLauncherAndCwdGuardTest {
             List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
             PartitionJUnitLauncher.ExecutionSummary summary = PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1,
                     List.of(classUnit(BarrierFixtureA.class), classUnit(BarrierFixtureB.class)),
-                    getClass().getClassLoader(), CancellationToken.create(), events::add);
+                    getClass().getClassLoader(), events::add);
 
             assertThat(summary.success()).isTrue();
             assertThat(summary.timing().testSumMs()).isEqualTo(finished(events).stream()
@@ -634,7 +388,7 @@ class PartitionJUnitLauncherAndCwdGuardTest {
         try {
             List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
             PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1, List.of(classUnit(BarrierFixtureB.class)),
-                    getClass().getClassLoader(), CancellationToken.create(), events::add);
+                    getClass().getClassLoader(), events::add);
 
             assertThat(CountingLauncherInterceptor.INVOCATIONS.get()).as("module's launcher interceptor ran").isPositive();
         } finally {
@@ -679,7 +433,7 @@ class PartitionJUnitLauncherAndCwdGuardTest {
                 Base.Inner.class.getName(), null, null, Map.of(), 0L, List.of(SecondSub.class.getName()));
 
         PartitionJUnitLauncher.ExecutionSummary summary = PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1,
-                List.of(viaFirst, viaSecond), getClass().getClassLoader(), CancellationToken.create(), events::add);
+                List.of(viaFirst, viaSecond), getClass().getClassLoader(), events::add);
 
         assertThat(summary.success()).as(summary.errorMessage()).isTrue();
         assertThat(finished(events)).extracting(WorkerTestEventPayload::workUnitKey, WorkerTestEventPayload::uniqueId)
@@ -698,11 +452,61 @@ class PartitionJUnitLauncherAndCwdGuardTest {
                 DisabledOuter.Inner.class.getName(), null, null, Map.of(), 0L, List.of(DisabledOuter.class.getName()));
 
         PartitionJUnitLauncher.ExecutionSummary summary = PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1,
-                List.of(method, nested), getClass().getClassLoader(), CancellationToken.create(), events::add);
+                List.of(method, nested), getClass().getClassLoader(), events::add);
 
         assertThat(summary.success()).as("a disabled class is reported as skipped, not as missing tests: %s",
                 summary.errorMessage()).isTrue();
         assertThat(events).anyMatch(e -> e.status() == TestOutcomeStatus.SKIPPED);
+    }
+
+    @Test
+    @ResourceLock(Resources.SYSTEM_PROPERTIES)
+    void nestedSelectionWaitsForItsEnclosingClassLock(@TempDir Path home) throws Exception {
+        String previousHome = System.setProperty("user.home", home.toString());
+        ClassLoader loader = getClass().getClassLoader();
+        String outer = IsolatedSuite.class.getName();
+        List<WorkUnitSpec> holderUnits = List.of(new WorkUnitSpec("outer", outer, null, null, Map.of(), 1_000));
+        List<WorkUnitSpec> nestedUnits = List.of(new WorkUnitSpec("nested", IsolatedSuite.NestedSuite.class.getName(),
+                null, null, Map.of(), 1_000, List.of(outer)));
+        var events = new ArrayList<WorkerTestEventPayload>();
+        var started = new CountDownLatch(1);
+
+        try (var executor = Executors.newSingleThreadExecutor()) {
+            try (var nestedLock = IsolatedTestLock.acquire(nestedUnits, loader)) {
+                assertThat(nestedLock).isNotNull();
+            }
+            Future<PartitionJUnitLauncher.ExecutionSummary> pending;
+            try (var holder = IsolatedTestLock.acquire(holderUnits, loader)) {
+                assertThat(holder).isNotNull();
+                pending = executor.submit(() -> {
+                    started.countDown();
+                    return PartitionJUnitLauncher.executeWorkUnits("partition", "session", 1,
+                            nestedUnits, loader, events::add);
+                });
+                assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+                assertThatThrownBy(() -> pending.get(500, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+            }
+            assertThat(pending.get(5, TimeUnit.SECONDS).success()).isTrue();
+            assertThat(events).extracting(WorkerTestEventPayload::status)
+                    .containsExactly(TestOutcomeStatus.STARTED, TestOutcomeStatus.PASSED);
+        } finally {
+            if (previousHome == null) {
+                System.clearProperty("user.home");
+            } else {
+                System.setProperty("user.home", previousHome);
+            }
+        }
+    }
+
+    @Isolated
+    static class IsolatedSuite {
+
+        @Nested
+        class NestedSuite {
+            @Test
+            void nestedTest() {
+            }
+        }
     }
 
     public abstract static class Base {

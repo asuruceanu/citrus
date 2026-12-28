@@ -37,6 +37,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
@@ -45,7 +46,6 @@ import org.citrusframework.distribution.cache.ClasspathPackager;
 import org.citrusframework.distribution.cache.WorkspacePackager;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
-import org.citrusframework.distribution.config.DistributionSettings.WorkerForkMode;
 import org.citrusframework.distribution.config.JacocoAgent;
 import org.citrusframework.distribution.logs.TestLogReader;
 import org.citrusframework.distribution.model.ArtifactKind;
@@ -58,6 +58,7 @@ import org.citrusframework.distribution.model.TestOutcomeStatus;
 import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.model.WorkerTestEventPayload;
 import org.citrusframework.distribution.model.WorkspaceFileSet;
+import org.citrusframework.distribution.workspace.IsolatedTestLock;
 import org.citrusframework.distribution.workspace.WorkspaceLease;
 import org.jacoco.agent.rt.RT;
 import com.sun.net.httpserver.HttpServer;
@@ -69,6 +70,9 @@ import org.junit.jupiter.api.TestMethodOrder;
 import org.junit.jupiter.api.condition.DisabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.platform.engine.CancellationToken;
@@ -223,7 +227,7 @@ class ForkedPartitionRunnerTest {
                     Map.of("fixture.info", info.toString()), List.of(), List.of(),
                     unit(BlockingFixture.class, "spawnGrandchildAndBlock"));
             ForkedPartitionRunner activeRunner = new ForkedPartitionRunner(activeConfig);
-            CompletableFuture<IsolatedPartitionRunner.PartitionExecutionResult> running =
+            CompletableFuture<PartitionExecutionResult> running =
                     CompletableFuture.supplyAsync(() -> activeRunner.execute(blocking, CancellationToken.create(), e -> { }));
 
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
@@ -261,7 +265,7 @@ class ForkedPartitionRunnerTest {
             PartitionAssignPayload pending = new PartitionAssignPayload(late.partitionId(), late.sessionId(),
                     late.attempt(), delayedClasspath, late.systemProperties(), late.workUnits());
             ForkedPartitionRunner lateRunner = new ForkedPartitionRunner(lateConfig);
-            CompletableFuture<IsolatedPartitionRunner.PartitionExecutionResult> preparing =
+            CompletableFuture<PartitionExecutionResult> preparing =
                     CompletableFuture.supplyAsync(() -> lateRunner.execute(pending, CancellationToken.create(), e -> { }));
             try {
                 assertThat(preparingClasspath.await(10, TimeUnit.SECONDS)).isTrue();
@@ -277,10 +281,10 @@ class ForkedPartitionRunnerTest {
             assertThat(grandchild.isAlive()).as("grandchild process terminated").isFalse();
             assertThat(Path.of(lines.get(3))).as("active fork temp directory").doesNotExist();
 
-            IsolatedPartitionRunner.PartitionExecutionResult pendingResult = preparing.get(20, TimeUnit.SECONDS);
+            PartitionExecutionResult pendingResult = preparing.get(20, TimeUnit.SECONDS);
             assertThat(pendingResult.success()).as("fork prepared before shutdown").isFalse();
             assertThat(pendingResult.errorMessage()).containsIgnoringCase("cancelled");
-            IsolatedPartitionRunner.PartitionExecutionResult lateResult =
+            PartitionExecutionResult lateResult =
                     lateRunner.execute(late, CancellationToken.create(), e -> { });
             assertThat(lateResult.success()).as("fork requested after shutdown").isFalse();
             assertThat(lateResult.errorMessage()).containsIgnoringCase("cancelled");
@@ -320,7 +324,7 @@ class ForkedPartitionRunnerTest {
                     });
             CoordinatorBlobClient blobs = new CoordinatorBlobClient(config, cache);
             ForkedPartitionRunner runner = new ForkedPartitionRunner(config, cache, blobs);
-            CompletableFuture<IsolatedPartitionRunner.PartitionExecutionResult> execution =
+            CompletableFuture<PartitionExecutionResult> execution =
                     CompletableFuture.supplyAsync(() -> runner.execute(pending, CancellationToken.create(), e -> { }));
             execution.whenComplete((result, error) -> materializedOrFinished.countDown());
             assertThat(verifying.await(10, TimeUnit.SECONDS)).isTrue();
@@ -347,7 +351,7 @@ class ForkedPartitionRunnerTest {
                     resume.countDown();
                     assertThat(materializedOrFinished.await(10, TimeUnit.SECONDS)).isTrue();
                     assertThat(execution).isDone();
-                    IsolatedPartitionRunner.PartitionExecutionResult result = execution.get();
+                    PartitionExecutionResult result = execution.get();
                     assertThat(result.success()).isFalse();
                     assertThat(result.errorMessage()).isEqualTo("Partition cancelled");
                     Files.createFile(root.resolve("preparing-shutdown-complete"));
@@ -468,7 +472,7 @@ class ForkedPartitionRunnerTest {
                     WorkspacePackager.packageInputToCache(cache, module, "target/docs", false).orElseThrow());
 
             List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
-            IsolatedPartitionRunner.PartitionExecutionResult result = new ForkedPartitionRunner(config).execute(
+            PartitionExecutionResult result = new ForkedPartitionRunner(config).execute(
                     assignment(cache, Map.of("custom.dir", DistributionSettings.WORKSPACE_TOKEN + "/conf",
                             WorkspaceLease.ENABLED_PROPERTY, "true"), inputs,
                             List.of("target/docs"), unit(WorkspaceFixture.class, "readInputsAndWriteOutputs"),
@@ -508,7 +512,7 @@ class ForkedPartitionRunnerTest {
         CancellationToken token = CancellationToken.create();
         List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
         ForkedPartitionRunner runner = new ForkedPartitionRunner(config);
-        CompletableFuture<IsolatedPartitionRunner.PartitionExecutionResult> running =
+        CompletableFuture<PartitionExecutionResult> running =
                 CompletableFuture.supplyAsync(() -> runner.execute(partition, token, events::add));
         try {
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
@@ -589,7 +593,7 @@ class ForkedPartitionRunnerTest {
                     base.outputPaths(), true, "target");
 
             List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
-            IsolatedPartitionRunner.PartitionExecutionResult result = new ForkedPartitionRunner(config).execute(
+            PartitionExecutionResult result = new ForkedPartitionRunner(config).execute(
                     inTarget, CancellationToken.create(), events::add);
 
             assertThat(result.success()).as(result.errorMessage()).isTrue();
@@ -610,7 +614,7 @@ class ForkedPartitionRunnerTest {
         PartitionAssignPayload escaping = new PartitionAssignPayload(base.partitionId(), base.sessionId(), base.attempt(),
                 base.classpathArtifacts(), base.systemProperties(), base.workUnits(), List.of(), List.of(), true, "../outside");
 
-        IsolatedPartitionRunner.PartitionExecutionResult result = new ForkedPartitionRunner(config).execute(
+        PartitionExecutionResult result = new ForkedPartitionRunner(config).execute(
                 escaping, CancellationToken.create(), e -> { });
         assertThat(result.success()).isFalse();
         assertThat(result.errorMessage()).contains("../outside");
@@ -622,7 +626,7 @@ class ForkedPartitionRunnerTest {
         BlobCacheDirectory cache = new BlobCacheDirectory(config.cacheDir());
         List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
 
-        IsolatedPartitionRunner.PartitionExecutionResult result = new ForkedPartitionRunner(config).execute(
+        PartitionExecutionResult result = new ForkedPartitionRunner(config).execute(
                 assignment(cache, Map.of(), List.of(), List.of(), unit(PlainFixture.class, "passes")),
                 CancellationToken.create(), events::add);
 
@@ -640,7 +644,7 @@ class ForkedPartitionRunnerTest {
 
         PartitionAssignPayload blocking = assignment(cache, Map.of("fixture.info", info.toString()), List.of(),
                 List.of("target/docs"), unit(BlockingFixture.class, "spawnGrandchildAndBlock"));
-        CompletableFuture<IsolatedPartitionRunner.PartitionExecutionResult> running = CompletableFuture.supplyAsync(() ->
+        CompletableFuture<PartitionExecutionResult> running = CompletableFuture.supplyAsync(() ->
                 new ForkedPartitionRunner(config).execute(blocking, token, e -> { }));
 
         long deadline = System.currentTimeMillis() + 30_000;
@@ -655,7 +659,7 @@ class ForkedPartitionRunnerTest {
         Path partitionTmp = Path.of(lines.get(3));
 
         token.cancel();
-        IsolatedPartitionRunner.PartitionExecutionResult result = running.get(20, TimeUnit.SECONDS);
+        PartitionExecutionResult result = running.get(20, TimeUnit.SECONDS);
 
         assertThat(result.success()).isFalse();
         assertThat(result.outputArtifacts()).isEmpty();
@@ -667,6 +671,57 @@ class ForkedPartitionRunnerTest {
         assertThat(grandchild.isAlive()).as("grandchild process terminated").isFalse();
         assertThat(partitionRoot).doesNotExist();
         assertThat(partitionTmp).doesNotExist();
+    }
+
+    @Isolated
+    public static class IsolatedFixture {
+        @Test
+        void neverRuns() {
+            throw new AssertionError("a cancelled test must not run");
+        }
+    }
+
+    @Test
+    @ResourceLock(Resources.SYSTEM_PROPERTIES)
+    void shouldCancelAPartitionThatWaitsForAnotherPartitionsIsolatedTests() throws Exception {
+        DistributionWorkerConfig config = workerConfig(tempDir.resolve("worker-cache"), "http://127.0.0.1:9");
+        WorkUnitSpec isolated = unit(IsolatedFixture.class, "neverRuns");
+        // The lock file is in the user's home folder. Both sides use a private one.
+        String home = Files.createDirectories(tempDir.resolve("home")).toString();
+        PartitionAssignPayload assignment = assignment(new BlobCacheDirectory(config.cacheDir()), Map.of("user.home", home),
+                List.of(), List.of(), isolated);
+        CancellationToken token = CancellationToken.create();
+        List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
+        String previousHome = System.setProperty("user.home", home);
+        try (IsolatedTestLock holder = IsolatedTestLock.acquire(List.of(isolated), getClass().getClassLoader())) {
+            assertThat(holder).isNotNull();
+            CompletableFuture<PartitionExecutionResult> running = CompletableFuture.supplyAsync(() ->
+                    new ForkedPartitionRunner(config).execute(assignment, token, events::add));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+            while (testProcesses().isEmpty() && !running.isDone() && System.nanoTime() < deadline) {
+                Thread.sleep(20);
+            }
+            List<ProcessHandle> processes = testProcesses();
+            assertThat(processes).as("test process").isNotEmpty();
+            assertThatThrownBy(() -> running.get(2, TimeUnit.SECONDS)).isInstanceOf(TimeoutException.class);
+
+            token.cancel();
+
+            PartitionExecutionResult result = running.get(10, TimeUnit.SECONDS);
+            assertThat(result.success()).isFalse();
+            assertThat(result.errorMessage()).isEqualTo("Partition cancelled");
+            assertThat(events).as("no test started").isEmpty();
+            assertThat(processes).noneMatch(ProcessHandle::isAlive);
+        } finally {
+            System.setProperty("user.home", previousHome);
+        }
+    }
+
+    private static List<ProcessHandle> testProcesses() {
+        return ProcessHandle.current().children()
+                .filter(child -> child.info().arguments().map(List::of).orElse(List.of())
+                        .contains(ForkedPartitionMain.class.getName()))
+                .toList();
     }
 
     @Test
@@ -697,7 +752,7 @@ class ForkedPartitionRunnerTest {
              CoordinatorBlobClient blobs = new CoordinatorBlobClient(config, cache)) {
             ForkedPartitionRunner runner = new ForkedPartitionRunner(config, cache, blobs);
             var timing = new WorkerAttemptTiming();
-            IsolatedPartitionRunner.PartitionExecutionResult first = runner.execute(cold, CancellationToken.create(), e -> { }, timing);
+            PartitionExecutionResult first = runner.execute(cold, CancellationToken.create(), e -> { }, timing);
             var measured = timing.snapshot();
             assertThat(measured.reusedJvm()).isFalse();
             assertThat(measured.executorStartupMs()).isNotNegative();
@@ -710,7 +765,7 @@ class ForkedPartitionRunnerTest {
                     .hasValue(cold.classpathArtifacts().size() + inputs.size());
 
             var warmTiming = new WorkerAttemptTiming();
-            IsolatedPartitionRunner.PartitionExecutionResult second = runner.execute(warm, CancellationToken.create(), e -> { }, warmTiming);
+            PartitionExecutionResult second = runner.execute(warm, CancellationToken.create(), e -> { }, warmTiming);
             var warmInputs = warmTiming.snapshot();
             assertThat(warmInputs.downloadBytes()).isZero();
             assertThat(warmInputs.downloads()).isZero();
@@ -749,7 +804,7 @@ class ForkedPartitionRunnerTest {
              CoordinatorBlobClient blobs = new CoordinatorBlobClient(config, cache)) {
             ForkedPartitionRunner runner = new ForkedPartitionRunner(config, cache, blobs);
             List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
-            CompletableFuture<IsolatedPartitionRunner.PartitionExecutionResult> execution =
+            CompletableFuture<PartitionExecutionResult> execution =
                     CompletableFuture.supplyAsync(() -> runner.execute(pending, CancellationToken.create(), events::add));
             try {
                 assertThat(verifying.await(5, TimeUnit.SECONDS)).isTrue();
@@ -757,7 +812,7 @@ class ForkedPartitionRunnerTest {
             } finally {
                 release.countDown();
             }
-            IsolatedPartitionRunner.PartitionExecutionResult result = execution.get(20, TimeUnit.SECONDS);
+            PartitionExecutionResult result = execution.get(20, TimeUnit.SECONDS);
             assertThat(result.success()).isFalse();
             assertThat(result.errorMessage()).containsIgnoringCase("cancelled");
             assertThat(events).isEmpty();
@@ -773,7 +828,7 @@ class ForkedPartitionRunnerTest {
         PartitionAssignPayload blocking = assignment(cache, Map.of("fixture.info", info.toString()), List.of(),
                 List.of(), unit(BlockingFixture.class, "spawnGrandchildAndBlock"));
         ForkedPartitionRunner runner = new ForkedPartitionRunner(config);
-        CompletableFuture<IsolatedPartitionRunner.PartitionExecutionResult> running = CompletableFuture.supplyAsync(() ->
+        CompletableFuture<PartitionExecutionResult> running = CompletableFuture.supplyAsync(() ->
                 runner.execute(blocking, CancellationToken.create(), e -> { }));
 
         long deadline = System.currentTimeMillis() + 30_000;
@@ -786,7 +841,7 @@ class ForkedPartitionRunnerTest {
         ProcessHandle grandchild = ProcessHandle.of(Long.parseLong(lines.get(1))).orElseThrow();
 
         runner.killActiveForks();
-        IsolatedPartitionRunner.PartitionExecutionResult result = running.get(20, TimeUnit.SECONDS);
+        PartitionExecutionResult result = running.get(20, TimeUnit.SECONDS);
 
         assertThat(result.success()).isFalse();
         assertThat(child.isAlive()).isFalse();
@@ -853,7 +908,7 @@ class ForkedPartitionRunnerTest {
         BlobCacheDirectory cache = new BlobCacheDirectory(config.cacheDir());
         Path info = tempDir.resolve("leaked.pid");
 
-        IsolatedPartitionRunner.PartitionExecutionResult result = new ForkedPartitionRunner(config).execute(
+        PartitionExecutionResult result = new ForkedPartitionRunner(config).execute(
                 assignment(cache, Map.of("fixture.info", info.toString()), List.of(), List.of(),
                         unit(LeakingFixture.class, "leaveProcessBehind")),
                 CancellationToken.create(), e -> { });
@@ -873,7 +928,7 @@ class ForkedPartitionRunnerTest {
             DistributionWorkerConfig config = workerConfig(tempDir.resolve("worker-cache"), coordinator.url());
             BlobCacheDirectory cache = new BlobCacheDirectory(config.cacheDir());
 
-            IsolatedPartitionRunner.PartitionExecutionResult result = new ForkedPartitionRunner(config).execute(
+            PartitionExecutionResult result = new ForkedPartitionRunner(config).execute(
                     assignment(cache, Map.of(), List.of(), List.of("target/docs"), unit(ShutdownHookFixture.class, "registerHook")),
                     CancellationToken.create(), e -> { });
 
@@ -1057,6 +1112,31 @@ class ForkedPartitionRunnerTest {
         }
     }
 
+    /** JUnit 4, run by the Vintage engine. */
+    public static class VintageFixture {
+        @org.junit.Test
+        public void runs() {
+        }
+    }
+
+    @Test
+    // JUnit deprecated the Vintage engine, but workers still run JUnit 4 suites through it.
+    @SuppressWarnings("deprecation")
+    void shouldRunJUnit4TestsThroughTheVintageEngine() throws Exception {
+        DistributionWorkerConfig config = workerConfig(tempDir.resolve("worker-cache"), "http://127.0.0.1:9");
+        List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
+
+        var result = new ForkedPartitionRunner(config).execute(assignment(new BlobCacheDirectory(config.cacheDir()), Map.of(),
+                List.of(org.junit.Test.class, org.hamcrest.core.Is.class, org.junit.vintage.engine.VintageTestEngine.class),
+                unit(VintageFixture.class, "runs")), CancellationToken.create(), events::add);
+
+        assertThat(result.success()).as(result.errorMessage()).isTrue();
+        assertThat(finished(events)).singleElement().satisfies(event -> {
+            assertThat(event.status()).as(event.errorMessage()).isEqualTo(TestOutcomeStatus.PASSED);
+            assertThat(event.uniqueId()).startsWith("[engine:junit-vintage]");
+        });
+    }
+
     @Test
     void shouldRejectAJUnitPlatformThatIsTooOldOrHasNoLauncher() throws Exception {
         Path module = tempDir.resolve("old");
@@ -1097,7 +1177,7 @@ class ForkedPartitionRunnerTest {
                     List.of(), unit(LogFixture.class, "printA"), unit(LogFixture.class, "printB"));
             List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
 
-            IsolatedPartitionRunner.PartitionExecutionResult result = new ForkedPartitionRunner(config).execute(
+            PartitionExecutionResult result = new ForkedPartitionRunner(config).execute(
                     partition, CancellationToken.create(), events::add);
 
             assertThat(result.success()).as(result.errorMessage()).isTrue();
@@ -1128,7 +1208,7 @@ class ForkedPartitionRunnerTest {
         BlobCacheDirectory cache = new BlobCacheDirectory(config.cacheDir());
         List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
 
-        IsolatedPartitionRunner.PartitionExecutionResult result = new ForkedPartitionRunner(config).execute(
+        PartitionExecutionResult result = new ForkedPartitionRunner(config).execute(
                 assignment(cache, Map.of(), List.of(), List.of(), unit(FailingOutputFixture.class, "failsWithContext"),
                         unit(FailingOutputFixture.class, "errors")),
                 CancellationToken.create(), events::add);
@@ -1158,7 +1238,7 @@ class ForkedPartitionRunnerTest {
                 Class.forName("org.apache.logging.log4j.core.LoggerContext"),
                 Class.forName("org.apache.logging.slf4j.SLF4JServiceProvider"));
 
-        IsolatedPartitionRunner.PartitionExecutionResult result = new ForkedPartitionRunner(config).execute(
+        PartitionExecutionResult result = new ForkedPartitionRunner(config).execute(
                 assignment(cache, Map.of(), log4j, unit(LoggingFixture.class, "logsAndFails")),
                 CancellationToken.create(), events::add);
 
@@ -1177,7 +1257,7 @@ class ForkedPartitionRunnerTest {
             BlobCacheDirectory cache = new BlobCacheDirectory(config.cacheDir());
             Path info = tempDir.resolve("log-info.txt");
 
-            IsolatedPartitionRunner.PartitionExecutionResult result = new ForkedPartitionRunner(config, () -> false).execute(
+            PartitionExecutionResult result = new ForkedPartitionRunner(config, () -> false).execute(
                     assignment(cache, Map.of("fixture.info", info.toString()), List.of(), List.of(),
                             unit(LogFixture.class, "printA")),
                     CancellationToken.create(), e -> { });
@@ -1197,7 +1277,7 @@ class ForkedPartitionRunnerTest {
             DistributionWorkerConfig config = workerConfig(tempDir.resolve("worker-cache"), coordinator.url());
             BlobCacheDirectory cache = new BlobCacheDirectory(config.cacheDir());
 
-            IsolatedPartitionRunner.PartitionExecutionResult result = new ForkedPartitionRunner(config).execute(
+            PartitionExecutionResult result = new ForkedPartitionRunner(config).execute(
                     assignment(cache, Map.of(), List.of(), List.of(), unit(LogFixture.class, "printA")),
                     CancellationToken.create(), e -> { });
 
@@ -1215,7 +1295,7 @@ class ForkedPartitionRunnerTest {
             BlobCacheDirectory cache = new BlobCacheDirectory(config.cacheDir());
             List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
 
-            IsolatedPartitionRunner.PartitionExecutionResult result = new ForkedPartitionRunner(config).execute(
+            PartitionExecutionResult result = new ForkedPartitionRunner(config).execute(
                     assignment(cache, Map.of(), List.of(), List.of(), unit(HaltingFixture.class, "a_printsBeforeCrash"),
                             unit(HaltingFixture.class, "b_halts")),
                     CancellationToken.create(), events::add);
@@ -1239,7 +1319,7 @@ class ForkedPartitionRunnerTest {
             DistributionWorkerConfig config = workerConfig(tempDir.resolve("worker-cache"), coordinator.url());
             BlobCacheDirectory cache = new BlobCacheDirectory(config.cacheDir());
 
-            IsolatedPartitionRunner.PartitionExecutionResult result = new ForkedPartitionRunner(config).execute(
+            PartitionExecutionResult result = new ForkedPartitionRunner(config).execute(
                     assignment(cache, Map.of(), List.of(), List.of(), unit(SilentHaltFixture.class, "halts")),
                     CancellationToken.create(), e -> { });
 
@@ -1305,7 +1385,7 @@ class ForkedPartitionRunnerTest {
             BlobCacheDirectory cache = new BlobCacheDirectory(config.cacheDir());
             List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
 
-            IsolatedPartitionRunner.PartitionExecutionResult result = new ForkedPartitionRunner(config).execute(
+            PartitionExecutionResult result = new ForkedPartitionRunner(config).execute(
                     assignment(cache, Map.of(DistributionSettings.OUTPUT_CAPTURE_PROPERTY, "NONE"), List.of(), List.of(),
                             unit(LogFixture.class, "printA"), unit(FailingOutputFixture.class, "failsWithContext")),
                     CancellationToken.create(), events::add);
@@ -1325,7 +1405,7 @@ class ForkedPartitionRunnerTest {
         DistributionWorkerConfig config = workerConfig(tempDir.resolve("worker-cache"), "http://127.0.0.1:9");
         BlobCacheDirectory cache = new BlobCacheDirectory(config.cacheDir());
 
-        IsolatedPartitionRunner.PartitionExecutionResult result = new ForkedPartitionRunner(config).execute(
+        PartitionExecutionResult result = new ForkedPartitionRunner(config).execute(
                 assignment(cache, Map.of(), List.of(), List.of("target/docs"), unit(CrashingFixture.class, "exitAbruptly")),
                 CancellationToken.create(), e -> { });
 
@@ -1341,21 +1421,6 @@ class ForkedPartitionRunnerTest {
         org.assertj.core.api.Assertions.assertThatThrownBy(() ->
                         ForkedPartitionRunner.argfileClasspathLine(List.of(Path.of("/a\nb"))))
                 .isInstanceOf(IllegalArgumentException.class);
-    }
-
-    @Test
-    void shouldRouteWorkspaceAndForcedPartitionsToTheForkedRunner() {
-        DistributionWorkerConfig auto = DistributionWorkerConfig.builder().cacheDir(tempDir).forkMode(WorkerForkMode.AUTO).build();
-        DistributionWorkerConfig always = DistributionWorkerConfig.builder().cacheDir(tempDir).forkMode(WorkerForkMode.ALWAYS).build();
-        PartitionAssignPayload plain = new PartitionAssignPayload("p", "s", 1, List.of(), Map.of(), List.of());
-        PartitionAssignPayload forked = new PartitionAssignPayload("p", "s", 1, List.of(), Map.of(), List.of(), List.of(), List.of(), true);
-        PartitionAssignPayload outputs = new PartitionAssignPayload("p", "s", 1, List.of(), Map.of(), List.of(), List.of(),
-                List.of("target/docs"), false);
-
-        assertThat(DistributionWorkerClient.requiresFork(auto, plain)).isFalse();
-        assertThat(DistributionWorkerClient.requiresFork(always, plain)).isTrue();
-        assertThat(DistributionWorkerClient.requiresFork(auto, forked)).isTrue();
-        assertThat(DistributionWorkerClient.requiresFork(auto, outputs)).isTrue();
     }
 
     private static DistributionWorkerConfig workerConfig(Path cacheDir, String coordinatorUrl) {

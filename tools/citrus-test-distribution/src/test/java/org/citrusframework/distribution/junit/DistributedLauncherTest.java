@@ -178,7 +178,7 @@ class DistributedLauncherTest {
             Files.writeString(module.resolve("src/test/resources/data.txt"), "remote-data");
 
             String sessionId = cluster.createSession();
-            // A sibling module on the same reactor session: a failing in-process test and a crashing forked partition.
+            // A sibling module on the same reactor session: two partitions whose test class the worker does not find.
             cluster.client.submitWork(sessionId, new SubmitWorkRequest("sibling-1", "sibling", List.of(), Map.of(),
                     List.of(unit(SiblingFailingFixture.class)), 0, 0));
             cluster.client.submitWork(sessionId, new SubmitWorkRequest("sibling-2", "sibling", List.of(), Map.of(),
@@ -681,7 +681,7 @@ class DistributedLauncherTest {
 
                 assertThat(passedCount.get()).isEqualTo(2);
                 assertThat(LocalPinnedFixture.EXECUTED_ON_LAUNCHER_HOST.get()).isTrue();
-                // RemoteSampleFixture ran inside IsolatedPartitionRunner's child ClassLoader, NOT coordinator static!
+                // RemoteSampleFixture ran in the partition's own process, so this process never set the flag.
                 assertThat(RemoteSampleFixture.EXECUTED_ON_LAUNCHER_HOST.get()).isFalse();
 
                 Path xmlReport = reportDir.resolve("TEST-" + RemoteSampleFixture.class.getName() + ".xml");

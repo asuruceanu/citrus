@@ -20,6 +20,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 
@@ -109,6 +110,24 @@ class DistributionWorkerConfigTest {
         var config = DistributionWorkerConfig.builder().coordinatorUrl("http://localhost:8765")
                 .drainTimeout(Duration.ofSeconds(20)).build();
         assertThat(config.effectiveDrainWait()).isEqualTo(Duration.ofSeconds(15));
+    }
+
+    @Test
+    void exposesForkJvmArgsAndAdvertisesTheWorkspaceCapability(@TempDir Path cacheDir) {
+        DistributionWorkerConfig defaults = DistributionWorkerConfig.builder().cacheDir(cacheDir).build();
+        // The worker can supply child JVM options through its launch environment.
+        String configuredArgs = DistributionSettings.getString(DistributionSettings.WORKER_FORK_JVM_ARGS_PROPERTY,
+                DistributionSettings.WORKER_FORK_JVM_ARGS_ENV, null);
+        assertThat(defaults.forkJvmArgs()).isEqualTo(DistributionSettings.parseForkJvmArgs(configuredArgs));
+        assertThat(defaults.capabilities()).containsEntry(DistributionSettings.WORKSPACE_CAPABILITY_KEY, "true");
+
+        DistributionWorkerConfig custom = DistributionWorkerConfig.builder().cacheDir(cacheDir)
+                .forkJvmArgs(List.of("-Xmx1g"))
+                .addCapabilitiesCsv(DistributionSettings.WORKSPACE_CAPABILITY_KEY + "=false")
+                .build();
+        assertThat(custom.forkJvmArgs()).containsExactly("-Xmx1g");
+        assertThat(custom.capabilities()).as("explicit opt-out is kept")
+                .containsEntry(DistributionSettings.WORKSPACE_CAPABILITY_KEY, "false");
     }
 
     @Test
