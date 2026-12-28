@@ -671,6 +671,8 @@ class HostedPartitionRunnerTest {
     void namesTheRunnerFileThatIsMissingOrDamagedAndHidesOtherErrors() throws Exception {
         var file = new ArtifactRef("file.jar", "a".repeat(64), ArtifactKind.JAR, 1);
         var withRunnerFile = SuppliedRunner.assign(ASSIGNMENT, new RunnerBundle(1, List.of(), List.of(file)));
+        var withSharedFile = SuppliedRunner.assign(new PartitionAssignPayload("partition", "session", 1, List.of(file),
+                Map.of(), List.of()), withRunnerFile.runner());
         var withClasspathFile = SuppliedRunner.assign(new PartitionAssignPayload("partition", "session", 1, List.of(file),
                 Map.of(), List.of()), SuppliedRunner.NO_FILES);
         var answer = new AtomicReference<byte[]>();
@@ -689,10 +691,16 @@ class HostedPartitionRunnerTest {
              var runner = new HostedPartitionRunner(work, IMAGE, cache, blobs, ExecutorOptions.DEFAULT)) {
             assertThat(execute(runner, withRunnerFile, new CancellationSignal(), event -> { }).errorMessage())
                     .isEqualTo("Failed to download blob " + file.sha256() + " from coordinator: HTTP 404");
+            assertThat(execute(runner, withSharedFile, new CancellationSignal(), event -> { }).errorMessage())
+                    .as("also on the test classpath")
+                    .isEqualTo("Failed to download blob " + file.sha256() + " from coordinator: HTTP 404");
             assertThat(execute(runner, withClasspathFile, new CancellationSignal(), event -> { }).errorMessage())
                     .startsWith("Hosted partition failed: ").doesNotContain(file.sha256());
             answer.set(new byte[] {1});
             assertThat(execute(runner, withRunnerFile, new CancellationSignal(), event -> { }).errorMessage())
+                    .isEqualTo("Blob " + file.sha256() + " failed verification twice after download");
+            assertThat(execute(runner, withSharedFile, new CancellationSignal(), event -> { }).errorMessage())
+                    .as("also on the test classpath")
                     .isEqualTo("Blob " + file.sha256() + " failed verification twice after download");
         } finally {
             coordinator.stop(0);

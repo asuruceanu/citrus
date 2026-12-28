@@ -391,9 +391,7 @@ class HostedPartitionRunner implements PartitionRunner, AutoCloseable {
             Files.setPosixFilePermissions(output, PosixFilePermissions.fromString("rwxrwxrwx"));
             var artifacts = Stream.concat(assignment.classpathArtifacts().stream(),
                     assignment.inputArtifacts().stream().map(WorkspaceFileSet::artifact)).toList();
-            for (var artifact : artifacts) {
-                copyInput(artifact, input, timing.inputs);
-            }
+            // The runner first: a file that is also on the test classpath must fail with the runner's message.
             for (var file : assignment.runner().all()) {
                 try {
                     copyInput(file, input, timing.inputs);
@@ -402,6 +400,9 @@ class HostedPartitionRunner implements PartitionRunner, AutoCloseable {
                     LOG.log(System.Logger.Level.WARNING, "Hosted partition " + assignment.partitionId() + " failed: " + e.getMessage());
                     return new PartitionExecutionResult(false, e.getMessage());
                 }
+            }
+            for (var artifact : artifacts) {
+                copyInput(artifact, input, timing.inputs);
             }
             Files.setPosixFilePermissions(Files.writeString(input.resolve("assignment.json"), DistributionJson.toJson(work.toMessage())),
                     PosixFilePermissions.fromString("r--r--r--"));
