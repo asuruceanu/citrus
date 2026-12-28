@@ -26,7 +26,6 @@ import java.util.concurrent.TimeUnit;
 
 import org.citrusframework.distribution.testsupport.PostgresTestDatabase;
 import org.citrusframework.distribution.config.DistributionSettings;
-import org.citrusframework.distribution.config.DistributionSettings.WorkerForkMode;
 import org.citrusframework.distribution.coordinator.DistributionCoordinatorConfig;
 import org.citrusframework.distribution.coordinator.DistributionCoordinatorServer;
 import org.citrusframework.distribution.model.CreateSessionRequest;
@@ -56,23 +55,13 @@ class TestNgDistributionTest {
         AuthenticatedTestCluster.restoreTrust();
     }
 
-    private static final String EXPECTED_SHARED_JVM = "testng.distribution.expectedSharedJvm";
     private static final String LAUNCHER_PID = "testng.distribution.launcherPid";
 
     @TempDir
     Path tempDir;
 
     @Test
-    void executesDataProviderAndPrunedGroupsInWorkerJvm() throws Exception {
-        executeOnWorker(WorkerForkMode.AUTO);
-    }
-
-    @Test
-    void executesDataProviderAndPrunedGroupsInForkedJvm() throws Exception {
-        executeOnWorker(WorkerForkMode.ALWAYS);
-    }
-
-    private void executeOnWorker(WorkerForkMode mode) throws Exception {
+    void executesDataProviderAndPrunedGroupsInTheirOwnProcess() throws Exception {
         try (var coordinator = new DistributionCoordinatorServer(AuthenticatedTestCluster.configuration()
                 .port(0)
                 .cacheDir(tempDir.resolve("coordinator"))
@@ -88,7 +77,6 @@ class TestNgDistributionTest {
                     .registrationKeyId(AuthenticatedTestCluster.pool(coordinator).generatedKey().metadata().keyId())
                     .registrationKey(AuthenticatedTestCluster.pool(coordinator).generatedKey().secretKey())
                     .cacheDir(tempDir.resolve("worker"))
-                    .forkMode(mode)
                     .build())) {
                 worker.start();
                 assertThat(worker.awaitRegistration(5, TimeUnit.SECONDS)).isTrue();
@@ -104,7 +92,6 @@ class TestNgDistributionTest {
                 setProperty(previous, DistributionSettings.MIN_REMOTE_COLD_UNITS_PROPERTY, "1");
                 setProperty(previous, DistributionSettings.FALLBACK_LOCAL_PROPERTY, "false");
                 setProperty(previous, DistributionSettings.REPORT_DIR_PROPERTY, tempDir.resolve("reports").toString());
-                setProperty(previous, EXPECTED_SHARED_JVM, Boolean.toString(mode == WorkerForkMode.AUTO));
                 setProperty(previous, LAUNCHER_PID, Long.toString(ProcessHandle.current().pid()));
 
                 var summaryListener = new SummaryGeneratingListener();
@@ -155,8 +142,7 @@ class TestNgDistributionTest {
 
     static void assertOnRequestedWorker() {
         assertThat(System.getProperty(DistributionSettings.ROLE_PROPERTY)).isEqualTo(DistributionSettings.ROLE_WORKER);
-        boolean sharedJvm = ProcessHandle.current().pid() == Long.parseLong(System.getProperty(LAUNCHER_PID));
-        assertThat(sharedJvm).isEqualTo(Boolean.parseBoolean(System.getProperty(EXPECTED_SHARED_JVM)));
+        assertThat(ProcessHandle.current().pid()).isNotEqualTo(Long.parseLong(System.getProperty(LAUNCHER_PID)));
         assertThat(TestNGTestEngine.class.getClassLoader()).isSameAs(TestNgDistributionTest.class.getClassLoader());
     }
 }

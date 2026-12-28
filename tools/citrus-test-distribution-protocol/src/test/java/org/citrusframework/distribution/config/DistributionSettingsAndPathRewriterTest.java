@@ -329,12 +329,19 @@ class DistributionSettingsAndPathRewriterTest {
         assertThatThrownBy(() -> DistributionSettings.parseWorkerForkMode("never"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining(DistributionSettings.WORKER_FORK_MODE_PROPERTY);
+    }
 
-        assertThat(DistributionSettings.parseWorkerCwdCheckMode(null)).isEqualTo(DistributionSettings.WorkerCwdCheckMode.FAIL);
-        assertThat(DistributionSettings.parseWorkerCwdCheckMode("Warn")).isEqualTo(DistributionSettings.WorkerCwdCheckMode.WARN);
-        assertThatThrownBy(() -> DistributionSettings.parseWorkerCwdCheckMode("ignore"))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining(DistributionSettings.WORKER_CWD_CHECK_PROPERTY);
+    @Test
+    void shouldNameRemovedWorkerSettingsFromPropertiesAndEnvironment() {
+        assertThat(DistributionSettings.removedWorkerSettings(name -> null, name -> null)).isEmpty();
+        assertThat(DistributionSettings.removedWorkerSettings(
+                Map.of(DistributionSettings.WORKER_FORK_MODE_PROPERTY, "always")::get, name -> null)).isEmpty();
+        assertThat(DistributionSettings.removedWorkerSettings(name -> null, Map.of(
+                "CITRUS_DIST_WORKER_FORK_MODE", "auto", "CITRUS_DIST_WORKER_CWD_CHECK", "warn")::get)).containsExactly(
+                "citrus.test.distribution.worker.forkMode / CITRUS_DIST_WORKER_FORK_MODE=AUTO",
+                "citrus.test.distribution.worker.cwdCheck / CITRUS_DIST_WORKER_CWD_CHECK=warn");
+        assertThatThrownBy(() -> DistributionSettings.removedWorkerSettings(name -> null,
+                Map.of("CITRUS_DIST_WORKER_FORK_MODE", "never")::get)).isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
@@ -378,7 +385,6 @@ class DistributionSettingsAndPathRewriterTest {
         assertThat(assign.workingDirectory()).isEmpty();
         assertThat(assign.inputArtifacts()).isEmpty();
         assertThat(assign.outputPaths()).isEmpty();
-        assertThat(assign.forkWorkspace()).isFalse();
 
         String legacyCompleted = """
                 {"partitionId":"p1","sessionId":"s1","success":true,"errorMessage":null}
@@ -393,7 +399,8 @@ class DistributionSettingsAndPathRewriterTest {
     void shouldRoundTripWorkspaceFieldsAndKeepLegacyConstructors() {
         ArtifactRef blob = new ArtifactRef("index.html", "abc123", ArtifactKind.REGULAR_FILE, 42L);
         SubmitWorkRequest req = new SubmitWorkRequest("s1", "m1", List.of(), Map.of(), List.of(), 0, 0,
-                List.of(new WorkspaceFileSet("src/test/resources", blob)), List.of("target/docs"), true, PartitionPolicy.LPT);
+                List.of(new WorkspaceFileSet("src/test/resources", blob)), List.of("target/docs"), true, PartitionPolicy.LPT, "",
+                null, 0, null);
         SubmitWorkRequest copy = DistributionJson.fromJson(DistributionJson.toJson(req), SubmitWorkRequest.class);
         assertThat(copy).isEqualTo(req);
 
@@ -401,13 +408,14 @@ class DistributionSettingsAndPathRewriterTest {
                 List.of(new WorkspaceFileSet("target/docs", blob)));
         assertThat(DistributionJson.fromJson(DistributionJson.toJson(done), PartitionCompletedPayload.class)).isEqualTo(done);
 
-        SubmitWorkRequest legacy = new SubmitWorkRequest("s1", "m1", List.of(), Map.of(), List.of(), 0, 0);
+        SubmitWorkRequest legacy = new SubmitWorkRequest("s1", "m1", List.of(), Map.of(), List.of(), 0, 0, null,
+                null, false, null, null, null, 0, null);
         assertThat(legacy.partitionPolicy()).isEqualTo(PartitionPolicy.LPT);
         assertThat(legacy.inputArtifacts()).isEmpty();
 
-        PartitionAssignPayload legacyAssign = new PartitionAssignPayload("p1", "s1", 1, List.of(), Map.of(), List.of());
+        PartitionAssignPayload legacyAssign = new PartitionAssignPayload("p1", "s1", 1, List.of(), Map.of(), List.of(), null,
+                null, null, null, null);
         assertThat(legacyAssign.inputArtifacts()).isEmpty();
-        assertThat(legacyAssign.forkWorkspace()).isFalse();
 
         PartitionCompletedPayload legacyDone = new PartitionCompletedPayload("p1", "s1", true, null);
         assertThat(legacyDone.attempt()).isZero();
@@ -427,13 +435,13 @@ class DistributionSettingsAndPathRewriterTest {
     @Test
     void shouldCarryTheWorkingDirectoryRelativeToTheWorkspace() {
         SubmitWorkRequest req = new SubmitWorkRequest("s1", "m1", List.of(), Map.of(), List.of(), 0, 0,
-                List.of(), List.of(), false, PartitionPolicy.LPT, "target");
+                List.of(), List.of(), false, PartitionPolicy.LPT, "target", null, 0, null);
         assertThat(DistributionJson.fromJson(DistributionJson.toJson(req), SubmitWorkRequest.class).workingDirectory())
                 .isEqualTo("target");
         assertThat(new SubmitWorkRequest("s1", "m1", List.of(), Map.of(), List.of(), 0, 0,
-                List.of(), List.of(), false, null, null).workingDirectory()).isEmpty();
+                List.of(), List.of(), false, null, null, null, 0, null).workingDirectory()).isEmpty();
         PartitionAssignPayload assign = new PartitionAssignPayload("p1", "s1", 1, List.of(), Map.of(), List.of(),
-                List.of(), List.of(), true, "target");
+                List.of(), List.of(), "target", null, null);
         assertThat(DistributionJson.fromJson(DistributionJson.toJson(assign), PartitionAssignPayload.class).workingDirectory())
                 .isEqualTo("target");
     }
@@ -548,10 +556,6 @@ class DistributionSettingsAndPathRewriterTest {
         assertThat(DistributionSettings.WORKER_CWD_CHECK_PROPERTY).isEqualTo("citrus.test.distribution.worker.cwdCheck");
         assertThat(DistributionSettings.WorkerForkMode.values())
                 .containsExactly(DistributionSettings.WorkerForkMode.AUTO, DistributionSettings.WorkerForkMode.ALWAYS);
-        assertThat(DistributionSettings.WorkerCwdCheckMode.values()).containsExactly(
-                DistributionSettings.WorkerCwdCheckMode.FAIL,
-                DistributionSettings.WorkerCwdCheckMode.WARN,
-                DistributionSettings.WorkerCwdCheckMode.OFF);
         assertThat(ArtifactKind.valueOf("REGULAR_FILE")).isEqualTo(ArtifactKind.REGULAR_FILE);
     }
 

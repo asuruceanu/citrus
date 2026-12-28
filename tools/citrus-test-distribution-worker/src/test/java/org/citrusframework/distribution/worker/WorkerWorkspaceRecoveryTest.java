@@ -63,19 +63,19 @@ class WorkerWorkspaceRecoveryTest {
             Path unregistered = Files.createDirectory(abandoned.forkedRoot().resolveSibling(unregisteredName));
             try {
                 writeSentinel(unregistered);
-                assertPresent(abandoned.inProcessRoot(), abandoned.forkedRoot(), abandoned.childTmpDir());
-                assertPresent(other.inProcessRoot(), other.forkedRoot(), other.childTmpDir());
+                assertPresent(abandoned.unlaunchedRoot(), abandoned.forkedRoot(), abandoned.childTmpDir());
+                assertPresent(other.unlaunchedRoot(), other.forkedRoot(), other.childTmpDir());
 
                 openCache(cacheDir);
 
-                assertThat(abandoned.inProcessRoot()).doesNotExist();
+                assertThat(abandoned.unlaunchedRoot()).doesNotExist();
                 assertThat(abandoned.forkedRoot()).doesNotExist();
                 assertThat(abandoned.childTmpDir()).doesNotExist();
-                assertPresent(unregistered, other.inProcessRoot(), other.forkedRoot(), other.childTmpDir());
+                assertPresent(unregistered, other.unlaunchedRoot(), other.forkedRoot(), other.childTmpDir());
 
                 openCache(otherCacheDir);
 
-                assertThat(other.inProcessRoot()).doesNotExist();
+                assertThat(other.unlaunchedRoot()).doesNotExist();
                 assertThat(other.forkedRoot()).doesNotExist();
                 assertThat(other.childTmpDir()).doesNotExist();
                 assertPresent(unregistered);
@@ -92,7 +92,7 @@ class WorkerWorkspaceRecoveryTest {
         Path target = Files.createDirectory(tempDir.resolve("unrelated"));
         writeSentinel(target);
         try (WorkspacePaths paths = haltWorker(cacheDir, "halt")) {
-            Path replaced = paths.inProcessRoot();
+            Path replaced = paths.unlaunchedRoot();
             deleteTestTree(replaced);
             try {
                 Files.createSymbolicLink(replaced, target);
@@ -128,12 +128,12 @@ class WorkerWorkspaceRecoveryTest {
                         assertThat(Files.readString(contender.log()))
                                 .contains(IllegalStateException.class.getName(), "--cache-dir");
                     }
-                    assertPresent(paths.inProcessRoot(), paths.forkedRoot(), paths.childTmpDir());
+                    assertPresent(paths.unlaunchedRoot(), paths.forkedRoot(), paths.childTmpDir());
                     stop(worker.process());
 
                     openCache(cacheDir);
 
-                    assertThat(paths.inProcessRoot()).doesNotExist();
+                    assertThat(paths.unlaunchedRoot()).doesNotExist();
                     assertThat(child.isAlive()).isTrue();
                     assertPresent(paths.forkedRoot(), paths.childTmpDir());
                     stop(child);
@@ -157,21 +157,21 @@ class WorkerWorkspaceRecoveryTest {
         try (WorkerProcess worker = startWorker("waitForKill", cacheDir, ready.toString())) {
             worker.awaitReady(ready);
             try (WorkspacePaths paths = WorkspacePaths.read(ready)) {
-                Path processDirectory = Files.createDirectory(paths.inProcessRoot().resolve("work"));
+                Path processDirectory = Files.createDirectory(paths.unlaunchedRoot().resolve("work"));
                 try (WorkerProcess directoryUser = startBackgroundUser("cwd", processDirectory, null);
                      WorkerProcess fileUser = startBackgroundUser("fd", tempDir, paths.childTmpDir().resolve(SENTINEL))) {
                     stop(worker.process());
                     openCache(cacheDir);
 
                     assertThat(processDirectory).isDirectory();
-                    assertPresent(paths.inProcessRoot(), paths.forkedRoot(), paths.childTmpDir());
+                    assertPresent(paths.unlaunchedRoot(), paths.forkedRoot(), paths.childTmpDir());
                     directoryUser.assertCanReadWorkspaceFile();
                     fileUser.assertCanReadWorkspaceFile();
 
                     stop(directoryUser.process());
                     openCache(cacheDir);
 
-                    assertThat(paths.inProcessRoot()).doesNotExist();
+                    assertThat(paths.unlaunchedRoot()).doesNotExist();
                     assertPresent(paths.forkedRoot(), paths.childTmpDir());
 
                     stop(fileUser.process());
@@ -197,18 +197,18 @@ class WorkerWorkspaceRecoveryTest {
             try (WorkerProcess worker = startWorker("waitForKill", cacheDir, ready.toString())) {
                 worker.awaitReady(ready);
                 try (WorkspacePaths paths = WorkspacePaths.read(ready);
-                     WorkerProcess newer = startOpaqueProcess(python, "newer", paths.inProcessRoot())) {
+                     WorkerProcess newer = startOpaqueProcess(python, "newer", paths.unlaunchedRoot())) {
                     assumeProcessCwdIsOpaque(newer.process());
                     stop(worker.process());
                     openCache(cacheDir);
 
-                    assertPresent(paths.inProcessRoot());
+                    assertPresent(paths.unlaunchedRoot());
 
                     stop(newer.process());
                     openCache(cacheDir);
 
                     assertThat(older.process().isAlive()).isTrue();
-                    assertThat(paths.inProcessRoot()).doesNotExist();
+                    assertThat(paths.unlaunchedRoot()).doesNotExist();
                 }
             }
         }
@@ -218,7 +218,7 @@ class WorkerWorkspaceRecoveryTest {
     @EnabledOnOs({OS.LINUX, OS.MAC})
     void shouldPreserveBothForkedDirectoriesWhenABackgroundProcessStillUsesOne() throws Exception {
         try (WorkerFileCache cache = WorkerFileCache.open(tempDir.resolve("worker"), false, 0L);
-             WorkerWorkspaceRegistry.Workspace workspace = cache.createWorkspace(true)) {
+             WorkerWorkspaceRegistry.Workspace workspace = cache.createWorkspace()) {
             Path childTmpDir = workspace.childTmpDir();
             try {
                 writeSentinel(workspace.root());
@@ -243,7 +243,7 @@ class WorkerWorkspaceRecoveryTest {
         try (WorkspacePaths paths = haltWorker(cacheDir, "launching")) {
             openCache(cacheDir);
 
-            assertThat(paths.inProcessRoot()).doesNotExist();
+            assertThat(paths.unlaunchedRoot()).doesNotExist();
             assertPresent(paths.forkedRoot(), paths.childTmpDir());
         }
     }
@@ -252,7 +252,7 @@ class WorkerWorkspaceRecoveryTest {
     @EnabledOnOs({OS.LINUX, OS.MAC})
     void shouldPreserveWorkspaceWithAnUnattributedUnixSocketPath() throws Exception {
         try (WorkerFileCache cache = WorkerFileCache.open(tempDir.resolve("worker"), false, 0L);
-             WorkerWorkspaceRegistry.Workspace workspace = cache.createWorkspace(true)) {
+             WorkerWorkspaceRegistry.Workspace workspace = cache.createWorkspace()) {
             Path socket = workspace.childTmpDir().resolve("socket");
             try {
                 try (ServerSocketChannel server = ServerSocketChannel.open(StandardProtocolFamily.UNIX)) {
@@ -277,14 +277,14 @@ class WorkerWorkspaceRecoveryTest {
         try (WorkspacePaths paths = haltWorker(cacheDir, "halt")) {
             openCache(cacheDir);
 
-            assertPresent(paths.inProcessRoot(), paths.forkedRoot(), paths.childTmpDir());
+            assertPresent(paths.unlaunchedRoot(), paths.forkedRoot(), paths.childTmpDir());
         }
     }
 
     @Test
     void shouldRemoveForkedChildTempDirectoryAfterItsContentsHaveBeenReplaced() throws Exception {
         try (WorkerFileCache cache = WorkerFileCache.open(tempDir.resolve("worker"), false, 0L)) {
-            WorkerWorkspaceRegistry.Workspace workspace = cache.createWorkspace(true);
+            WorkerWorkspaceRegistry.Workspace workspace = cache.createWorkspace();
             Path childTmpDir = workspace.childTmpDir();
             try {
                 try (workspace) {
@@ -423,18 +423,21 @@ class WorkerWorkspaceRecoveryTest {
         }
     }
 
-    private record WorkspacePaths(Path inProcessRoot, Path forkedRoot, Path childTmpDir) implements AutoCloseable {
+    private record WorkspacePaths(Path unlaunchedRoot, Path forkedRoot, Path childTmpDir, Path unlaunchedTmpDir)
+            implements AutoCloseable {
 
         static WorkspacePaths read(Path ready) throws IOException {
             List<String> manifest = Files.readAllLines(ready);
-            return new WorkspacePaths(Path.of(manifest.get(0)), Path.of(manifest.get(1)), Path.of(manifest.get(2)));
+            return new WorkspacePaths(Path.of(manifest.get(0)), Path.of(manifest.get(1)), Path.of(manifest.get(2)),
+                    Path.of(manifest.get(3)));
         }
 
         @Override
         public void close() throws IOException {
             deleteTestTree(childTmpDir);
             deleteTestTree(forkedRoot);
-            deleteTestTree(inProcessRoot);
+            deleteTestTree(unlaunchedRoot);
+            deleteTestTree(unlaunchedTmpDir);
         }
     }
 
@@ -483,9 +486,9 @@ class WorkerWorkspaceRecoveryTest {
                 if ("open".equals(mode)) {
                     return;
                 }
-                try (WorkerWorkspaceRegistry.Workspace inProcess = cache.createWorkspace(false);
-                     WorkerWorkspaceRegistry.Workspace forked = cache.createWorkspace(true)) {
-                    writeSentinel(inProcess.root());
+                try (WorkerWorkspaceRegistry.Workspace unlaunched = cache.createWorkspace();
+                     WorkerWorkspaceRegistry.Workspace forked = cache.createWorkspace()) {
+                    writeSentinel(unlaunched.root());
                     writeSentinel(forked.root());
                     writeSentinel(forked.childTmpDir());
                     if ("hold".equals(mode) || "launching".equals(mode)) {
@@ -494,8 +497,8 @@ class WorkerWorkspaceRecoveryTest {
                     if ("hold".equals(mode)) {
                         forked.markLaunched(ProcessHandle.of(Long.parseLong(args[3])).orElseThrow());
                     }
-                    writeReady(Path.of(args[2]), List.of(inProcess.root().toString(), forked.root().toString(),
-                            forked.childTmpDir().toString()));
+                    writeReady(Path.of(args[2]), List.of(unlaunched.root().toString(), forked.root().toString(),
+                            forked.childTmpDir().toString(), unlaunched.childTmpDir().toString()));
                     if ("hold".equals(mode) || "waitForKill".equals(mode)) {
                         Thread.sleep(HELPER_LIFETIME.toMillis());
                     } else {

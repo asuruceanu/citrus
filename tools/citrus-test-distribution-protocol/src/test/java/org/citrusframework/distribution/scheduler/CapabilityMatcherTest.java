@@ -193,4 +193,16 @@ class CapabilityMatcherTest {
         assertThat(CapabilityMatcher.builtIns(Map.of("os", "linux", "jdk", "21", "team", "x")))
                 .isEqualTo(Map.of("jdk", "21"));
     }
+
+    @Test
+    void withoutRunnerContractKeepsEveryOtherRequirement() {
+        var others = Map.of("os", "linux", "jdk", ">=21", "citrus.workspace.v1", "true", "citrus.workspace.runner.extra", "true");
+        var requirements = new java.util.HashMap<>(others);
+        requirements.put("citrus.workspace.runner.v1", "true");
+        requirements.put("citrus.workspace.runner.v12", "true");
+
+        assertThat(CapabilityMatcher.withoutRunnerContract(requirements)).isEqualTo(others);
+        assertThat(CapabilityMatcher.withoutRunnerContract(others)).isEqualTo(others);
+        assertThat(CapabilityMatcher.withoutRunnerContract(null)).isEmpty();
+    }
 }

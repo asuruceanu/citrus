@@ -25,26 +25,29 @@ import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 
 import org.citrusframework.distribution.testsupport.PostgresTestDatabase;
 import org.citrusframework.distribution.cache.ClasspathPackager;
 import org.citrusframework.distribution.config.DistributionJson;
-import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.coordinator.DistributionCoordinatorServer;
 import org.citrusframework.distribution.coordinator.SessionCoordinator.CreatedAgentPool;
 import org.citrusframework.distribution.model.ArtifactRef;
 import org.citrusframework.distribution.model.BuildSessionResponse;
 import org.citrusframework.distribution.model.CreateSessionRequest;
 import org.citrusframework.distribution.model.HistoricalUsageResponse;
+import org.citrusframework.distribution.model.PartitionPolicy;
 import org.citrusframework.distribution.model.PartitionState;
 import org.citrusframework.distribution.model.PoolUsageSeries;
 import org.citrusframework.distribution.model.RegistrationKeyRecord;
 import org.citrusframework.distribution.model.SessionDetailResponse;
+import org.citrusframework.distribution.model.RunnerBundle;
 import org.citrusframework.distribution.model.SubmitWorkRequest;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
 import org.citrusframework.distribution.model.WorkUnitSpec;
@@ -179,7 +182,6 @@ class AgentPoolLifecycleIT {
         return new DistributionWorkerClient(DistributionWorkerConfig.builder().workerId(id).coordinatorUrl(baseUrl)
                 .poolId(pool.pool().poolId()).registrationKeyId(pool.generatedKey().metadata().keyId()).registrationKey(key).capabilities(caps).version("test-version")
                 .cacheDir(tempDir.resolve(id)).cacheFreeSpaceBufferBytes(0).registrationRenewalIntervalMs(3_000)
-                .forkMode(DistributionSettings.WorkerForkMode.AUTO).cwdCheckMode(DistributionSettings.WorkerCwdCheckMode.OFF)
                 .build());
     }
 
@@ -206,18 +208,26 @@ class AgentPoolLifecycleIT {
     }
 
     private void exerciseBothPools(CreatedAgentPool high, CreatedAgentPool low) throws Exception {
-        var artifact = ClasspathPackager.packagePath(Path.of(BlockingFixture.class.getProtectionDomain()
-                .getCodeSource().getLocation().toURI()));
-        var upload = AuthenticatedTestCluster.stage(AuthenticatedTestCluster.forUri(URI.create(baseUrl)).stagingCache(),
-                artifact.ref().sha256(),artifact.bytes());
-        assertThat(upload.statusCode()).isEqualTo(201);
+        List<ArtifactRef> classpath = new ArrayList<>();
+        // The test classes and JUnit Jupiter, which a test process gets from the build.
+        for (Class<?> anchor : List.of(BlockingFixture.class, Test.class,
+                Class.forName("org.junit.jupiter.engine.JupiterTestEngine"))) {
+            var artifact = ClasspathPackager.packagePath(Path.of(anchor.getProtectionDomain()
+                    .getCodeSource().getLocation().toURI()));
+            upload(artifact);
+            classpath.add(artifact.ref());
+        }
+        var runner = SuppliedRunner.create();
+        for (var file : runner.files()) {
+            upload(file);
+        }
 
         Path release = tempDir.resolve("release");
-        String first = submit(artifact.ref(), release, "first");
+        String first = submit(classpath, runner.bundle(), release, "first");
         String second;
         try {
             awaitRunning(first, HIGH_WORKER, "first");
-            second = submit(artifact.ref(), release, "second");
+            second = submit(classpath, runner.bundle(), release, "second");
             awaitRunning(second, LOW_WORKER, "second");
             await(() -> {
                 var usage = get("/usage?window=1h&filter=docker", HistoricalUsageResponse.class);
@@ -241,15 +251,22 @@ class AgentPoolLifecycleIT {
         }
     }
 
-    private String submit(ArtifactRef artifact, Path release, String label) throws Exception {
+    private void upload(ClasspathPackager.PackagedArtifact artifact) throws Exception {
+        var upload = AuthenticatedTestCluster.stage(AuthenticatedTestCluster.forUri(URI.create(baseUrl)).stagingCache(),
+                artifact.ref().sha256(), artifact.bytes());
+        assertThat(upload.statusCode()).isEqualTo(201);
+    }
+
+    private String submit(List<ArtifactRef> classpath, RunnerBundle runner, Path release, String label) throws Exception {
         var created = request("POST", "/sessions", new CreateSessionRequest("pool-it", "main", null, List.of(), 1, 0), 201);
         String session = "/sessions/" + DistributionJson.fromJson(created, BuildSessionResponse.class).sessionId();
         String fixture = BlockingFixture.class.getName();
         var unit = new WorkUnitSpec(fixture + "#hold", fixture, "hold", null, DOCKER, 500L);
-        AuthenticatedTestCluster.declare(api(session+"/cache").toString(),List.of(artifact.sha256()));
-        request("POST", session + "/work", new SubmitWorkRequest(label, "pool-it", List.of(artifact),
+        AuthenticatedTestCluster.declare(api(session+"/cache").toString(),Stream.concat(classpath.stream(), runner.all().stream())
+                .map(ArtifactRef::sha256).toList());
+        request("POST", session + "/work", new SubmitWorkRequest(label, "pool-it", classpath,
                 Map.of("pool.it.release", release.toString(), "pool.it.started", tempDir.resolve(label).toString()),
-                List.of(unit), 0, 1), 200);
+                List.of(unit), 0, 1, List.of(), List.of(), false, PartitionPolicy.LPT, "", null, 0, runner), 200);
         return session;
     }
 

@@ -55,7 +55,9 @@ final class WorkerTestClient {
         URI uri = URI.create(url);
         if (body instanceof org.citrusframework.distribution.model.SubmitWorkRequest work && work.classpathArtifacts() != null) {
             String cache = url.substring(0,url.lastIndexOf('/'))+"/cache";
-            for (var artifact : work.classpathArtifacts()) {
+            var files = new java.util.LinkedHashSet<>(work.classpathArtifacts());
+            if (work.runner() != null) files.addAll(work.runner().all());
+            for (var artifact : files) {
                 assertThat(AuthenticatedTestCluster.declare(cache, java.util.List.of(artifact.sha256())).statusCode()).isEqualTo(200);
                 var upload = AuthenticatedTestCluster.ci(URI.create(cache+"/blobs/"+artifact.sha256()))
                         .PUT(HttpRequest.BodyPublishers.ofByteArray(new byte[Math.toIntExact(artifact.sizeBytes())])).build();

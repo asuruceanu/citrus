@@ -21,13 +21,19 @@ import java.io.InputStream;
 import java.util.Properties;
 
 /**
- * The protocol spoken between the coordinator, workers and build hosts. All parts must use the same number.
+ * The protocols spoken with the coordinator: one number for build hosts, one for workers. Both sides of a connection
+ * must use the same number.
  *
- * <p>Raise {@link #CURRENT} with every change that an older part cannot work with.</p>
+ * <p>Raise {@link #CURRENT} with every change that an older build or coordinator cannot work with, and {@link #WORKER}
+ * with every change that an older worker or coordinator cannot work with. What a worker and the build's test runner
+ * agree on has its own number, see {@link RunnerContract}.</p>
  */
 public final class ProtocolVersion {
 
-    public static final int CURRENT = 2;
+    /** Between a build and the coordinator. */
+    public static final int CURRENT = 3;
+    /** Between a worker and the coordinator. It starts at 3, because older workers send 2 and must be refused. */
+    public static final int WORKER = 3;
 
     /** HTTP header carrying the protocol number of the sender. */
     public static final String PROTOCOL_HEADER = "X-CTD-Protocol";
@@ -47,9 +53,18 @@ public final class ProtocolVersion {
         return RELEASE_VERSION;
     }
 
-    /** Whether {@code protocol}, as received from another part, is the number of this one. */
+    /** Whether {@code protocol}, as received from a build or by a build, is the number of this installation. */
     public static boolean matches(Object protocol) {
-        return protocol != null && Integer.toString(CURRENT).equals(protocol.toString());
+        return matches(CURRENT, protocol);
+    }
+
+    /** Whether {@code protocol}, as received from a worker or by a worker, is the number of this installation. */
+    public static boolean matchesWorker(Object protocol) {
+        return matches(WORKER, protocol);
+    }
+
+    private static boolean matches(int expected, Object protocol) {
+        return protocol != null && Integer.toString(expected).equals(protocol.toString());
     }
 
     /**

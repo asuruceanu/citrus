@@ -382,15 +382,15 @@ final class WorkerFileCache implements AutoCloseable {
         }
     }
 
-    WorkerWorkspaceRegistry.Workspace createWorkspace(boolean forked) throws IOException {
-        return createWorkspace(forked, false);
+    WorkerWorkspaceRegistry.Workspace createWorkspace() throws IOException {
+        return createWorkspace(false);
     }
 
-    WorkerWorkspaceRegistry.Workspace createWorkspace(boolean forked, boolean leased) throws IOException {
+    WorkerWorkspaceRegistry.Workspace createWorkspace(boolean leased) throws IOException {
         evictionLock.lock();
         try {
             ensureOpen();
-            return workspaceRegistry.create(forked, leased);
+            return workspaceRegistry.create(leased);
         } finally {
             evictionLock.unlock();
         }

@@ -18,6 +18,7 @@ package org.citrusframework.distribution.worker;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -47,14 +48,18 @@ import java.util.logging.LogRecord;
 import java.util.logging.Logger;
 import java.util.stream.Stream;
 
+import com.sun.net.httpserver.HttpServer;
+
 import org.citrusframework.distribution.cache.BlobCacheDirectory;
 import org.citrusframework.distribution.cache.ClasspathPackager;
 import org.citrusframework.distribution.cache.WorkspacePackager;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.JacocoAgent;
+import org.citrusframework.distribution.config.RunnerContract;
 import org.citrusframework.distribution.model.ArtifactKind;
 import org.citrusframework.distribution.model.ArtifactRef;
 import org.citrusframework.distribution.model.PartitionAssignPayload;
+import org.citrusframework.distribution.model.RunnerBundle;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
 import org.citrusframework.distribution.model.WorkerWsMessage;
 import org.citrusframework.distribution.model.WorkerTestEventPayload;
@@ -68,10 +73,12 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.params.provider.MethodSource;
-import org.junit.platform.engine.CancellationToken;
+
+import tools.jackson.core.type.TypeReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.citrusframework.distribution.worker.SuppliedRunner.execute;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
@@ -84,8 +91,12 @@ class HostedPartitionRunnerTest {
     private static final Path PARTITION_WORK = WORK_DIR.resolve("0123456789abcdef");
     private static final Map<String, String> TEST_DOCKER = Map.of("DOCKER_HOST", "tcp://test-docker:2375");
     private static final String SUCCEEDS = "printf '{\"success\":true,\"outputArtifacts\":[]}' > result.json";
-    private static final PartitionAssignPayload ASSIGNMENT = new PartitionAssignPayload("partition", "session", 1,
-            List.of(), Map.of(), List.of());
+    private static final PartitionAssignPayload ASSIGNMENT = assignment(Map.of());
+
+    private static PartitionAssignPayload assignment(Map<String, String> properties) {
+        return SuppliedRunner.assign(SuppliedRunner.partition("partition", "session", 1, List.of(), properties, List.of()),
+                SuppliedRunner.NO_FILES);
+    }
 
     @TempDir Path work;
 
@@ -334,7 +345,7 @@ class HostedPartitionRunnerTest {
              var runner = runner(cache, options, "mkdir \"$1/tmp/fork\" && touch \"$1/tmp/fork/file\" && "
                      + "rm -rf \"$1\"/* && " + SUCCEEDS, started)) {
             for (int attempt = 0; attempt < 2; attempt++) {
-                var result = runner.execute(ASSIGNMENT, CancellationToken.disabled(), event -> { });
+                var result = execute(runner, ASSIGNMENT, new CancellationSignal(), event -> { });
                 assertThat(result.success()).as(result.errorMessage()).isTrue();
             }
         }
@@ -351,8 +362,8 @@ class HostedPartitionRunnerTest {
     void executorWithoutAWorkDirectoryGetsNoPartitionFolder() throws Exception {
         var started = new ArrayList<Path>();
         try (var cache = WorkerFileCache.open(work.resolve("cache"), false, 0)) {
-            var result = runner(cache, ExecutorOptions.DEFAULT, SUCCEEDS, started)
-                    .execute(ASSIGNMENT, CancellationToken.disabled(), event -> { });
+            var result = execute(runner(cache, ExecutorOptions.DEFAULT, SUCCEEDS, started), ASSIGNMENT,
+                    new CancellationSignal(), event -> { });
             assertThat(result.success()).as(result.errorMessage()).isTrue();
         }
         assertThat(started).containsExactly((Path) null);
@@ -368,7 +379,7 @@ class HostedPartitionRunnerTest {
              var warnings = new Warnings()) {
             var runner = runner(cache, options, "mkdir \"$1/locked\" && touch \"$1/locked/file\" && chmod 555 "
                     + "\"$1/locked\" && " + SUCCEEDS, started);
-            var result = runner.execute(ASSIGNMENT, CancellationToken.disabled(), event -> { });
+            var result = execute(runner, ASSIGNMENT, new CancellationSignal(), event -> { });
             assertThat(result.success()).as(result.errorMessage()).isTrue();
             runner.close();
             assertThat(started.getFirst().resolve("locked/file")).exists();
@@ -400,7 +411,7 @@ class HostedPartitionRunnerTest {
              var runner = runner(cache, options, SUCCEEDS, started, blockingFirst, Duration.ofMillis(300))) {
             for (int attempt = 0; attempt < 2; attempt++) {
                 var result = assertTimeoutPreemptively(Duration.ofSeconds(10),
-                        () -> runner.execute(ASSIGNMENT, CancellationToken.disabled(), event -> { }));
+                        () -> execute(runner, ASSIGNMENT, new CancellationSignal(), event -> { }));
                 assertThat(result.success()).as(result.errorMessage()).isTrue();
             }
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
@@ -512,7 +523,7 @@ class HostedPartitionRunnerTest {
         Path shared = Files.createDirectories(work.resolve("shared").resolve("tmp"));
         var config = HostedPartitionRunner.executorConfig(work.resolve("cache"), shared.toString());
         try (var cache = HostedPartitionRunner.openExecutorCache(config);
-             var workspace = cache.createWorkspace(true)) {
+             var workspace = cache.createWorkspace()) {
             // The registry's temp directory for a forked JVM, moved from this test's folder to the executor's.
             Path forkTemp = workspace.childTmpDir();
             assertThat(forkTemp.getParent()).isEqualTo(shared.toRealPath());
@@ -530,7 +541,7 @@ class HostedPartitionRunnerTest {
         var config = HostedPartitionRunner.executorConfig(work.resolve("cache"), shared.toString());
         assertThat(config.forkTempDir()).isEqualTo(shared);
         try (var cache = HostedPartitionRunner.openExecutorCache(config);
-             var workspace = cache.createWorkspace(true)) {
+             var workspace = cache.createWorkspace()) {
             assertThat(workspace.childTmpDir()).startsWith(shared.toRealPath());
             assertThat(workspace.childTmpDir()).isDirectory();
             // The launcher's Docker runs as another user and must read files a test bind-mounts from its temp
@@ -546,7 +557,7 @@ class HostedPartitionRunnerTest {
             var off = HostedPartitionRunner.executorConfig(work.resolve("cache-off"), unset);
             assertThat(off.forkTempDir()).isNull();
             try (var cache = HostedPartitionRunner.openExecutorCache(off);
-                 var workspace = cache.createWorkspace(true)) {
+                 var workspace = cache.createWorkspace()) {
                 assertThat(workspace.childTmpDir().getParent()).isEqualTo(Path.of("/tmp"));
                 // The shared system temp directory keeps forked temp directories private.
                 assertThat(Files.getPosixFilePermissions(workspace.childTmpDir()))
@@ -557,7 +568,6 @@ class HostedPartitionRunnerTest {
 
     @Test
     void deliversHostedEventsBeforeExecutorExitAndDrainsTheFinalFrameOnce() throws Exception {
-        var assignment = new PartitionAssignPayload("partition", "session", 1, List.of(), Map.of(), List.of());
         var first = new WorkerTestEventPayload("partition", "session", 1, "unit", "Test", "first",
                 TestOutcomeStatus.PASSED, 1, null, null, List.of());
         var last = new WorkerTestEventPayload("partition", "session", 1, "unit", "Test", "last",
@@ -587,7 +597,7 @@ class HostedPartitionRunnerTest {
             };
             var received = new ArrayList<WorkerTestEventPayload>();
             var aliveAtFirstEvent = new AtomicBoolean();
-            var result = runner.execute(assignment, CancellationToken.disabled(), (ForkedPartitionRunner.BatchSink) batch -> {
+            var result = runner.execute(SuppliedRunner.received(ASSIGNMENT), new CancellationSignal(), batches(batch -> {
                 received.addAll(batch);
                 if (batch.contains(first)) {
                     aliveAtFirstEvent.set(child.get().isAlive());
@@ -597,7 +607,7 @@ class HostedPartitionRunnerTest {
                         throw new UncheckedIOException(failure);
                     }
                 }
-            });
+            }), new WorkerAttemptTiming());
             assertThat(result.success()).as(result.errorMessage()).isTrue();
             assertThat(aliveAtFirstEvent).as("executor alive when the first result arrives").isTrue();
             assertThat(received).containsExactly(first, last);
@@ -605,8 +615,106 @@ class HostedPartitionRunnerTest {
     }
 
     @Test
+    void executorGetsTheRunnerFilesAndUnknownFields() throws Exception {
+        Path inputs = work.resolve("seen");
+        String event = SuppliedRunner.eventOfALaterRunner("partition", "session");
+        try (var cache = WorkerFileCache.open(work.resolve("cache"), false, 0)) {
+            var runnerFiles = SuppliedRunner.create();
+            RunnerBundle bundle = runnerFiles.seed(new BlobCacheDirectory(work.resolve("cache")));
+            var workUnit = Map.<String, Object>of("key", "unit", "futureField", Map.of("a", List.of(1)));
+            var assignment = new WorkerAssignment(SuppliedRunner.assign(ASSIGNMENT, bundle), List.of(workUnit));
+            var runner = new HostedPartitionRunner(work, IMAGE, cache, cachedBlobs(cache), ExecutorOptions.DEFAULT) {
+                @Override
+                Process startExecutor(String name, Path input, Path output, Path partitionWork) throws IOException {
+                    Files.writeString(output.resolve("events.jsonl"), event + "\n");
+                    return new ProcessBuilder("sh", "-c", "cp -R \"$1\" \"$2\" && " + SUCCEEDS, "executor", input.toString(),
+                            inputs.toString()).directory(output.toFile()).start();
+                }
+            };
+            List<TestEventMessage> events = new ArrayList<>();
+            var timing = new WorkerAttemptTiming();
+
+            var result = runner.execute(assignment, new CancellationSignal(), events::add, timing);
+
+            assertThat(result.success()).as(result.errorMessage()).isTrue();
+            assertThat(bundle.all()).isNotEmpty().allSatisfy(file -> {
+                Path given = inputs.resolve(file.sha256());
+                assertThat(ClasspathPackager.sha256Hex(given)).isEqualTo(file.sha256());
+                assertThat(Files.getPosixFilePermissions(given)).isEqualTo(PosixFilePermissions.fromString("r--r--r--"));
+            });
+            assertThat(timing.snapshot().cacheHits()).isEqualTo(bundle.all().size());
+            var received = WorkerAssignment.from(DistributionJson.fromJson(Files.readString(inputs.resolve("assignment.json")),
+                    new TypeReference<Map<String, Object>>() { }));
+            assertThat(received.workUnits()).containsExactly(workUnit);
+            assertThat(received.payload().runner()).isEqualTo(bundle);
+            assertThat(events).extracting(message -> DistributionJson.toJson(message.fields())).containsExactly(event);
+        }
+    }
+
+    @Test
+    void refusesAMissingOrUnsupportedRunnerBeforeAnyDownload() throws Exception {
+        var artifacts = List.of(new ArtifactRef("runner.jar", "a".repeat(64), ArtifactKind.JAR, 1));
+        var started = new ArrayList<Path>();
+        // These blobs fail the test when they are asked for a file.
+        try (var cache = WorkerFileCache.open(work.resolve("cache"), false, 0);
+             var runner = runner(cache, ExecutorOptions.DEFAULT, SUCCEEDS, started)) {
+            assertThat(execute(runner, SuppliedRunner.assign(ASSIGNMENT, new RunnerBundle(2, artifacts, List.of())),
+                    new CancellationSignal(), event -> { }).errorMessage())
+                    .isEqualTo(RunnerContract.mismatch(2, RunnerContract.SUPPORTED));
+            assertThat(execute(runner, SuppliedRunner.assign(ASSIGNMENT, null), new CancellationSignal(), event -> { }).errorMessage())
+                    .isEqualTo("The assignment names no test runner. Upgrade the coordinator.");
+        }
+        assertThat(started).isEmpty();
+    }
+
+    @Test
+    void namesTheRunnerFileThatIsMissingOrDamagedAndHidesOtherErrors() throws Exception {
+        var file = new ArtifactRef("file.jar", "a".repeat(64), ArtifactKind.JAR, 1);
+        var withRunnerFile = SuppliedRunner.assign(ASSIGNMENT, new RunnerBundle(1, List.of(), List.of(file)));
+        var withSharedFile = SuppliedRunner.assign(SuppliedRunner.partition("partition", "session", 1, List.of(file),
+                Map.of(), List.of()), withRunnerFile.runner());
+        var withClasspathFile = SuppliedRunner.assign(SuppliedRunner.partition("partition", "session", 1, List.of(file),
+                Map.of(), List.of()), SuppliedRunner.NO_FILES);
+        var answer = new AtomicReference<byte[]>();
+        HttpServer coordinator = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        coordinator.createContext("/", exchange -> {
+            try (exchange) {
+                exchange.sendResponseHeaders(answer.get() == null ? 404 : 200, answer.get() == null ? -1 : answer.get().length);
+                if (answer.get() != null) exchange.getResponseBody().write(answer.get());
+            }
+        });
+        coordinator.start();
+        var config = DistributionWorkerConfig.builder().cacheDir(work.resolve("cache"))
+                .coordinatorUrl("http://127.0.0.1:" + coordinator.getAddress().getPort()).build();
+        try (var cache = WorkerFileCache.open(config.cacheDir(), false, 0);
+             var blobs = new CoordinatorBlobClient(config, cache);
+             var runner = new HostedPartitionRunner(work, IMAGE, cache, blobs, ExecutorOptions.DEFAULT)) {
+            assertThat(execute(runner, withRunnerFile, new CancellationSignal(), event -> { }).errorMessage())
+                    .isEqualTo("Failed to download blob " + file.sha256() + " from coordinator: HTTP 404");
+            assertThat(execute(runner, withSharedFile, new CancellationSignal(), event -> { }).errorMessage())
+                    .as("also on the test classpath")
+                    .isEqualTo("Failed to download blob " + file.sha256() + " from coordinator: HTTP 404");
+            assertThat(execute(runner, withClasspathFile, new CancellationSignal(), event -> { }).errorMessage())
+                    .startsWith("Hosted partition failed: ").doesNotContain(file.sha256());
+            answer.set(new byte[] {1});
+            assertThat(execute(runner, withRunnerFile, new CancellationSignal(), event -> { }).errorMessage())
+                    .isEqualTo("Blob " + file.sha256() + " failed verification twice after download");
+            assertThat(execute(runner, withSharedFile, new CancellationSignal(), event -> { }).errorMessage())
+                    .as("also on the test classpath")
+                    .isEqualTo("Blob " + file.sha256() + " failed verification twice after download");
+        } finally {
+            coordinator.stop(0);
+        }
+        try (var cache = WorkerFileCache.open(config.cacheDir(), false, 0);
+             var blobs = new CoordinatorBlobClient(config, cache);
+             var runner = new HostedPartitionRunner(work, IMAGE, cache, blobs, ExecutorOptions.DEFAULT)) {
+            assertThat(execute(runner, withRunnerFile, new CancellationSignal(), event -> { }).errorMessage())
+                    .as("coordinator unreachable").startsWith("Hosted partition failed: ");
+        }
+    }
+
+    @Test
     void drainsBoundedBatchesInFileOrderAndSupportsSingleEventSinks() throws Exception {
-        var assignment = new PartitionAssignPayload("partition", "session", 1, List.of(), Map.of(), List.of());
         var events = new ArrayList<WorkerTestEventPayload>();
         var file = new StringBuilder();
         for (int i = 0; i < WorkerWsMessage.MAX_BATCH_EVENTS + 4; i++) {
@@ -619,19 +727,18 @@ class HostedPartitionRunnerTest {
         }
 
         var batches = new ArrayList<List<WorkerTestEventPayload>>();
-        drainEvents(file.toString(), assignment,
-                (ForkedPartitionRunner.BatchSink) batches::add);
+        drainEvents(file.toString(), ASSIGNMENT,
+                batches(batches::add));
         assertThat(batches).extracting(List::size).containsExactly(WorkerWsMessage.MAX_BATCH_EVENTS, 2, 1, 1);
         assertThat(batches.stream().flatMap(List::stream).toList()).containsExactlyElementsOf(events);
 
         var singles = new ArrayList<WorkerTestEventPayload>();
-        drainEvents(file.toString(), assignment, singles::add);
+        drainEvents(file.toString(), ASSIGNMENT, event -> singles.add(SuppliedRunner.event(event)));
         assertThat(singles).containsExactlyElementsOf(events);
     }
 
     @Test
     void preservesValidNeighborsAndFailsReplayForAMissingStatus() {
-        var assignment = new PartitionAssignPayload("partition", "session", 1, List.of(), Map.of(), List.of());
         var lines = new StringBuilder();
         for (var name : List.of("before", "invalid", "after")) {
             var event = new WorkerTestEventPayload("partition", "session", 1, "unit", "Test", name,
@@ -640,7 +747,7 @@ class HostedPartitionRunnerTest {
         }
         var batches = new ArrayList<List<WorkerTestEventPayload>>();
         assertThatThrownBy(() -> drainEvents(lines.toString(),
-                assignment, (ForkedPartitionRunner.BatchSink) batches::add)).isInstanceOf(IOException.class)
+                ASSIGNMENT, batches(batches::add))).isInstanceOf(IOException.class)
                 .hasMessageContaining("without a status");
         assertThat(batches).singleElement().satisfies(batch ->
                 assertThat(batch).extracting(WorkerTestEventPayload::testName).containsExactly("before", "after"));
@@ -648,7 +755,6 @@ class HostedPartitionRunnerTest {
 
     @Test
     void rejectsAnotherAttemptsEventAndKeepsTheValidatedPrefix() {
-        var assignment = new PartitionAssignPayload("partition", "session", 1, List.of(), Map.of(), List.of());
         var lines = new StringBuilder();
         for (int attempt : List.of(1, 2)) {
             var event = new WorkerTestEventPayload("partition", "session", attempt, "unit", "Test", "test",
@@ -656,8 +762,8 @@ class HostedPartitionRunnerTest {
             lines.append(DistributionJson.toJson(event)).append('\n');
         }
         var batches = new ArrayList<List<WorkerTestEventPayload>>();
-        assertThatThrownBy(() -> drainEvents(lines.toString(), assignment,
-                (ForkedPartitionRunner.BatchSink) batches::add)).isInstanceOf(IOException.class);
+        assertThatThrownBy(() -> drainEvents(lines.toString(), ASSIGNMENT,
+                batches(batches::add))).isInstanceOf(IOException.class);
         assertThat(batches).singleElement().satisfies(batch ->
                 assertThat(batch).extracting(WorkerTestEventPayload::attempt).containsExactly(1));
     }
@@ -668,10 +774,9 @@ class HostedPartitionRunnerTest {
         String digest = ClasspathPackager.sha256Hex("coverage".getBytes(StandardCharsets.UTF_8));
         var coverage = new WorkspaceFileSet(JacocoAgent.DATA_PATH,
                 new ArtifactRef("jacoco.exec", digest, ArtifactKind.REGULAR_FILE, 8));
-        String result = DistributionJson.toJson(new IsolatedPartitionRunner.PartitionExecutionResult(true, null, List.of(coverage)));
+        String result = DistributionJson.toJson(new PartitionExecutionResult(true, null, List.of(coverage)));
         for (boolean measures : List.of(true, false)) {
-            var assignment = new PartitionAssignPayload("partition", "session", 1, List.of(),
-                    measures ? Map.of(JacocoAgent.OPTIONS_PROPERTY, "") : Map.of(), List.of());
+            var assignment = assignment(measures ? Map.of(JacocoAgent.OPTIONS_PROPERTY, "") : Map.of());
             try (var cache = WorkerFileCache.open(work.resolve("cache-" + measures), false, 0)) {
                 List<String> uploads = new ArrayList<>();
                 PartitionBlobs blobs = new PartitionBlobs() {
@@ -693,7 +798,7 @@ class HostedPartitionRunnerTest {
                                 """, "fixture", digest, result).directory(output.toFile()).start();
                     }
                 };
-                var outcome = runner.execute(assignment, CancellationToken.disabled(), event -> { });
+                var outcome = execute(runner, assignment, new CancellationSignal(), event -> { });
                 assertThat(outcome.success()).as(outcome.errorMessage()).isEqualTo(measures);
                 if (measures) {
                     // One failed request must not cost the build its coverage.
@@ -706,7 +811,7 @@ class HostedPartitionRunnerTest {
 
     @Test
     void warnsWithTheCauseWhenTheExecutorReturnsNoCoverage() throws Exception {
-        String result = DistributionJson.toJson(new IsolatedPartitionRunner.PartitionExecutionResult(true, null, List.of()));
+        String result = DistributionJson.toJson(new PartitionExecutionResult(true, null, List.of()));
         PartitionBlobs blobs = new PartitionBlobs() {
             public Path ensureCached(ArtifactRef ref, WorkerInputMetrics metrics) { throw new AssertionError("No inputs"); }
             public void uploadMissing(List<String> digests) { assertThat(digests).isEmpty(); }
@@ -723,9 +828,8 @@ class HostedPartitionRunnerTest {
                 }
             };
             for (boolean measures : List.of(false, true)) {
-                var assignment = new PartitionAssignPayload("partition", "session", 1, List.of(),
-                        measures ? Map.of(JacocoAgent.OPTIONS_PROPERTY, "") : Map.of(), List.of());
-                assertThat(runner.execute(assignment, CancellationToken.disabled(), event -> { }).success()).isTrue();
+                var assignment = assignment(measures ? Map.of(JacocoAgent.OPTIONS_PROPERTY, "") : Map.of());
+                assertThat(execute(runner, assignment, new CancellationSignal(), event -> { }).success()).isTrue();
                 if (measures) {
                     assertThat(warnings.messages).singleElement().asString().contains("coverage", "partition", "the agent failed forged line")
                             .satisfies(message -> assertThat(message.toString()).hasSizeLessThan(2_000));
@@ -736,22 +840,20 @@ class HostedPartitionRunnerTest {
             // An executor image from before the reason was reported.
             warnings.messages.clear();
             problem.set(null);
-            var assignment = new PartitionAssignPayload("partition", "session", 1, List.of(),
-                    Map.of(JacocoAgent.OPTIONS_PROPERTY, ""), List.of());
-            assertThat(runner.execute(assignment, CancellationToken.disabled(), event -> { }).success()).isTrue();
+            var assignment = assignment(Map.of(JacocoAgent.OPTIONS_PROPERTY, ""));
+            assertThat(execute(runner, assignment, new CancellationSignal(), event -> { }).success()).isTrue();
             assertThat(warnings.messages).singleElement().asString().contains("did not report why");
         }
     }
 
     @Test
     void waitsForNewlineAndRejectsAnIncompleteFinalFrame() throws Exception {
-        var assignment = new PartitionAssignPayload("partition", "session", 1, List.of(), Map.of(), List.of());
         var event = new WorkerTestEventPayload("partition", "session", 1, "unit", "Test", "test",
                 TestOutcomeStatus.PASSED, 1, null, null, List.of());
         String json = DistributionJson.toJson(event);
         var received = new ArrayList<WorkerTestEventPayload>();
         Path file = work.resolve("events.jsonl");
-        try (var stream = new HostedEventStream(file, assignment, received::add)) {
+        try (var stream = new HostedEventStream(file, ASSIGNMENT, message -> received.add(SuppliedRunner.event(message)))) {
             Files.writeString(file, json);
             stream.drain(false);
             assertThat(received).isEmpty();
@@ -762,8 +864,12 @@ class HostedPartitionRunnerTest {
         }
     }
 
+    private static ForkedPartitionRunner.BatchSink batches(Consumer<List<WorkerTestEventPayload>> sink) {
+        return batch -> sink.accept(batch.stream().map(SuppliedRunner::event).toList());
+    }
+
     private void drainEvents(String contents, PartitionAssignPayload assignment,
-                             Consumer<WorkerTestEventPayload> sink) throws IOException {
+                             Consumer<TestEventMessage> sink) throws IOException {
         Path file = Files.createTempDirectory(work, "stream").resolve("events.jsonl");
         try (var stream = new HostedEventStream(file, assignment, sink)) {
             Files.writeString(file, contents);
@@ -783,7 +889,7 @@ class HostedPartitionRunnerTest {
                         cachedBlobs(cache), ExecutorOptions.DEFAULT);
                 var events = new ArrayList<WorkerTestEventPayload>();
                 var timing = new WorkerAttemptTiming();
-                var result = runner.execute(assignment, CancellationToken.disabled(), events::add, timing);
+                var result = execute(runner, assignment, new CancellationSignal(), events::add, timing);
                 assertThat(result.success()).as(result.errorMessage()).isTrue();
                 var measured = timing.snapshot();
                 assertThat(measured.reusedJvm()).isFalse();
@@ -793,8 +899,8 @@ class HostedPartitionRunnerTest {
                 assertThat(measured.reportingMs()).isNotNull();
                 assertThat(measured.downloadBytes()).isZero();
                 assertThat(measured.downloads()).isZero();
-                assertThat(measured.cacheHits()).isEqualTo(assignment.classpathArtifacts().stream()
-                        .map(ArtifactRef::sha256).distinct().count());
+                assertThat(measured.cacheHits()).isEqualTo(Stream.concat(
+                        assignment.classpathArtifacts().stream(), assignment.runner().all().stream()).map(ArtifactRef::sha256).distinct().count());
                 assertThat(events).anyMatch(e -> e.status().name().equals("PASSED"));
                 assertThat(result.outputArtifacts()).hasSize(outputs.size());
                 assertThat(result.testLogs()).as("log of the container").isNotNull();
@@ -824,7 +930,7 @@ class HostedPartitionRunnerTest {
                     cachedBlobs(cache), ExecutorOptions.DEFAULT);
             var events = new ArrayList<WorkerTestEventPayload>();
             ready.await(30, TimeUnit.SECONDS);
-            var result = runner.execute(assignment, CancellationToken.disabled(), events::add);
+            var result = execute(runner, assignment, new CancellationSignal(), events::add);
             assertThat(result.success()).as(result.errorMessage()).isTrue();
             assertThat(events).isNotEmpty().allMatch(event -> event.partitionId().equals(assignment.partitionId()))
                     .anyMatch(event -> event.status() == TestOutcomeStatus.PASSED);

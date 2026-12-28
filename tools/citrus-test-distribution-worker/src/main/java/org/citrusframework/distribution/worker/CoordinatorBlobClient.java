@@ -148,7 +148,7 @@ final class CoordinatorBlobClient implements AutoCloseable, PartitionBlobs {
                 return download(sha256, expectedBytes, metrics);
             } catch (DigestMismatchException second) {
                 second.addSuppressed(first);
-                throw new IOException("Blob " + sha256 + " failed verification twice after download", second);
+                throw new UnusableBlobException("Blob " + sha256 + " failed verification twice after download", second);
             }
         }
     }
@@ -263,7 +263,8 @@ final class CoordinatorBlobClient implements AutoCloseable, PartitionBlobs {
     private Path storeResponse(HttpResponse<InputStream> response, InputStream body, String sha256, long expectedBytes,
                                WorkerInputMetrics metrics) throws IOException {
         if (response.statusCode() != 200) {
-            throw new IOException("Failed to download blob " + sha256 + " from coordinator: HTTP " + response.statusCode());
+            String message = "Failed to download blob " + sha256 + " from coordinator: HTTP " + response.statusCode();
+            throw response.statusCode() == 404 ? new UnusableBlobException(message) : new IOException(message);
         }
         OptionalLong contentLength = response.headers().firstValueAsLong("Content-Length");
         if (contentLength.isPresent()) {

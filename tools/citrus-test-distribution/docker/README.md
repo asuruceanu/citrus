@@ -55,9 +55,9 @@ Create an on-demand pool in the dashboard using the credential alias and a prote
 
 All pools running the same workflow revision use the image pinned in `CTD_IMAGE` in `.github/workflows/ctd-worker.yml`. To upgrade them, publish the worker with the **Publish reviewed CTD worker** workflow and copy the full `ghcr.io/…/ctd-worker@sha256:…` reference from its run summary into a pull request updating that pin.
 
-After pinning a worker image with hosted two-slot support, choose **Execution slots per worker → 2** in the pool’s provisioning settings. New sessions use the saved limit for every runner. The default is one. The coordinator returns this value when the workflow exchanges its identity. Both slots share one reservation and each runs its partition in a separate child container.
+To run two partitions at once on each runner, choose **Execution slots per worker → 2** in the pool’s provisioning settings. New sessions use the saved limit for every runner. The default is one. The coordinator returns this value when the workflow exchanges its identity. Both slots share one reservation and each runs its partition in a separate child container.
 
-Before rolling back to a coordinator that predates two-slot reservations, set the pool to one slot for new sessions. Let sessions bound to a two-slot pool revision finish, or retire them. Confirm that their results have been collected and their runners have terminated before switching coordinators. Existing sessions retain their original slot limit.
+To roll back to an earlier release, follow "Upgrading the coordinator" in the [manual](../../citrus-test-distribution-manual/src/main/asciidoc/index.adoc). Coordinator, workers and builds go back together, with the database backup taken before the upgrade.
 
 From a private operator client issue a registration key for this pool. Install its three fields in the protected environment secret `CTD_POOL_KEY` as a single JSON object with keys `poolId`, `keyId` and `secret`. Save only the expected key ID in the pool configuration. For rotation, stage the new key, update the environment secret and binding, then retire the prior key after its jobs drain. Keep old App aliases available until every reservation using their revisions is terminal. If a job's state cannot be verified, restore the original alias's access to the repository and workflow. The reservation occupies capacity until the coordinator can verify the outcome.
 
@@ -143,8 +143,7 @@ worker. A plain `docker stop` outside Compose waits only 10 seconds unless you p
 
 To stop at once, run `docker compose kill` (or `docker kill <container>`). The running batch is retried on another worker.
 A second `SIGTERM` or Ctrl+C stops the worker without waiting: forked test JVMs are ended at once and their batch is
-retried on another worker; the exit code is 128 + signal number. A batch that runs inside the worker's own JVM
-(class loader isolation) is still waited for, up to the drain timeout.
+retried on another worker; the exit code is 128 + signal number.
 
 The worker image includes Git, JBang, and the Docker CLI with its Compose and Buildx plugins. On Rancher Desktop, workers use the
 engine VM's Docker socket to start sibling containers for Testcontainers. The start script
@@ -168,7 +167,7 @@ mkdir -p target
 Use the PID reported by `jcmd -l` and choose a new output file. Profile the coordinator for scheduling, HTTP,
 and database activity. Profile a worker slot for artifact preparation and result reporting. For tests in a
 forked JVM, list the processes in the assigned worker container while the partition runs and select
-`ForkedPartitionMain`. That JVM includes any coordinator instantiated inside the test.
+`TestRunnerMain`. That JVM includes any coordinator instantiated inside the test.
 
 ## Run tests from the checkout
 

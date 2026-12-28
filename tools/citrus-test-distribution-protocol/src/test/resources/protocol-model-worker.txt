@@ -1,0 +1,37 @@
+worker=3
+ArtifactKind{JAR, DIRECTORY_ZIP, REGULAR_FILE}
+ArtifactRef(java.lang.String name, java.lang.String sha256, ArtifactKind kind, long sizeBytes)
+InputPreparation(long startedAt, long readyAt, long waitMs)
+PartitionAssignPayload(java.lang.String partitionId, java.lang.String sessionId, int attempt, java.util.List<ArtifactRef> classpathArtifacts, java.util.Map<java.lang.String, java.lang.String> systemProperties, java.util.List<WorkUnitSpec> workUnits, java.util.List<WorkspaceFileSet> inputArtifacts, java.util.List<java.lang.String> outputPaths, java.lang.String workingDirectory, java.lang.String moduleName, RunnerBundle runner)
+PartitionCompletedPayload(java.lang.String partitionId, java.lang.String sessionId, int attempt, boolean success, java.lang.String errorMessage, java.util.List<WorkspaceFileSet> outputArtifacts, InputPreparation inputPreparation, ArtifactRef testLogs, TestOutputState outputCapture, PartitionTiming timing)
+PartitionTiming(java.lang.Long downloadMs, java.lang.Long downloadBytes, java.lang.Long downloads, java.lang.Long cacheHits, java.lang.Long preparationMs, java.lang.Long executorStartupMs, java.lang.Long junitStartupMs, java.lang.Long executionMs, java.lang.Long testSumMs, java.lang.Long reportingMs, java.lang.Long overlapMs, java.lang.Boolean reusedJvm)
+RunnerBundle(int contract, java.util.List<ArtifactRef> artifacts, java.util.List<ArtifactRef> libraries)
+TestOutcomeStatus{STARTED, PASSED, FAILED, SKIPPED}
+TestOutputState{CAPTURED, EMPTY, BUDGET_EXCEEDED, NOT_CAPTURED_IN_WORKER, DISABLED}
+WorkerCacheStats(boolean cleanupEnabled, long freeSpaceBufferBytes, int blobCount, long cachedBytes, long usableDiskBytes, long evictedBlobsTotal, boolean lowDiskSpace)
+WorkerHeartbeatPayload(java.lang.String workerId, java.lang.String activePartitionId, WorkerCacheStats cacheStats)
+WorkerReconnectPayload(java.lang.String workerId, java.lang.String sessionId, java.lang.String reservationId, java.lang.String reconnectSecret)
+WorkerRegisterPayload(java.lang.String workerId, java.lang.String host, java.lang.String version, java.lang.String poolId, java.lang.String registrationKey, java.util.Map<java.lang.String, java.lang.String> capabilities, WorkerCacheStats cacheStats, boolean overflowSlot, java.lang.String origin, java.lang.String reservationId, java.lang.String sessionId, java.lang.String registrationCredential, java.lang.String reconnectVerifier, java.lang.Integer protocolVersion)
+WorkerRejectedPayload(java.lang.String code, java.lang.String message)
+WorkerRenewPayload(java.lang.String workerId, java.lang.String poolId, java.lang.String registrationKey)
+WorkerWsMessage(java.lang.String type, java.util.Map<java.lang.String, java.lang.Object> payload)
+WorkerWsMessage.DELIVERY_ID=deliveryId
+WorkerWsMessage.PARTITION_ASSIGN=partition.assign
+WorkerWsMessage.PARTITION_CANCEL=partition.cancel
+WorkerWsMessage.PARTITION_COMPLETED=partition.completed
+WorkerWsMessage.PARTITION_INPUTS_READY=partition.inputs.ready
+WorkerWsMessage.PARTITION_STARTED=partition.started
+WorkerWsMessage.RESULT_ACK=result.ack
+WorkerWsMessage.TEST_EVENT=test.event
+WorkerWsMessage.TEST_EVENTS=test.events
+WorkerWsMessage.TEST_OUTPUT=testOutput
+WorkerWsMessage.WORKER_DRAIN=worker.drain
+WorkerWsMessage.WORKER_DRAINING=worker.draining
+WorkerWsMessage.WORKER_HEARTBEAT=worker.heartbeat
+WorkerWsMessage.WORKER_RECONNECT=worker.reconnect
+WorkerWsMessage.WORKER_REGISTER=worker.register
+WorkerWsMessage.WORKER_REGISTERED=worker.registered
+WorkerWsMessage.WORKER_REJECTED=worker.rejected
+WorkerWsMessage.WORKER_RENEW=worker.renew
+WorkerWsMessage.WORKER_RENEWED=worker.renewed
+WorkspaceFileSet(java.lang.String relativePath, ArtifactRef artifact)

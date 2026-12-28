@@ -25,10 +25,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
 import java.util.List;
-import java.util.concurrent.CancellationException;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.function.BooleanSupplier;
 import java.util.stream.Stream;
 
 import org.citrusframework.distribution.model.WorkUnitSpec;
@@ -48,13 +45,6 @@ public final class IsolatedTestLock implements AutoCloseable {
     /** Returns a lock held until closed, or {@code null} when the selection needs no isolation. */
     public static IsolatedTestLock acquire(List<WorkUnitSpec> units, ClassLoader loader)
             throws IOException, InterruptedException {
-        return acquire(units, loader, () -> false);
-    }
-
-    /** Interruptible acquisition for worker assignments that can also be cancelled through a token. */
-    public static IsolatedTestLock acquire(List<WorkUnitSpec> units, ClassLoader loader,
-                                           BooleanSupplier cancelled) throws IOException, InterruptedException {
-        checkCancellation(cancelled);
         if (JVM_LOCK.isHeldByCurrentThread()
                 || units.stream().noneMatch(unit -> requiresIsolation(unit, loader))) {
             return null;
@@ -62,19 +52,14 @@ public final class IsolatedTestLock implements AutoCloseable {
 
         Path directory = Path.of(System.getProperty("user.home"), ".citrus-dist");
         Files.createDirectories(directory);
-        while (!JVM_LOCK.tryLock(LOCK_POLL_MS, TimeUnit.MILLISECONDS)) {
-            checkCancellation(cancelled);
-        }
+        JVM_LOCK.lockInterruptibly();
         try {
-            checkCancellation(cancelled);
             FileChannel channel = FileChannel.open(directory.resolve("isolated-tests.lock"),
                     StandardOpenOption.CREATE, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
             try {
                 while (channel.tryLock() == null) {
-                    checkCancellation(cancelled);
                     Thread.sleep(LOCK_POLL_MS);
                 }
-                checkCancellation(cancelled);
                 return new IsolatedTestLock(channel);
             } catch (IOException | InterruptedException | RuntimeException | Error e) {
                 try {
@@ -87,12 +72,6 @@ public final class IsolatedTestLock implements AutoCloseable {
         } catch (IOException | InterruptedException | RuntimeException | Error e) {
             JVM_LOCK.unlock();
             throw e;
-        }
-    }
-
-    private static void checkCancellation(BooleanSupplier cancelled) {
-        if (cancelled.getAsBoolean()) {
-            throw new CancellationException("Partition cancelled while waiting for isolated tests");
         }
     }
 

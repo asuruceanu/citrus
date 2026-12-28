@@ -18,8 +18,6 @@ package org.citrusframework.distribution.worker;
 
 import java.util.concurrent.atomic.AtomicReference;
 
-import org.junit.platform.engine.CancellationToken;
-
 /**
  * Tracks the partition attempt a worker currently holds.
  * <p>
@@ -30,9 +28,9 @@ import org.junit.platform.engine.CancellationToken;
 final class ActiveAssignmentTracker {
 
     /**
-     * One partition attempt and its cancellation token.
+     * One partition attempt and its cancellation signal.
      */
-    record Assignment(String partitionId, int attempt, CancellationToken token) {
+    record Assignment(String partitionId, int attempt, CancellationSignal cancellation) {
     }
 
     private final AtomicReference<Assignment> active = new AtomicReference<>();
@@ -42,7 +40,7 @@ final class ActiveAssignmentTracker {
      * Records a newly received assignment as the active one and returns it.
      */
     Assignment start(String partitionId, int attempt) {
-        Assignment assignment = new Assignment(partitionId, attempt, CancellationToken.create());
+        Assignment assignment = new Assignment(partitionId, attempt, new CancellationSignal());
         active.set(assignment);
         return assignment;
     }
@@ -77,7 +75,7 @@ final class ActiveAssignmentTracker {
      */
     boolean canAccept() {
         Assignment assignment = active.get();
-        return assignment == null || assignment.token().isCancellationRequested();
+        return assignment == null || assignment.cancellation().isCancellationRequested();
     }
 
     /**
@@ -101,7 +99,7 @@ final class ActiveAssignmentTracker {
                 || (attempt > 0 && attempt != assignment.attempt())) {
             return false;
         }
-        assignment.token().cancel();
+        assignment.cancellation().cancel();
         return true;
     }
 }

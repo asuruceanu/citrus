@@ -40,6 +40,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
@@ -52,8 +53,8 @@ import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.JacocoAgent;
 import org.citrusframework.distribution.config.TransferRetry;
 import org.citrusframework.distribution.model.*;
-import org.citrusframework.distribution.worker.IsolatedPartitionRunner.PartitionExecutionResult;
-import org.junit.platform.engine.CancellationToken;
+
+import tools.jackson.core.type.TypeReference;
 
 /**
  * Trusted supervisor side of a file exchange with one credential-free test container, the executor. The executor is
@@ -370,8 +371,13 @@ class HostedPartitionRunner implements PartitionRunner, AutoCloseable {
     }
 
     @Override
-    public PartitionExecutionResult execute(PartitionAssignPayload assignment, CancellationToken cancel,
-                                            Consumer<WorkerTestEventPayload> sink, WorkerAttemptTiming timing) {
+    public PartitionExecutionResult execute(WorkerAssignment work, CancellationSignal cancel,
+                                            Consumer<TestEventMessage> sink, WorkerAttemptTiming timing) {
+        PartitionAssignPayload assignment = work.payload();
+        String runnerProblem = work.runnerProblem().orElse(null);
+        if (runnerProblem != null) {
+            return new PartitionExecutionResult(false, runnerProblem);
+        }
         String name = "ctd-partition-" + UUID.randomUUID();
         Path root = null;
         Path partitionWork = null;
@@ -385,16 +391,20 @@ class HostedPartitionRunner implements PartitionRunner, AutoCloseable {
             Files.setPosixFilePermissions(output, PosixFilePermissions.fromString("rwxrwxrwx"));
             var artifacts = Stream.concat(assignment.classpathArtifacts().stream(),
                     assignment.inputArtifacts().stream().map(WorkspaceFileSet::artifact)).toList();
-            for (var artifact : artifacts) {
-                String digest = artifact.sha256();
-                if (!digest.matches("[0-9a-f]{64}")) throw new IOException("Invalid artifact digest");
-                Path destination = input.resolve(digest);
-                if (!Files.exists(destination)) {
-                    Files.copy(blobs.ensureCached(artifact, timing.inputs), destination);
-                    Files.setPosixFilePermissions(destination, PosixFilePermissions.fromString("r--r--r--"));
+            // The runner first: a file that is also on the test classpath must fail with the runner's message.
+            for (var file : assignment.runner().all()) {
+                try {
+                    copyInput(file, input, timing.inputs);
+                } catch (UnusableBlobException e) {
+                    // The build can act on this one: it sent the file.
+                    LOG.log(System.Logger.Level.WARNING, "Hosted partition " + assignment.partitionId() + " failed: " + e.getMessage());
+                    return new PartitionExecutionResult(false, e.getMessage());
                 }
             }
-            Files.setPosixFilePermissions(Files.writeString(input.resolve("assignment.json"), DistributionJson.toJson(assignment)),
+            for (var artifact : artifacts) {
+                copyInput(artifact, input, timing.inputs);
+            }
+            Files.setPosixFilePermissions(Files.writeString(input.resolve("assignment.json"), DistributionJson.toJson(work.toMessage())),
                     PosixFilePermissions.fromString("r--r--r--"));
             Files.createFile(input.resolve("measure-startup"));
             if (options.workDir() != null) {
@@ -492,6 +502,17 @@ class HostedPartitionRunner implements PartitionRunner, AutoCloseable {
                     LOG.log(System.Logger.Level.WARNING, "Could not remove partition exchange");
                 }
             }
+        }
+    }
+
+    /** Copies the verified file to where the executor reads it. */
+    private void copyInput(ArtifactRef artifact, Path input, WorkerInputMetrics metrics) throws IOException, InterruptedException {
+        String digest = artifact.sha256();
+        if (!digest.matches("[0-9a-f]{64}")) throw new IOException("Invalid artifact digest");
+        Path destination = input.resolve(digest);
+        if (!Files.exists(destination)) {
+            Files.copy(blobs.ensureCached(artifact, metrics), destination);
+            Files.setPosixFilePermissions(destination, PosixFilePermissions.fromString("r--r--r--"));
         }
     }
 
@@ -631,7 +652,8 @@ class HostedPartitionRunner implements PartitionRunner, AutoCloseable {
                 TimeUnit.MILLISECONDS.sleep(5);
             }
         }
-        var assignment = DistributionJson.fromJson(Files.readString(input.resolve("assignment.json")), PartitionAssignPayload.class);
+        var assignment = WorkerAssignment.from(DistributionJson.fromJson(Files.readString(input.resolve("assignment.json")),
+                new TypeReference<Map<String, Object>>() {}));
         String tmpdir = System.getenv("TMPDIR");
         var config = executorConfig(EXECUTOR_CACHE, tmpdir);
         try {
@@ -646,7 +668,7 @@ class HostedPartitionRunner implements PartitionRunner, AutoCloseable {
     }
 
     /** Runs the assignment in a forked JVM and writes its events, result and timing to {@code output}. */
-    private static void execute(Path input, Path output, PartitionAssignPayload assignment,
+    private static void execute(Path input, Path output, WorkerAssignment assignment,
                                 DistributionWorkerConfig config) throws IOException {
         try (var cache = openExecutorCache(config);
              var events = Files.newBufferedWriter(output.resolve("events.jsonl"))) {
@@ -677,9 +699,9 @@ class HostedPartitionRunner implements PartitionRunner, AutoCloseable {
             };
             var executor = new ForkedPartitionRunner(config, cache, files);
             var timing = new WorkerAttemptTiming();
-            var result = executor.execute(assignment, CancellationToken.disabled(), event -> {
+            var result = executor.execute(assignment, new CancellationSignal(), event -> {
                 try {
-                    events.write(DistributionJson.toJson(event));
+                    events.write(DistributionJson.toJson(event.fields()));
                     events.newLine();
                     events.flush();
                 } catch (IOException e) {

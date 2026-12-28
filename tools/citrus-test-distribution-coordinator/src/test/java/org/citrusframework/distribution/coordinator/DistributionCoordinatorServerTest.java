@@ -68,6 +68,7 @@ import org.citrusframework.distribution.model.PartitionPolicy;
 import org.citrusframework.distribution.model.PartitionState;
 import org.citrusframework.distribution.model.RegistrationKeyRecord;
 import org.citrusframework.distribution.model.ReportLocalTestsRequest;
+import org.citrusframework.distribution.model.RunnerBundle;
 import org.citrusframework.distribution.model.SessionDetailResponse;
 import org.citrusframework.distribution.model.SessionStatus;
 import org.citrusframework.distribution.model.SubmitWorkRequest;
@@ -85,8 +86,12 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import tools.jackson.core.type.TypeReference;
 
+import static org.citrusframework.distribution.coordinator.SubmittedRunner.withRunner;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.citrusframework.distribution.coordinator.WorkerTestClient.api;
@@ -691,7 +696,7 @@ class DistributionCoordinatorServerTest {
             WorkUnitSpec unit = new WorkUnitSpec("org.example.SlowIT", "org.example.SlowIT", null, null, Map.of(), 1_000L);
             ArtifactRef artifact = AuthenticatedTestCluster.artifact(128);
             assertThat(postJson(server.baseUrl() + "/api/v1/sessions/" + session.sessionId() + "/work",
-                    new SubmitWorkRequest("sub-1", "citrus-http", List.of(artifact), Map.of(), List.of(unit), 1, 0))
+                    withRunner(TestWork.submission("sub-1", "citrus-http", List.of(artifact), Map.of(), List.of(unit), 1, 0)))
                     .statusCode()).isEqualTo(200);
 
             WsCollector collector = new WsCollector();
@@ -1286,7 +1291,7 @@ class DistributionCoordinatorServerTest {
             WorkUnitSpec unit = new WorkUnitSpec("org.example.NoisyIT", "org.example.NoisyIT", null, null, Map.of(), 1_000L);
             ArtifactRef artifact = AuthenticatedTestCluster.artifact(128);
             assertThat(postJson(server.baseUrl() + "/api/v1/sessions/" + session.sessionId() + "/work",
-                    new SubmitWorkRequest("sub-1", "citrus-http", List.of(artifact), Map.of(), List.of(unit), 1, 0))
+                    withRunner(TestWork.submission("sub-1", "citrus-http", List.of(artifact), Map.of(), List.of(unit), 1, 0)))
                     .statusCode()).isEqualTo(200);
 
             WsCollector collector = new WsCollector();
@@ -1329,6 +1334,61 @@ class DistributionCoordinatorServerTest {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({"status, FUTURE_STATUS, true", "status, FUTURE_STATUS, false", "durationMs, soon, true", "durationMs, soon, false"})
+    void anUnreadableTestEventFailsThePartitionAndKeepsItsNeighbours(String field, String value, boolean batch) throws Exception {
+        try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(
+                blobConfig(tempDir.resolve("unreadable-cache"), "unreadable"))) {
+            AuthenticatedTestCluster.start(server);
+            String session = createSession(server);
+            WorkUnitSpec unit = new WorkUnitSpec("org.example.LaterIT", "org.example.LaterIT", null, null, Map.of(), 1_000L);
+            assertThat(postJson(server.baseUrl() + "/api/v1/sessions/" + session + "/work",
+                    withRunner(TestWork.submission("sub-1", "module", List.of(AuthenticatedTestCluster.artifact(128)), Map.of(), List.of(unit), 1, 0)))
+                    .statusCode()).isEqualTo(200);
+            WsCollector collector = new WsCollector();
+            WebSocket ws = connectWorker(server.wsUrl(), collector, new WorkerRegisterPayload("worker-later", "host", Map.of()));
+            try {
+                assertThat(collector.nextMessage().type()).isEqualTo(WorkerWsMessage.WORKER_REGISTERED);
+                PartitionAssignPayload assign = DistributionJson.convert(collector.nextMessage().payload(), PartitionAssignPayload.class);
+                Map<String, Object> unreadable = eventOf(assign, "unreadable", TestOutcomeStatus.PASSED);
+                unreadable.put(field, value);
+                String delivery = "0000000000000000001-" + java.util.UUID.randomUUID();
+                if (batch) {
+                    sendWs(ws, WorkerWsMessage.TEST_EVENTS, Map.of(WorkerWsMessage.DELIVERY_ID, delivery, "events", List.of(
+                            eventOf(assign, "passes", TestOutcomeStatus.PASSED), unreadable, eventOf(assign, "fails", TestOutcomeStatus.FAILED))));
+                } else {
+                    unreadable.put(WorkerWsMessage.DELIVERY_ID, delivery);
+                    sendWs(ws, WorkerWsMessage.TEST_EVENT, unreadable);
+                }
+                WorkerWsMessage ack = collector.nextMessage();
+                assertThat(ack.type()).isEqualTo(WorkerWsMessage.RESULT_ACK);
+                assertThat(ack.payload()).containsEntry(WorkerWsMessage.DELIVERY_ID, delivery);
+
+                String completion = "0000000000000000002-" + java.util.UUID.randomUUID();
+                sendWs(ws, WorkerWsMessage.PARTITION_COMPLETED, Map.of("partitionId", assign.partitionId(), "sessionId", session,
+                        "attempt", assign.attempt(), "success", true, WorkerWsMessage.DELIVERY_ID, completion));
+                assertThat(collector.nextMessage().payload()).containsEntry(WorkerWsMessage.DELIVERY_ID, completion);
+
+                SessionDetailResponse detail = DistributionJson.fromJson(logRequest(server.baseUrl() + "/api/v1/sessions/" + session,
+                        "GET", HttpRequest.BodyPublishers.noBody()).body(), SessionDetailResponse.class);
+                assertThat(detail.partitions()).singleElement().satisfies(partition -> {
+                    assertThat(partition.state()).isEqualTo(PartitionState.FAILED);
+                    assertThat(partition.errorMessage()).isEqualTo("The test runner reported a result that the coordinator cannot read.");
+                });
+                assertThat(detail.tests().stream().map(test -> test.testName() + " " + test.status()))
+                        .containsExactlyInAnyOrder(batch ? new String[] {"passes PASSED", "fails FAILED"} : new String[0]);
+            } finally {
+                ws.abort();
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> eventOf(PartitionAssignPayload assign, String test, TestOutcomeStatus status) {
+        return DistributionJson.convert(new WorkerTestEventPayload(assign.partitionId(), assign.sessionId(), assign.attempt(),
+                "org.example.LaterIT", "org.example.LaterIT", test, status, 10L, null, null, List.of()), Map.class);
+    }
+
     private String createSession(DistributionCoordinatorServer server) throws Exception {
         HttpResponse<String> created = postJson(server.baseUrl() + "/api/v1/sessions",
                 new CreateSessionRequest("citrus", "main", "abc", List.of(), 1, 0));
@@ -1344,7 +1404,7 @@ class DistributionCoordinatorServerTest {
         var ack = collector.nextMessage();
         logWorkers.put(run, (String)ack.payload().get("connectionCredential"));
         var unit = new WorkUnitSpec("logs","logs",null,null,Map.of(),1000);
-        server.coordinator().submitWork(run,new SubmitWorkRequest("logs","logs",List.of(),Map.of(),List.of(unit),1,0));
+        server.coordinator().submitWork(run,withRunner(TestWork.submission("logs","logs",List.of(),Map.of(),List.of(unit),1,0)));
         assertThat(collector.nextMessage().type()).isEqualTo(WorkerWsMessage.PARTITION_ASSIGN);
     }
 
@@ -1441,14 +1501,14 @@ class DistributionCoordinatorServerTest {
                     2_000L);
             ArtifactRef artifact = AuthenticatedTestCluster.artifact(128);
 
-            SubmitWorkRequest submitReq = new SubmitWorkRequest(
+            SubmitWorkRequest submitReq = withRunner(TestWork.submission(
                     "sub-1",
                     "citrus-http",
                     List.of(artifact),
                     Map.of("env", "ci"),
                     List.of(dockerUnit),
                     1,
-                    0);
+                    0));
             HttpResponse<String> submitResp = postJson(
                     server.baseUrl() + "/api/v1/sessions/" + session.sessionId() + "/work",
                     submitReq);
@@ -1582,16 +1642,210 @@ class DistributionCoordinatorServerTest {
             BuildSessionResponse session = DistributionJson.fromJson(postJson(server.baseUrl() + "/api/v1/sessions",
                     new CreateSessionRequest("citrus", "main", "abc", List.of(), 0, 1)).body(), BuildSessionResponse.class);
 
-            SubmitWorkRequest conflicting = new SubmitWorkRequest("sub-single", "citrus-http", List.of(), Map.of(),
+            SubmitWorkRequest conflicting = withRunner(new SubmitWorkRequest("sub-single", "citrus-http", List.of(), Map.of(),
                     List.of(new WorkUnitSpec("u1", "pkg.A", "m", null, Map.of("os", "linux"), 0L),
                             new WorkUnitSpec("u2", "pkg.B", "m", null, Map.of("os", "windows"), 0L)),
-                    0, 0, List.of(), List.of("target/shared"), false, PartitionPolicy.LPT);
+                    0, 0, List.of(), List.of("target/shared"), false, PartitionPolicy.LPT, "", null, 0, null));
             HttpResponse<String> response = postJson(
                     server.baseUrl() + "/api/v1/sessions/" + session.sessionId() + "/work", conflicting);
 
             assertThat(response.statusCode()).isEqualTo(400);
             assertThat(response.body()).contains("\"error\"").contains("os");
         }
+    }
+
+    @Test
+    void submissionWithRunnerFileOfAnotherCallerIsRefused() throws Exception {
+        try (var server = new DistributionCoordinatorServer(blobConfig(tempDir.resolve("runner-staging-cache"), "runner-staging"))) {
+            AuthenticatedTestCluster.start(server);
+            String caller = AuthenticatedTestCluster.forUri(URI.create(server.baseUrl())).bearer;
+            String otherCaller = anotherCaller(server);
+            byte[] content = randomBytes(64);
+            ArtifactRef file = jar("runner.jar", content);
+            stage(server, otherCaller, createSession(server, otherCaller), content);
+            String sessionId = createSession(server, caller);
+            byte[] ownContent = randomBytes(65);
+            ArtifactRef own = jar("own.jar", ownContent);
+            stage(server, caller, sessionId, ownContent);
+
+            HttpResponse<String> classpath = submit(server, caller, sessionId, work("classpath", List.of(file), new RunnerBundle(1, List.of(own), List.of())));
+            HttpResponse<String> artifact = submit(server, caller, sessionId,
+                    work("artifact", List.of(), new RunnerBundle(1, List.of(file), List.of())));
+            HttpResponse<String> library = submit(server, caller, sessionId,
+                    work("library", List.of(), new RunnerBundle(1, List.of(own), List.of(file))));
+
+            assertThat(classpath.statusCode()).as(classpath.body()).isEqualTo(409);
+            assertThat(artifact.statusCode()).as(artifact.body()).isEqualTo(classpath.statusCode());
+            assertThat(library.statusCode()).as(library.body()).isEqualTo(classpath.statusCode());
+            assertThat(server.store().listPartitions(sessionId)).isEmpty();
+
+            stage(server, caller, sessionId, content);
+            HttpResponse<String> staged = submit(server, caller, sessionId,
+                    work("staged", List.of(), new RunnerBundle(1, List.of(file), List.of(file))));
+            assertThat(staged.statusCode()).as(staged.body()).isEqualTo(200);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"null", "{}", "{\"contract\":1}", "{\"contract\":1,\"artifacts\":[]}",
+            "{\"contract\":0,\"artifacts\":[%s]}", "{\"contract\":-1,\"artifacts\":[%s]}"})
+    void workWithoutAUsableTestRunnerIsRefused(String runner) throws Exception {
+        try (var server = new DistributionCoordinatorServer(blobConfig(tempDir.resolve("no-runner-cache"), "no-runner"))) {
+            AuthenticatedTestCluster.start(server);
+            String caller = AuthenticatedTestCluster.forUri(URI.create(server.baseUrl())).bearer;
+            String sessionId = createSession(server, caller);
+            byte[] content = randomBytes(64);
+            stage(server, caller, sessionId, content);
+            Map<String, Object> request = new java.util.HashMap<>(DistributionJson.fromJson(
+                    DistributionJson.toJson(work("no-runner", List.of(), null)), JSON_OBJECT));
+            request.put("runner", DistributionJson.mapper().readTree(
+                    runner.formatted(DistributionJson.toJson(jar("runner.jar", content)))));
+
+            HttpResponse<String> response = submit(server, caller, sessionId, request);
+
+            assertThat(response.statusCode()).as(response.body()).isEqualTo(400);
+            assertThat(DistributionJson.fromJson(response.body(), JSON_OBJECT)).containsEntry("error",
+                    "This submission names no test runner. Upgrade Test Distribution in the build.");
+            assertThat(server.store().listPartitions(sessionId)).isEmpty();
+        }
+    }
+
+    @Test
+    void submissionWithoutWorkNeedsNoTestRunner() throws Exception {
+        try (var server = new DistributionCoordinatorServer(blobConfig(tempDir.resolve("no-work-cache"), "no-work"))) {
+            AuthenticatedTestCluster.start(server);
+            String caller = AuthenticatedTestCluster.forUri(URI.create(server.baseUrl())).bearer;
+
+            HttpResponse<String> response = submit(server, caller, createSession(server, caller),
+                    TestWork.submission("no-work", "module", List.of(), Map.of(), List.of(), 0, 0));
+
+            assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+        }
+    }
+
+    @Test
+    void workerMayDownloadTheRunnerOfItsPartitionOnly() throws Exception {
+        try (var server = new DistributionCoordinatorServer(blobConfig(tempDir.resolve("runner-download-cache"), "runner-download"))) {
+            AuthenticatedTestCluster.start(server);
+            String caller = AuthenticatedTestCluster.forUri(URI.create(server.baseUrl())).bearer;
+            byte[] ownArtifact = randomBytes(64);
+            byte[] ownLibrary = randomBytes(65);
+            byte[] otherArtifact = randomBytes(66);
+            byte[] otherLibrary = randomBytes(67);
+
+            WsCollector own = new WsCollector();
+            WebSocket ownSocket = connectWorker(server.wsUrl(), own, new WorkerRegisterPayload("runner-own", "host", Map.of()));
+            String ownCredential = (String) own.nextMessage().payload().get("connectionCredential");
+            submitWithRunner(server, caller, ownArtifact, ownLibrary);
+            PartitionAssignPayload assignment = nextAssignment(own);
+
+            WsCollector other = new WsCollector();
+            connectWorker(server.wsUrl(), other, new WorkerRegisterPayload("runner-other", "host", Map.of()));
+            String otherCredential = (String) other.nextMessage().payload().get("connectionCredential");
+            submitWithRunner(server, caller, otherArtifact, otherLibrary);
+            nextAssignment(other);
+
+            for (byte[] content : List.of(ownArtifact, ownLibrary)) {
+                HttpResponse<byte[]> allowed = download(server, ownCredential, content);
+                assertThat(allowed.statusCode()).isEqualTo(200);
+                assertThat(allowed.body()).isEqualTo(content);
+                assertThat(download(server, otherCredential, content).statusCode()).isEqualTo(403);
+            }
+            for (byte[] content : List.of(otherArtifact, otherLibrary)) {
+                assertThat(download(server, otherCredential, content).statusCode()).isEqualTo(200);
+                assertThat(download(server, ownCredential, content).statusCode()).isEqualTo(403);
+            }
+
+            sendWs(ownSocket, WorkerWsMessage.PARTITION_COMPLETED, DistributionJson.fromJson(DistributionJson.toJson(
+                    new PartitionCompletedPayload(assignment.partitionId(), assignment.sessionId(), assignment.attempt(),
+                            true, null, List.of())), JSON_OBJECT));
+            awaitPartitionState(server, assignment.sessionId(), PartitionState.COMPLETED);
+            assertThat(download(server, ownCredential, ownArtifact).statusCode())
+                    .as("the worker no longer holds the partition").isEqualTo(403);
+        }
+    }
+
+    private void submitWithRunner(DistributionCoordinatorServer server, String bearer, byte[] artifact, byte[] library)
+            throws Exception {
+        String sessionId = createSession(server, bearer);
+        stage(server, bearer, sessionId, artifact);
+        stage(server, bearer, sessionId, library);
+        HttpResponse<String> response = submit(server, bearer, sessionId, work("runner", List.of(),
+                new RunnerBundle(1, List.of(jar("runner.jar", artifact)), List.of(jar("library.jar", library)))));
+        assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+    }
+
+    private static PartitionAssignPayload nextAssignment(WsCollector worker) throws InterruptedException {
+        WorkerWsMessage message = worker.nextMessage();
+        assertThat(message.type()).isEqualTo(WorkerWsMessage.PARTITION_ASSIGN);
+        return DistributionJson.convert(message.payload(), PartitionAssignPayload.class);
+    }
+
+    private static void awaitPartitionState(DistributionCoordinatorServer server, String sessionId, PartitionState state)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (server.store().listPartitions(sessionId).getLast().state() != state && System.nanoTime() < deadline) {
+            Thread.sleep(20);
+        }
+        assertThat(server.store().listPartitions(sessionId).getLast().state()).isEqualTo(state);
+    }
+
+    private HttpResponse<byte[]> download(DistributionCoordinatorServer server, String credential, byte[] content) throws Exception {
+        return httpClient.send(HttpRequest.newBuilder(URI.create(server.baseUrl() + "/api/v1/cache/blobs/"
+                        + ClasspathPackager.sha256Hex(content))).header("Authorization", "Bearer " + credential).build(),
+                HttpResponse.BodyHandlers.ofByteArray());
+    }
+
+    private static ArtifactRef jar(String name, byte[] content) {
+        return new ArtifactRef(name, ClasspathPackager.sha256Hex(content), ArtifactKind.JAR, content.length);
+    }
+
+    private static SubmitWorkRequest work(String submissionId, List<ArtifactRef> classpath, RunnerBundle runner) {
+        return new SubmitWorkRequest(submissionId, "module", classpath, Map.of(),
+                List.of(new WorkUnitSpec("probe", "Probe", null, null, Map.of(), 1L)), 0, 0, List.of(), List.of(), false,
+                PartitionPolicy.LPT, "", null, 0, runner);
+    }
+
+    /** The access token of a second API credential, which owns its own sessions and staged files. */
+    private String anotherCaller(DistributionCoordinatorServer server) throws Exception {
+        var created = DistributionJson.mapper().readTree(postJson(server.baseUrl() + "/api/account/api-credentials",
+                Map.of("name", "Other build", "scopeMode", "INHERIT_USER")).body());
+        String basic = java.util.Base64.getEncoder().encodeToString((created.get("clientId").asString() + ":"
+                + created.get("clientSecret").asString()).getBytes(StandardCharsets.UTF_8));
+        HttpResponse<String> token = httpClient.send(HttpRequest.newBuilder(URI.create(server.baseUrl() + "/token"))
+                .header("Authorization", "Basic " + basic).header("Content-Type", "application/x-www-form-urlencoded")
+                .POST(HttpRequest.BodyPublishers.ofString("grant_type=client_credentials")).build(),
+                HttpResponse.BodyHandlers.ofString());
+        return DistributionJson.mapper().readTree(token.body()).get("access_token").asString();
+    }
+
+    private String createSession(DistributionCoordinatorServer server, String bearer) throws Exception {
+        HttpResponse<String> created = postAs(bearer, server.baseUrl() + "/api/v1/sessions",
+                new CreateSessionRequest("citrus", "main", "abc", List.of(), 1, 1));
+        assertThat(created.statusCode()).as(created.body()).isEqualTo(201);
+        return DistributionJson.fromJson(created.body(), BuildSessionResponse.class).sessionId();
+    }
+
+    private void stage(DistributionCoordinatorServer server, String bearer, String sessionId, byte[] content) throws Exception {
+        String cache = server.baseUrl() + "/api/v1/sessions/" + sessionId + "/cache";
+        String sha256 = ClasspathPackager.sha256Hex(content);
+        assertThat(postAs(bearer, cache + "/missing", new MissingDigestsRequest(List.of(sha256))).statusCode()).isEqualTo(200);
+        assertThat(httpClient.send(HttpRequest.newBuilder(URI.create(cache + "/blobs/" + sha256))
+                .header("Authorization", "Bearer " + bearer).PUT(HttpRequest.BodyPublishers.ofByteArray(content)).build(),
+                HttpResponse.BodyHandlers.discarding()).statusCode()).isBetween(200, 201);
+    }
+
+    private HttpResponse<String> submit(DistributionCoordinatorServer server, String bearer, String sessionId, Object work)
+            throws Exception {
+        return postAs(bearer, server.baseUrl() + "/api/v1/sessions/" + sessionId + "/work", work);
+    }
+
+    private HttpResponse<String> postAs(String bearer, String url, Object body) throws Exception {
+        return httpClient.send(HttpRequest.newBuilder(URI.create(url)).header("Authorization", "Bearer " + bearer)
+                .header("Content-Type", "application/json")
+                .header(ProtocolVersion.PROTOCOL_HEADER, Integer.toString(ProtocolVersion.CURRENT))
+                .POST(HttpRequest.BodyPublishers.ofString(DistributionJson.toJson(body))).build(),
+                HttpResponse.BodyHandlers.ofString());
     }
 
     @Test
@@ -1607,14 +1861,14 @@ class DistributionCoordinatorServerTest {
                 Map.of(),
                 1_000L);
         ArtifactRef artifact = AuthenticatedTestCluster.artifact(256);
-        SubmitWorkRequest submitReq = new SubmitWorkRequest(
+        SubmitWorkRequest submitReq = withRunner(TestWork.submission(
                 "sub-restart-1",
                 "citrus-http",
                 List.of(artifact),
                 Map.of("env", "ci"),
                 List.of(unit),
                 1,
-                0);
+                0));
 
         String sessionId;
         SubmitWorkResponse firstSubmit;

@@ -294,7 +294,7 @@ public final class DistributionSettings {
     public static final String WORKER_HANDSHAKE_TIMEOUT_PROPERTY = "citrus.test.distribution.worker.handshakeTimeoutMs";
     public static final long DEFAULT_WORKER_HANDSHAKE_TIMEOUT_MS = 15_000L;
 
-    /** Whether a worker forks a child JVM only when a partition needs a workspace, or for every partition. */
+    /** Accepted worker fork modes. Both run every partition in its own process; {@code AUTO} has no effect any more. */
     public enum WorkerForkMode {
         AUTO,
         ALWAYS
@@ -328,13 +328,20 @@ public final class DistributionSettings {
             throw new IllegalArgumentException("Invalid value '" + value + "' for " + OUTPUT_CAPTURE_PROPERTY
                     + " - expected one of " + String.join(", ", Arrays.stream(values()).map(Enum::name).toList()));
         }
-    }
 
-    /** How a worker reacts when a test partition writes into the worker daemon's working directory. */
-    public enum WorkerCwdCheckMode {
-        FAIL,
-        WARN,
-        OFF
+        /**
+         * The capture mode in a partition's system properties; {@link #ALL} when unset or invalid, because an invalid
+         * value never fails the partition. Like {@link #parse} this must not start a logging framework, so the warning
+         * goes to {@code System.err}.
+         */
+        public static OutputCaptureMode of(Map<String, String> systemProperties) {
+            try {
+                return parse(systemProperties == null ? null : systemProperties.get(OUTPUT_CAPTURE_PROPERTY));
+            } catch (IllegalArgumentException e) {
+                System.err.println("Citrus test distribution: " + e.getMessage() + "; capturing all test output");
+                return ALL;
+            }
+        }
     }
 
     /**
@@ -467,8 +474,7 @@ public final class DistributionSettings {
     }
 
     /**
-     * Parses the worker fork mode; {@code null}/blank yields {@link WorkerForkMode#ALWAYS}: every partition runs in a fresh
-     * JVM so state left behind by one partition (containers, system properties, statics, threads) cannot leak into the next.
+     * Parses the worker fork mode; {@code null}/blank yields {@link WorkerForkMode#ALWAYS}.
      *
      * @throws IllegalArgumentException for an unknown mode
      */
@@ -505,12 +511,23 @@ public final class DistributionSettings {
     }
 
     /**
-     * Parses the worker working-directory check mode; {@code null}/blank yields {@link WorkerCwdCheckMode#FAIL}.
+     * The configured worker settings that no longer have an effect, as {@code property / variable=value}: fork mode
+     * {@code AUTO} and any working-directory check.
      *
-     * @throws IllegalArgumentException for an unknown mode
+     * @throws IllegalArgumentException for an unknown fork mode
      */
-    public static WorkerCwdCheckMode parseWorkerCwdCheckMode(String rawValue) {
-        return parseEnum(rawValue, WorkerCwdCheckMode.class, WorkerCwdCheckMode.FAIL, WORKER_CWD_CHECK_PROPERTY);
+    public static List<String> removedWorkerSettings(UnaryOperator<String> prop, UnaryOperator<String> env) {
+        List<String> removed = new ArrayList<>();
+        WorkerForkMode forkMode = parseWorkerForkMode(
+                getString(prop, env, WORKER_FORK_MODE_PROPERTY, WORKER_FORK_MODE_ENV, null));
+        if (forkMode == WorkerForkMode.AUTO) {
+            removed.add(WORKER_FORK_MODE_PROPERTY + " / " + WORKER_FORK_MODE_ENV + "=" + forkMode);
+        }
+        String cwdCheck = getString(prop, env, WORKER_CWD_CHECK_PROPERTY, WORKER_CWD_CHECK_ENV, null);
+        if (cwdCheck != null) {
+            removed.add(WORKER_CWD_CHECK_PROPERTY + " / " + WORKER_CWD_CHECK_ENV + "=" + cwdCheck);
+        }
+        return removed;
     }
 
     private static <E extends Enum<E>> E parseEnum(String rawValue, Class<E> type, E defaultValue, String settingKey) {

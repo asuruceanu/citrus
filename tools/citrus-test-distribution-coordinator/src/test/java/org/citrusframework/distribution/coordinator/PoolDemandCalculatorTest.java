@@ -19,6 +19,7 @@ package org.citrusframework.distribution.coordinator;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -26,6 +27,7 @@ import java.util.Set;
 import java.util.function.Predicate;
 import java.util.stream.Stream;
 
+import org.citrusframework.distribution.config.RunnerContract;
 import org.citrusframework.distribution.coordinator.PoolDemandCalculator.Pool;
 import org.citrusframework.distribution.coordinator.PoolDemandCalculator.Waiting;
 import org.citrusframework.distribution.coordinator.PoolDemandCalculator.Worker;
@@ -63,7 +65,7 @@ class PoolDemandCalculatorTest {
 
     private static void assertWanted(Situation row) {
         var workers = Collections.nCopies(row.busy(), new Worker("busy", true, false, row.freeSlots(), ANY));
-        var pool = new Pool(pool("A", row.slots(), row.min(), row.max()), Map.of(), row.busy(), workers);
+        var pool = new Pool(pool("A", row.slots(), row.min(), row.max()), Map.of(), false, row.busy(), workers);
         var waiting = Stream.concat(work(row.waiting(), Map.of()).stream(), isolated(row.isolated()).stream()).toList();
 
         assertThat(calculate(waiting, pool)).containsOnly(Map.entry("A", new PoolDemand("A",
@@ -109,8 +111,8 @@ class PoolDemandCalculatorTest {
 
     @Test
     void countsIsolatedWorkInWorkersWhenSpilling() {
-        var a = new Pool(pool("A", 2, 0, 2), null, 0, List.of());
-        var b = new Pool(pool("B", 2, 0, 5), null, 0, List.of());
+        var a = new Pool(pool("A", 2, 0, 2), null, false, 0, List.of());
+        var b = new Pool(pool("B", 2, 0, 5), null, false, 0, List.of());
         assertWaiting(calculate(isolated(4), a, b), 2, 2);
     }
 
@@ -123,7 +125,7 @@ class PoolDemandCalculatorTest {
 
     @Test
     void prefersPoolsWithLimitsForGrowth() {
-        var unlimited = new Pool(pool("A", 1, null, null), null, 0, List.of());
+        var unlimited = new Pool(pool("A", 1, null, null), null, false, 0, List.of());
         var demand = calculate(work(2, Map.of()), unlimited, pool("B", 5));
         assertThat(demand).containsOnlyKeys("B");
         assertThat(demand.get("B").waitingPartitions()).isEqualTo(2);
@@ -140,6 +142,40 @@ class PoolDemandCalculatorTest {
     }
 
     @Test
+    void aRememberedWorkerWithoutTheRunnerContractDoesNotStopGrowth() {
+        var remembered = Map.of("jdk", "21", RunnerContract.capability(2), "true");
+        var needsRunner = Map.of("jdk", "21", RunnerContract.capability(1), "true");
+
+        var growing = calculate(work(1, needsRunner), reporting("A", remembered)).get("A");
+        assertThat(growing.waitingPartitions()).isEqualTo(1);
+        assertThat(growing.wantedWorkers()).isEqualTo(1);
+
+        // Any other remembered capability still rules the pool out.
+        for (var other : List.of(Map.of("jdk", "17"), Map.of("citrus.workspace.v1", "true"))) {
+            var requirements = new HashMap<>(needsRunner);
+            requirements.putAll(other);
+            assertThat(calculate(work(1, requirements), reporting("A", remembered)).get("A").wantedWorkers()).isZero();
+        }
+    }
+
+    @Test
+    void aConnectedWorkerWithoutTheRunnerContractStopsGrowth() {
+        var pool = new Pool(pool("A", 1, 0, 5), JDK21, true, 1, List.of(new Worker("old", true, false, 0, NONE)));
+
+        assertThat(calculate(work(1, Map.of(RunnerContract.capability(1), "true")), pool).get("A").waitingPartitions()).isZero();
+        assertThat(calculate(work(1, JDK21), pool).get("A").waitingPartitions()).isEqualTo(1);
+    }
+
+    @Test
+    void aDepartedWorkerDoesNotRuleOutTheRunnerContractWhileAnotherWorkerIsConnected() {
+        var pool = new Pool(pool("A", 1, 0, 5), JDK21, false, 1, List.of(new Worker("java17", true, false, 0, NONE)));
+
+        assertThat(calculate(work(1, Map.of("jdk", "21", RunnerContract.capability(1), "true")), pool).get("A").waitingPartitions())
+                .isEqualTo(1);
+        assertThat(calculate(work(1, JDK17), pool).get("A").waitingPartitions()).as("other capabilities still count").isZero();
+    }
+
+    @Test
     void countsWorkNoPoolCanRunForNone() {
         var demand = calculate(work(2, JDK21), reporting("A", JDK17));
         assertThat(demand.get("A").waitingPartitions()).isZero();
@@ -149,9 +185,9 @@ class PoolDemandCalculatorTest {
     @Test
     void resultDoesNotDependOnInputOrder() {
         var docker = Map.of("docker", "true");
-        var a = new Pool(new AgentPoolRecord("A", "A", docker, 0, 1, 1, 0, null, null, null, 2, 0, 4), JDK21, 1,
+        var a = new Pool(new AgentPoolRecord("A", "A", docker, 0, 1, 1, 0, null, null, null, 2, 0, 4), JDK21, true, 1,
                 List.of(busy("busy"), new Worker("idle", false, false, 2, ANY)));
-        var b = new Pool(pool("B", 1, 0, 3), JDK21, 0, List.of(idle(ANY)));
+        var b = new Pool(pool("B", 1, 0, 3), JDK21, true, 0, List.of(idle(ANY)));
         var waiting = new ArrayList<Waiting>();
         waiting.addAll(work(4, docker));
         waiting.addAll(work(5, JDK21));
@@ -194,7 +230,7 @@ class PoolDemandCalculatorTest {
 
     @Test
     void heldBackWorkSpillsIntoTheNextPoolAtTheMaximum() {
-        var a = new Pool(pool("A", 2, 0, 3), null, 2, List.of(busy("w1"), busy("w2")));
+        var a = new Pool(pool("A", 2, 0, 3), null, false, 2, List.of(busy("w1"), busy("w2")));
         assertWaiting(calculate(heldBack(4, "w1", "w2"), a, pool("B", 5)), 2, 2);
     }
 
@@ -222,7 +258,7 @@ class PoolDemandCalculatorTest {
     }
 
     private static Pool twoSlots(Worker... workers) {
-        return new Pool(pool("A", 2, 0, 20), null, 0, List.of(workers));
+        return new Pool(pool("A", 2, 0, 20), null, false, 0, List.of(workers));
     }
 
     private static List<Waiting> heldBack(int count, String... workerIds) {
@@ -249,11 +285,11 @@ class PoolDemandCalculatorTest {
 
     private static Pool pool(String id, int max, Worker... workers) {
         int running = (int) Arrays.stream(workers).filter(Worker::busy).count();
-        return new Pool(pool(id, 1, 0, max), null, running, List.of(workers));
+        return new Pool(pool(id, 1, 0, max), null, false, running, List.of(workers));
     }
 
     private static Pool reporting(String id, Map<String, String> reported) {
-        return new Pool(pool(id, 1, 0, 5), reported, 0, List.of());
+        return new Pool(pool(id, 1, 0, 5), reported, false, 0, List.of());
     }
 
     private static AgentPoolRecord pool(String id, Integer slots, Integer min, Integer max) {

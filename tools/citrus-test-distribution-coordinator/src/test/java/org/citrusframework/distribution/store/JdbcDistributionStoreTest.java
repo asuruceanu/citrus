@@ -27,6 +27,8 @@ import java.util.Map;
 import java.util.UUID;
 
 import org.citrusframework.distribution.config.DistributionJson;
+import org.citrusframework.distribution.config.RunnerContract;
+import org.citrusframework.distribution.coordinator.TestWork;
 import org.citrusframework.distribution.model.AgentPoolRecord;
 import org.citrusframework.distribution.model.BuildSessionRecord;
 import org.citrusframework.distribution.model.CoordinatorEvent;
@@ -53,6 +55,8 @@ import org.citrusframework.distribution.model.WorkerWarning;
 import org.citrusframework.distribution.model.WorkerWarningCode;
 import org.citrusframework.distribution.provisioning.WorkerReservation;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.citrusframework.distribution.testsupport.PostgresTestDatabase.newDatabaseUrl;
 import static org.citrusframework.distribution.testsupport.PostgresTestDatabase.username;
@@ -480,7 +484,7 @@ class JdbcDistributionStoreTest {
             var partition = new PartitionRecord("needs-25", "waiting", null, PartitionState.PENDING, 0, 100, 0, 0,
                     Map.of("os", "linux", "jdk", "25"), List.of());
             store.saveWorkSubmission(new DistributionStore.RecoverableWork("waiting",
-                            new SubmitWorkRequest("tests", "module", List.of(), Map.of(), List.of(), 0, 0),
+                            TestWork.submission("tests", "module", List.of(), Map.of(), List.of(), 0, 0),
                             new SubmitWorkResponse("tests", 1, List.of("needs-25"), 0, 0), 0), List.of(partition),
                     new CoordinatorEvent(0, "work.submitted", "waiting", null, null, 2, Map.of()));
             assertThat(reservations.demand(reservations.placement("waiting"), 3)).isNotEmpty();
@@ -517,7 +521,7 @@ class JdbcDistributionStoreTest {
             var partition = new PartitionRecord("needs-25", "fresh", null, PartitionState.PENDING, 0, 100, 0, 0,
                     Map.of("os", "linux", "jdk", "25"), List.of());
             store.saveWorkSubmission(new DistributionStore.RecoverableWork("fresh",
-                            new SubmitWorkRequest("tests", "module", List.of(), Map.of(), List.of(), 0, 0),
+                            TestWork.submission("tests", "module", List.of(), Map.of(), List.of(), 0, 0),
                             new SubmitWorkResponse("tests", 1, List.of("needs-25"), 0, 0), 0), List.of(partition),
                     new CoordinatorEvent(0, "work.submitted", "fresh", null, null, 5, Map.of()));
             assertThat(reservations.demand(reservations.placement("fresh"), 5)).isNotEmpty();
@@ -581,7 +585,7 @@ class JdbcDistributionStoreTest {
                 var anyJdk = new PartitionRecord(id + "-any", id, null, PartitionState.PENDING, 0, 100, 0, 0,
                         Map.of("os", "linux"), List.of());
                 store.saveWorkSubmission(new DistributionStore.RecoverableWork(id,
-                                new SubmitWorkRequest("tests", "module", List.of(), Map.of(), List.of(), 0, 0),
+                                TestWork.submission("tests", "module", List.of(), Map.of(), List.of(), 0, 0),
                                 new SubmitWorkResponse("tests", 2, List.of(needs25.partitionId(), anyJdk.partitionId()), 0, 0), 0),
                         List.of(needs25, anyJdk), new CoordinatorEvent(0, "work.submitted", id, null, null, 2, Map.of()));
             }
@@ -597,6 +601,207 @@ class JdbcDistributionStoreTest {
             // Unfinished work that no runtime of the revision can run still fails its build.
             assertThat(registerObserved(store, "pending", Map.of("os", "linux", "jdk", "21"), 5)).isNull();
             assertThat(reservations.placement("pending").receipt().failureReason()).isEqualTo("UNSATISFIABLE_POOL_CAPABILITIES");
+        }
+    }
+
+    private static final Map<String, String> NEEDS_RUNNER = Map.of("os", "linux", "jdk", "21", RunnerContract.capability(1), "true");
+
+    /** A store with a pool revision and one running session for each ID. */
+    private static JdbcDistributionStore onDemandStore(String... sessions) throws Exception {
+        var store = new JdbcDistributionStore("jdbc:hsqldb:mem:runner_" + UUID.randomUUID(), "SA", "");
+        store.initialize();
+        store.upsertAgentPool(new AgentPoolRecord("pool", "On demand", Map.of(), 1, 1, 1));
+        long revision = store.workerReservations().configure("pool", 0, new JdbcWorkerReservationStore.Configuration(
+                "fixture", Map.of("os", "linux"), Map.of(), 3, 600_000));
+        for (String id : sessions) {
+            store.saveSession(new BuildSessionRecord(id, id, "main", "abc", SessionStatus.RUNNING,
+                    1, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+            store.workerReservations().bindSession(id, "pool", revision, "launcher", "verifier", 1_000_000, 1);
+        }
+        return store;
+    }
+
+    private static void acceptWork(JdbcDistributionStore store, String session, Map<String, String> requirements) {
+        var partition = new PartitionRecord("p-" + session, session, null, PartitionState.PENDING, 0, 100, 0, 0,
+                requirements, List.of());
+        store.saveWorkSubmission(new DistributionStore.RecoverableWork(session,
+                        TestWork.submission("tests", "module", List.of(), Map.of(), List.of(), 0, 0),
+                        new SubmitWorkResponse("tests", 1, List.of(partition.partitionId()), 0, 0), 0), List.of(partition),
+                new CoordinatorEvent(0, "work.submitted", session, null, null, 2, Map.of()));
+    }
+
+    @Test
+    void aRememberedWorkerDoesNotRuleOutTheRunnerContract() throws Exception {
+        try (var store = onDemandStore("before", "after")) {
+            var reservations = store.workerReservations();
+            assertThat(registerObserved(store, "before", Map.of("os", "linux", "jdk", "21"), 3)).isNotNull();
+            assertThat(reservations.requestRelease("r-before", 4)).isTrue();
+            var placement = reservations.placement("after");
+            assertThat(placement.observedCapabilities()).isEqualTo(Map.of("jdk", "21"));
+            assertThat(placement.connectedBuiltIns()).isEmpty();
+
+            acceptWork(store, "after", NEEDS_RUNNER);
+
+            assertThat(reservations.demand(reservations.placement("after"), 5)).singleElement()
+                    .satisfies(demand -> assertThat(demand.count()).isEqualTo(1));
+            assertThat(reservations.placement("after").closed()).isFalse();
+
+            // Every other remembered capability still counts, and only that one is named.
+            for (var other : List.of(Map.entry("jdk", "25"), Map.entry("citrus.workspace.v1", "true"))) {
+                var requirements = new java.util.HashMap<>(NEEDS_RUNNER);
+                requirements.put(other.getKey(), other.getValue());
+                assertThatThrownBy(() -> placement.requireCapabilities(List.of(requirements)))
+                        .hasMessage("UNSATISFIABLE_POOL_CAPABILITIES: pool revision 1 cannot satisfy " + other.getKey() + "="
+                                + other.getValue() + (other.getKey().equals("jdk") ? " (advertises 21)" : " (missing)"));
+            }
+
+            // The first new worker has the contract and starts the build.
+            assertThat(registerObserved(store, "after", NEEDS_RUNNER, 6)).isNotNull();
+        }
+    }
+
+    @Test
+    void aDepartedWorkerDoesNotRuleOutTheRunnerContractWhileAnotherWorkerIsConnected() throws Exception {
+        try (var store = onDemandStore("older-java", "departed", "build")) {
+            var reservations = store.workerReservations();
+            assertThat(registerObserved(store, "older-java",
+                    Map.of("os", "linux", "jdk", "17", RunnerContract.capability(1), "true"), 3)).isNotNull();
+            assertThat(registerObserved(store, "departed", Map.of("os", "linux", "jdk", "21"), 4)).isNotNull();
+            // While it is connected, it is the only worker with Java 21, and it lacks the contract.
+            assertThatThrownBy(() -> reservations.placement("build").requireCapabilities(List.of(NEEDS_RUNNER)))
+                    .hasMessage(RunnerContract.mismatch(1, List.of()));
+            assertThat(reservations.requestRelease("r-departed", 5)).isTrue();
+
+            acceptWork(store, "build", NEEDS_RUNNER);
+
+            assertThat(reservations.demand(reservations.placement("build"), 6)).singleElement()
+                    .satisfies(demand -> assertThat(demand.count()).isEqualTo(1));
+            assertThat(reservations.placement("build").closed()).isFalse();
+            // Every other capability of the workers counts as before.
+            var newerJava = new java.util.HashMap<>(NEEDS_RUNNER);
+            newerJava.put("jdk", "25");
+            assertThatThrownBy(() -> reservations.placement("build").requireCapabilities(List.of(newerJava)))
+                    .hasMessage("UNSATISFIABLE_POOL_CAPABILITIES: pool revision 1 cannot satisfy jdk=25 (advertises 21)");
+        }
+    }
+
+    @Test
+    void aConnectedWorkerWithoutTheRunnerContractRefusesTheWork() throws Exception {
+        try (var store = onDemandStore("before", "after")) {
+            assertThat(registerObserved(store, "before", Map.of("os", "linux", "jdk", "21", RunnerContract.capability(2), "true"), 3))
+                    .isNotNull();
+            String reason = "RUNNER_CONTRACT_MISMATCH: this build's test runner needs contract 1, the workers support contract 2. "
+                    + "Upgrade Test Distribution in the build.";
+
+            assertThatThrownBy(() -> store.workerReservations().placement("after").requireCapabilities(List.of(NEEDS_RUNNER)))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessage(reason);
+            assertThatThrownBy(() -> acceptWork(store, "after", NEEDS_RUNNER)).hasStackTraceContaining(reason);
+            assertThat(store.listPartitions("after")).isEmpty();
+        }
+    }
+
+    @Test
+    void aConnectedWorkerWithTheRunnerContractIsEnoughDuringARollingUpdate() throws Exception {
+        try (var store = onDemandStore("upgraded", "older", "fresh")) {
+            assertThat(registerObserved(store, "upgraded", NEEDS_RUNNER, 3)).isNotNull();
+            assertThat(registerObserved(store, "older", Map.of("os", "linux", "jdk", "21"), 4)).isNotNull();
+
+            acceptWork(store, "fresh", NEEDS_RUNNER);
+
+            assertThat(store.workerReservations().demand(store.workerReservations().placement("fresh"), 5)).isNotEmpty();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "2", "2, 3, 14, 159, 2653, 58979, 323846, 2643383, 27950288"})
+    void aRegisteringWorkerWithoutTheRunnerContractFailsItsBuildWithTheReason(String contracts) throws Exception {
+        var worker = new java.util.HashMap<>(Map.of("os", "linux", "jdk", "21"));
+        var supported = java.util.Arrays.stream(contracts.split(", ")).filter(contract -> !contract.isEmpty())
+                .map(Integer::valueOf).toList();
+        supported.forEach(contract -> worker.put(RunnerContract.capability(contract), "true"));
+        try (var store = onDemandStore("build", "bystander")) {
+            acceptWork(store, "build", NEEDS_RUNNER);
+
+            assertThat(registerObserved(store, "build", worker, 3)).isNull();
+
+            var failed = store.workerReservations().placement("build");
+            assertThat(failed.closed()).isTrue();
+            assertThat(failed.receipt().failureReason()).isEqualTo(RunnerContract.mismatch(1, supported)).contains(contracts);
+            assertThat(store.workerReservations().placement("bystander").closed()).isFalse();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"21", "17"})
+    void aWorkerOfAnotherSessionDoesNotSaveABuildWhoseOwnWorkerLacksTheRunnerContract(String jdk) throws Exception {
+        try (var store = onDemandStore("other", "build")) {
+            var reservations = store.workerReservations();
+            acceptWork(store, "other", NEEDS_RUNNER);
+            acceptWork(store, "build", NEEDS_RUNNER);
+            assertThat(registerObserved(store, "other", NEEDS_RUNNER, 3)).isNotNull();
+
+            assertThat(registerObserved(store, "build", Map.of("os", "linux", "jdk", jdk, RunnerContract.capability(2), "true"), 4))
+                    .isNull();
+
+            var failed = reservations.placement("build");
+            assertThat(failed.closed()).isTrue();
+            assertThat(failed.receipt().failureReason()).isEqualTo("RUNNER_CONTRACT_MISMATCH: this build's test runner "
+                    + "needs contract 1, the workers support contract 2. Upgrade Test Distribution in the build.");
+            assertThat(reservations.placement("other").closed()).isFalse();
+            assertThat(reservations.outstanding()).filteredOn(slot -> slot.reservation().sessionId().equals("other"))
+                    .singleElement().satisfies(slot -> assertThat(slot.releaseRequested()).isFalse());
+        }
+    }
+
+    @Test
+    void aWorkerOfAnotherSessionStillCountsForEveryOtherCapability() throws Exception {
+        try (var store = onDemandStore("other", "build")) {
+            acceptWork(store, "build", Map.of("os", "linux", "jdk", "25"));
+            assertThat(registerObserved(store, "other", Map.of("os", "linux", "jdk", "25"), 3)).isNotNull();
+
+            assertThat(registerObserved(store, "build", Map.of("os", "linux", "jdk", "21"), 4)).isNotNull();
+
+            assertThat(store.workerReservations().placement("build").closed()).isFalse();
+        }
+    }
+
+    @Test
+    void aBuildFailsOnceItsOwnWorkerWithTheRunnerContractHasLeft() throws Exception {
+        try (var store = onDemandStore("other", "build")) {
+            acceptWork(store, "build", NEEDS_RUNNER);
+            assertThat(registerObserved(store, "other", NEEDS_RUNNER, 3)).isNotNull();
+            assertThat(registerObserved(store, "build", "first", NEEDS_RUNNER, 4)).isNotNull();
+            assertThat(store.workerReservations().requestRelease("r-first", 5)).isTrue();
+
+            assertThat(registerObserved(store, "build", "second", Map.of("os", "linux", "jdk", "21"), 6)).isNull();
+
+            assertThat(store.workerReservations().placement("build").receipt().failureReason())
+                    .isEqualTo(RunnerContract.mismatch(1, List.of()));
+        }
+    }
+
+    @Test
+    void aRegisteringWorkerThatAlsoLacksAnotherCapabilityFailsItsBuildAsBefore() throws Exception {
+        try (var store = onDemandStore("build")) {
+            acceptWork(store, "build", NEEDS_RUNNER);
+
+            assertThat(registerObserved(store, "build", Map.of("os", "linux", "jdk", "17"), 3)).isNull();
+
+            assertThat(store.workerReservations().placement("build").receipt().failureReason())
+                    .isEqualTo("UNSATISFIABLE_POOL_CAPABILITIES");
+        }
+    }
+
+    @Test
+    void anotherSessionsWorkerWithoutTheRunnerContractFailsAcceptedWorkWithTheReason() throws Exception {
+        try (var store = onDemandStore("other", "build")) {
+            acceptWork(store, "build", NEEDS_RUNNER);
+            assertThat(registerObserved(store, "other", Map.of("os", "linux", "jdk", "21"), 3)).isNotNull();
+
+            assertThat(store.workerReservations().demand(store.workerReservations().placement("build"), 4)).isEmpty();
+
+            assertThat(store.workerReservations().placement("build").receipt().failureReason())
+                    .isEqualTo(RunnerContract.mismatch(1, List.of()));
         }
     }
 
@@ -627,7 +832,7 @@ class JdbcDistributionStoreTest {
         var partition = new PartitionRecord("needs-25", "second", null, PartitionState.PENDING, 0, 100, 0, 0,
                 Map.of("os", "linux", "jdk", "25"), List.of());
         store.saveWorkSubmission(new DistributionStore.RecoverableWork("second",
-                        new SubmitWorkRequest("tests", "module", List.of(), Map.of(), List.of(), 0, 0),
+                        TestWork.submission("tests", "module", List.of(), Map.of(), List.of(), 0, 0),
                         new SubmitWorkResponse("tests", 1, List.of("needs-25"), 0, 0), 0), List.of(partition),
                 new CoordinatorEvent(0, "work.submitted", "second", null, null, 2, Map.of()));
         var builtIns = Map.of("jdk", "21", "citrus.workspace.v1", "true");
@@ -663,17 +868,23 @@ class JdbcDistributionStoreTest {
 
     private static JdbcWorkerReservationStore.Admission registerObserved(JdbcDistributionStore store, String session,
                                                                          Map<String, String> capabilities, long now) {
+        return registerObserved(store, session, session, capabilities, now);
+    }
+
+    /** Registers the worker {@code worker-<name>} for the session. */
+    private static JdbcWorkerReservationStore.Admission registerObserved(JdbcDistributionStore store, String session,
+                                                                         String name, Map<String, String> capabilities, long now) {
         var reservations = store.workerReservations();
-        String reservation = "r-" + session;
-        store.provisioningAudit().open(session, "pool", session, "launcher", "DEMAND", now);
-        assertThat(reservations.reserve(reservation, session, session, "ACCEPTED", Map.of(), now)).isTrue();
+        String reservation = "r-" + name;
+        store.provisioningAudit().open(name, "pool", session, "launcher", "DEMAND", now);
+        assertThat(reservations.reserve(reservation, session, name, "ACCEPTED", Map.of(), now)).isTrue();
         assertThat(reservations.claimDispatch(reservation, now)).isTrue();
-        reservations.observe(reservation, "queued-" + session, new WorkerReservation.Result(WorkerReservation.State.QUEUED,
-                "job-" + session, "", Instant.ofEpochMilli(now)));
-        assertThat(reservations.authorizeRegistration(reservation, "pool", "job-" + session, "1",
+        reservations.observe(reservation, "queued-" + name, new WorkerReservation.Result(WorkerReservation.State.QUEUED,
+                "job-" + name, "", Instant.ofEpochMilli(now)));
+        assertThat(reservations.authorizeRegistration(reservation, "pool", "job-" + name, "1",
                 org.citrusframework.distribution.auth.SessionService.digest("credential"), now + 60_000, now)).isTrue();
         return reservations.register("pool", new org.citrusframework.distribution.model.WorkerRegisterPayload(
-                "worker-" + session, "host", "1", "pool", null, capabilities, null, false, null, reservation, session,
+                "worker-" + name, "host", "1", "pool", null, capabilities, null, false, null, reservation, session,
                 "credential", "a".repeat(64)), now);
     }
 
@@ -793,7 +1004,7 @@ class JdbcDistributionStoreTest {
             store.initialize();
             store.saveSession(new BuildSessionRecord("s", "core", "main", "abc", SessionStatus.RUNNING,
                     1, 0, 0, 0, 0, 0, 0, 0, 0, 0));
-            var request = new org.citrusframework.distribution.model.SubmitWorkRequest("sub", "module", List.of(),
+            var request = TestWork.submission("sub", "module", List.of(),
                     Map.of("skipITs", "true", "private.setting", "secret"), List.of(unit("A", 1L)), 0, 0);
             var response = new org.citrusframework.distribution.model.SubmitWorkResponse("sub", 1, List.of("p"), 0, 0);
             store.saveWorkSubmission(new DistributionStore.RecoverableWork("s", request, response, 1), List.of(),
@@ -807,7 +1018,7 @@ class JdbcDistributionStoreTest {
     @Test
     void persistsLendingPreferencesWithTheSubmissionAndDeletesThemWithTheSession() {
         String url = newDatabaseUrl();
-        var request = new org.citrusframework.distribution.model.SubmitWorkRequest("sub", "core", List.of(), Map.of(),
+        var request = TestWork.submission("sub", "core", List.of(), Map.of(),
                 List.of(unit("A", 1L), unit("B", 1L)), 0, 0);
         var response = new org.citrusframework.distribution.model.SubmitWorkResponse("sub", 2, List.of("initial", "extra"), 0, 0);
         var preference = new DistributionStore.LendingPreference("extra", "s", List.of("initial"), List.of("busy-a", "busy-b"));

@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+import { createHash } from 'node:crypto';
 import type { Page } from '@playwright/test';
 import { administrator } from './actors';
 import { it } from './fixtures/coordinator.fixture';
@@ -81,27 +82,51 @@ it('an on-demand pool offers no limits', async ({ coordinator: c, actorCalled, p
   await it.expect(page.getByLabel('Maximum workers')).toHaveCount(0);
 });
 
-/** Calls the coordinator as the signed-in administrator, the way a build or another tab would. */
+/** A file that stands in for the test runner: these builds never reach a worker. */
+const runnerFile = Buffer.from('test runner');
+const runnerDigest = createHash('sha256').update(runnerFile).digest('hex');
+
+/** Calls the coordinator as the signed-in administrator, the way another tab would, and as a build with its own credential. */
 async function asAdministrator(page: Page, url: string) {
   const { csrfToken } = await (await page.request.get(url + '/api/account')).json();
-  const headers = { 'X-CSRF-Token': csrfToken, 'X-CTD-Protocol':'2' };
-  const send = async (method: string, path: string, data: unknown) => {
-    const response = await page.request.fetch(url + path, { method, headers, data });
+  const send = async (method: string, path: string, options: object) => {
+    const response = await page.request.fetch(url + path, { method, ...options });
     it.expect(response.ok(), method + ' ' + path + ' returned ' + response.status()).toBe(true);
-    return response.json();
+    return response;
   };
+  const admin = async (method: string, path: string, data: unknown) =>
+    (await send(method, path, { headers: { 'X-CSRF-Token': csrfToken }, data })).json();
+
+  // Only an API credential may submit files, and every build sends its test runner.
+  const credential = await admin('POST', '/api/account/api-credentials', { name: 'Demand build', scopeMode: 'INHERIT_USER' });
+  const basic = Buffer.from(credential.clientId + ':' + credential.clientSecret).toString('base64');
+  const token = await (await send('POST', '/token', {
+    headers: { Authorization: 'Basic ' + basic }, form: { grant_type: 'client_credentials' },
+  })).json();
+  const headers = { Authorization: 'Bearer ' + token.access_token, 'X-CTD-Protocol': '3' };
+  const build = async (path: string, data: unknown) => (await send('POST', '/api/v1/sessions' + path, { headers, data })).json();
   return {
     pool: async (displayName: string, minWorkers: number, maxWorkers: number): Promise<string> =>
-      (await send('POST', '/api/v1/agent-pools', { displayName, minWorkers, maxWorkers })).pool.poolId,
+      (await admin('POST', '/api/v1/agent-pools', { displayName, minWorkers, maxWorkers })).pool.poolId,
     rename: (poolId: string, displayName: string, limits?: { minWorkers: number; maxWorkers: number }) =>
-      send('PUT', '/api/v1/agent-pools/' + poolId, { displayName, ...limits }),
-    startBuild: async (): Promise<string> =>
-      (await send('POST', '/api/v1/sessions', { projectName: 'Demand build' })).sessionId,
-    submitWork: (sessionId: string, name: string) => send('POST', `/api/v1/sessions/${sessionId}/work`, {
+      admin('PUT', '/api/v1/agent-pools/' + poolId, { displayName, ...limits }),
+    startBuild: async (): Promise<string> => {
+      const { sessionId } = await build('', { projectName: 'Demand build' });
+      const { missing } = await build(`/${sessionId}/cache/missing`, { digests: [runnerDigest] });
+      if (missing.length) {
+        await send('PUT', `/api/v1/sessions/${sessionId}/cache/blobs/${runnerDigest}`, {
+          headers: { ...headers, 'Content-Type': 'application/octet-stream' }, data: runnerFile,
+        });
+      }
+      return sessionId;
+    },
+    submitWork: (sessionId: string, name: string) => build(`/${sessionId}/work`, {
       submissionId: name, moduleName: name,
       workUnits: [{ key: name + '.ExampleTest', className: name + '.ExampleTest', requiredCapabilities: {} }],
+      runner: { contract: 1, artifacts: [
+        { name: 'runner.jar', sha256: runnerDigest, sizeBytes: runnerFile.length, kind: 'JAR' }] },
     }),
-    abortBuild: (sessionId: string) => send('POST', `/api/v1/sessions/${sessionId}/abort`, { reason: 'Test' }),
+    abortBuild: (sessionId: string) => build(`/${sessionId}/abort`, { reason: 'Test' }),
   };
 }
 

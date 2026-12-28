@@ -140,7 +140,7 @@
         <artifactId>maven-failsafe-plugin</artifactId>
         <configuration>
           <systemPropertyVariables>
-            <!-- MavenRerunFailingTestsIT starts real builds with the Maven that runs this one. -->
+            <!-- SampleMavenBuild starts real builds with the Maven that runs this one. -->
             <ctd.it.maven.home>${maven.home}</ctd.it.maven.home>
           </systemPropertyVariables>
         </configuration>

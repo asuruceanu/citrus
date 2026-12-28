@@ -26,7 +26,7 @@ const STEPS = [
   },
   {
     badge: '2', title: 'Upload missing blobs',
-    text: 'The test classpath and declared inputs are packaged as SHA-256 blobs. The build host asks which digests the coordinator lacks and uploads only those.',
+    text: 'The test classpath, the test runner and declared inputs are packaged as SHA-256 blobs. The build host asks which digests the coordinator lacks and uploads only those.',
     parts: ['host-blobs', 'co-blobs'], flows: ['flow-upload'],
   },
   {
