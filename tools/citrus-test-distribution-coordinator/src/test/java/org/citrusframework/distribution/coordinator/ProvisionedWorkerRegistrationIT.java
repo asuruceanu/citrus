@@ -213,6 +213,20 @@ class ProvisionedWorkerRegistrationIT {
         });
     }
 
+    /** The pinned image of an on-demand pool may be from before an upgrade. */
+    @Test
+    void workerOfAnOlderReleaseFailsItsWaitingSessionAtOnce() throws Exception {
+        onNewRevision(Map.of("os", "linux"), Map.of("os", "linux"), provisioned -> {
+            refusedFrame(provisioned, provisioned.credential(), ProtocolVersion.WORKER - 1);
+
+            var placement = provisioned.server().store().workerReservations().placement(provisioned.session());
+            assertThat(placement.closed()).isTrue();
+            assertThat(placement.receipt().startupState()).isEqualTo(WorkerStartupState.FAILED);
+            assertThat(placement.receipt().failureReason()).isEqualTo("Protocol mismatch: the coordinator uses protocol "
+                    + ProtocolVersion.WORKER + ", this worker uses protocol " + (ProtocolVersion.WORKER - 1) + ". Upgrade the worker.");
+        });
+    }
+
     @Test
     void workerWithAnotherProtocolIsReleasedBeforeWorkIsSubmitted() throws Exception {
         onNewRevision(Map.of("os", "linux"), null, provisioned -> {
@@ -229,9 +243,13 @@ class ProvisionedWorkerRegistrationIT {
     }
 
     private WorkerWsMessage refusedFrame(Provisioned provisioned, String credential) throws Exception {
+        return refusedFrame(provisioned, credential, ProtocolVersion.WORKER + 1);
+    }
+
+    private WorkerWsMessage refusedFrame(Provisioned provisioned, String credential, int protocol) throws Exception {
         var registration = new WorkerRegisterPayload("w", "host", "9.9.9", "pool", null, Map.of("os", "linux"), null, false,
                 "local", provisioned.reservationId(), provisioned.session(), credential,
-                RegistrationKeyCrypto.generateSecret().sha256Hex(), ProtocolVersion.WORKER + 1);
+                RegistrationKeyCrypto.generateSecret().sha256Hex(), protocol);
         return frame(provisioned.server(), provisioned.key(), WorkerWsMessage.WORKER_REGISTER, registration);
     }
 
