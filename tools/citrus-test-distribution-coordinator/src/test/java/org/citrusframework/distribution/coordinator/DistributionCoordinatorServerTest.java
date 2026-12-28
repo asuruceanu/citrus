@@ -86,6 +86,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import tools.jackson.core.type.TypeReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -1328,6 +1330,61 @@ class DistributionCoordinatorServerTest {
                 ws.abort();
             }
         }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"status, FUTURE_STATUS, true", "status, FUTURE_STATUS, false", "durationMs, soon, true", "durationMs, soon, false"})
+    void anUnreadableTestEventFailsThePartitionAndKeepsItsNeighbours(String field, String value, boolean batch) throws Exception {
+        try (DistributionCoordinatorServer server = new DistributionCoordinatorServer(
+                blobConfig(tempDir.resolve("unreadable-cache"), "unreadable"))) {
+            AuthenticatedTestCluster.start(server);
+            String session = createSession(server);
+            WorkUnitSpec unit = new WorkUnitSpec("org.example.LaterIT", "org.example.LaterIT", null, null, Map.of(), 1_000L);
+            assertThat(postJson(server.baseUrl() + "/api/v1/sessions/" + session + "/work",
+                    new SubmitWorkRequest("sub-1", "module", List.of(AuthenticatedTestCluster.artifact(128)), Map.of(), List.of(unit), 1, 0))
+                    .statusCode()).isEqualTo(200);
+            WsCollector collector = new WsCollector();
+            WebSocket ws = connectWorker(server.wsUrl(), collector, new WorkerRegisterPayload("worker-later", "host", Map.of()));
+            try {
+                assertThat(collector.nextMessage().type()).isEqualTo(WorkerWsMessage.WORKER_REGISTERED);
+                PartitionAssignPayload assign = DistributionJson.convert(collector.nextMessage().payload(), PartitionAssignPayload.class);
+                Map<String, Object> unreadable = eventOf(assign, "unreadable", TestOutcomeStatus.PASSED);
+                unreadable.put(field, value);
+                String delivery = "0000000000000000001-" + java.util.UUID.randomUUID();
+                if (batch) {
+                    sendWs(ws, WorkerWsMessage.TEST_EVENTS, Map.of(WorkerWsMessage.DELIVERY_ID, delivery, "events", List.of(
+                            eventOf(assign, "passes", TestOutcomeStatus.PASSED), unreadable, eventOf(assign, "fails", TestOutcomeStatus.FAILED))));
+                } else {
+                    unreadable.put(WorkerWsMessage.DELIVERY_ID, delivery);
+                    sendWs(ws, WorkerWsMessage.TEST_EVENT, unreadable);
+                }
+                WorkerWsMessage ack = collector.nextMessage();
+                assertThat(ack.type()).isEqualTo(WorkerWsMessage.RESULT_ACK);
+                assertThat(ack.payload()).containsEntry(WorkerWsMessage.DELIVERY_ID, delivery);
+
+                String completion = "0000000000000000002-" + java.util.UUID.randomUUID();
+                sendWs(ws, WorkerWsMessage.PARTITION_COMPLETED, Map.of("partitionId", assign.partitionId(), "sessionId", session,
+                        "attempt", assign.attempt(), "success", true, WorkerWsMessage.DELIVERY_ID, completion));
+                assertThat(collector.nextMessage().payload()).containsEntry(WorkerWsMessage.DELIVERY_ID, completion);
+
+                SessionDetailResponse detail = DistributionJson.fromJson(logRequest(server.baseUrl() + "/api/v1/sessions/" + session,
+                        "GET", HttpRequest.BodyPublishers.noBody()).body(), SessionDetailResponse.class);
+                assertThat(detail.partitions()).singleElement().satisfies(partition -> {
+                    assertThat(partition.state()).isEqualTo(PartitionState.FAILED);
+                    assertThat(partition.errorMessage()).isEqualTo("The test runner reported a result that the coordinator cannot read.");
+                });
+                assertThat(detail.tests().stream().map(test -> test.testName() + " " + test.status()))
+                        .containsExactlyInAnyOrder(batch ? new String[] {"passes PASSED", "fails FAILED"} : new String[0]);
+            } finally {
+                ws.abort();
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> eventOf(PartitionAssignPayload assign, String test, TestOutcomeStatus status) {
+        return DistributionJson.convert(new WorkerTestEventPayload(assign.partitionId(), assign.sessionId(), assign.attempt(),
+                "org.example.LaterIT", "org.example.LaterIT", test, status, 10L, null, null, List.of()), Map.class);
     }
 
     private String createSession(DistributionCoordinatorServer server) throws Exception {

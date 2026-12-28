@@ -4986,6 +4986,83 @@ class SessionCoordinatorTest {
                 });
     }
 
+    private static Map<String, Object> unreadableBatch(PartitionAssignPayload assignment, String delivery) {
+        return Map.of(WorkerWsMessage.DELIVERY_ID, delivery, "events", List.of(
+                DistributionJson.convert(methodResult(assignment, "pkg.Test", "readable", TestOutcomeStatus.PASSED), Map.class),
+                Map.of("partitionId", assignment.partitionId(), "sessionId", assignment.sessionId(),
+                        "attempt", assignment.attempt(), "status", "FUTURE_STATUS")));
+    }
+
+    @Test
+    void unreadableEventReplayedAfterAReconnectIsAcknowledgedAndLeavesTheNextAttemptAlone() {
+        String session = newSession(1);
+        submit(session, "work", List.of(), List.of(), false, unit("pkg.Test"));
+        var first = register("before", "worker-a", WORKSPACE_CAPS).lastAssignment();
+        coordinator.handleWorkerDisconnect("before");
+        assertThat(store.listPartitions(session)).filteredOn(p -> p.attempt() == first.attempt())
+                .extracting(PartitionRecord::state).containsExactly(PartitionState.LOST);
+        Worker worker = register("after", "worker-a", WORKSPACE_CAPS);
+        var second = worker.lastAssignment();
+        assertThat(second.attempt()).isEqualTo(first.attempt() + 1);
+
+        worker.send(WorkerWsMessage.TEST_EVENTS, unreadableBatch(first, "0000000000000000001-00000000-0000-0000-0000-000000000001"));
+        worker.complete(second, second.attempt(), List.of());
+
+        assertThat(worker.messagesOfType(WorkerWsMessage.RESULT_ACK)).hasSize(1);
+        assertThat(store.listTestExecutions(session)).extracting(TestExecutionRecord::testName).containsExactly("readable");
+        assertThat(partition(session).state()).isEqualTo(PartitionState.COMPLETED);
+    }
+
+    @Test
+    void unreadableEventFailsThePartitionEvenWhenItsNeighboursAreNotStoredYet() {
+        var failCommits = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var failing = new JdbcDistributionStore(newDatabaseUrl(), username(), password()) {
+            @Override
+            public List<Long> appendTestEvents(String deliveryId, List<TestEventWrite> events) {
+                if (failCommits.get()) {
+                    throw new IllegalStateException("database unavailable");
+                }
+                return super.appendTestEvents(deliveryId, events);
+            }
+        };
+        failing.initialize();
+        store = failing;
+        hub = new CoordinatorEventStreamHub(store);
+        useControlledClock(false);
+        String session = newSession(1);
+        submit(session, "work", List.of(), List.of(), false, unit("pkg.Test"));
+        Worker worker = register("connection", "worker-a", Map.of());
+        var assignment = worker.lastAssignment();
+        var batch = unreadableBatch(assignment, "0000000000000000001-00000000-0000-0000-0000-000000000001");
+        assertThatThrownBy(() -> worker.send(WorkerWsMessage.TEST_EVENTS, batch)).hasMessage("database unavailable");
+        assertThat(worker.messagesOfType(WorkerWsMessage.RESULT_ACK)).isEmpty();
+
+        worker.complete(assignment, assignment.attempt(), List.of());
+        failCommits.set(false);
+        worker.send(WorkerWsMessage.TEST_EVENTS, batch);
+
+        assertThat(partition(session).state()).isEqualTo(PartitionState.FAILED);
+        assertThat(partition(session).errorMessage()).isEqualTo("The test runner reported a result that the coordinator cannot read.");
+        assertThat(store.listTestExecutions(session)).extracting(TestExecutionRecord::testName).containsExactly("readable");
+        assertThat(worker.messagesOfType(WorkerWsMessage.RESULT_ACK)).hasSize(1);
+    }
+
+    @Test
+    void unreadableEventForAPartitionThatTheWorkerDoesNotHoldChangesNothing() {
+        String session = newSession(1);
+        submit(session, "work", List.of(), List.of(), false, unit("pkg.Test"));
+        Worker holder = register("holder", "worker-a", WORKSPACE_CAPS);
+        Worker other = register("other", "worker-b", WORKSPACE_CAPS);
+        var assignment = holder.lastAssignment();
+
+        other.send(WorkerWsMessage.TEST_EVENTS, unreadableBatch(assignment, "0000000000000000001-00000000-0000-0000-0000-000000000001"));
+        holder.complete(assignment, assignment.attempt(), List.of());
+
+        assertThat(other.messagesOfType(WorkerWsMessage.RESULT_ACK)).isEmpty();
+        assertThat(store.listTestExecutions(session)).isEmpty();
+        assertThat(partition(session).state()).isEqualTo(PartitionState.COMPLETED);
+    }
+
     @Test
     void rerunResultThatArrivesAfterTheSessionFinishedStaysARerun() {
         String session = newSession(1);

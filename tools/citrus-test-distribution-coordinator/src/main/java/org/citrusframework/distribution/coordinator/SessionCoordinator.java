@@ -102,6 +102,8 @@ import org.citrusframework.distribution.store.StoredRegistrationKey;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import tools.jackson.core.JacksonException;
+
 /**
  * Thread-safe coordinator for build sessions, LPT partition scheduling, worker matching, and fault recovery.
  */
@@ -110,6 +112,7 @@ public final class SessionCoordinator {
     private static final Logger LOG = LoggerFactory.getLogger(SessionCoordinator.class);
     /** How long finishing a session waits for test result batches that are being written. */
     private static final long PENDING_RESULTS_WAIT_MS = 30_000L;
+    private static final String UNREADABLE_RESULT = "The test runner reported a result that the coordinator cannot read.";
 
     private final DistributionCoordinatorConfig config;
     private final DistributionStore store;
@@ -2222,6 +2225,16 @@ public final class SessionCoordinator {
                                   String partitionId, int attempt, SessionRuntime session, boolean countsResults) {
     }
 
+    /** The partition attempt that a test event names. */
+    private record TestEventSource(String partitionId, String sessionId, int attempt) {
+
+        @SuppressWarnings("unchecked")
+        static TestEventSource of(Map<?, ?> fields) {
+            Map<String, Object> event = (Map<String, Object>) fields;
+            return new TestEventSource(stringField(event, "partitionId"), stringField(event, "sessionId"), intField(event, "attempt"));
+        }
+    }
+
     /** Phase 1 of {@link #handleTestEvents}. Call under this monitor. Returns {@code null} when nothing is written. */
     private TestEventBatch prepareTestEvents(WorkerConnection conn, WorkerWsMessage message, String deliveryId,
                                              boolean delivered) {
@@ -2235,7 +2248,7 @@ public final class SessionCoordinator {
                 return null;
             }
         }
-        List<WorkerTestEventPayload> events;
+        List<?> received;
         if (WorkerWsMessage.TEST_EVENTS.equals(message.type())) {
             if (deliveryId == null) {
                 return null;
@@ -2246,19 +2259,37 @@ public final class SessionCoordinator {
                         + WorkerWsMessage.MAX_BATCH_EVENTS + " events");
                 return null;
             }
-            events = entries.stream().map(entry -> DistributionJson.convert(entry, WorkerTestEventPayload.class)).toList();
+            received = entries;
         } else {
-            events = List.of(DistributionJson.convert(payload, WorkerTestEventPayload.class));
+            received = List.of(payload);
         }
-        var evt = events.getFirst();
-        if (evt == null || events.stream().anyMatch(event -> event == null || event.status() == null
-                || !Objects.equals(evt.partitionId(), event.partitionId()) || evt.attempt() != event.attempt()
-                || !Objects.equals(evt.sessionId(), event.sessionId()))) {
+        List<WorkerTestEventPayload> events = new ArrayList<>(received.size());
+        Set<TestEventSource> sources = new HashSet<>();
+        boolean valid = true;
+        for (Object entry : received) {
+            try {
+                var event = DistributionJson.convert(entry, WorkerTestEventPayload.class);
+                valid &= event != null && event.status() != null;
+                if (valid) {
+                    sources.add(new TestEventSource(event.partitionId(), event.sessionId(), event.attempt()));
+                    events.add(event);
+                }
+            } catch (JacksonException unreadable) {
+                // A newer test runner can send values that this release does not know.
+                valid &= entry instanceof Map;
+                if (entry instanceof Map<?, ?> fields) {
+                    sources.add(TestEventSource.of(fields));
+                }
+            }
+        }
+        if (!valid || sources.size() != 1) {
             if (deliveryId != null) {
                 rejectTestEvents(conn, deliveryId, "events without a status or for more than one partition attempt");
             }
             return null;
         }
+        var evt = sources.iterator().next();
+        int unreadable = received.size() - events.size();
         PartitionRuntime runtime = partitions.get(evt.partitionId());
         boolean live = acceptsAttempt(runtime, conn, evt.attempt());
         PartitionRecord record = live ? runtime.record : null;
@@ -2274,6 +2305,20 @@ public final class SessionCoordinator {
         }
         if (live) {
             runtime.lastProgressAt = now();
+        }
+        if (unreadable > 0) {
+            LOG.warn("Worker {} sent {} test event(s) that cannot be read for partition {} attempt {}", conn.workerId,
+                    unreadable, record.partitionId(), record.attempt());
+            if (live) {
+                // Set before the other events are stored, so the completion cannot pass if that fails.
+                runtime.unreadableResultAttempt = record.attempt();
+            }
+            if (events.isEmpty()) {
+                if (deliveryId != null) {
+                    acknowledgeResult(conn, deliveryId);
+                }
+                return null;
+            }
         }
         boolean running = live || store.findSession(record.sessionId()).map(s -> s.status() == SessionStatus.RUNNING).orElse(false);
         SessionRuntime session = running ? getOrRehydrateSession(record.sessionId()) : null;
@@ -2452,8 +2497,9 @@ public final class SessionCoordinator {
                 return;
             }
         }
-        boolean accepted = acceptsAttempt(partitions.get(done.partitionId()), conn, done.attempt());
-        boolean completed = accepted && completePartition(conn, done, deliveryId);
+        PartitionRuntime runtime = partitions.get(done.partitionId());
+        boolean accepted = acceptsAttempt(runtime, conn, done.attempt());
+        boolean completed = accepted && completePartition(conn, countingUnreadableResults(runtime, done), deliveryId);
         if (done.partitionId() != null && done.partitionId().equals(conn.cancelledPartitionId)
                 && (conn.reservationId == null || Objects.equals(done.sessionId(), conn.cancelledSessionId))
                 && (done.attempt() == conn.cancelledAttempt || (done.attempt() == 0 && conn.allowLegacyCancelAck))) {
@@ -2470,6 +2516,15 @@ public final class SessionCoordinator {
         if (deliveryId != null) {
             acknowledgeResult(conn, deliveryId);
         }
+    }
+
+    /** The completion as reported, or a failed one when a result of the attempt is missing: that can be a failed test. */
+    private static PartitionCompletedPayload countingUnreadableResults(PartitionRuntime runtime, PartitionCompletedPayload done) {
+        if (!done.success() || runtime.unreadableResultAttempt != runtime.record.attempt()) {
+            return done;
+        }
+        return new PartitionCompletedPayload(done.partitionId(), done.sessionId(), done.attempt(), false, UNREADABLE_RESULT,
+                List.of(), done.inputPreparation(), done.testLogs(), done.outputCapture(), done.timing());
     }
 
     /** A restarted worker may flush its result journal for attempts originally assigned through its pool key. */
@@ -3405,6 +3460,11 @@ public final class SessionCoordinator {
         private String activeConnectionId;
         /** Tests currently started on this attempt, reconstructed from events on restart. */
         private final Set<String> inFlightTestKeys = new HashSet<>();
+        /**
+         * The latest attempt with a test event that could not be read; 0 when there is none. It need not survive a
+         * restart, which ends every running attempt.
+         */
+        private int unreadableResultAttempt;
         /** Worker that received the most recent attempt. */
         private String lastAssignedWorkerId;
         private String assignmentOrigin;
