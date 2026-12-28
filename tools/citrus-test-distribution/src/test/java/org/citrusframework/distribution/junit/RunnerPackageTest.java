@@ -84,6 +84,19 @@ class RunnerPackageTest {
         assertThat(resolved.libraries()).containsExactly(launcher);
     }
 
+    /** The worker must run the same protocol classes as this process, also when the project has another copy. */
+    @Test
+    void sendsTheProtocolJarThatThisProcessUses() throws Exception {
+        Path projectCopy = copy(ProtocolVersion.class, "project");
+        List<Path> testClasspath = with(List.of(projectCopy), Stream.concat(otherLibraries.stream(), Stream.of(runner, protocol,
+                locationOf(TestEngine.class), locationOf(JUnitException.class), locationOf(Launcher.class))).toArray(Path[]::new));
+
+        RunnerPackage resolved = resolve(testClasspath, testClasspath);
+
+        assertThat(resolved.artifacts()).containsExactly(runner, projectCopy);
+        assertThat(resolved.libraries()).isEmpty();
+    }
+
     @Test
     void addsNothingWhenTheTestClasspathHasEverything() throws Exception {
         List<Path> testClasspath = with(otherLibraries, runner, protocol, locationOf(TestEngine.class),

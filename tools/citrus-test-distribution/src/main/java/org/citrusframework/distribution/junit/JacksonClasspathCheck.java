@@ -53,22 +53,28 @@ final class JacksonClasspathCheck {
             return conflicts;
         }
         for (Map.Entry<String, String> marker : MARKERS.entrySet()) {
-            Set<String> locations = new LinkedHashSet<>();
-            try {
-                for (URL url : Collections.list(classLoader.getResources(marker.getValue()))) {
-                    String location = url.toString();
-                    int inArchive = location.indexOf("!/");
-                    locations.add(inArchive > 0 ? location.substring(0, inArchive)
-                            : location.substring(0, location.length() - marker.getValue().length()));
-                }
-            } catch (IOException e) {
-                continue;
-            }
+            Set<String> locations = locations(classLoader, marker.getValue());
             if (locations.size() > 1) {
                 conflicts.add(marker.getKey() + " is on the test classpath " + locations.size()
                         + " times, versions may be mixed: " + String.join(", ", locations));
             }
         }
         return conflicts;
+    }
+
+    /** The URLs of the jars and folders of {@code classLoader} that contain {@code resource}, in class path order. */
+    static Set<String> locations(ClassLoader classLoader, String resource) {
+        Set<String> locations = new LinkedHashSet<>();
+        try {
+            for (URL url : Collections.list(classLoader.getResources(resource))) {
+                String location = url.toString();
+                int inArchive = location.indexOf("!/");
+                locations.add(inArchive > 0 ? location.substring(0, inArchive)
+                        : location.substring(0, location.length() - resource.length()));
+            }
+        } catch (IOException e) {
+            return Set.of();
+        }
+        return locations;
     }
 }

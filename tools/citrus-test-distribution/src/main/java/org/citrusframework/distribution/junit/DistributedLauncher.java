@@ -41,6 +41,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import org.citrusframework.distribution.cache.BlobCacheDirectory;
 import org.citrusframework.distribution.cache.ClasspathPackager;
@@ -149,7 +150,10 @@ public class DistributedLauncher implements Launcher {
             return;
         }
 
-        JacksonClasspathCheck.conflicts(Thread.currentThread().getContextClassLoader())
+        // Before anything else uses these classes: running locally instead would hide the mistake.
+        ProtocolClasspathCheck.requireOwnVersion();
+        ClassLoader classpath = Thread.currentThread().getContextClassLoader();
+        Stream.concat(ProtocolClasspathCheck.conflicts(classpath).stream(), JacksonClasspathCheck.conflicts(classpath).stream())
                 .forEach(conflict -> LOG.log(System.Logger.Level.WARNING, "Citrus Test Distribution: {0}", conflict));
         DiscoveredWorkExtractor.ExtractedWork extractedWork = DiscoveredWorkExtractor.extract(
                 testPlan, DistributionSettings.getDefaultTestDurationMs(),

@@ -3008,6 +3008,18 @@ the issuing CA (<<tools-test-distribution-workers>>).
 |A build fails, or a worker stops, with `Protocol mismatch`.
 |Upgrade the part that the message names (<<tools-test-distribution-upgrade>>).
 
+|A build fails with `This build uses the classes of <jar>, which belong to another version of Test Distribution. Give
+every citrus-test-distribution* dependency of the project the version of the extension.`
+|The project declares an older or newer `citrus-test-distribution-protocol`, directly or through another dependency, and
+the build uses it before the extension's own copy. `mvn dependency:tree -Dincludes=org.citrusframework:citrus-test-distribution*`
+shows where it comes from. Without the extension, give all these dependencies the same version. The build stops before
+it contacts the coordinator, and it does not run the tests locally instead.
+
+|A build logs `Citrus Test Distribution: citrus-test-distribution-protocol is on the test classpath with different
+contents, the first one is used: <jar>, <jar>.`
+|The project and the extension bring different builds of the same jar. The tests run, but the two may not fit together.
+Give the dependency the version of the extension. For a `SNAPSHOT` version, build or download both again.
+
 |A build fails with `RUNNER_CONTRACT_MISMATCH: this build's test runner needs contract 2, the workers support contract 1.
 Upgrade the workers.` The numbers can differ, and the message can end with `Upgrade Test Distribution in the build.`
 |No worker can start the build's test runner. Upgrade the part that the message names. For an on-demand pool, the workers
