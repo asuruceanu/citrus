@@ -111,7 +111,7 @@ final class RunRequestReader {
                 case "requiredCapabilities" -> requiredCapabilities = readMap(json);
                 case "estimatedDurationMs" -> estimatedDurationMs = json.getLongValue();
                 case "enclosingClassNames" -> enclosingClassNames = readTexts(json);
-                case "isolated" -> isolated = json.getBooleanValue();
+                case "isolated" -> isolated = json.currentToken() != JsonToken.VALUE_NULL && json.getBooleanValue();
                 default -> json.skipChildren();
             }
         }

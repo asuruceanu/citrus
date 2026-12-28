@@ -63,6 +63,16 @@ class RunnerContractFormatTest {
                 "test-output.gz"));
     }
 
+    /** A worker copies the work units as the build wrote them, so an absent value can arrive as null. */
+    @Test
+    void readsAWorkUnitWithoutAnIsolatedValueAsNotIsolated() throws Exception {
+        Path file = Files.writeString(tempDir.resolve("request.json"),
+                "{\"workUnits\": [{\"key\": \"plain\", \"className\": \"com.example.Plain\", \"isolated\": null}]}");
+
+        assertThat(RunRequestReader.read(file).workUnits())
+                .containsExactly(new WorkUnitSpec("plain", "com.example.Plain", null, null, null, 0L));
+    }
+
     @Test
     void refusesATruncatedRequest() throws Exception {
         byte[] complete = Files.readString(recorded("request.json")).strip().getBytes(StandardCharsets.UTF_8);
