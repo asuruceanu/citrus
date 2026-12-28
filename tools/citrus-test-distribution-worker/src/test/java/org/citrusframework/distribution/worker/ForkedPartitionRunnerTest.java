@@ -19,6 +19,8 @@ package org.citrusframework.distribution.worker;
 import java.io.File;
 import java.io.IOException;
 import java.io.StringReader;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
 import java.lang.reflect.Field;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -26,6 +28,7 @@ import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.Clock;
 import java.util.AbstractList;
 import java.util.ArrayList;
@@ -37,7 +40,6 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
@@ -673,7 +675,54 @@ class ForkedPartitionRunnerTest {
         assertThat(partitionTmp).doesNotExist();
     }
 
+    /**
+     * Reports the test process once it waits for the lock. The process reads the annotations of a test class just before
+     * it takes the lock, and that initializes this enum.
+     */
+    public enum LockWait {
+        REPORTED;
+
+        static {
+            String report = System.getProperty("fixture.waiting");
+            if (report != null) {
+                Thread main = Thread.currentThread();
+                Thread watcher = new Thread(() -> reportWhenWaiting(main, Path.of(report)), "lock-wait-watcher");
+                watcher.setDaemon(true);
+                watcher.start();
+            }
+        }
+
+        private static void reportWhenWaiting(Thread thread, Path report) {
+            try {
+                while (!waitsForLock(thread.getStackTrace())) {
+                    Thread.sleep(10);
+                }
+                Path complete = report.resolveSibling(report.getFileName() + ".tmp");
+                Files.writeString(complete, Long.toString(ProcessHandle.current().pid()));
+                Files.move(complete, report, StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException | InterruptedException e) {
+                throw new IllegalStateException("Could not report the wait for the lock", e);
+            }
+        }
+
+        private static boolean waitsForLock(StackTraceElement[] stack) {
+            for (int i = 1; i < stack.length; i++) {
+                if (stack[i].getClassName().equals(IsolatedTestLock.class.getName()) && stack[i].getMethodName().equals("acquire")) {
+                    return stack[i - 1].getClassName().equals(Thread.class.getName())
+                            && stack[i - 1].getMethodName().equals("sleep");
+                }
+            }
+            return false;
+        }
+    }
+
+    @Retention(RetentionPolicy.RUNTIME)
+    public @interface ReportsLockWait {
+        LockWait value();
+    }
+
     @Isolated
+    @ReportsLockWait(LockWait.REPORTED)
     public static class IsolatedFixture {
         @Test
         void neverRuns() {
@@ -688,8 +737,9 @@ class ForkedPartitionRunnerTest {
         WorkUnitSpec isolated = unit(IsolatedFixture.class, "neverRuns");
         // The lock file is in the user's home folder. Both sides use a private one.
         String home = Files.createDirectories(tempDir.resolve("home")).toString();
-        PartitionAssignPayload assignment = assignment(new BlobCacheDirectory(config.cacheDir()), Map.of("user.home", home),
-                List.of(), List.of(), isolated);
+        Path waiting = tempDir.resolve("waiting.pid");
+        PartitionAssignPayload assignment = assignment(new BlobCacheDirectory(config.cacheDir()), Map.of("user.home", home,
+                "fixture.waiting", waiting.toString()), List.of(), List.of(), isolated);
         CancellationToken token = CancellationToken.create();
         List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
         String previousHome = System.setProperty("user.home", home);
@@ -698,12 +748,12 @@ class ForkedPartitionRunnerTest {
             CompletableFuture<PartitionExecutionResult> running = CompletableFuture.supplyAsync(() ->
                     new ForkedPartitionRunner(config).execute(assignment, token, events::add));
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
-            while (testProcesses().isEmpty() && !running.isDone() && System.nanoTime() < deadline) {
+            while (!Files.exists(waiting) && !running.isDone() && System.nanoTime() < deadline) {
                 Thread.sleep(20);
             }
-            List<ProcessHandle> processes = testProcesses();
-            assertThat(processes).as("test process").isNotEmpty();
-            assertThatThrownBy(() -> running.get(2, TimeUnit.SECONDS)).isInstanceOf(TimeoutException.class);
+            assertThat(waiting).as("the test process waits for the lock").exists();
+            ProcessHandle process = ProcessHandle.of(Long.parseLong(Files.readString(waiting))).orElseThrow();
+            assertThat(running).isNotDone();
 
             token.cancel();
 
@@ -711,17 +761,10 @@ class ForkedPartitionRunnerTest {
             assertThat(result.success()).isFalse();
             assertThat(result.errorMessage()).isEqualTo("Partition cancelled");
             assertThat(events).as("no test started").isEmpty();
-            assertThat(processes).noneMatch(ProcessHandle::isAlive);
+            assertThat(process.isAlive()).as("test process").isFalse();
         } finally {
             System.setProperty("user.home", previousHome);
         }
-    }
-
-    private static List<ProcessHandle> testProcesses() {
-        return ProcessHandle.current().children()
-                .filter(child -> child.info().arguments().map(List::of).orElse(List.of())
-                        .contains(ForkedPartitionMain.class.getName()))
-                .toList();
     }
 
     @Test
