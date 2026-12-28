@@ -120,6 +120,33 @@ class ProtocolModelSerializationTest {
     }
 
     @Test
+    void carriesTheTestRunnerFromTheBuildToTheWorker() {
+        var runner = new RunnerBundle(1,
+                List.of(new ArtifactRef("runner.jar", "a1", ArtifactKind.JAR, 10L)),
+                List.of(new ArtifactRef("junit-platform-launcher.jar", "b2", ArtifactKind.JAR, 20L)));
+
+        assertRoundTrip(new SubmitWorkRequest("s1", "m1", List.of(), Map.of(), List.of(), 0, 0, List.of(), List.of(),
+                true, PartitionPolicy.LPT, "", null, 0, runner), SubmitWorkRequest.class);
+        assertRoundTrip(new PartitionAssignPayload("p1", "s1", 1, List.of(), Map.of(), List.of(), List.of(), List.of(),
+                true, "", "m1", runner), PartitionAssignPayload.class);
+    }
+
+    @Test
+    void readsWorkWithoutATestRunner() {
+        assertThat(DistributionJson.fromJson("{\"submissionId\":\"s1\"}", SubmitWorkRequest.class).runner()).isNull();
+        assertThat(DistributionJson.fromJson("{\"partitionId\":\"p1\"}", PartitionAssignPayload.class).runner()).isNull();
+    }
+
+    @Test
+    void listsRunnerFilesInClasspathOrder() {
+        var artifact = new ArtifactRef("runner.jar", "a1", ArtifactKind.JAR, 10L);
+        var library = new ArtifactRef("junit-platform-launcher.jar", "b2", ArtifactKind.JAR, 20L);
+
+        assertThat(new RunnerBundle(1, List.of(artifact), List.of(library)).all()).containsExactly(artifact, library);
+        assertThat(DistributionJson.fromJson("{\"contract\":1}", RunnerBundle.class).all()).isEmpty();
+    }
+
+    @Test
     void shouldReadLegacyWorkerJsonAndPreserveLegacyConstructors() {
         Map<String, String> capabilities = Map.of("docker", "true");
         var stats = new WorkerCacheStats(true, 1_000L, 2, 1_200L, 5_000L, 3L, false);

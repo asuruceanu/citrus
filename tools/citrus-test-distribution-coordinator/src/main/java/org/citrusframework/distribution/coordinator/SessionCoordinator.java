@@ -1739,9 +1739,9 @@ public final class SessionCoordinator {
             reject(workerId, sender, closer, RegistrationFailure.INVALID_WORKER_METADATA);
             return;
         }
-        if (!ProtocolVersion.matches(payload.protocolVersion())) {
+        if (!ProtocolVersion.matchesWorker(payload.protocolVersion())) {
             // Checked first: nothing else in the message can be trusted from a part speaking another protocol.
-            String message = ProtocolVersion.mismatch(Integer.toString(ProtocolVersion.CURRENT), ProtocolVersion.releaseVersion(),
+            String message = ProtocolVersion.mismatch(Integer.toString(ProtocolVersion.WORKER), ProtocolVersion.releaseVersion(),
                     "worker", Objects.toString(payload.protocolVersion(), null), payload.version());
             LOG.warn("Refused worker {}: {}", workerId.replaceAll("[\\p{Cc}\\p{Zl}\\p{Zp}]", " "), message);
             if (binding != null && payload.reservationId() != null) {
@@ -1851,7 +1851,7 @@ public final class SessionCoordinator {
             acknowledgement.put("connectionCredential", "ctdw_" + connectionId + "." + secret.secretKey());
         }
         acknowledgement = new LinkedHashMap<>(acknowledgement);
-        acknowledgement.put("protocolVersion", ProtocolVersion.CURRENT);
+        acknowledgement.put("protocolVersion", ProtocolVersion.WORKER);
         acknowledgement.put("version", ProtocolVersion.releaseVersion());
         sender.accept(new WorkerWsMessage(WorkerWsMessage.WORKER_REGISTERED, acknowledgement));
         if (managed && reconnect) {

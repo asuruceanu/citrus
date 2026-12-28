@@ -30,8 +30,24 @@ public record PartitionAssignPayload(
         List<String> outputPaths,
         boolean forkWorkspace,
         String workingDirectory,
-        String moduleName
+        String moduleName,
+        RunnerBundle runner
 ) {
+
+    public PartitionAssignPayload(String partitionId,
+                                  String sessionId,
+                                  int attempt,
+                                  List<ArtifactRef> classpathArtifacts,
+                                  Map<String, String> systemProperties,
+                                  List<WorkUnitSpec> workUnits,
+                                  List<WorkspaceFileSet> inputArtifacts,
+                                  List<String> outputPaths,
+                                  boolean forkWorkspace,
+                                  String workingDirectory,
+                                  String moduleName) {
+        this(partitionId, sessionId, attempt, classpathArtifacts, systemProperties, workUnits,
+                inputArtifacts, outputPaths, forkWorkspace, workingDirectory, moduleName, null);
+    }
 
     public PartitionAssignPayload(String partitionId,
                                   String sessionId,
@@ -49,6 +65,7 @@ public record PartitionAssignPayload(
 
     /**
      * Normalizes absent values; {@code workingDirectory} is relative to the workspace, empty for its root.
+     * {@code runner} is the build's test runner, null when the build sent none.
      */
     public PartitionAssignPayload {
         inputArtifacts = inputArtifacts == null ? List.of() : List.copyOf(inputArtifacts);

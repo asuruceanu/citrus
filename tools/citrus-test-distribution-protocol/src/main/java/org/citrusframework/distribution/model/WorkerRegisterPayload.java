@@ -45,13 +45,13 @@ public record WorkerRegisterPayload(
                 null, null, null);
     }
 
-    /** A payload speaking the protocol of this installation. */
+    /** A payload speaking the worker protocol of this installation. */
     public WorkerRegisterPayload(String workerId, String host, String version, String poolId, String registrationKey,
                                  Map<String, String> capabilities, WorkerCacheStats cacheStats, boolean overflowSlot,
                                  String origin, String reservationId, String sessionId, String registrationCredential,
                                  String reconnectVerifier) {
         this(workerId, host, version, poolId, registrationKey, capabilities, cacheStats, overflowSlot, origin,
-                reservationId, sessionId, registrationCredential, reconnectVerifier, ProtocolVersion.CURRENT);
+                reservationId, sessionId, registrationCredential, reconnectVerifier, ProtocolVersion.WORKER);
     }
 
     @Override

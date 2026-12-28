@@ -705,11 +705,11 @@ public final class DistributionWorkerClient implements AutoCloseable {
         }
         if (WorkerWsMessage.WORKER_REGISTERED.equals(message.type())) {
             Map<String, Object> acknowledgement = message.payload() == null ? Map.of() : message.payload();
-            if (!ProtocolVersion.matches(acknowledgement.get("protocolVersion"))) {
+            if (!ProtocolVersion.matchesWorker(acknowledgement.get("protocolVersion"))) {
                 return new WorkerRejectedPayload(ProtocolVersion.MISMATCH_CODE, sanitizeReason(ProtocolVersion.mismatch(
                         Objects.toString(acknowledgement.get("protocolVersion"), null),
                         Objects.toString(acknowledgement.get("version"), null),
-                        "worker", Integer.toString(ProtocolVersion.CURRENT), config.version())));
+                        "worker", Integer.toString(ProtocolVersion.WORKER), config.version())));
             }
         }
         if (requiresPoolConfirmation()) {

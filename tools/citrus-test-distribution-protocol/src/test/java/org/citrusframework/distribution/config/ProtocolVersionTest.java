@@ -52,6 +52,14 @@ class ProtocolVersionTest {
     }
 
     @Test
+    void workersAreComparedWithTheirOwnNumber() {
+        assertThat(ProtocolVersion.matchesWorker(ProtocolVersion.WORKER)).isTrue();
+        assertThat(ProtocolVersion.matchesWorker(Integer.toString(ProtocolVersion.WORKER))).isTrue();
+        assertThat(ProtocolVersion.matchesWorker(2)).as("workers from before the separate number").isFalse();
+        assertThat(ProtocolVersion.matchesWorker(null)).isFalse();
+    }
+
+    @Test
     void releaseVersionIsNeverBlank() {
         assertThat(ProtocolVersion.releaseVersion()).isNotBlank();
     }

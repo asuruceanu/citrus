@@ -212,7 +212,7 @@ class ProvisionedWorkerRegistrationIT {
     private WorkerWsMessage refusedFrame(Provisioned provisioned, String credential) throws Exception {
         var registration = new WorkerRegisterPayload("w", "host", "9.9.9", "pool", null, Map.of("os", "linux"), null, false,
                 "local", provisioned.reservationId(), provisioned.session(), credential,
-                RegistrationKeyCrypto.generateSecret().sha256Hex(), ProtocolVersion.CURRENT + 1);
+                RegistrationKeyCrypto.generateSecret().sha256Hex(), ProtocolVersion.WORKER + 1);
         return frame(provisioned.server(), provisioned.key(), WorkerWsMessage.WORKER_REGISTER, registration);
     }
 

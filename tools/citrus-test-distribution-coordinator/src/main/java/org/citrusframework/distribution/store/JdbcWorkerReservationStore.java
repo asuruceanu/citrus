@@ -905,7 +905,7 @@ public final class JdbcWorkerReservationStore {
             evidenceOnce(conn, lockReservation(conn, worker.reservationId()), worker.reservationId(),
                     JdbcProvisioningAuditStore.Step.REGISTRATION_REJECTED, true, now);
             // Without the release versions the text always fits the failure_reason column.
-            String reason = ProtocolVersion.mismatch(Integer.toString(ProtocolVersion.CURRENT), null, "worker",
+            String reason = ProtocolVersion.mismatch(Integer.toString(ProtocolVersion.WORKER), null, "worker",
                     Objects.toString(worker.protocolVersion(), null), null);
             if (update(conn, """
                     UPDATE dist_session_placement SET admission_closed=TRUE,startup_state='FAILED',startup_changed_at=?,

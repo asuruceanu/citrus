@@ -2839,7 +2839,7 @@ class SessionCoordinatorTest {
 
     @Test
     void rejectsAWorkerThatSpeaksAnotherProtocol() {
-        for (Integer protocol : new Integer[] {null, ProtocolVersion.CURRENT + 1}) {
+        for (Integer protocol : new Integer[] {null, ProtocolVersion.WORKER + 1}) {
             String id = "old-" + protocol;
             var worker = new Worker(id);
             coordinator.registerWorker(id, new WorkerRegisterPayload(id, "host", "5.2.0", null, null, JDK, null, false,
@@ -2852,10 +2852,21 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void refusesAWorkerFromBeforeTheSeparateWorkerNumber() {
+        var worker = new Worker("old");
+        coordinator.registerWorker("old", new WorkerRegisterPayload("old", "host", "5.4.0", null, null, JDK, null, false,
+                null, null, null, null, null, 2), worker.received::add, () -> worker.closed = true);
+
+        assertRejected(worker, ProtocolVersion.MISMATCH_CODE);
+        assertThat(worker.received.getFirst().payload().get("message").toString())
+                .contains("coordinator uses protocol 3", "worker uses protocol 2").endsWith("Upgrade the worker.");
+    }
+
+    @Test
     void refusalCannotForgeLogLines() {
         var worker = new Worker("forger");
         coordinator.registerWorker("forger", new WorkerRegisterPayload("forger", "host", "5.4.0\nINFO forged", null, null,
-                JDK, null, false, null, null, null, null, null, ProtocolVersion.CURRENT + 1), worker.received::add,
+                JDK, null, false, null, null, null, null, null, ProtocolVersion.WORKER + 1), worker.received::add,
                 () -> worker.closed = true);
 
         assertRejected(worker, ProtocolVersion.MISMATCH_CODE);
@@ -2869,7 +2880,7 @@ class SessionCoordinatorTest {
         coordinator.registerWorker("current", new WorkerRegisterPayload("current", "host", JDK), worker.received::add);
 
         assertThat(worker.messagesOfType(WorkerWsMessage.WORKER_REGISTERED)).singleElement()
-                .satisfies(m -> assertThat(m.payload()).containsEntry("protocolVersion", ProtocolVersion.CURRENT)
+                .satisfies(m -> assertThat(m.payload()).containsEntry("protocolVersion", ProtocolVersion.WORKER)
                         .containsEntry("version", ProtocolVersion.releaseVersion()));
     }
 
