@@ -25,6 +25,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
@@ -65,7 +66,8 @@ final class PartitionJUnitLauncher {
 
     /**
      * Outcome of executing a partition's work units. {@code success} is {@code false} only when execution itself
-     * failed (for example a test class could not be loaded); failing tests are reported as test events.
+     * failed (for example a test class could not be loaded), or when the outcome of a test could not be reported; failing
+     * tests are reported as test events.
      */
     record ExecutionSummary(boolean success, String errorMessage, JUnitMeasurements timing) {
         ExecutionSummary(boolean success, String errorMessage) {
@@ -193,6 +195,7 @@ final class PartitionJUnitLauncher {
             Set<String> reported = java.util.concurrent.ConcurrentHashMap.newKeySet();
             // A test class missing from the partition fails the partition, but only after every other unit has run.
             Set<String> missingClasses = new LinkedHashSet<>();
+            Set<String> unreported = ConcurrentHashMap.newKeySet();
             List<WorkUnitSpec> loadable = new ArrayList<>();
             for (WorkUnitSpec unit : workUnits) {
                 try {
@@ -205,16 +208,20 @@ final class PartitionJUnitLauncher {
             }
             if (!regular.isEmpty()) {
                 executeTogether(partitionId, sessionId, attempt, regular, testClassLoader, endpoints, eventSink,
-                        reported, outputHooks, clock);
+                        reported, unreported, outputHooks, clock);
             }
             for (WorkUnitSpec unit : shards) {
                 if (executeWorkUnit(new EventFactory(partitionId, sessionId, attempt, identifier -> unit),
-                        testClassLoader, endpoints, eventSink, outputHooks, clock)) {
+                        testClassLoader, endpoints, eventSink, unreported, outputHooks, clock)) {
                     reported.add(unit.key());
                 }
             }
             if (!missingClasses.isEmpty()) {
                 return new ExecutionSummary(false, "Test class not found: " + String.join(", ", missingClasses));
+            }
+            if (!unreported.isEmpty()) {
+                return new ExecutionSummary(false, "The outcome of these tests was not reported: "
+                        + String.join(", ", new TreeSet<>(unreported)));
             }
             List<String> unmatched = new ArrayList<>();
             for (WorkUnitSpec unit : loadable) {
@@ -230,14 +237,43 @@ final class PartitionJUnitLauncher {
             if (t instanceof InterruptedException) {
                 thread.interrupt();
             }
-            LOG.warn("Partition {} failed during execution", partitionId, t);
-            String message = t.getMessage() != null ? t.getMessage() : t.getClass().getName();
+            // As text, because a logging framework may fail on an exception that cannot describe itself.
+            LOG.warn("Partition {} failed during execution: {}", partitionId, stackTraceOf(t));
+            String message = messageOf(t) != null ? messageOf(t) : t.getClass().getName();
             if (t instanceof ClassNotFoundException) {
                 message = "Test class not found: " + message;
             }
             return new ExecutionSummary(false, message);
         } finally {
             thread.setContextClassLoader(previous);
+        }
+    }
+
+    /** The message of an exception that a test threw. Its methods are the test's own code, so they may fail too. */
+    private static String messageOf(Throwable throwable) {
+        try {
+            return throwable.getMessage();
+        } catch (Throwable broken) {
+            return throwable.getClass().getName();
+        }
+    }
+
+    /** See {@link #messageOf(Throwable)}. Without the text of the exception, at least says where it was thrown. */
+    private static String stackTraceOf(Throwable throwable) {
+        try {
+            StringWriter text = new StringWriter();
+            throwable.printStackTrace(new PrintWriter(text));
+            return text.toString();
+        } catch (Throwable broken) {
+            StringBuilder text = new StringBuilder(throwable.getClass().getName());
+            try {
+                for (StackTraceElement frame : throwable.getStackTrace()) {
+                    text.append("\n\tat ").append(frame);
+                }
+            } catch (Throwable alsoBroken) {
+                // The class name has to do.
+            }
+            return text.toString();
         }
     }
 
@@ -321,11 +357,14 @@ final class PartitionJUnitLauncher {
         return DiscoverySelectors.selectMethod(testClass, methodName);
     }
 
-    /** Runs all {@code units} in one JUnit execution; adds the key of every unit that reported something. */
+    /**
+     * Runs all {@code units} in one JUnit execution; adds the key of every unit that reported something, and the name of
+     * every test without a reported outcome.
+     */
     private static void executeTogether(String partitionId, String sessionId, int attempt, List<WorkUnitSpec> units,
                                         ClassLoader classLoader, ReportedEndpoints endpoints,
                                         Consumer<WorkerTestEventPayload> eventSink,
-                                        Set<String> reported, TestOutputHooks hooks, TestClock clock) throws ClassNotFoundException {
+                                        Set<String> reported, Set<String> unreported, TestOutputHooks hooks, TestClock clock) throws ClassNotFoundException {
         List<DiscoverySelector> selectors = new ArrayList<>();
         for (WorkUnitSpec unit : units) {
             selectors.add(selectorFor(unit, classLoader));
@@ -341,6 +380,7 @@ final class PartitionJUnitLauncher {
             listener.index = index;
             listener.reportedUnits = reported;
             session.getLauncher().execute(discoveryRequest, listener);
+            unreported.addAll(listener.unreported());
         }
     }
 
@@ -459,6 +499,7 @@ final class PartitionJUnitLauncher {
                                            ClassLoader classLoader,
                                            ReportedEndpoints endpoints,
                                            Consumer<WorkerTestEventPayload> eventSink,
+                                           Set<String> unreported,
                                            TestOutputHooks hooks, TestClock clock) throws ClassNotFoundException {
         WorkUnitSpec unit = events.unit(null);
         TestFactoryShard shard = TestFactoryShard.parse(unit.testFactoryShard());
@@ -468,6 +509,7 @@ final class PartitionJUnitLauncher {
             EventListener listener = new EventListener(events, endpoints, eventSink, hooks, clock);
             listener.shard = shard;
             session.getLauncher().execute(discoveryRequest, listener);
+            unreported.addAll(listener.unreported());
             if (listener.foreignTest != null) {
                 throw new IllegalStateException("JUnit did not limit " + unit.key() + " to its share of the tests: it also ran "
                         + listener.foreignTest);
@@ -518,6 +560,9 @@ final class PartitionJUnitLauncher {
     /**
      * Streams test events. Containers (classes, engines) only produce events when they are skipped or fail, since
      * a failing {@code @BeforeAll} or engine otherwise leaves no trace: its tests never start.
+     * <p>
+     * JUnit only logs what a listener throws. So the listener remembers every outcome that it could not report, and the
+     * run fails because of it.
      */
     private static final class EventListener implements TestExecutionListener {
 
@@ -526,6 +571,10 @@ final class PartitionJUnitLauncher {
         private final Consumer<WorkerTestEventPayload> eventSink;
         private final TestOutputHooks hooks;
         private final Map<String, Long> startTimes = new ConcurrentHashMap<>();
+        /** The names of started tests by their id, until their end is known. */
+        private final Map<String, String> running = new ConcurrentHashMap<>();
+        /** The names of tests and containers whose end was known, but could not be reported. */
+        private final Set<String> lost = ConcurrentHashMap.newKeySet();
         private volatile boolean reported;
         /** The share of a test factory this run is limited to, or {@code null}. */
         private TestFactoryShard shard;
@@ -539,6 +588,31 @@ final class PartitionJUnitLauncher {
         @Override
         public void testPlanExecutionStarted(org.junit.platform.launcher.TestPlan testPlan) {
             this.plan = testPlan;
+        }
+
+        /** The names of all tests and containers whose outcome no event reports. Complete once the run has ended. */
+        Set<String> unreported() {
+            Set<String> names = new LinkedHashSet<>(lost);
+            names.addAll(running.values());
+            return names;
+        }
+
+        private void reportOutcome(TestIdentifier identifier, Runnable report) {
+            running.remove(identifier.getUniqueId());
+            boolean done = false;
+            try {
+                report.run();
+                done = true;
+            } finally {
+                if (!done) {
+                    lost.add(nameOf(identifier));
+                }
+            }
+        }
+
+        private static String nameOf(TestIdentifier identifier) {
+            String className = EventFactory.resolveClassName(identifier, null);
+            return className == null ? identifier.getDisplayName() : className + " > " + identifier.getDisplayName();
         }
 
         /** The id that events and captured output share. */
@@ -606,6 +680,9 @@ final class PartitionJUnitLauncher {
 
         @Override
         public void executionStarted(TestIdentifier testIdentifier) {
+            if (testIdentifier.isTest()) {
+                running.put(testIdentifier.getUniqueId(), nameOf(testIdentifier));
+            }
             checkShard(testIdentifier);
             if (testIdentifier.isTest()) {
                 startTimes.put(testIdentifier.getUniqueId(), clock.start());
@@ -621,6 +698,10 @@ final class PartitionJUnitLauncher {
 
         @Override
         public void executionSkipped(TestIdentifier testIdentifier, String reason) {
+            reportOutcome(testIdentifier, () -> reportSkipped(testIdentifier, reason));
+        }
+
+        private void reportSkipped(TestIdentifier testIdentifier, String reason) {
             if (testIdentifier.isTest() || testIdentifier.getSource().isPresent()) {
                 markReported(testIdentifier);
                 eventSink.accept(events.event(testIdentifier, TestOutcomeStatus.SKIPPED, 0L, reason, null, List.of()));
@@ -629,6 +710,10 @@ final class PartitionJUnitLauncher {
 
         @Override
         public void executionFinished(TestIdentifier testIdentifier, TestExecutionResult result) {
+            reportOutcome(testIdentifier, () -> reportFinished(testIdentifier, result));
+        }
+
+        private void reportFinished(TestIdentifier testIdentifier, TestExecutionResult result) {
             long durationMs = testIdentifier.isTest() ? clock.finish(startTimes.remove(testIdentifier.getUniqueId())) : 0;
             Throwable throwable = result.getThrowable().orElse(null);
             boolean failed = result.getStatus() == TestExecutionResult.Status.FAILED;
@@ -644,11 +729,11 @@ final class PartitionJUnitLauncher {
                 if (failed) {
                     markReported(testIdentifier);
                     eventSink.accept(events.event(testIdentifier, TestOutcomeStatus.FAILED, 0L,
-                            throwable != null ? throwable.getMessage() : "Container failed",
-                            throwable != null ? formatStackTrace(throwable) : null,
+                            throwable != null ? messageOf(throwable) : "Container failed",
+                            throwable != null ? stackTraceOf(throwable) : null,
                             endpoints.drain(testIdentifier), TestFailureKind.of(throwable), output));
                 } else if (result.getStatus() == TestExecutionResult.Status.ABORTED && testIdentifier.getSource().isPresent()) {
-                    executionSkipped(testIdentifier, throwable != null ? throwable.getMessage() : "Container aborted");
+                    reportSkipped(testIdentifier, throwable != null ? messageOf(throwable) : "Container aborted");
                 }
                 return;
             }
@@ -659,8 +744,8 @@ final class PartitionJUnitLauncher {
                 case FAILED -> TestOutcomeStatus.FAILED;
             };
             eventSink.accept(events.event(testIdentifier, status, durationMs,
-                    throwable != null ? throwable.getMessage() : null,
-                    throwable != null ? formatStackTrace(throwable) : null,
+                    throwable != null ? messageOf(throwable) : null,
+                    throwable != null ? stackTraceOf(throwable) : null,
                     endpoints.drain(testIdentifier),
                     failed ? TestFailureKind.of(throwable) : null, failed ? output : null));
         }
@@ -669,7 +754,7 @@ final class PartitionJUnitLauncher {
         private static void guard(Runnable hook) {
             try {
                 hook.run();
-            } catch (RuntimeException e) {
+            } catch (RuntimeException | Error e) {
                 LOG.debug("Test output hook failed", e);
             }
         }
@@ -677,16 +762,10 @@ final class PartitionJUnitLauncher {
         private static FailureOutput finishOutput(java.util.function.Supplier<FailureOutput> hook) {
             try {
                 return hook.get();
-            } catch (RuntimeException e) {
+            } catch (RuntimeException | Error e) {
                 LOG.debug("Test output hook failed", e);
                 return null;
             }
-        }
-
-        private static String formatStackTrace(Throwable throwable) {
-            StringWriter sw = new StringWriter();
-            throwable.printStackTrace(new PrintWriter(sw));
-            return sw.toString();
         }
     }
 }

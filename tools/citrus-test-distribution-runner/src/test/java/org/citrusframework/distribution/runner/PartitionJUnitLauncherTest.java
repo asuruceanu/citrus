@@ -16,8 +16,10 @@
 
 package org.citrusframework.distribution.runner;
 
+import java.io.PrintWriter;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -38,8 +40,15 @@ import org.citrusframework.distribution.model.TestOutcomeStatus;
 import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.model.WorkerTestEventPayload;
 import org.citrusframework.distribution.workspace.IsolatedTestLock;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Disabled;
+import org.junit.jupiter.api.DynamicContainer;
+import org.junit.jupiter.api.DynamicNode;
 import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestFactory;
 import org.junit.jupiter.api.TestInfo;
@@ -48,9 +57,11 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.opentest4j.TestAbortedException;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
 
 class PartitionJUnitLauncherTest {
 
@@ -246,6 +257,261 @@ class PartitionJUnitLauncherTest {
             assertThat(e.status()).isEqualTo(TestOutcomeStatus.SKIPPED);
             assertThat(e.errorMessage()).contains("not today");
         });
+    }
+
+    /** Exceptions whose own methods fail, for example because they describe a lazily loaded object. */
+    public static class BrokenExceptionFixture {
+        @Test
+        void message() {
+            throw new BrokenMessage();
+        }
+
+        @Test
+        void text() {
+            throw new RuntimeException("broken text") {
+                @Override
+                public String toString() {
+                    throw new IllegalStateException("no text");
+                }
+            };
+        }
+
+        @Test
+        void stackTrace() {
+            throw new RuntimeException("broken stack trace") {
+                @Override
+                public void printStackTrace(PrintWriter out) {
+                    throw new StackOverflowError();
+                }
+            };
+        }
+
+        @Test
+        void assertion() {
+            throw new AssertionError() {
+                @Override
+                public String getMessage() {
+                    throw new IllegalStateException("no message");
+                }
+            };
+        }
+
+        @Test
+        void aborted() {
+            throw new BrokenAbort();
+        }
+
+        @TestFactory
+        Stream<DynamicTest> dynamic() {
+            return Stream.of(DynamicTest.dynamicTest("dynamic", () -> {
+                throw new BrokenMessage();
+            }));
+        }
+
+        @Test
+        void passes() {
+        }
+    }
+
+    public static class BrokenCauseFixture {
+        @Test
+        void cause() {
+            throw new RuntimeException("broken cause") {
+                @Override
+                public synchronized Throwable getCause() {
+                    throw new IllegalStateException("no cause");
+                }
+            };
+        }
+    }
+
+    static class BrokenMessage extends RuntimeException {
+        @Override
+        public String getMessage() {
+            throw new IllegalStateException("no message");
+        }
+    }
+
+    static class BrokenAbort extends TestAbortedException {
+        @Override
+        public String getMessage() {
+            throw new IllegalStateException("no message");
+        }
+    }
+
+    public static class BrokenSetupFixture {
+        @BeforeAll
+        static void setUp() {
+            throw new BrokenMessage();
+        }
+
+        @Test
+        void neverRuns() {
+        }
+    }
+
+    public static class BrokenAbortedSetupFixture {
+        @BeforeAll
+        static void setUp() {
+            throw new BrokenAbort();
+        }
+
+        @Test
+        void neverRuns() {
+        }
+    }
+
+    @Test
+    void reportsEveryFailedTestWhoseExceptionCannotDescribeItself() {
+        List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
+        var summary = PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1,
+                List.of(classUnit(BrokenExceptionFixture.class)), getClass().getClassLoader(), events::add);
+
+        Map<String, WorkerTestEventPayload> finished = new HashMap<>();
+        finished(events).forEach(event -> finished.put(event.testName(), event));
+        assertThat(finished).containsOnlyKeys("message()", "text()", "stackTrace()", "assertion()", "aborted()",
+                "dynamic", "passes()");
+        for (String failed : List.of("message()", "text()", "stackTrace()", "assertion()", "dynamic")) {
+            assertThat(finished.get(failed).status()).as(failed).isEqualTo(TestOutcomeStatus.FAILED);
+            assertThat(finished.get(failed).stackTrace()).as(failed).contains(BrokenExceptionFixture.class.getName());
+        }
+        assertThat(finished.get("message()").errorMessage()).isEqualTo(BrokenMessage.class.getName());
+        assertThat(finished.get("text()").errorMessage()).isEqualTo("broken text");
+        assertThat(finished.get("stackTrace()").errorMessage()).isEqualTo("broken stack trace");
+        assertThat(finished.get("assertion()").failureKind()).isEqualTo(TestFailureKind.ASSERTION);
+        assertThat(finished.get("aborted()").status()).isEqualTo(TestOutcomeStatus.SKIPPED);
+        assertThat(finished.get("aborted()").errorMessage()).isEqualTo(BrokenAbort.class.getName());
+        assertThat(finished.get("passes()").status()).isEqualTo(TestOutcomeStatus.PASSED);
+        assertThat(summary.success()).as(summary.errorMessage()).isTrue();
+    }
+
+    /** JUnit reads the cause before it reports the test, and then gives up on the class. */
+    @Test
+    void failsThePartitionWhenJUnitNeverReportsTheEndOfAStartedTest() {
+        List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
+        var summary = PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1, List.of(classUnit(BrokenCauseFixture.class)),
+                getClass().getClassLoader(), events::add);
+
+        assertThat(events).filteredOn(event -> event.testName().equals("cause()"))
+                .extracting(WorkerTestEventPayload::status).containsExactly(TestOutcomeStatus.STARTED);
+        assertThat(summary.success()).isFalse();
+        assertThat(summary.errorMessage()).contains("outcome", BrokenCauseFixture.class.getName(), "cause()");
+    }
+
+    @Test
+    void reportsClassSetupWhoseExceptionCannotDescribeItself() {
+        List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
+        var summary = PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1,
+                List.of(classUnit(BrokenSetupFixture.class), classUnit(BrokenAbortedSetupFixture.class)),
+                getClass().getClassLoader(), events::add);
+
+        assertThat(finished(events)).extracting(WorkerTestEventPayload::className, WorkerTestEventPayload::status,
+                        WorkerTestEventPayload::errorMessage)
+                .containsExactlyInAnyOrder(
+                        tuple(BrokenSetupFixture.class.getName(), TestOutcomeStatus.FAILED, BrokenMessage.class.getName()),
+                        tuple(BrokenAbortedSetupFixture.class.getName(), TestOutcomeStatus.SKIPPED,
+                                BrokenAbort.class.getName()));
+        assertThat(summary.success()).as(summary.errorMessage()).isTrue();
+    }
+
+    @TestFactory
+    Stream<DynamicTest> failsThePartitionWhenAnOutcomeCannotBeReported() {
+        return Stream.of(TestOutcomeStatus.PASSED, TestOutcomeStatus.FAILED, TestOutcomeStatus.SKIPPED)
+                .map(lost -> DynamicTest.dynamicTest(lost.name(), () -> {
+                    var summary = PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1,
+                            List.of(classUnit(OutcomesFixture.class)), getClass().getClassLoader(), event -> {
+                                if (event.status() == lost) {
+                                    throw new IllegalStateException("cannot send");
+                                }
+                            });
+
+                    assertThat(summary.success()).isFalse();
+                    assertThat(summary.errorMessage()).contains("outcome", OutcomesFixture.class.getName());
+                }));
+    }
+
+    @Test
+    void failsThePartitionWhenAFailedClassSetupCannotBeReported() {
+        var summary = PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1, List.of(classUnit(FailingSetupFixture.class)),
+                getClass().getClassLoader(), event -> {
+                    throw new IllegalStateException("cannot send");
+                });
+
+        assertThat(summary.success()).isFalse();
+        assertThat(summary.errorMessage()).contains("outcome", FailingSetupFixture.class.getName());
+    }
+
+    /** One test for every way in which a test, or the class around it, can end. */
+    public static class OutcomesFixture {
+        @Test
+        void passes() {
+        }
+
+        @Test
+        void fails() {
+            throw new AssertionError("expected");
+        }
+
+        @Test
+        void assumes() {
+            Assumptions.assumeTrue(false, "not here");
+        }
+
+        @Test
+        @Disabled("not today")
+        void disabled() {
+        }
+
+        @RepeatedTest(2)
+        void repeated() {
+        }
+
+        @TestFactory
+        Stream<DynamicNode> dynamic() {
+            return Stream.of(DynamicContainer.dynamicContainer("group", Stream.of(DynamicTest.dynamicTest("inner", () -> { }))),
+                    DynamicTest.dynamicTest("direct", () -> { }));
+        }
+
+        @TestFactory
+        Stream<DynamicTest> brokenFactory() {
+            return Stream.concat(Stream.of(DynamicTest.dynamicTest("before", () -> { })), Stream.generate(() -> {
+                throw new IllegalStateException("no more tests");
+            }));
+        }
+
+        @AfterAll
+        static void tearDown() {
+            throw new IllegalStateException("teardown failed");
+        }
+    }
+
+    @Test
+    void acceptsEveryWayInWhichTestsAndContainersEnd() {
+        List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
+        var summary = PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1,
+                List.of(classUnit(OutcomesFixture.class), classUnit(FailingSetupFixture.class),
+                        classUnit(AbortedSetupFixture.class), classUnit(DisabledFixture.class)),
+                getClass().getClassLoader(), events::add);
+
+        assertThat(summary.success()).as(summary.errorMessage()).isTrue();
+        assertThat(finished(events)).filteredOn(event -> event.className().equals(OutcomesFixture.class.getName()))
+                .extracting(WorkerTestEventPayload::testName, WorkerTestEventPayload::status)
+                .contains(tuple("before", TestOutcomeStatus.PASSED), tuple("brokenFactory()", TestOutcomeStatus.FAILED),
+                        tuple("inner", TestOutcomeStatus.PASSED), tuple("assumes()", TestOutcomeStatus.SKIPPED),
+                        tuple("disabled()", TestOutcomeStatus.SKIPPED), tuple("fails()", TestOutcomeStatus.FAILED));
+    }
+
+    @Test
+    void acceptsEveryWayInWhichTestNgTestsEnd() {
+        List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
+        var summary = PartitionJUnitLauncher.executeWorkUnits("p1", "s1", 1,
+                List.of(classUnit(OutcomesOfTestNg.Tests.class), classUnit(OutcomesOfTestNg.FailingSetup.class)),
+                getClass().getClassLoader(), events::add);
+
+        assertThat(summary.success()).as(summary.errorMessage()).isTrue();
+        assertThat(finished(events)).extracting(WorkerTestEventPayload::status).contains(TestOutcomeStatus.PASSED,
+                TestOutcomeStatus.FAILED, TestOutcomeStatus.SKIPPED);
+        assertThat(events).filteredOn(event -> event.uniqueId().contains("retried")).hasSizeGreaterThanOrEqualTo(4);
     }
 
     @Test

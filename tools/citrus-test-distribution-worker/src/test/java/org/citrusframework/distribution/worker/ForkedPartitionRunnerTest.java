@@ -466,6 +466,29 @@ class ForkedPartitionRunnerTest {
         }
     }
 
+    /** Fails with exceptions whose own methods fail too. */
+    public static class BrokenExceptionFixture {
+        @Test
+        void message() {
+            throw new RuntimeException() {
+                @Override
+                public String getMessage() {
+                    throw new IllegalStateException("no message");
+                }
+            };
+        }
+
+        @Test
+        void cause() {
+            throw new RuntimeException() {
+                @Override
+                public synchronized Throwable getCause() {
+                    throw new IllegalStateException("no cause");
+                }
+            };
+        }
+    }
+
     /** Apart from the test class, which needs the worker's classes: a test process has only the runner's. */
     static final class Checks {
         static void check(boolean condition, String message) {
@@ -1644,6 +1667,35 @@ class ForkedPartitionRunnerTest {
             assertThat(failed.output()).isEqualTo(org.citrusframework.distribution.model.FailureOutput.of(TestOutputState.DISABLED));
             assertThat(failed.failureKind()).isEqualTo(TestFailureKind.ASSERTION);
         }
+    }
+
+    @Test
+    void aFailedTestWhoseExceptionCannotDescribeItselfIsReported() throws Exception {
+        DistributionWorkerConfig config = workerConfig(tempDir.resolve("worker-cache"), "http://127.0.0.1:9");
+        List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
+
+        PartitionExecutionResult result = execute(new ForkedPartitionRunner(config),
+                assignment(new BlobCacheDirectory(config.cacheDir()), Map.of(), List.of(), List.of(),
+                        unit(BrokenExceptionFixture.class, "message")), new CancellationSignal(), events::add);
+
+        assertThat(finished(events)).singleElement().satisfies(event -> {
+            assertThat(event.testName()).isEqualTo("message()");
+            assertThat(event.status()).isEqualTo(TestOutcomeStatus.FAILED);
+            assertThat(event.stackTrace()).contains(BrokenExceptionFixture.class.getName());
+        });
+        assertThat(result.success()).as(result.errorMessage()).isTrue();
+    }
+
+    @Test
+    void aStartedTestWithoutAnEndFailsThePartition() throws Exception {
+        DistributionWorkerConfig config = workerConfig(tempDir.resolve("worker-cache"), "http://127.0.0.1:9");
+
+        PartitionExecutionResult result = execute(new ForkedPartitionRunner(config),
+                assignment(new BlobCacheDirectory(config.cacheDir()), Map.of(), List.of(), List.of(),
+                        unit(BrokenExceptionFixture.class, "cause")), new CancellationSignal(), event -> { });
+
+        assertThat(result.success()).isFalse();
+        assertThat(result.errorMessage()).contains("outcome", BrokenExceptionFixture.class.getName(), "cause()");
     }
 
     @Test
