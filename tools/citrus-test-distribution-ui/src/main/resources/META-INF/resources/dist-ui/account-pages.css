@@ -619,6 +619,16 @@ html[data-theme=light] .ctd-screen[data-view="password"] .field-error { color: #
 @media (prefers-reduced-motion:no-preference) {
 .ctd-screen.login-stage .routing .trace { stroke-dasharray: 220; animation: route-in .7s ease-out both; }
 }
+/* Moving background of the login page. The stage isolates it, so it stays above the page color and below the card. */
+.ctd-screen[data-view="login"] { isolation: isolate; }
+.ctd-screen .backdrop { position: fixed; z-index: -1; inset: 56px 0 0; width: 100%; height: calc(100% - 56px); color: #f8a336; pointer-events: none; }
+html[data-theme=light] .ctd-screen .backdrop { color: #c46a08; opacity: .75; }
+.ctd-screen .backdrop-toggle { position: fixed; right: 14px; bottom: 12px; padding: 5px 10px; color: var(--muted); background: var(--card); border: 1px solid var(--line); border-radius: 7px; font-size: 12px; }
+.ctd-screen .backdrop-toggle:hover { color: var(--text); }
+.ctd-screen .backdrop-toggle[hidden] { display: none; }
+@media (max-width:480px) {
+.ctd-screen .backdrop-toggle { position: static; margin-top: 12px; }
+}
 .ctd-screen:is([data-view="register"], [data-view="setup"]).login-stage { padding-top: clamp(22px,5vh,55px); }
 .ctd-screen:is([data-view="register"], [data-view="setup"]) .login-card { width: min(100%,478px); }
 .ctd-screen:is([data-view="register"], [data-view="setup"]) .login-intro { padding-block: 18px; }
