@@ -136,7 +136,9 @@ def main(directory):
         api(run+"/cache/blobs/"+digest,"PUT",contents,bearer,201)
         api(run+"/work","POST",{"submissionId":"compose","moduleName":"test","classpathArtifacts":[
             {"name":"input.dat","sha256":digest,"sizeBytes":len(contents),"kind":"REGULAR_FILE"}],
-            "workUnits":[{"key":"probe","className":"fixture.TransferProbe","estimatedDurationMs":1}]},bearer)
+            "workUnits":[{"key":"probe","className":"fixture.TransferProbe","estimatedDurationMs":1}],
+            "runner":{"contract":1,"artifacts":[
+                {"name":"input.dat","sha256":digest,"sizeBytes":len(contents),"kind":"REGULAR_FILE"}]}},bearer)
         for _ in range(50):
             found = compose("exec","-T","worker","find","/var/lib/citrus/cache/blobs","-type","f","-name",digest,check=False)
             if found.stdout.strip():

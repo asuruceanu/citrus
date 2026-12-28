@@ -103,9 +103,13 @@ final class PoolDemandCalculator {
             return pool.minWorkers() != null && pool.maxWorkers() != null;
         }
 
-        /** Whether a new worker, assumed to be like the newest one, could run the work. */
+        /**
+         * Whether a new worker, assumed to be like the newest one, could run the work. Without a connected worker the
+         * newest one may be from before an upgrade, so it does not rule out a runner contract.
+         */
         private boolean canGrowFor(Map<String, String> requirements) {
-            return reported == null || CapabilityMatcher.matches(CapabilityMatcher.builtIns(requirements), reported);
+            return reported == null || CapabilityMatcher.matches(CapabilityMatcher.builtIns(
+                    workers.isEmpty() ? CapabilityMatcher.withoutRunnerContract(requirements) : requirements), reported);
         }
 
         private boolean hasRoomFor(boolean isolated) {

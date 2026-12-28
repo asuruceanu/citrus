@@ -42,6 +42,7 @@ import java.util.function.UnaryOperator;
 import java.util.stream.Stream;
 
 import org.citrusframework.distribution.config.ProtocolVersion;
+import org.citrusframework.distribution.config.RunnerContract;
 import org.citrusframework.distribution.TestExecutionIdentity;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
@@ -113,6 +114,8 @@ public final class SessionCoordinator {
     /** How long finishing a session waits for test result batches that are being written. */
     private static final long PENDING_RESULTS_WAIT_MS = 30_000L;
     private static final String UNREADABLE_RESULT = "The test runner reported a result that the coordinator cannot read.";
+    private static final String STARTED_BEFORE_UPGRADE =
+            "This build was started before the coordinator was upgraded. Run it again with the new version.";
 
     private final DistributionCoordinatorConfig config;
     private final DistributionStore store;
@@ -274,7 +277,7 @@ public final class SessionCoordinator {
         Map<String, Map<String, PartitionRecord>> latest = new HashMap<>();
         List<PartitionRuntime> interrupted = new ArrayList<>();
         List<RecoverableWork> reruns = new ArrayList<>();
-        for (RecoverableWork work : store.listRecoverableWork()) {
+        for (RecoverableWork work : endBuildsWithoutRunner(store.listRecoverableWork())) {
             if (work.request().rerun() > 0) {
                 reruns.add(work);
             }
@@ -290,8 +293,7 @@ public final class SessionCoordinator {
             });
             for (String partitionId : work.response().partitionIds()) {
                 PartitionRecord record = records.get(partitionId);
-                if (record == null || (record.state() != PartitionState.PENDING
-                        && record.state() != PartitionState.ASSIGNED && record.state() != PartitionState.RUNNING)) {
+                if (record == null || !isUnfinished(record.state())) {
                     continue;
                 }
                 PartitionRuntime runtime = new PartitionRuntime(record, work.request(), work.maxRetries());
@@ -316,6 +318,37 @@ public final class SessionCoordinator {
             restoreInFlightTests(runtime);
             requeueOrLosePartition(runtime, runtime.record.workerId(), "Coordinator restarted during execution");
         }
+    }
+
+    /**
+     * Ends the builds with unfinished work that came without a test runner, because no worker can start it. Returns the
+     * work of all other builds. Runs before any work is restored, so no worker gets such work in between.
+     */
+    private List<RecoverableWork> endBuildsWithoutRunner(List<RecoverableWork> recoverable) {
+        Set<String> ended = new HashSet<>();
+        for (RecoverableWork work : recoverable) {
+            String sessionId = work.sessionId();
+            if (!namesRunner(work.request()) && !ended.contains(sessionId) && hasUnfinishedPartition(work)) {
+                LOG.warn("Ending session {}: its unfinished work names no test runner", sessionId);
+                abortSession(sessionId, STARTED_BEFORE_UPGRADE);
+                ended.add(sessionId);
+            }
+        }
+        return recoverable.stream().filter(work -> !ended.contains(work.sessionId())).toList();
+    }
+
+    private boolean hasUnfinishedPartition(RecoverableWork work) {
+        return store.listPartitions(work.sessionId()).stream()
+                .anyMatch(partition -> isUnfinished(partition.state()) && work.response().partitionIds().contains(partition.partitionId()));
+    }
+
+    private static boolean isUnfinished(PartitionState state) {
+        return state == PartitionState.PENDING || state == PartitionState.ASSIGNED || state == PartitionState.RUNNING;
+    }
+
+    private static boolean namesRunner(SubmitWorkRequest request) {
+        var runner = request.runner();
+        return runner != null && runner.contract() >= 1 && !runner.artifacts().isEmpty();
     }
 
     /**
@@ -444,11 +477,15 @@ public final class SessionCoordinator {
         synchronized (this) {
             verifyOwner.run();
             SessionRuntime session = requireSession(sessionId);
+            units = submittedUnits(request);
+            if (!units.isEmpty() && !namesRunner(request)) {
+                throw new IllegalArgumentException(
+                        "This submission names no test runner. Upgrade Test Distribution in the build.");
+            }
             Optional<SubmitWorkResponse> persisted = store.findWorkSubmission(sessionId, request.submissionId());
             if (persisted.isPresent()) {
                 return persisted.get();
             }
-            units = submittedUnits(request);
             historyScope = session.historyScope;
             measureWidth = session.requestedMaxPartitionSize <= 0 && request.outputPaths().isEmpty()
                     && request.partitionPolicy() == PartitionPolicy.LPT && config.minPartitionDurationMs() > 0;
@@ -544,7 +581,9 @@ public final class SessionCoordinator {
             }
             capacity = caps -> isolatedGroups.contains(caps) ? runnerLimit : (int) Math.min(Integer.MAX_VALUE, slotLimit);
         } else {
-            requireOfferingPool(units.stream().map(WorkUnitSpec::requiredCapabilities).distinct().toList());
+            var groups = units.stream().map(WorkUnitSpec::requiredCapabilities).distinct().toList();
+            requireOfferingPool(groups);
+            requireRunnerContract(groups);
         }
 
         // Validate shared workspace requirements before recording the submission.
@@ -2899,10 +2938,14 @@ public final class SessionCoordinator {
     }
 
     private boolean eligible(WorkerConnection conn, Map<String, String> requirements, long now) {
+        return conn.cancelledPartitionId == null && staysEligible(conn, requirements, now);
+    }
+
+    /** Whether the worker may run such work now, or as soon as it has stopped a cancelled partition. */
+    private boolean staysEligible(WorkerConnection conn, Map<String, String> requirements, long now) {
         AgentPoolRecord current = conn.pool == null ? null : pools.get(conn.poolId());
         return !conn.recoveryOnly && (conn.state == WorkerState.IDLE || conn.state == WorkerState.BUSY)
                 && !(conn.overflowSlot && current != null && Integer.valueOf(1).equals(current.maxSlotsPerWorker()))
-                && conn.cancelledPartitionId == null
                 && !conn.warnings.containsKey(WorkerWarningCode.POOL_DELETED)
                 // A revoked key stops new work at once; the grace period only lets a busy worker finish its partition.
                 && !conn.warnings.containsKey(WorkerWarningCode.KEY_REVOKED)
@@ -3037,6 +3080,27 @@ public final class SessionCoordinator {
             }
             throw new IllegalArgumentException("UNSATISFIABLE_POOL_CAPABILITIES: no worker pool offers "
                     + String.join(", ", missing));
+        }
+    }
+
+    /**
+     * Rejects work whose test runner none of the connected workers can start, although they could run it otherwise.
+     * When no such worker is connected the work waits, because the next worker may support the contract.
+     */
+    private void requireRunnerContract(Collection<Map<String, String>> groups) {
+        long now = now();
+        for (var requirements : groups) {
+            var required = RunnerContract.supportedBy(requirements == null ? Map.of() : requirements);
+            if (required.isEmpty()) {
+                continue;
+            }
+            var others = CapabilityMatcher.withoutRunnerContract(requirements);
+            var candidates = workers.values().stream()
+                    .filter(conn -> conn.boundSession == null && staysEligible(conn, others, now)).toList();
+            if (!candidates.isEmpty() && candidates.stream().noneMatch(conn -> staysEligible(conn, requirements, now))) {
+                throw new IllegalArgumentException(RunnerContract.mismatch(required.last(), candidates.stream()
+                        .flatMap(conn -> RunnerContract.supportedBy(conn.capabilities).stream()).toList()));
+            }
         }
     }
 

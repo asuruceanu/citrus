@@ -35,6 +35,7 @@ import java.util.UUID;
 
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.ProtocolVersion;
+import org.citrusframework.distribution.config.RunnerContract;
 import org.citrusframework.distribution.model.CoordinatorEvent;
 import org.citrusframework.distribution.model.ManagedSessionReceipt;
 import org.citrusframework.distribution.model.PartitionRecord;
@@ -50,6 +51,8 @@ import static org.citrusframework.distribution.store.JdbcBrowserSessionStore.val
 
 /** Durable worker slots. All admissions and limit changes serialize on the pool row. */
 public final class JdbcWorkerReservationStore {
+
+    private static final String UNSATISFIABLE = "UNSATISFIABLE_POOL_CAPABILITIES";
 
     public record Configuration(String providerId, Map<String, String> capabilities, Map<String, String> settings,
                                 int maxConcurrentWorkers, long registrationTimeoutMs) {
@@ -110,7 +113,9 @@ public final class JdbcWorkerReservationStore {
      * registers. {@code connectedBuiltIns} holds those of every worker still bound to a live reservation of the
      * revision, which differ while a rolling update of the worker image is in progress. Work is accepted when one of
      * these runtimes can run it. Until a worker reports, built-in requirements are compared with the built-ins the
-     * revision declares (revisions saved before workers reported them), or skipped when it declares none.
+     * revision declares (revisions saved before workers reported them), or skipped when it declares none. The contract
+     * of the build's test runner is compared only while a worker is connected: the remembered one may be from before an
+     * upgrade.
      */
     public record Placement(String sessionId, String launcherId, long leaseUntil, boolean closed,
                             Configuration config, ManagedSessionReceipt receipt, Map<String, String> observedCapabilities,
@@ -122,7 +127,20 @@ public final class JdbcWorkerReservationStore {
 
         /** Whether this revision can run work with these requirements, as far as is known before a worker starts. */
         public boolean satisfies(Map<String, String> requirements) {
-            return CapabilityMatcher.matchesManagedRuntimes(requirements, config.capabilities(), observedRuntimes());
+            return CapabilityMatcher.matchesManagedRuntimes(connectedBuiltIns.isEmpty()
+                    ? CapabilityMatcher.withoutRunnerContract(requirements) : requirements, config.capabilities(), observedRuntimes());
+        }
+
+        /** Why workers that could run the work otherwise cannot start its test runner; null if that is not the reason. */
+        private String runnerMismatch(Map<String, String> requirements) {
+            var required = RunnerContract.supportedBy(requirements);
+            var others = CapabilityMatcher.withoutRunnerContract(requirements);
+            if (required.isEmpty() || satisfies(requirements) || !satisfies(others)) {
+                return null;
+            }
+            return RunnerContract.mismatch(required.last(), observedRuntimes().stream()
+                    .filter(runtime -> CapabilityMatcher.matchesManaged(others, config.capabilities(), runtime))
+                    .flatMap(runtime -> RunnerContract.supportedBy(runtime).stream()).toList());
         }
 
         public void requireCapabilities(Collection<Map<String, String>> groups) {
@@ -130,6 +148,10 @@ public final class JdbcWorkerReservationStore {
             for (var group : groups) {
                 if (group == null || satisfies(group)) {
                     continue;
+                }
+                String runnerMismatch = runnerMismatch(group);
+                if (runnerMismatch != null) {
+                    throw new IllegalArgumentException(runnerMismatch);
                 }
                 int before = unmet.size();
                 group.forEach((key, required) -> {
@@ -148,7 +170,7 @@ public final class JdbcWorkerReservationStore {
                 }
             }
             if (!unmet.isEmpty()) {
-                throw new IllegalArgumentException("UNSATISFIABLE_POOL_CAPABILITIES: pool revision "
+                throw new IllegalArgumentException(UNSATISFIABLE + ": pool revision "
                         + receipt.configurationRevision() + " cannot satisfy " + String.join(", ", unmet));
             }
         }
@@ -599,8 +621,7 @@ public final class JdbcWorkerReservationStore {
 
     /**
      * The worker demand of a session. Accepted work the pool revision can no longer run, because a worker reported
-     * built-ins that rule it out, fails the session with {@code UNSATISFIABLE_POOL_CAPABILITIES} rather than waiting
-     * for a worker that will never be started.
+     * built-ins that rule it out, fails the session rather than waiting for a worker that will never be started.
      */
     public List<Demand> demand(Placement placement, long now) {
         var unsatisfiable = new boolean[1];
@@ -850,7 +871,7 @@ public final class JdbcWorkerReservationStore {
                     }
                 }
                 for (String session : affected) {
-                    failUnsatisfiable(conn, events, session, now);
+                    failUnsatisfiable(conn, events, session, UNSATISFIABLE, now);
                 }
                 return null;
             }
@@ -863,14 +884,15 @@ public final class JdbcWorkerReservationStore {
                 update(conn, "UPDATE dist_worker_reservations SET observed_capabilities_json=? WHERE reservation_id=?",
                         json, worker.reservationId());
             }
-            if (!acceptedDemandSatisfied(conn, placement(conn, worker.sessionId()))) {
+            String unmet = unmetDemand(conn, placement(conn, worker.sessionId()));
+            if (unmet != null) {
                 // The image cannot run this build. Other builds on the revision may still fit it, so only this one fails.
                 evidenceOnce(conn, operation, worker.reservationId(), JdbcProvisioningAuditStore.Step.REGISTRATION_REJECTED, true, now);
                 update(conn, """
                         UPDATE dist_worker_reservations SET cancel_requested_at=?,reconnect_verifier=NULL,registered_at=NULL
                         WHERE reservation_id=?
                         """, now, worker.reservationId());
-                failUnsatisfiable(conn, events, worker.sessionId(), now);
+                failUnsatisfiable(conn, events, worker.sessionId(), unmet, now);
                 return null;
             }
             if (p.receipt().startupState() == WorkerStartupState.WAITING) {
@@ -922,32 +944,34 @@ public final class JdbcWorkerReservationStore {
         return withStartupEvents("fail unsatisfiable worker demand", (conn, events) -> {
             lockSession(conn, session);
             Placement current = placement(conn, session);
-            if (current == null || current.closed() || acceptedDemandSatisfied(conn, current)) {
+            String unmet = current == null || current.closed() ? null : unmetDemand(conn, current);
+            if (unmet == null) {
                 return false;
             }
-            failUnsatisfiable(conn, events, session, now);
+            failUnsatisfiable(conn, events, session, unmet, now);
             return true;
         });
     }
 
-    private static void failUnsatisfiable(Connection conn, List<CoordinatorEvent> events, String session, long now)
-            throws SQLException {
+    private static void failUnsatisfiable(Connection conn, List<CoordinatorEvent> events, String session, String reason,
+                                          long now) throws SQLException {
         update(conn, """
                 UPDATE dist_session_placement SET admission_closed=TRUE,startup_state='FAILED',startup_changed_at=?,
-                failure_reason='UNSATISFIABLE_POOL_CAPABILITIES' WHERE session_id=?
-                """, now, session);
+                failure_reason=? WHERE session_id=?
+                """, now, reason, session);
         startupEvent(conn, events, session, WorkerStartupState.FAILED, now);
     }
 
     /**
-     * Whether the placement's revision can run the session's accepted work that is still unfinished. Work that already
-     * completed, failed or was cancelled no longer needs a worker, so its requirements are not checked.
+     * Why the placement's revision cannot run the session's accepted work that is still unfinished, or null if it can.
+     * Work that already completed, failed or was cancelled no longer needs a worker, so its requirements are not checked.
      */
-    private static boolean acceptedDemandSatisfied(Connection conn, Placement placement) throws SQLException {
+    private static String unmetDemand(Connection conn, Placement placement) throws SQLException {
         var unfinished = unfinishedWork(conn, placement.sessionId(), false).requirements();
         if (unfinished.isEmpty()) {
-            return true;
+            return null;
         }
+        String unmet = null;
         try (var stmt = conn.prepareStatement("""
                 SELECT w.response_json FROM dist_worker_demand d JOIN dist_work_submissions w
                 ON d.session_id=w.session_id AND d.submission_id=w.submission_id
@@ -961,13 +985,17 @@ public final class JdbcWorkerReservationStore {
                     for (String id : response.partitionIds()) {
                         var requirements = unfinished.get(id);
                         if (requirements != null && !placement.satisfies(requirements)) {
-                            return false;
+                            String runnerMismatch = placement.runnerMismatch(requirements);
+                            if (runnerMismatch != null) {
+                                return runnerMismatch;
+                            }
+                            unmet = UNSATISFIABLE;
                         }
                     }
                 }
             }
         }
-        return true;
+        return unmet;
     }
 
     public Admission reconnect(String pool, org.citrusframework.distribution.model.WorkerRegisterPayload worker,

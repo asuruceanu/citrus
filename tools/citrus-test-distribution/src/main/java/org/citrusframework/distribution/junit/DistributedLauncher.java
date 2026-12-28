@@ -512,7 +512,8 @@ public class DistributedLauncher implements Launcher {
         List<WorkspaceFileSet> inputs = new ArrayList<>(workspace.inputArtifacts());
         boolean requireFork = jvmLayout != null || !testJvmOptions.isEmpty() || coverage != null;
         boolean requireJvmLayout = requireFork || properties.containsKey(ForkedJvmOptions.ASSERTIONS_PROPERTY);
-        List<WorkUnitSpec> remoteUnits = selectedUnits.stream().map(unit -> requireJava(unit, javaRelease, requireJvmLayout)).toList();
+        List<WorkUnitSpec> remoteUnits = selectedUnits.stream().map(unit -> requireJava(unit, javaRelease, requireJvmLayout))
+                .map(unit -> requireCapabilities(unit, Map.of(RunnerContract.capability(RunnerContract.CURRENT), "true"))).toList();
         if (workspace.quarkusModel() != null) {
             QuarkusBootstrapInputs quarkus = QuarkusBootstrapInputs.prepare(workspace.quarkusModel(),
                     workspace.hostBaseDir(), workspace.hostBuildDir(), packaged.paths(), mavenOutputs.keySet(),

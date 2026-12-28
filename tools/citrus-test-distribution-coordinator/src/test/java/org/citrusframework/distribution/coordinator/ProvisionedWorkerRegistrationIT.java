@@ -37,6 +37,7 @@ import java.util.concurrent.TimeUnit;
 import org.citrusframework.distribution.cache.ClasspathPackager;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.ProtocolVersion;
+import org.citrusframework.distribution.config.RunnerContract;
 import org.citrusframework.distribution.model.*;
 import org.citrusframework.distribution.provisioning.ProviderDescriptor;
 import org.citrusframework.distribution.store.JdbcDistributionStore;
@@ -44,6 +45,7 @@ import org.citrusframework.distribution.store.JdbcWorkerReservationStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import static org.citrusframework.distribution.coordinator.SubmittedRunner.withRunner;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -146,6 +148,23 @@ class ProvisionedWorkerRegistrationIT {
             assertThat(placement.closed()).isTrue();
             assertThat(placement.receipt().startupState()).isEqualTo(WorkerStartupState.FAILED);
             assertThat(placement.receipt().failureReason()).isEqualTo("UNSATISFIABLE_POOL_CAPABILITIES");
+            assertThat(ledger.placement(registered.bystander()).closed()).isFalse();
+            assertThat(registered.suspended()).isFalse();
+            assertRegistrationRefused(registered);
+        });
+    }
+
+    @Test
+    void workerWithoutTheRunnerContractFailsItsSessionWithTheReason() throws Exception {
+        registerOnNewRevision(Map.of("os", "linux"), Map.of("os", "linux", "jdk", "21", RunnerContract.capability(1), "true"),
+                Map.of("os", "linux", "jdk", "21", RunnerContract.capability(2), "true"), registered -> {
+            assertThat(registered.reply().type()).isEqualTo(WorkerWsMessage.WORKER_REJECTED);
+            var ledger = registered.server().store().workerReservations();
+            var placement = ledger.placement(registered.session());
+            assertThat(placement.closed()).isTrue();
+            assertThat(placement.receipt().startupState()).isEqualTo(WorkerStartupState.FAILED);
+            assertThat(placement.receipt().failureReason()).isEqualTo("RUNNER_CONTRACT_MISMATCH: this build's test runner "
+                    + "needs contract 1, the workers support contract 2. Upgrade Test Distribution in the build.");
             assertThat(ledger.placement(registered.bystander()).closed()).isFalse();
             assertThat(registered.suspended()).isFalse();
             assertRegistrationRefused(registered);
@@ -262,8 +281,8 @@ class ProvisionedWorkerRegistrationIT {
     void partitionOfAWorkerThatLeavesIsRequeued() throws Exception {
         onNewRevision(Map.of("os", "linux"), null, provisioned -> {
             var server = provisioned.server();
-            server.coordinator().submitWork(provisioned.session(), new SubmitWorkRequest("tests", "module", List.of(),
-                    Map.of(), List.of(new WorkUnitSpec("pkg.Test", "pkg.Test", null, null, Map.of(), 100L)), 0, 0));
+            server.coordinator().submitWork(provisioned.session(), withRunner(new SubmitWorkRequest("tests", "module", List.of(),
+                    Map.of(), List.of(new WorkUnitSpec("pkg.Test", "pkg.Test", null, null, Map.of(), 100L)), 0, 0)));
             try (var worker = new WorkerSocket(server, provisioned.key())) {
                 worker.send(WorkerWsMessage.WORKER_REGISTER, provisioned.registration(Map.of("os", "linux")));
                 assertThat(worker.next(WorkerWsMessage.WORKER_REGISTERED)).isNotNull();

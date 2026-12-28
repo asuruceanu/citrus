@@ -19,6 +19,7 @@ package org.citrusframework.distribution.coordinator;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -26,6 +27,7 @@ import java.util.Set;
 import java.util.function.Predicate;
 import java.util.stream.Stream;
 
+import org.citrusframework.distribution.config.RunnerContract;
 import org.citrusframework.distribution.coordinator.PoolDemandCalculator.Pool;
 import org.citrusframework.distribution.coordinator.PoolDemandCalculator.Waiting;
 import org.citrusframework.distribution.coordinator.PoolDemandCalculator.Worker;
@@ -137,6 +139,31 @@ class PoolDemandCalculatorTest {
     @Test
     void assumesAPoolWithoutWorkerHistoryMatches() {
         assertWaiting(calculate(work(3, JDK21), reporting("A", null), reporting("B", JDK21)), 3, 0);
+    }
+
+    @Test
+    void aRememberedWorkerWithoutTheRunnerContractDoesNotStopGrowth() {
+        var remembered = Map.of("jdk", "21", RunnerContract.capability(2), "true");
+        var needsRunner = Map.of("jdk", "21", RunnerContract.capability(1), "true");
+
+        var growing = calculate(work(1, needsRunner), reporting("A", remembered)).get("A");
+        assertThat(growing.waitingPartitions()).isEqualTo(1);
+        assertThat(growing.wantedWorkers()).isEqualTo(1);
+
+        // Any other remembered capability still rules the pool out.
+        for (var other : List.of(Map.of("jdk", "17"), Map.of("citrus.workspace.v1", "true"))) {
+            var requirements = new HashMap<>(needsRunner);
+            requirements.putAll(other);
+            assertThat(calculate(work(1, requirements), reporting("A", remembered)).get("A").wantedWorkers()).isZero();
+        }
+    }
+
+    @Test
+    void aConnectedWorkerWithoutTheRunnerContractStopsGrowth() {
+        var pool = new Pool(pool("A", 1, 0, 5), JDK21, 1, List.of(new Worker("old", true, false, 0, NONE)));
+
+        assertThat(calculate(work(1, Map.of(RunnerContract.capability(1), "true")), pool).get("A").waitingPartitions()).isZero();
+        assertThat(calculate(work(1, JDK21), pool).get("A").waitingPartitions()).isEqualTo(1);
     }
 
     @Test

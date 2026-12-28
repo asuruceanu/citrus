@@ -1208,6 +1208,19 @@ class DistributedLauncherTest {
     }
 
     @Test
+    void everyRemoteUnitRequiresAWorkerThatCanStartTheRunner() throws Exception {
+        try (LogStubCoordinator coordinator = LogStubCoordinator.start(false, null)) {
+            coordinator.configure(tempDir);
+
+            run(RemoteSampleFixture.class, CapabilityFixture.class);
+
+            assertThat(coordinator.submission.get().workUnits()).hasSizeGreaterThan(1)
+                    .allSatisfy(unit -> assertThat(unit.requiredCapabilities())
+                            .containsEntry("citrus.workspace.runner.v1", "true"));
+        }
+    }
+
+    @Test
     void moduleRequirementDisablesColdLocalPlacement() throws Exception {
         try (LogStubCoordinator coordinator = LogStubCoordinator.start(false, null)) {
             coordinator.configure(tempDir);

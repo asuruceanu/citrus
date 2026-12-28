@@ -62,6 +62,7 @@ import org.citrusframework.distribution.store.StoreUnavailableException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import static org.citrusframework.distribution.coordinator.SubmittedRunner.withRunner;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.citrusframework.distribution.coordinator.WorkerTestClient.connectWorker;
@@ -552,7 +553,7 @@ class CoordinatorPoolExhaustionTest {
             throws Exception {
         ArtifactRef artifact = AuthenticatedTestCluster.artifact(128);
         assertThat(postJson(server.baseUrl() + "/api/v1/sessions/" + session.sessionId() + "/work",
-                new SubmitWorkRequest("sub-1", "citrus-http", List.of(artifact), Map.of(), List.of(unit), 1, 0))
+                withRunner(new SubmitWorkRequest("sub-1", "citrus-http", List.of(artifact), Map.of(), List.of(unit), 1, 0)))
                 .statusCode()).isEqualTo(200);
     }
 
