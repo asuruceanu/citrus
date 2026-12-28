@@ -33,6 +33,7 @@ import java.util.stream.Stream;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.coordinator.DistributionCoordinatorServer;
 import org.citrusframework.distribution.junit.DistributedLauncher;
+import org.citrusframework.distribution.runner.TestRunnerMain;
 import org.citrusframework.distribution.worker.DistributionWorkerClient;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -47,8 +48,8 @@ class IndependenceTest {
             "org([./])citrusframework\\1(?!distribution\\1|mvn\\1distribution\\1)[\\w./$]+");
 
     @ParameterizedTest
-    @ValueSource(classes = {DistributionSettings.class, DistributedLauncher.class, DistributionWorkerClient.class,
-            DistributionCoordinatorServer.class, TestDistributionLifecycleParticipant.class})
+    @ValueSource(classes = {DistributionSettings.class, DistributedLauncher.class, TestRunnerMain.class,
+            DistributionWorkerClient.class, DistributionCoordinatorServer.class, TestDistributionLifecycleParticipant.class})
     void doesNotUseFrameworkClasses(Class<?> moduleClass) throws Exception {
         URI location = moduleClass.getProtectionDomain().getCodeSource().getLocation().toURI();
         List<String> found = new ArrayList<>();

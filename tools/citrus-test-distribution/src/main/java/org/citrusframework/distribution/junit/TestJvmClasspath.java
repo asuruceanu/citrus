@@ -108,13 +108,21 @@ record TestJvmClasspath(List<Path> artifacts, List<Integer> classpath, List<Fork
                 .map(entry -> Path.of(entry).toAbsolutePath().normalize()).filter(Files::exists).toList();
     }
 
-    JavaRelease javaRelease(boolean previewEnabled) throws IOException {
+    /** The files on the class path, without those that are only on a module path. */
+    List<Path> classpathFiles() {
+        return classpath.stream().map(artifacts::get).toList();
+    }
+
+    /** The Java release that the test JVM needs to load these files and those of the {@code runner}. */
+    JavaRelease javaRelease(boolean previewEnabled, List<Path> runner) throws IOException {
+        Set<Path> files = new LinkedHashSet<>(artifacts);
+        files.addAll(runner);
         // The distribution runtime requires Java 21. Multi-release entries are selected by the worker JVM.
         JavaRelease result = new JavaRelease(21, previewEnabled ? Runtime.version().feature() : 0);
-        for (Path path : artifacts) {
+        for (Path path : files) {
             if (Files.isDirectory(path)) {
-                try (var files = Files.walk(path)) {
-                    for (Path file : (Iterable<Path>) files.filter(Files::isRegularFile)
+                try (var classes = Files.walk(path)) {
+                    for (Path file : (Iterable<Path>) classes.filter(Files::isRegularFile)
                             .filter(file -> isBaseClass(path.relativize(file).toString().replace(File.separatorChar, '/')))::iterator) {
                         try (InputStream input = Files.newInputStream(file)) {
                             result = result.include(input);
