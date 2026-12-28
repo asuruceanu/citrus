@@ -17,7 +17,7 @@
 set -eu
 
 usage() {
-    printf 'Usage: %s (-all | -module <artifactId-or-module-path> | -shards <pool-id>) [-name <session-display-name>] [-- <Maven options>...]\n' "${0##*/}"
+    printf 'Usage: %s (-all | -module <artifactId-or-module-path> | -shards [<pool-id>]) [-name <session-display-name>] [-- <Maven options>...]\n' "${0##*/}"
 }
 
 usage_error() {
@@ -39,9 +39,14 @@ while [ "$#" -gt 0 ]; do
         -shards)
             [ -z "$mode" ] || usage_error
             mode=$1
-            shift
-            case "${1:-}" in ''|-*) usage_error ;; esac
-            shard_pool=$1
+            # Without a pool ID the shards use the workers that are connected to the coordinator.
+            if [ "$#" -gt 1 ]; then
+                case "$2" in
+                    '') usage_error ;;
+                    -*) ;;
+                    *) shift; shard_pool=$1 ;;
+                esac
+            fi
             ;;
         -all|-module)
             [ -z "$mode" ] || usage_error
@@ -69,7 +74,7 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 [ -n "$mode" ] || usage_error
-[ -z "$shard_pool" ] || [ -z "$session_name" ] || usage_error
+[ "$mode" != -shards ] || [ -z "$session_name" ] || usage_error
 
 # This script decides pass or fail from the XML test reports, because Maven is told to ignore test failures.
 # Options that turn those reports off would make a failing run look successful, so refuse them up front.
@@ -98,6 +103,7 @@ fi
 repo_dir=$(CDPATH= cd "$script_dir/../../.." && pwd -P)
 cd "$repo_dir"
 local_repo="$repo_dir/target/citrus-distribution/maven-repository"
+host_repo="$HOME/.m2/repository"
 
 maven() {
     maven_base=$1
@@ -115,9 +121,14 @@ case "$version" in
 esac
 
 extension_id=citrus-test-distribution-maven-extension
-if [ -n "$shard_pool" ]; then
+if [ "$mode" = -shards ]; then
     # Each independent -pl reactor needs all of its upstream artifacts installed.
     "$script_dir/bootstrap-maven-extension.sh" "$local_repo" --all
+    # The shards also read the host's Maven cache, so they download only what the host does not have. Modules load the
+    # Mockito agent by its path in the checkout's repository, so that one has to be there.
+    maven "$repo_dir" -q -N dependency:copy-dependencies "-Dmaven.repo.local.tail=$host_repo" \
+        -DincludeGroupIds=org.mockito -DincludeArtifactIds=mockito-core -Dmdep.useRepositoryLayout=true \
+        "-DoutputDirectory=$local_repo" -Dcitrus.test.distribution.enabled=false
 else
     "$script_dir/bootstrap-maven-extension.sh" "$local_repo" "$selector"
 fi
@@ -169,13 +180,24 @@ report_test_failures() {
     fi
 }
 
-if [ -n "$shard_pool" ]; then
+if [ "$mode" = -shards ]; then
     status=0
-    MAVEN_BASEDIR="$settings_dir" python3 .github/scripts/test-shards.py --launch-managed "$shard_pool" \
-        -B -ntp --fail-at-end verify "-Dmaven.repo.local=$local_repo" -Dmaven.source.skip=true -Dmaven.javadoc.skip=true \
+    # All classes were compiled a moment ago, so compile only what is out of date.
+    # Test classes that usually take less than two seconds run on this machine, which leaves the workers to longer ones.
+    # Six builds at once can keep the coordinator busy for longer than the default three seconds, so wait longer for it.
+    # Options given by the user come last, so that they override these defaults.
+    set -- -B -ntp --fail-at-end verify "-Dmaven.repo.local=$local_repo" "-Dmaven.repo.local.tail=$host_repo" \
+        -Dmaven.compiler.useIncrementalCompilation=false -Dmaven.source.skip=true -Dmaven.javadoc.skip=true \
         -Dmaven.test.failure.ignore=true \
         "-Dcitrus.test.distribution.coordinatorUrl=$coordinator_url" -Dcitrus.test.distribution.fallbackLocal=false \
-        -Dcitrus.test.distribution.minRemoteDurationMs=0 -Dcitrus.test.distribution.minRemoteColdUnits=0 "$@" || status=$?
+        -Dcitrus.test.distribution.minRemoteDurationMs=2000 -Dcitrus.test.distribution.minRemoteColdUnits=0 \
+        -Dcitrus.test.distribution.connectTimeoutMs=15000 "$@"
+    if [ -n "$shard_pool" ]; then
+        set -- --launch-managed "$shard_pool" "$@"
+    else
+        set -- --launch-connected "$@"
+    fi
+    MAVEN_BASEDIR="$settings_dir" python3 .github/scripts/test-shards.py "$@" || status=$?
     report_test_failures || exit 1
     exit $status
 fi

@@ -30,6 +30,8 @@ a shard of its own. Aggregator (pom packaging) modules carry no tests and are
 left out.
 
 Usage: test-shards.py [IMPACTED_MODULES_FILE] [--windows]
+       test-shards.py --launch-managed POOL [MAVEN_ARGS...]
+       test-shards.py --launch-connected [MAVEN_ARGS...]
 
 Without a file (push to main) every module is selected. With a file (pull
 request) only the modules listed there are selected: one module path per line,
@@ -40,7 +42,11 @@ selected; an empty file means nothing needs testing.
 With --windows, every testable module except the excluded tiers is selected
 and the matrix entries also carry `maven_args`.
 
-Prints a GitHub Actions matrix as JSON: {"include": [{"shard", "modules"}]}.
+The two --launch options test every module with distribution enabled, one Maven
+build per shard at the same time: --launch-managed on the workers of an
+on-demand pool, --launch-connected on the workers connected to the coordinator.
+
+Otherwise prints a GitHub Actions matrix as JSON: {"include": [{"shard", "modules"}]}.
 Windows entries add "maven_args".
 """
 
@@ -184,18 +190,29 @@ def shard_matrix(impacted_file):
     ]
 
 
-def launch_managed(pool, maven_args):
+def launch_shards(pool, maven_args):
+    """Runs one Maven build per shard at the same time, in one run group.
+
+    With a pool, the builds select that on-demand pool and share its workers through a common secret.
+    Without one, the coordinator gives the tests to the workers that are connected to it.
+    """
     shards = shard_matrix(None)
     group = f"citrus-shards-{uuid.uuid4()}"
-    env = dict(os.environ, CTD_SHARD_BUILD_SECRET=secrets.token_urlsafe(32))
+    env = dict(os.environ)
+    selection = []
+    if pool:
+        env["CTD_SHARD_BUILD_SECRET"] = secrets.token_urlsafe(32)
+        selection = [f"-Dcitrus.test.distribution.poolId={pool}"]
 
     def run_shard(entry):
         args = ["./mvnw", *maven_args, "-pl", entry["modules"],
                 "-Dcitrus.test.distribution.enabled=true",
-                f"-Dcitrus.test.distribution.poolId={pool}",
+                *selection,
                 f"-Dcitrus.test.distribution.runGroup={group}",
                 f"-Dcitrus.test.distribution.projectName={entry['shard']}"]
-        return subprocess.run(args, env=env, check=False).returncode
+        status = subprocess.run(args, env=env, check=False).returncode
+        print(f"Shard {entry['shard']}: Maven {'failed' if status else 'succeeded'}", flush=True)
+        return status
 
     with ThreadPoolExecutor(max_workers=max(1, len(shards))) as workers:
         statuses = list(workers.map(run_shard, shards))
@@ -206,7 +223,9 @@ def main():
     if sys.argv[1:2] == ["--launch-managed"]:
         if len(sys.argv) < 3:
             sys.exit("Usage: test-shards.py --launch-managed POOL [MAVEN_ARGS...]")
-        sys.exit(launch_managed(sys.argv[2], sys.argv[3:] or ["verify"]))
+        sys.exit(launch_shards(sys.argv[2], sys.argv[3:] or ["verify"]))
+    if sys.argv[1:2] == ["--launch-connected"]:
+        sys.exit(launch_shards(None, sys.argv[2:] or ["verify"]))
 
     args = sys.argv[1:]
     if "--windows" in args:

@@ -27,6 +27,7 @@ local_repo=$(CDPATH= cd "$1" && pwd -P)
 repo_dir=$(CDPATH= cd "$(dirname "$0")/../../.." && pwd -P)
 projects=:citrus-test-distribution-maven-extension
 case "${2:-}" in
+    # One module at a time: the schema generator of several modules can fail with "Stream closed" in a parallel build.
     --all) set -- ;;
     '') set -- -pl "$projects" -am ;;
     *) set -- -pl "$projects,$2" -am ;;

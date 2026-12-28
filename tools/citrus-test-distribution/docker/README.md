@@ -184,6 +184,22 @@ Use `-all` to run `verify` across the reactor.
 ./tools/citrus-test-distribution/docker/run-tests.sh -all
 ```
 
+Use `-shards` to test all modules in groups that run at the same time, one Maven build per group. The tests go to
+the workers that are connected to the coordinator.
+
+```sh
+./tools/citrus-test-distribution/docker/run-tests.sh -shards
+```
+
+The script first installs every module once without tests. The groups then reuse those files and
+the downloads in your `~/.m2/repository`. Test classes that usually take less than 2 seconds run on your machine, and the
+workers run the longer ones. A class without earlier runs goes to a worker. To send everything to the workers, add
+`-- -Dcitrus.test.distribution.minRemoteDurationMs=0`. Six groups share the workers, so start them with two slots each:
+`CITRUS_DIST_WORKER_MAX_SLOTS=2 ./start.sh`. The groups are the CI shards, such as core, endpoints and tools. Each group is one session in the dashboard, and all
+of them appear under one run group. The Maven builds run on your machine, so this needs more memory and processors there
+than `-all`. To run the groups on the workers of an on-demand pool instead, add the pool ID: `-shards <pool-id>`.
+`-shards` does not accept `-name`, because each session is named after its group.
+
 To pass Maven options through to the distributed invocation, place them after `--`. For example:
 
 ```bash
@@ -314,7 +330,8 @@ describes using the images with deployment tooling and connecting a worker to an
 | `-Dcitrus.test.distribution.enabled=true` | Enables distribution for the Maven build. The runner sets it to `false` during its prerequisite build. |
 | `-Dcitrus.test.distribution.coordinatorUrl=https://127.0.0.1:8765` | Targets the coordinator. Use the published port from `start.sh` if you changed it. |
 | `-Dcitrus.test.distribution.fallbackLocal=false` | Disables local fallback. `run-tests.sh` sets this automatically. |
-| `-Dcitrus.test.distribution.minRemoteDurationMs=0` | Disables duration-based local execution. `run-tests.sh` sets this automatically. |
+| `-Dcitrus.test.distribution.minRemoteDurationMs=0` | Disables duration-based local execution. `run-tests.sh` sets this for `-all` and `-module`. With `-shards` it sets `2000`: a test class that usually took less than 2 seconds in earlier runs stays on your machine. |
+| `-Dcitrus.test.distribution.connectTimeoutMs=15000` | Waits up to 15 seconds for an answer from a busy coordinator. The default is 3 seconds. `run-tests.sh -shards` sets this automatically. |
 | `-Dcitrus.test.distribution.minRemoteColdUnits=0` | Disables the local shortcut based on the number of work units when duration history is missing. `run-tests.sh` sets this automatically. |
 | `-Dcitrus.test.distribution.partitionPolicy=LPT` | Selects the adaptive default, which uses one or several duration-balanced partitions. LPT keeps phases with declared workspace outputs in one partition. |
 | `-Dcitrus.test.distribution.maxPartitionSize=1` | With LPT, places at most one work unit in a partition. Leave the size unset for adaptive sizing under LPT. |
@@ -330,10 +347,12 @@ The Dockerfile uses these flags while building the images.
 | `-DincludeScope=runtime` | In the `playwright-cli` stage, copies Playwright and its runtime dependencies. |
 | `-DoutputDirectory=/opt/playwright-cli` | Places them where the worker stage runs the Playwright CLI to install Chromium. They are not copied into the image. |
 
-The runner uses `-Dmaven.repo.local=<directory>` for its checkout-local repository. Its test run does not
+The runner uses `-Dmaven.repo.local=<directory>` for its checkout-local repository. With `-all` and `-module`, its test run does not
 fall back to the host Maven cache, because the build loads the Mockito agent from that repository, so the
 first run downloads the test dependencies into it. Installing the extension's prerequisites still uses
-`-Dmaven.repo.local.tail=<directory>` to reuse dependencies from the host Maven cache. The runner uses
+`-Dmaven.repo.local.tail=<directory>` to reuse dependencies from the host Maven cache. With `-shards` the test run
+uses it too, after the script has copied the Mockito agent into the checkout-local repository, and
+`-Dmaven.compiler.useIncrementalCompilation=false` keeps the groups from compiling the installed modules again. The runner uses
 `-Dexpression=project.version`, `-DforceStdout`, and `-Dstyle.color=never` when reading the checkout's
 Maven version for the temporary extension descriptor.
 

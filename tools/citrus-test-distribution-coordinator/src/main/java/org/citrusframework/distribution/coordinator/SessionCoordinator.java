@@ -421,9 +421,13 @@ public final class SessionCoordinator {
         String historyScope = DistributionSettings.historyScope(request.projectKey(), record.projectName());
         AgentPoolRecord selected = null;
         if (request.poolId() != null) {
-            config.poolUsePolicy().require(request.poolId(), owner);
             selected = pools.get(request.poolId());
-            if (selected == null || selected.provisioningRevision() == null) {
+            if (selected != null && selected.provisioningRevision() == null) {
+                throw new IllegalArgumentException("Worker pool " + selected.displayName() + " (" + selected.poolId()
+                        + ") is not an on-demand pool. Start the build without a pool ID to use its connected workers.");
+            }
+            config.poolUsePolicy().require(request.poolId(), owner);
+            if (selected == null) {
                 throw new IllegalArgumentException("Select a configured on-demand worker pool");
             }
             var binding = store.workerReservations().configuration(selected.poolId(), selected.provisioningRevision());

@@ -564,13 +564,23 @@ jobs:
 Store the client ID and secret of the build's API credential as CI secrets. Each shard needs the artifacts of the
 modules it depends on, for example from an earlier job that runs `install` and shares the local repository.
 
-For a managed pool, run the Citrus shard launcher from the repository root. It installs the reactor dependencies, loads the Maven extension and starts one Maven process per shard. All processes inherit a fresh 256-bit build secret and use the same run group.
-For example, to test the full matrix with the configured CI credentials:
+To run all shards of the Citrus repository from one machine, use its shard launcher from the repository root. It
+installs the reactor dependencies, loads the Maven extension and starts one Maven process per shard. All processes use
+the same run group. The tests go to the workers that are connected to the coordinator:
+
+[source,shell]
+----
+tools/citrus-test-distribution/docker/run-tests.sh -shards
+----
+
+To use an on-demand pool, add its ID. All processes then also inherit a fresh 256-bit build secret:
 
 [source,shell]
 ----
 tools/citrus-test-distribution/docker/run-tests.sh -shards "$POOL_ID"
 ----
+
+An independently managed pool cannot be selected. The coordinator refuses the build and says to leave out the pool ID.
 
 Custom launchers can generate the secret once with Python's `secrets.token_urlsafe(32)` and pass it through the
 `CTD_SHARD_BUILD_SECRET` environment variable to each sibling Maven process. Keep it out of Maven arguments, matrix

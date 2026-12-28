@@ -4211,6 +4211,22 @@ class SessionCoordinatorTest {
         assertThat(ledger.requestRelease("r", fixtureClock.get())).isTrue();
     }
 
+    @Test
+    void aBuildThatSelectsAnIndependentPoolIsToldToLeaveThePoolOut() throws Exception {
+        configureShardPools(1);
+        store.insertAgentPool(new AgentPoolRecord("local", "Local Docker", Map.of(), 1, 1, 1), null, null);
+        startShardCoordinator();
+
+        assertThatThrownBy(() -> shard("core", "group", "local", "launcher", null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Worker pool Local Docker (local) is not an on-demand pool."
+                        + " Start the build without a pool ID to use its connected workers.");
+        for (String[] refused : new String[][]{{"unknown", "launcher"}, {"second", "other"}}) {
+            assertThatThrownBy(() -> shard("core", "group", refused[0], refused[1], null))
+                    .isInstanceOf(org.citrusframework.distribution.store.JdbcBrowserSessionStore.Forbidden.class);
+        }
+    }
+
     private String shard(String name, String group, String pool, String principal, String secret) {
         return coordinator.createSession(new CreateSessionRequest(name, "main", "abc", List.of(), 1, 1,
                         List.of(), null, group, pool, false, "local"), principal,
