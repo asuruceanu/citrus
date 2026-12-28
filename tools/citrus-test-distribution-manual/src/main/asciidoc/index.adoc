@@ -676,8 +676,8 @@ therefore costs one worker start before the build fails.
 
 An image from before this release fails earlier, because its number for workers differs (<<tools-test-distribution-upgrade>>).
 The coordinator refuses its worker, and the waiting build fails at once with `Distributed tests could not start on pool <pool>:
-Protocol mismatch: the coordinator uses protocol 3, this worker uses protocol 2. Upgrade the worker.` Publish the worker
-image of this release and pin it.
+Protocol mismatch: the coordinator uses protocol 3, this worker uses protocol 2. Upgrade the worker.` For a worker from
+before the numbers existed, it says `this worker uses no protocol number`. Publish the worker image of this release and pin it.
 
 Old and new workers can run side by side only while the number for workers is the same in both images. While you roll out
 such an image, a build of a run group can fail at once because its own worker is an old one, although the worker of
@@ -3017,7 +3017,7 @@ the issuing CA (<<tools-test-distribution-workers>>).
 |A build fails with `This build uses the classes of <jar>, which belong to another version of Test Distribution. Give
 every citrus-test-distribution* dependency of the project the version of the extension.`
 |The project declares an older or newer `citrus-test-distribution-protocol`, directly or through another dependency, and
-the build uses it before the extension's own copy. `mvn dependency:tree -Dincludes=org.citrusframework:citrus-test-distribution*`
+the build uses it before the extension's own copy. `mvn dependency:tree "-Dincludes=org.citrusframework:citrus-test-distribution*"`
 shows where it comes from. Without the extension, give all these dependencies the same version. The build stops before
 it contacts the coordinator, and it does not run the tests locally instead.
 
