@@ -56,7 +56,7 @@ Maven loads the submitting extension before it builds the reactor. For shards us
 tools/citrus-test-distribution/docker/bootstrap-maven-extension.sh "$seed_repository"
 ----
 
-Run each shard with its copy as `-Dmaven.repo.local` and the extension enabled in `.mvn/extensions.xml`. An older extension can have the same SNAPSHOT version and submit a session without its Maven flags. Updating the coordinator alone cannot supply those flags. The Docker test runner performs this bootstrap automatically.
+Run each shard with its copy as `-Dmaven.repo.local` and the extension enabled in `.mvn/extensions.xml`. An older extension can have the same SNAPSHOT version, and the coordinator refuses its builds when the protocol number differs. The Docker test runner performs this bootstrap automatically.
 
 
 A session page (`#session/<sessionId>/<tab>`) shows five counts: *Passed Tests*, *Failed Tests*, *Flaky Recovered*, *Total session time* (with its serial sum) and *Blob Cache Hit*. While the session is `RUNNING`, *✕ Abort Session* stops it. A `FAILED` session shows a banner with the failure reason, for example the failing module and its number of failed tests. The page has four tabs: *Waterfall & Partitions* (`waterfall`), *Test Executions* (`tests`), *Failing Tests* (`failures`) and *Changed Files* (`files`).
@@ -91,7 +91,7 @@ image::ctd/partition.png[Partition detail showing assignment and work units,link
 
 *Where the time went* shows coordinator elapsed time from assignment to completion. The worker reports input download time, bytes received from the coordinator, download count, local cache hits, file preparation, executor and JUnit startup, test execution, and reporting. Partitions recorded by an earlier version can show zero JVM startup time, because its workers could run tests in their own JVM. Managed executor startup includes launching the isolated container and its test JVM. Reporting includes worker-side teardown and output collection. Completion journaling and delivery occur after the worker takes its final reading.
 Test execution spans the first test start through the last finish. The sum of individual test durations can exceed this span when tests run concurrently.
-Unattributed time is the remainder after measured phases are counted once, allowing for overlap. Missing measurements appear as *Unavailable*, including on older workers and unfinished attempts. A historical attempt can still show the sum of its recorded test durations.
+Unattributed time is the remainder after measured phases are counted once, allowing for overlap. Missing measurements appear as *Unavailable*, including for unfinished attempts and for partitions recorded by an earlier version. A historical attempt can still show the sum of its recorded test durations.
 
 The partition detail window shows the state, attempt number, worker, required capabilities, the failure or eviction reason (`errorMessage`), the work units and the tests that ran. Under *Workspace & External Test Resources* it lists the module (`moduleName`), the recorded isolation mode, `workingDirectory`, the materialized `inputPaths`, the declared `outputPaths` and the collected `producedOutputs`.
 

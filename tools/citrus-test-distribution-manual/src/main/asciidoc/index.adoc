@@ -502,8 +502,6 @@ Limits:
   can run on another machine. Factories split into shares (<<tools-test-distribution-factories>>) are sorted by CTD.
 * Counting flaky tests needs the Maven extension, which keeps all runs of a build in one session. With a manual JUnit
   setup, each rerun gets a session of its own and is not marked as flaky.
-* The coordinator and the build need a CTD version with this feature. With an older coordinator, a rerun of single tests
-  can leave the session failed although Maven passes.
 
 [[tools-test-distribution-deferred-failures]]
 === Failed tests and dependent modules
@@ -801,10 +799,8 @@ the Testcontainers socket override and the shared work folder `/ctd-work`. It re
 the folder when the job ends. The service container mounts neither the runner's Docker socket nor any file of the supervisor, so test
 code controls only a non-root engine in its own user namespace.
 
-IMPORTANT: Only a worker image built from this version reads `CITRUS_DIST_EXECUTOR_*` and
-`CITRUS_DIST_WORKER_CAPABILITIES`. Publish the image and update `CTD_IMAGE` in the workflow before you set
-`CTD_TEST_DOCKER` or `CTD_WORKER_CAPABILITIES`; an older image starts workers without `docker`, so a pool that declares
-it rejects them.
+IMPORTANT: Publish the worker image of this release and update `CTD_IMAGE` in the workflow before you set
+`CTD_TEST_DOCKER` or `CTD_WORKER_CAPABILITIES` (<<tools-test-distribution-upgrade-together>>).
 
 Add `docker` to the pool's capabilities in *Configure provisioning* whenever you set `CTD_TEST_DOCKER=true`. Without
 it, the pool never receives tests that require `docker`. A build that requires it fails with
@@ -985,9 +981,8 @@ running session ID from the log or dashboard:
 Keep the same coordinator URL and local user account. Maven reuses the existing remote submissions for each test plugin
 execution and reads their stored events to recreate test reports. The launcher saves the placement decision alongside
 the local result journal before dispatch, so new timing history cannot move a previously submitted class onto the host on resume. Results of tests that ran locally are journaled under
-`${user.home}/.citrus/distribution-local-results` until accepted. The launcher sends small batches to current
-coordinators and retries each result using its original receipt ID. Older coordinators receive individual
-results.
+`${user.home}/.citrus/distribution-local-results` until accepted. The launcher sends them in small batches
+and retries each result using its original receipt ID.
 
 At reactor shutdown, Maven attempts each fork's journal even if another fork's upload fails, unless the build is
 interrupted. An upload failure leaves unacknowledged entries on disk for diagnosis and marks the build failed.
@@ -1079,10 +1074,14 @@ release without numbers. Use one maintenance window:
 . Replace the worker jar or image and start the workers with the same cache directory and worker ID, so they keep their
   file cache. For on-demand pools on GitHub Actions, publish the new worker image and update the image that `CTD_IMAGE`
   pins in `.github/workflows/ctd-worker.yml`. With the old image, builds on these pools fail.
-. Change the extension version in each project's `.mvn/extensions.xml`.
+. Change the extension version in each project's `.mvn/extensions.xml`. Give every `citrus-test-distribution*` dependency
+  that a project declares the same version, for example `citrus-test-distribution-protocol` for `@LocalOnly`, or
+  `citrus-test-distribution` in a project without the extension. The build uses a declared dependency before the
+  extension's own copy, so a distributed build with an older one fails.
 
 Migrations only go forward. To roll back, stop the coordinator, restore the backup taken before the upgrade, start the
-previous version and roll the workers and build hosts back with it. Restore the cache directory from the same backup.
+previous version and roll the workers and build hosts back with it. For on-demand pools on GitHub Actions, also set
+`CTD_IMAGE` back to the previous digest. Restore the cache directory from the same backup.
 Everything recorded after the backup is lost: results, accounts, API credentials, pools, registration keys and audit
 entries. Workers drained under a service manager that restarts only on failure stay stopped (exit code `0`), so the old version
 does not come back on its own.
@@ -2103,7 +2102,7 @@ See <<tools-test-distribution-registration-keys>> for key rotation and grace per
 |`MISSING_POOL_CAPABILITIES` |Compare the worker's advertised tags with the pool's mandatory capabilities.
 |`INVALID_WORKER_METADATA` |Use at most 128 characters for the worker ID and 255 for the hostname.
 |`ALREADY_REGISTERED` |The same connection attempted to register twice.
-|`POOL_NOT_CONFIRMED` |The worker could not confirm its configured pool. Check the coordinator version and pool ID.
+|`POOL_NOT_CONFIRMED` |The worker could not confirm its configured pool. Check the pool ID.
 |`WORKER_REJECTED` |The worker received a rejection without a specific reason. Check the coordinator logs.
 |===
 
@@ -2677,8 +2676,6 @@ Local tests on the build host keep Surefire's own capture. The trimmed output (f
 * The output of failed tests (first 32 KiB and last 32 KiB per test, at most 1 MiB per partition) is stored compressed in the database table `dist_test_failure_output` and is deleted with the session. This is what the Web UI shows once the blobs are gone. The coordinator trims what a client sends to the same 64 KiB before storing it.
 * All blob uploads stream to disk instead of being buffered in memory. The worker WebSocket accepts frames and messages of up to 2 MiB.
 
-A worker of this version connected to an older coordinator, which does not advertise test output when it registers the worker, sends test results without output and uploads no log blob. Tests then run and report as before, without captured output.
-
 [[tools-test-distribution-annotations]]
 == Placement Annotations
 
@@ -2903,8 +2900,7 @@ Keep these points in mind:
   `CITRUS_DIST_COVERAGE_REQUIRED=true`. The build then also fails if the coverage cannot be written to `destfile`, or if the agent
   uses `append=false` or another `output` and tests run on workers. Modules that run without the JaCoCo agent are not affected.
 * If a build fails because a partition crashed or outputs conflict, no coverage from workers is written.
-* Workers need the capability `citrus.workspace.jacoco.v1`. Upgrade older workers before you measure coverage: they are
-  not given tests of such a build.
+* Workers need the capability `citrus.workspace.jacoco.v1`. Every worker of this release reports it.
 * Coverage data belongs to one build. The coordinator stores it like test logs, at most 64 MiB per partition, and
   deletes it once the build has read it (<<tools-test-distribution-coordinator-storage>>).
 * Data that is recorded without the agent is not collected. This applies to the `quarkus-jacoco` extension and to classes instrumented
@@ -2954,8 +2950,9 @@ See <<tools-test-distribution-upgrade>> for what happens when no worker does.
   Other working directories outside the module map to the workspace root.
 * Without the Maven extension, invalid `fork` or `partitionPolicy` values are reported when the module runs distributed
 rather than at build start.
-* The test JVM uses the test runner and the CTD classes that the build sent. They come before the module's test
-classpath, so a module's own copy of these classes is not used.
+* On a worker, the test runner and the CTD classes that the build sent come before the module's test classpath. The build
+takes these files from its own test JVM. There, a `citrus-test-distribution*` dependency of the project comes before the
+extension's copy. So give such dependencies the version of the extension (<<tools-test-distribution-upgrade-together>>).
 * Tests of a partition that crashed are missing from the Surefire reports; the build fails with the crash diagnostic.
 * A test class the worker cannot find in the partition's classpath fails the partition (`Test class not found`) after
 the partition's other tests have run.
@@ -3026,11 +3023,12 @@ that submit work through the REST API (<<tools-test-distribution-upgrade>>).
 
 |A partition fails with `Failed to download blob <sha256> from coordinator: HTTP 404`.
 |The coordinator no longer has a file that the build sent, for example because its cache directory was emptied. Run the
-build again.
+build again. On hosted workers, only files of the test runner show this text. For other files the partition fails with
+`Hosted partition failed: UnusableBlobException`, and the worker's log has the text.
 
 |A partition fails with `Blob <sha256> failed verification twice after download`.
 |The worker received other content than the build sent, twice in a row. Check the coordinator's disk and any proxy
-between the worker and the coordinator.
+between the worker and the coordinator. Hosted workers show this text as described in the entry above.
 
 |A partition fails with `The test runner reported a result that the coordinator cannot read.`
 |One test result is missing, and it could be a failed test. So the partition fails even when all other tests passed.
@@ -3114,7 +3112,7 @@ partitions have finished, the extra partitions drain normally. Deleting a sessio
 
 === Event batching
 
-When the coordinator advertises batch support, the worker groups events already available from a forked test JVM.
+The worker groups events already available from a forked test JVM.
 It sends the first event immediately. If the input pauses during a burst, the worker waits up to two milliseconds
 for additional events before sending a partial batch. Full batches are sent immediately. The coordinator commits each batch in one JDBC
 transaction, preserving the order of the individual events for reports and live subscribers. A worker reconnecting
@@ -3177,15 +3175,8 @@ Quarkus tests require workers advertising `citrus.workspace.quarkus.v1=true`. Th
 supplied by Quarkus, transfers the generated model and its dependencies, and remaps their paths in the forked
 worker workspace. Quarkus versions with JSON model support can use either JSON or Java serialization on the build host.
 On an on-demand pool, the pinned worker image provides this capability. Pools do not declare it
-(<<tools-test-distribution-on-demand-capabilities>>). To update an existing managed pool, deploy the updated
-coordinator and pin the updated worker image in the trusted workflow. The coordinator learns the image's built-in
-capabilities from the next worker that registers, and new sessions use them.
-To roll back to a worker image without Quarkus support:
-
-. Pause builds that target this pool and let its active sessions finish.
-. Restore the earlier worker image digest in the trusted workflow.
-. Resume builds. The coordinator learns the earlier image's built-in capabilities from its next registered worker.
-  Until then, it still holds the values of the image you replaced.
+(<<tools-test-distribution-on-demand-capabilities>>). Every worker image that this release accepts
+has it (<<tools-test-distribution-upgrade>>).
 
 Custom Quarkus class output directories still need to be supported by the Quarkus test launcher, including
 `TEST_TO_MAIN_MAPPINGS` where applicable.
