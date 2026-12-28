@@ -25,8 +25,13 @@ public record SessionDetailResponse(
         List<TestExecutionRecord> tests,
         List<WorkspaceChange> workspaceChanges,
         ManagedSessionReceipt placement,
-        Long firstSubmittedAt
+        Long firstSubmittedAt,
+        List<ShardPartition> otherShardPartitions
 ) {
+
+    public SessionDetailResponse {
+        otherShardPartitions = otherShardPartitions == null ? List.of() : List.copyOf(otherShardPartitions);
+    }
 
     public SessionDetailResponse(BuildSessionRecord session, List<String> changedFiles,
                                  List<PartitionRecord> partitions, List<TestExecutionRecord> tests,
@@ -36,7 +41,7 @@ public record SessionDetailResponse(
 
     public SessionDetailResponse(BuildSessionRecord session, List<String> changedFiles, List<PartitionRecord> partitions,
                                  List<TestExecutionRecord> tests, List<WorkspaceChange> workspaceChanges, ManagedSessionReceipt placement) {
-        this(session, changedFiles, partitions, tests, workspaceChanges, placement, null);
+        this(session, changedFiles, partitions, tests, workspaceChanges, placement, null, List.of());
     }
 
     public SessionDetailResponse(BuildSessionRecord session, List<String> changedFiles, List<PartitionRecord> partitions,

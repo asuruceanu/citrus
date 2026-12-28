@@ -1054,7 +1054,8 @@ public final class SessionCoordinator {
             List<WorkspaceChange> changes = store.findWorkspaceChanges(sessionId);
             return new SessionDetailResponse(session, changes.stream().map(WorkspaceChange::path).toList(),
                     store.listPartitions(sessionId), store.listTestExecutions(sessionId), changes,
-                    provisioning.receipt(sessionId), store.firstSubmittedAt(sessionId));
+                    provisioning.receipt(sessionId), store.firstSubmittedAt(sessionId),
+                    session.runGroup() == null ? List.of() : store.listOtherShardPartitions(session.runGroup(), sessionId));
         });
     }
 
@@ -2795,6 +2796,7 @@ public final class SessionCoordinator {
             long now = now();
             pr.lastProgressAt = now;
             pr.assignmentOrigin = matchingWorker.origin;
+            pr.assignmentSlot = matchingWorker.overflowSlot ? 2 : 1;
             var assignment = pr.buildRecord(
                     matchingWorker.workerId,
                     PartitionState.ASSIGNED,
@@ -3539,6 +3541,8 @@ public final class SessionCoordinator {
         /** Worker that received the most recent attempt. */
         private String lastAssignedWorkerId;
         private String assignmentOrigin;
+        /** Execution slot of the worker that received the most recent attempt: 1 or 2; {@code null} when unknown. */
+        private Integer assignmentSlot;
         /** Workers that received an attempt before the current one. */
         private final Set<String> earlierAttemptWorkerIds = new HashSet<>();
 
@@ -3547,6 +3551,7 @@ public final class SessionCoordinator {
             this.isolated = record.workUnits().stream().anyMatch(WorkUnitSpec::isolated);
             this.inputPreparation = record.inputPreparation();
             this.assignmentOrigin = record.workerOrigin();
+            this.assignmentSlot = record.workerSlot();
             this.moduleName = record.moduleName();
             this.classpathArtifacts = request.classpathArtifacts() == null ? List.of() : List.copyOf(request.classpathArtifacts());
             this.systemProperties = request.systemProperties() == null ? Map.of() : Map.copyOf(request.systemProperties());
@@ -3605,7 +3610,8 @@ public final class SessionCoordinator {
                     inputPaths,
                     outputPaths,
                     producedOutputs,
-                    errorMessage, inputPreparation, workerId == null ? null : assignmentOrigin, timing
+                    errorMessage, inputPreparation, workerId == null ? null : assignmentOrigin, timing,
+                    workerId == null ? null : assignmentSlot
             );
         }
     }

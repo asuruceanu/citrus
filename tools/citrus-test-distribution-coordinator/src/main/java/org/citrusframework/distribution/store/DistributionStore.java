@@ -34,6 +34,7 @@ import org.citrusframework.distribution.model.CoordinatorEvent;
 import org.citrusframework.distribution.model.FailureOutput;
 import org.citrusframework.distribution.model.PartitionRecord;
 import org.citrusframework.distribution.model.SessionStatus;
+import org.citrusframework.distribution.model.ShardPartition;
 import org.citrusframework.distribution.model.SessionSummary;
 import org.citrusframework.distribution.model.SubmitWorkRequest;
 import org.citrusframework.distribution.model.SubmitWorkResponse;
@@ -214,6 +215,9 @@ public interface DistributionStore extends AutoCloseable {
     void savePartition(PartitionRecord partition);
 
     List<PartitionRecord> listPartitions(String sessionId);
+
+    /** The started partitions of all other sessions in a run group, by start time. */
+    List<ShardPartition> listOtherShardPartitions(String runGroup, String sessionId);
 
     /** Duration of the latest successful grouped session for the same project and shard label. */
     OptionalLong recentShardWallMs(String historyScope, String projectName);
