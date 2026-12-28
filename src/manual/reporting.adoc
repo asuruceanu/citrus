@@ -357,6 +357,9 @@ The report holds one entry per test with the following properties.
 
 * `name` - the name of the test.
 * `result` - the test result. A failed test adds `failedAction` with the `name` and the `path` of the first test action on the actual failure path. A nested failure absorbed by a container that ultimately succeeds is not selected.
+It also adds `failureType` with the class name of the exception and `failureStack` with its stack trace, including causes and suppressed exceptions. A stack trace of more than 64 KB is shortened in the middle.
+A test with parameters adds `parameters`, a list with the `name` and the `value` of each parameter. A value of more than 1024 characters is shortened.
+Secrets in `failureStack` and `parameters` are masked in the same way as in the log output.
 * `integrations` and `containers` - the integrations and the containers that the test started. Each section is present only when the test started at least one of them.
 * `beforeTest`, `actions`, `finally` and `afterTest` - the executed test actions. `actions` is always present, including when it is empty. The `beforeTest`, `finally` and `afterTest` sections are present only when they hold actions.
 
@@ -391,6 +394,14 @@ The report holds one entry per test with the following properties.
 ----
 
 The example shows the `outputFile` path relative to the project directory; a real report holds the absolute path.
+
+A container holds its nested test actions in `actions`. A loop such as `iterate`, `repeat` or `repeat-on-error` holds one
+entry per iteration in `iterations` instead, and each iteration lists only the test actions that it has executed. An
+iteration that stops at a failed test action ends with this action. The numbers in the `path` of the nested test actions
+continue across the iterations.
+
+A template holds the test actions that it has executed in `actions`, too. When one of them fails, `failedAction` names this
+test action and not the template.
 
 A failed `receive` action adds three optional properties wherever it appears in the flow, including nested actions and iterations:
 

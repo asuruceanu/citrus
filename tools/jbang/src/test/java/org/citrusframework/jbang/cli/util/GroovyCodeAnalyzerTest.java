@@ -25,19 +25,19 @@ import org.citrusframework.spi.Resources;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import static org.citrusframework.jbang.cli.CitrusJBangMain.Settings.CAMEL_VERSION_DEFAULT;
 import static org.citrusframework.jbang.cli.util.ClientDependencyAssertions.ARTEMIS_CLIENT;
 import static org.citrusframework.jbang.cli.util.ClientDependencyAssertions.IBM_MQ_CLIENT;
 import static org.citrusframework.jbang.cli.util.ClientDependencyAssertions.MANAGED_VERSION;
+import static org.citrusframework.jbang.cli.util.ClientDependencyAssertions.POSTGRESQL_DRIVER;
 import static org.citrusframework.jbang.cli.util.ClientDependencyAssertions.assertNoClientDependency;
 import static org.citrusframework.jbang.cli.util.ClientDependencyAssertions.assertSingleClientDependency;
-import static org.citrusframework.jbang.cli.CitrusJBangMain.Settings.getCamelVersion;
 
 public class GroovyCodeAnalyzerTest {
 
     @Test
     public void shouldAnalyzeCode() throws IOException {
         GroovyCodeAnalyzer analyzer = new GroovyCodeAnalyzer();
-        String camelVersion = getCamelVersion();
         CodeAnalyzer.ScanResult scanResult = analyzer.scan(Resources.create("sample.citrus.it.groovy"));
 
         Assertions.assertEquals("sample.citrus.it.groovy", scanResult.name());
@@ -55,9 +55,9 @@ public class GroovyCodeAnalyzerTest {
         Assertions.assertEquals(4, scanResult.dependencies().length);
         String[] foundDeps = Arrays.stream(scanResult.dependencies()).sorted().toArray(String[]::new);
         Assertions.assertEquals("org.apache.camel:camel-aws2-s3:${camel.version}", foundDeps[0]);
-        Assertions.assertEquals("org.apache.camel:camel-paho-mqtt5:" + camelVersion, foundDeps[1]);
-        Assertions.assertEquals("org.apache.camel:camel-test-infra-aws-v2:" + camelVersion, foundDeps[2]);
-        Assertions.assertEquals("org.apache.camel:camel-test-infra-kafka:" + camelVersion, foundDeps[3]);
+        Assertions.assertEquals("org.apache.camel:camel-paho-mqtt5:" + CAMEL_VERSION_DEFAULT, foundDeps[1]);
+        Assertions.assertEquals("org.apache.camel:camel-test-infra-aws-v2:" + CAMEL_VERSION_DEFAULT, foundDeps[2]);
+        Assertions.assertEquals("org.apache.camel:camel-test-infra-kafka:" + CAMEL_VERSION_DEFAULT, foundDeps[3]);
 
         Assertions.assertEquals(8, scanResult.actions().length);
         String[] foundActions = Arrays.stream(scanResult.actions()).sorted().toArray(String[]::new);
@@ -202,5 +202,38 @@ public class GroovyCodeAnalyzerTest {
         Set<String> dependencies = analyzer.scanDependencies(code);
         assertSingleClientDependency(dependencies, ARTEMIS_CLIENT, MANAGED_VERSION);
         assertSingleClientDependency(dependencies, IBM_MQ_CLIENT, MANAGED_VERSION);
+    }
+
+    @Test
+    public void shouldAddDriverOfPostgreSQLContainer() {
+        GroovyCodeAnalyzer analyzer = new GroovyCodeAnalyzer();
+
+        String code = """
+                actions {
+                    $(testcontainers()
+                        .postgreSQL()
+                        .start()
+                        .initScript("CREATE TABLE orders (id INTEGER);"))
+                }
+                """;
+
+        assertSingleClientDependency(analyzer.scanDependencies(code), POSTGRESQL_DRIVER, MANAGED_VERSION);
+        assertSingleClientDependency(analyzer.scanDependencies("// deps: org.postgresql:postgresql:42.7.1\n" + code), POSTGRESQL_DRIVER, "42\\.7\\.1");
+    }
+
+    @Test
+    public void shouldNotAddDriverWithoutPostgreSQLContainer() {
+        GroovyCodeAnalyzer analyzer = new GroovyCodeAnalyzer();
+
+        String code = """
+                actions {
+                    $(testcontainers()
+                        .container()
+                        .start()
+                        .image("postgresql:17"))
+                }
+                """;
+
+        Assertions.assertTrue(analyzer.scanDependencies(code).isEmpty());
     }
 }

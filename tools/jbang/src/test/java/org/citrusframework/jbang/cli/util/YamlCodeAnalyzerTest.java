@@ -27,20 +27,20 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import static org.citrusframework.jbang.cli.CitrusJBangMain.Settings.CAMEL_VERSION_DEFAULT;
 import static org.citrusframework.jbang.cli.util.ClientDependencyAssertions.ACTIVEMQ_CLIENT;
 import static org.citrusframework.jbang.cli.util.ClientDependencyAssertions.ARTEMIS_CLIENT;
 import static org.citrusframework.jbang.cli.util.ClientDependencyAssertions.IBM_MQ_CLIENT;
 import static org.citrusframework.jbang.cli.util.ClientDependencyAssertions.MANAGED_VERSION;
+import static org.citrusframework.jbang.cli.util.ClientDependencyAssertions.POSTGRESQL_DRIVER;
 import static org.citrusframework.jbang.cli.util.ClientDependencyAssertions.assertNoClientDependency;
 import static org.citrusframework.jbang.cli.util.ClientDependencyAssertions.assertSingleClientDependency;
-import static org.citrusframework.jbang.cli.CitrusJBangMain.Settings.getCamelVersion;
 
 public class YamlCodeAnalyzerTest {
 
     @Test
     public void shouldAnalyzeCode() throws IOException {
         YamlCodeAnalyzer analyzer = new YamlCodeAnalyzer();
-        String camelVersion = getCamelVersion();
         CodeAnalyzer.ScanResult scanResult = analyzer.scan(Resources.create("sample.citrus.it.yaml"));
 
         Assertions.assertEquals("sample.citrus.it.yaml", scanResult.name());
@@ -58,9 +58,9 @@ public class YamlCodeAnalyzerTest {
         Assertions.assertEquals(4, scanResult.dependencies().length);
         String[] foundDeps = Arrays.stream(scanResult.dependencies()).sorted().toArray(String[]::new);
         Assertions.assertEquals("org.apache.camel:camel-aws2-s3:${camel.version}", foundDeps[0]);
-        Assertions.assertEquals("org.apache.camel:camel-paho-mqtt5:" + camelVersion, foundDeps[1]);
-        Assertions.assertEquals("org.apache.camel:camel-test-infra-aws-v2:" + camelVersion, foundDeps[2]);
-        Assertions.assertEquals("org.apache.camel:camel-test-infra-kafka:" + camelVersion, foundDeps[3]);
+        Assertions.assertEquals("org.apache.camel:camel-paho-mqtt5:" + CAMEL_VERSION_DEFAULT, foundDeps[1]);
+        Assertions.assertEquals("org.apache.camel:camel-test-infra-aws-v2:" + CAMEL_VERSION_DEFAULT, foundDeps[2]);
+        Assertions.assertEquals("org.apache.camel:camel-test-infra-kafka:" + CAMEL_VERSION_DEFAULT, foundDeps[3]);
 
         Assertions.assertEquals(8, scanResult.actions().length);
         String[] foundActions = Arrays.stream(scanResult.actions()).sorted().toArray(String[]::new);
@@ -507,5 +507,40 @@ public class YamlCodeAnalyzerTest {
                 """;
 
         assertSingleClientDependency(analyzer.scanDependencies(code), ARTEMIS_CLIENT, MANAGED_VERSION);
+    }
+
+    @Test
+    public void shouldAddDriverOfPostgreSQLContainer() {
+        YamlCodeAnalyzer analyzer = new YamlCodeAnalyzer();
+
+        String code = """
+                name: orders-sql-test
+                actions:
+                  - testcontainers:
+                      start:
+                        postgresql:
+                          database: "orders"
+                          initScript:
+                            file: "init.sql"
+                """;
+
+        assertSingleClientDependency(analyzer.scanDependencies(code), POSTGRESQL_DRIVER, MANAGED_VERSION);
+        assertSingleClientDependency(analyzer.scanDependencies("# deps: org.postgresql:postgresql:42.7.1\n" + code), POSTGRESQL_DRIVER, "42\\.7\\.1");
+    }
+
+    @Test
+    public void shouldNotAddDriverWithoutPostgreSQLContainer() {
+        YamlCodeAnalyzer analyzer = new YamlCodeAnalyzer();
+
+        String code = """
+                actions:
+                  - testcontainers:
+                      start:
+                        # postgresql:
+                        container:
+                          image: postgresql:17
+                """;
+
+        Assertions.assertTrue(analyzer.scanDependencies(code).isEmpty());
     }
 }

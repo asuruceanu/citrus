@@ -162,6 +162,9 @@
     <mockito.agent.jar>${settings.localRepository}/org/mockito/mockito-core/${mockito.version}/mockito-core-${mockito.version}.jar</mockito.agent.jar>
     <test.jvm.args>"-javaagent:${mockito.agent.jar}" -Xshare:off</test.jvm.args>
 
+    <!-- Prevents "Could not find or load main class @{argLine}" when JaCoCo is disabled or absent -->
+    <argLine/>
+
     <!--
       gitflow-incremental-builder (registered in .mvn/extensions.xml) is off
       unless the `gib` profile activates it. Kept here rather than only in the
@@ -1777,6 +1780,7 @@
                 <goal>verify</goal>
               </goals>
               <configuration>
+                <argLine>@{argLine} -Duser.language=en -Duser.country=US</argLine>
                 <failIfNoTests>false</failIfNoTests>
                 <skipTests>${skip.integration.tests}</skipTests>
               </configuration>

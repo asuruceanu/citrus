@@ -76,6 +76,36 @@ public class DocTest extends CommandTest {
     }
 
     @Test
+    public void shouldShowStringDefaultValue() throws Exception {
+        Assertions.assertEquals("dd.MM.yyyy", getProperty("validationMatcher:isWeekday", "dateFormat").get("defaultValue").stringValue());
+    }
+
+    @Test
+    public void shouldShowNumberDefaultValue() throws Exception {
+        Assertions.assertEquals("5000", getProperty("endpoint:http-client", "timeout").get("defaultValue").stringValue());
+    }
+
+    @Test
+    public void shouldShowBooleanDefaultValue() throws Exception {
+        Assertions.assertEquals("true", getProperty("endpoint:graphql-client", "strict").get("defaultValue").stringValue());
+    }
+
+    @Test
+    public void shouldNotShowDefaultValueWhenCatalogDefinesNone() throws Exception {
+        Assertions.assertFalse(getProperty("endpoint:http-client", "requestUrl").has("defaultValue"));
+    }
+
+    private JsonNode getProperty(String component, String property) throws Exception {
+        CitrusJBangMain main = createCitrusJBangMain();
+        main.execute("doc", "--json", component);
+
+        return JsonSupport.json().readTree(printer.getOutput()).get("properties").valueStream()
+                .filter(node -> property.equals(node.get("name").stringValue()))
+                .findFirst()
+                .orElseThrow();
+    }
+
+    @Test
     public void shouldOutputJson() {
         CitrusJBangMain main = createCitrusJBangMain();
         main.execute("doc", "--json", "print");
@@ -83,6 +113,35 @@ public class DocTest extends CommandTest {
         Assertions.assertTrue(printer.getOutput().contains("\"kind\""));
         Assertions.assertTrue(printer.getOutput().contains("\"name\""));
         Assertions.assertTrue(printer.getOutput().contains("\"properties\""));
+    }
+
+    @Test
+    public void shouldShowFunctionSyntaxAndExample() {
+        CitrusJBangMain main = createCitrusJBangMain();
+        main.execute("doc", "function:changeDate");
+
+        Assertions.assertTrue(printer.getOutput().contains("Syntax: citrus:changeDate(value, offset, dateFormat)"));
+        Assertions.assertTrue(printer.getOutput().contains("Example: citrus:changeDate('01.01.2025', '+1d', 'dd.MM.yyyy')"));
+    }
+
+    @Test
+    public void shouldShowValidationMatcherSyntaxAndExampleAsJson() {
+        CitrusJBangMain main = createCitrusJBangMain();
+        main.execute("doc", "--json", "validationMatcher:isWeekday");
+
+        JsonNode result = JsonSupport.json().readTree(printer.getOutput());
+        Assertions.assertEquals("@isWeekday(weekday)@ or @isWeekday(weekday('dateFormat'))@", result.path("syntax").asString());
+        Assertions.assertEquals("@isWeekday(MONDAY('dd.MM.yyyy'))@", result.path("example").asString());
+    }
+
+    @Test
+    public void shouldNotShowSyntaxForAction() {
+        CitrusJBangMain main = createCitrusJBangMain();
+        main.execute("doc", "--json", "print");
+
+        JsonNode result = JsonSupport.json().readTree(printer.getOutput());
+        Assertions.assertFalse(result.has("syntax"));
+        Assertions.assertFalse(result.has("example"));
     }
 
     @Test
