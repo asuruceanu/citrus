@@ -37,8 +37,12 @@ import org.citrusframework.distribution.scheduler.CapabilityMatcher;
  */
 final class PoolDemandCalculator {
 
-    /** @param reported built-ins of the pool's newest worker, or null if none is known */
-    record Pool(AgentPoolRecord pool, Map<String, String> reported, int runningPartitions, List<Worker> workers) {}
+    /**
+     * @param reported          built-ins of the pool's newest worker, or null if none is known
+     * @param newestIsConnected whether one of {@code workers} has these built-ins, so they are not from before an upgrade
+     */
+    record Pool(AgentPoolRecord pool, Map<String, String> reported, boolean newestIsConnected, int runningPartitions,
+                List<Worker> workers) {}
 
     /** A connected worker that is not draining. {@code accepts} is the check that assigns work. */
     record Worker(String id, boolean busy, boolean runsIsolated, int freeSlots, Predicate<Map<String, String>> accepts) {}
@@ -80,6 +84,7 @@ final class PoolDemandCalculator {
     private static final class Tally {
         private final AgentPoolRecord pool;
         private final Map<String, String> reported;
+        private final boolean newestIsConnected;
         private final int running;
         private final List<Slots> workers;
         private final int slotsPerWorker;
@@ -92,6 +97,7 @@ final class PoolDemandCalculator {
         private Tally(Pool source) {
             pool = source.pool();
             reported = source.reported();
+            newestIsConnected = source.newestIsConnected();
             running = source.runningPartitions();
             // Busy workers first: their free slots need no additional worker.
             workers = source.workers().stream().sorted(Comparator.comparing(worker -> !worker.busy())).map(worker -> new Slots(this, worker)).toList();
@@ -104,12 +110,12 @@ final class PoolDemandCalculator {
         }
 
         /**
-         * Whether a new worker, assumed to be like the newest one, could run the work. Without a connected worker the
-         * newest one may be from before an upgrade, so it does not rule out a runner contract.
+         * Whether a new worker, assumed to be like the newest one, could run the work. Once the newest one has left,
+         * it may be from before an upgrade, so it does not rule out a runner contract.
          */
         private boolean canGrowFor(Map<String, String> requirements) {
             return reported == null || CapabilityMatcher.matches(CapabilityMatcher.builtIns(
-                    workers.isEmpty() ? CapabilityMatcher.withoutRunnerContract(requirements) : requirements), reported);
+                    newestIsConnected ? requirements : CapabilityMatcher.withoutRunnerContract(requirements)), reported);
         }
 
         private boolean hasRoomFor(boolean isolated) {

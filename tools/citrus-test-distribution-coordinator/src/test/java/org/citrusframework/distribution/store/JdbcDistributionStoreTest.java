@@ -660,6 +660,31 @@ class JdbcDistributionStoreTest {
     }
 
     @Test
+    void aDepartedWorkerDoesNotRuleOutTheRunnerContractWhileAnotherWorkerIsConnected() throws Exception {
+        try (var store = onDemandStore("older-java", "departed", "build")) {
+            var reservations = store.workerReservations();
+            assertThat(registerObserved(store, "older-java",
+                    Map.of("os", "linux", "jdk", "17", RunnerContract.capability(1), "true"), 3)).isNotNull();
+            assertThat(registerObserved(store, "departed", Map.of("os", "linux", "jdk", "21"), 4)).isNotNull();
+            // While it is connected, it is the only worker with Java 21, and it lacks the contract.
+            assertThatThrownBy(() -> reservations.placement("build").requireCapabilities(List.of(NEEDS_RUNNER)))
+                    .hasMessage(RunnerContract.mismatch(1, List.of()));
+            assertThat(reservations.requestRelease("r-departed", 5)).isTrue();
+
+            acceptWork(store, "build", NEEDS_RUNNER);
+
+            assertThat(reservations.demand(reservations.placement("build"), 6)).singleElement()
+                    .satisfies(demand -> assertThat(demand.count()).isEqualTo(1));
+            assertThat(reservations.placement("build").closed()).isFalse();
+            // Every other capability of the workers counts as before.
+            var newerJava = new java.util.HashMap<>(NEEDS_RUNNER);
+            newerJava.put("jdk", "25");
+            assertThatThrownBy(() -> reservations.placement("build").requireCapabilities(List.of(newerJava)))
+                    .hasMessage("UNSATISFIABLE_POOL_CAPABILITIES: pool revision 1 cannot satisfy jdk=25 (advertises 21)");
+        }
+    }
+
+    @Test
     void aConnectedWorkerWithoutTheRunnerContractRefusesTheWork() throws Exception {
         try (var store = onDemandStore("before", "after")) {
             assertThat(registerObserved(store, "before", Map.of("os", "linux", "jdk", "21", RunnerContract.capability(2), "true"), 3))

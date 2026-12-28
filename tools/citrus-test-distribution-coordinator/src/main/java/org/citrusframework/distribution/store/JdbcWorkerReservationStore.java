@@ -114,8 +114,8 @@ public final class JdbcWorkerReservationStore {
      * revision, which differ while a rolling update of the worker image is in progress. Work is accepted when one of
      * these runtimes can run it. Until a worker reports, built-in requirements are compared with the built-ins the
      * revision declares (revisions saved before workers reported them), or skipped when it declares none. The contract
-     * of the build's test runner is compared only while a worker is connected: the remembered one may be from before an
-     * upgrade.
+     * of the build's test runner is compared only with connected workers: the most recently registered one may have left,
+     * and be from before an upgrade.
      */
     public record Placement(String sessionId, String launcherId, long leaseUntil, boolean closed,
                             Configuration config, ManagedSessionReceipt receipt, Map<String, String> observedCapabilities,
@@ -127,8 +127,17 @@ public final class JdbcWorkerReservationStore {
 
         /** Whether this revision can run work with these requirements, as far as is known before a worker starts. */
         public boolean satisfies(Map<String, String> requirements) {
-            return CapabilityMatcher.matchesManagedRuntimes(connectedBuiltIns.isEmpty()
-                    ? CapabilityMatcher.withoutRunnerContract(requirements) : requirements, config.capabilities(), observedRuntimes());
+            if (!connectedBuiltIns.isEmpty()) {
+                if (CapabilityMatcher.matchesManagedRuntimes(requirements, config.capabilities(), connectedBuiltIns)) {
+                    return true;
+                }
+                if (observedCapabilities.isEmpty() || connectedBuiltIns.contains(observedCapabilities)) {
+                    return false;
+                }
+            }
+            // No worker with these built-ins is connected, so they say nothing about the contracts of the next one.
+            return CapabilityMatcher.matchesManaged(CapabilityMatcher.withoutRunnerContract(requirements), config.capabilities(),
+                    latestBuiltIns());
         }
 
         /** Why workers that could run the work otherwise cannot start its test runner; null if that is not the reason. */
@@ -138,7 +147,8 @@ public final class JdbcWorkerReservationStore {
             if (required.isEmpty() || satisfies(requirements) || !satisfies(others)) {
                 return null;
             }
-            return RunnerContract.mismatch(required.last(), observedRuntimes().stream()
+            // Only a connected worker can be the reason, see satisfies.
+            return RunnerContract.mismatch(required.last(), connectedBuiltIns.stream()
                     .filter(runtime -> CapabilityMatcher.matchesManaged(others, config.capabilities(), runtime))
                     .flatMap(runtime -> RunnerContract.supportedBy(runtime).stream()).toList());
         }
@@ -176,23 +186,9 @@ public final class JdbcWorkerReservationStore {
         }
 
         /**
-         * The runtimes to compare built-ins with: the most recently registered worker and every connected one, else
-         * the built-ins a revision saved before the upgrade declares, so it schedules exactly as before; {@code null}
-         * (skip built-ins) when there are none of these.
+         * What the most recently registered worker reported, else the built-ins a revision saved before the upgrade
+         * declares, so it schedules exactly as before; {@code null} (skip built-ins) when there are none of these.
          */
-        private List<Map<String, String>> observedRuntimes() {
-            var runtimes = new LinkedHashSet<Map<String, String>>();
-            if (!observedCapabilities.isEmpty()) {
-                runtimes.add(observedCapabilities);
-            }
-            runtimes.addAll(connectedBuiltIns);
-            if (!runtimes.isEmpty()) {
-                return List.copyOf(runtimes);
-            }
-            var declared = latestBuiltIns();
-            return declared == null ? null : List.of(declared);
-        }
-
         private Map<String, String> latestBuiltIns() {
             if (!observedCapabilities.isEmpty()) {
                 return observedCapabilities;

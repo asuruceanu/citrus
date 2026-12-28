@@ -1427,6 +1427,8 @@ public final class SessionCoordinator {
     private PoolDemandCalculator.Pool demandInput(AgentPoolRecord pool,
             Collection<List<WorkerConnection>> connectedWorkers, long now) {
         int running = 0;
+        var reported = reportedByPool.get(pool.poolId());
+        boolean newestIsConnected = false;
         List<PoolDemandCalculator.Worker> available = new ArrayList<>();
         for (var connections : connectedWorkers) {
             if (!displayedWorker(connections).inPool(pool.poolId())) {
@@ -1434,13 +1436,15 @@ public final class SessionCoordinator {
             }
             running += (int) connections.stream().filter(conn -> conn.activePartitionId != null).count();
             if (connections.stream().noneMatch(conn -> conn.state == WorkerState.DRAINING)) {
+                newestIsConnected |= connections.stream()
+                        .anyMatch(conn -> CapabilityMatcher.builtIns(conn.capabilities).equals(reported));
                 available.add(new PoolDemandCalculator.Worker(connections.getFirst().workerId,
                         connections.stream().anyMatch(SessionCoordinator::slotOccupied), !allowsIsolatedWork(connections),
                         freeSlots(connections, now),
                         requirements -> connections.stream().anyMatch(conn -> eligible(conn, requirements, now))));
             }
         }
-        return new PoolDemandCalculator.Pool(pool, reportedByPool.get(pool.poolId()), running, available);
+        return new PoolDemandCalculator.Pool(pool, reported, newestIsConnected, running, available);
     }
 
     /** IDs of workers that could take other work now, but not the batches of this loan. */

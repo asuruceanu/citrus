@@ -1495,6 +1495,19 @@ class SessionCoordinatorTest {
         assertThat(poolDemand(pool).wantedWorkers()).isEqualTo(1);
     }
 
+    @Test
+    void aPoolDoesNotGrowWhileItsNewestWorkerIsConnectedAndLacksTheRunnerContract() {
+        useControlledClock(false);
+        var pool = scalingPool("A", 1, 0, 20);
+        demand(newSession(1), "work", Map.of("jdk", "21", RunnerContract.capability(1), "true"));
+
+        joinPool("old", pool, Map.of("jdk", "21"));
+        assertThat(poolDemand(pool).waitingPartitions()).isZero();
+
+        coordinator.handleWorkerDisconnect("old");
+        assertThat(poolDemand(pool).wantedWorkers()).isEqualTo(1);
+    }
+
     /** Work as a coordinator from before builds sent their runner stored it. */
     private void saveWorkWithoutRunner(String session, String submission, PartitionState state) {
         boolean started = state != PartitionState.PENDING;
