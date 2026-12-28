@@ -278,7 +278,7 @@ class ForkedPartitionRunnerTest {
                 }
             };
             PartitionAssignPayload pending = new PartitionAssignPayload(late.partitionId(), late.sessionId(),
-                    late.attempt(), delayedClasspath, late.systemProperties(), late.workUnits(), List.of(), List.of(), false, "", null,
+                    late.attempt(), delayedClasspath, late.systemProperties(), late.workUnits(), List.of(), List.of(), "", null,
                     late.runner());
             ForkedPartitionRunner lateRunner = new ForkedPartitionRunner(lateConfig);
             CompletableFuture<PartitionExecutionResult> preparing =
@@ -632,7 +632,7 @@ class ForkedPartitionRunnerTest {
                     unit(WorkingDirectoryFixture.class, "runInTargetDirectory"));
             PartitionAssignPayload inTarget = new PartitionAssignPayload(base.partitionId(), base.sessionId(), base.attempt(),
                     base.classpathArtifacts(), base.systemProperties(), base.workUnits(), base.inputArtifacts(),
-                    base.outputPaths(), true, "target", null, base.runner());
+                    base.outputPaths(), "target", null, base.runner());
 
             List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
             PartitionExecutionResult result = execute(new ForkedPartitionRunner(config),
@@ -654,7 +654,7 @@ class ForkedPartitionRunnerTest {
         BlobCacheDirectory cache = new BlobCacheDirectory(config.cacheDir());
         PartitionAssignPayload base = assignment(cache, Map.of(), List.of(), List.of(), unit(PlainFixture.class, "passes"));
         PartitionAssignPayload escaping = new PartitionAssignPayload(base.partitionId(), base.sessionId(), base.attempt(),
-                base.classpathArtifacts(), base.systemProperties(), base.workUnits(), List.of(), List.of(), true, "../outside",
+                base.classpathArtifacts(), base.systemProperties(), base.workUnits(), List.of(), List.of(), "../outside",
                 null, base.runner());
 
         PartitionExecutionResult result = execute(new ForkedPartitionRunner(config),
@@ -1097,7 +1097,7 @@ class ForkedPartitionRunnerTest {
 
     @Test
     void shouldRetryTheCoverageUploadAndReportWhyItFailed() throws Exception {
-        var assignment = new PartitionAssignPayload("partition", "session", 1, List.of(), Map.of(), List.of());
+        var assignment = SuppliedRunner.partition("partition", "session", 1, List.of(), Map.of(), List.of());
         Path data = tempDir.resolve(JacocoAgent.DATA_PATH);
         for (int failures : List.of(1, 3)) {
             Files.createDirectories(data.getParent());
@@ -1407,7 +1407,7 @@ class ForkedPartitionRunnerTest {
         try (StubCoordinator coordinator = new StubCoordinator(201)) {
             DistributionWorkerConfig config = workerConfig(tempDir.resolve("worker-cache"), coordinator.url());
             var runner = SuppliedRunner.create().bundle();
-            var partition = new PartitionAssignPayload("p", "s1", 1, runner.libraries(), Map.of(), List.of());
+            var partition = SuppliedRunner.partition("p", "s1", 1, runner.libraries(), Map.of(), List.of());
             Map<String, Object> message = new LinkedHashMap<>(DistributionJson.fromJson(DistributionJson.toJson(
                     SuppliedRunner.assign(partition, new RunnerBundle(2, runner.artifacts(), runner.libraries()))),
                     new TypeReference<Map<String, Object>>() { }));
@@ -1444,7 +1444,7 @@ class ForkedPartitionRunnerTest {
         var runner = SuppliedRunner.sending(tempDir.resolve("runner"), RunnerContract.EVENT + event, RunnerContract.EVENT + event,
                 "RESULT {\"success\":true,\"futureField\":1}");
         var assignment = SuppliedRunner.received(SuppliedRunner.assign(
-                new PartitionAssignPayload("p-later", "s1", 1, List.of(), Map.of(), List.of()),
+                SuppliedRunner.partition("p-later", "s1", 1, List.of(), Map.of(), List.of()),
                 runner.seed(new BlobCacheDirectory(config.cacheDir()))));
         List<TestEventMessage> single = new CopyOnWriteArrayList<>();
         List<TestEventMessage> batched = new CopyOnWriteArrayList<>();
@@ -1464,7 +1464,7 @@ class ForkedPartitionRunnerTest {
         DistributionWorkerConfig config = workerConfig(tempDir.resolve("worker-cache"), "http://127.0.0.1:9");
         var runner = SuppliedRunner.sending(tempDir.resolve("runner"),
                 "EVENT {\"partitionId\":\"p-1\",\"sessionId\":\"s1\",\"attempt\":2,\"status\":\"PASSED\"}", "RESULT {\"success\":true}");
-        var assignment = SuppliedRunner.assign(new PartitionAssignPayload("p-1", "s1", 1, List.of(), Map.of(), List.of()),
+        var assignment = SuppliedRunner.assign(SuppliedRunner.partition("p-1", "s1", 1, List.of(), Map.of(), List.of()),
                 runner.seed(new BlobCacheDirectory(config.cacheDir())));
         List<WorkerTestEventPayload> events = new CopyOnWriteArrayList<>();
 
@@ -1786,7 +1786,7 @@ class ForkedPartitionRunnerTest {
             classpath.add(packaged.ref());
         }
         return new PartitionAssignPayload("p-" + UUID.randomUUID(), "s1", 1, classpath, props, List.of(units),
-                inputs, outputs, !inputs.isEmpty() || !outputs.isEmpty(), "", null, runner.seed(cache));
+                inputs, outputs, "", null, runner.seed(cache));
     }
 
     static WorkUnitSpec unit(Class<?> fixture, String method) {

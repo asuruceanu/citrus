@@ -16,8 +16,10 @@
 
 package org.citrusframework.mvn.distribution;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -42,6 +44,8 @@ import org.citrusframework.distribution.testsupport.PostgresTestDatabase;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.AfterTestExecutionCallback;
+import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -65,6 +69,14 @@ class TwoRunnerVersionsIT {
     private Path trustStore;
     private Path project;
 
+    /** The folder with the log is deleted after the test, so a failed test shows it. */
+    @RegisterExtension
+    final AfterTestExecutionCallback showWorkerLog = context -> {
+        if (context.getExecutionException().isPresent() && Files.exists(workerLog())) {
+            System.out.println("Log of the worker:\n" + Files.readString(workerLog()));
+        }
+    };
+
     /**
      * @param runner    the runner jar of the build, as the coordinator assigned it to the worker
      * @param events    the test events of the build as they arrived at the coordinator
@@ -87,23 +99,32 @@ class TwoRunnerVersionsIT {
         proxy = new RecordingProxy(coordinator.port());
         trustStore = SampleMavenBuild.trustCoordinatorAndPublicCas(directory.resolve("trust.p12"));
         project = SampleMavenBuild.copyProject(directory.resolve("project"));
-        worker = startPackagedWorker();
+        startPackagedWorker();
     }
 
     @AfterEach
     void stopCluster() throws Exception {
         // Closed in reverse order, each one also when closing another fails.
         try (var openCoordinator = coordinator; var openProxy = proxy) {
-            if (worker != null) {
-                worker.destroy();
-                if (!worker.waitFor(30, TimeUnit.SECONDS)) {
-                    worker.descendants().forEach(ProcessHandle::destroyForcibly);
-                    worker.destroyForcibly().waitFor();
-                }
-            }
+            stopWorker();
         } finally {
             AuthenticatedTestCluster.restoreTrust();
         }
+    }
+
+    private void stopWorker() throws InterruptedException {
+        if (worker == null) {
+            return;
+        }
+        try {
+            worker.destroy();
+            worker.waitFor(30, TimeUnit.SECONDS);
+        } finally {
+            // Also when the wait was interrupted: the worker must not outlive the test.
+            worker.descendants().forEach(ProcessHandle::destroyForcibly);
+            worker.destroyForcibly();
+        }
+        worker.waitFor();
     }
 
     @Test
@@ -199,10 +220,23 @@ class TwoRunnerVersionsIT {
         return texts.map(text -> DistributionJson.fromJson(text, WorkerWsMessage.class));
     }
 
-    private Process startPackagedWorker() throws Exception {
+    /** An old package would test old code, or fail in a way that says nothing about the cause. */
+    private static void requireCurrentPackage() throws IOException {
         assertThat(WORKER_JAR).as("the packaged worker; build this module with -am").exists();
+        Path packaged = WORKER_JAR.resolveSibling("lib").resolve(WORKER_JAR.getFileName());
+        FileTime packagedAt = Files.getLastModifiedTime(packaged);
+        try (Stream<Path> files = Files.walk(WORKER_JAR.resolveSibling("classes"))) {
+            for (Path file : files.filter(Files::isRegularFile).toList()) {
+                assertThat(Files.getLastModifiedTime(file)).as("%s is older than %s. Package the worker again: build this "
+                        + "module with -am", packaged, file).isLessThanOrEqualTo(packagedAt);
+            }
+        }
+    }
+
+    private void startPackagedWorker() throws Exception {
+        requireCurrentPackage();
         var pool = AuthenticatedTestCluster.pool(coordinator);
-        Path log = directory.resolve("worker.log");
+        Path log = workerLog();
         var builder = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "-Djavax.net.ssl.trustStore=" + trustStore, "-Djavax.net.ssl.trustStorePassword=changeit",
                 "-jar", WORKER_JAR.toString(), "--worker-id=" + WORKER_ID, "--cache-dir=" + directory.resolve("worker-cache"))
@@ -212,15 +246,18 @@ class TwoRunnerVersionsIT {
         builder.environment().put("CITRUS_DIST_WORKER_POOL", pool.pool().poolId());
         builder.environment().put("CITRUS_DIST_WORKER_REGISTRATION_KEY_ID", pool.generatedKey().metadata().keyId());
         builder.environment().put("CITRUS_DIST_WORKER_REGISTRATION_KEY", pool.generatedKey().secretKey());
-        Process process = builder.start();
+        // Kept at once, so that it is also stopped when it does not register.
+        worker = builder.start();
         long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(1);
         while (coordinator.store().listWorkers().stream().map(WorkerRecord::workerId).noneMatch(WORKER_ID::equals)) {
-            if (!process.isAlive() || System.nanoTime() > deadline) {
-                process.destroyForcibly();
+            if (!worker.isAlive() || System.nanoTime() > deadline) {
                 throw new AssertionError("The worker did not register:\n" + Files.readString(log));
             }
             Thread.sleep(50);
         }
-        return process;
+    }
+
+    private Path workerLog() {
+        return directory.resolve("worker.log");
     }
 }

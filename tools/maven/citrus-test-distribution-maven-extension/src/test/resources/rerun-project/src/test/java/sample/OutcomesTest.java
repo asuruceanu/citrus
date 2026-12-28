@@ -16,6 +16,8 @@
 
 package sample;
 
+import java.nio.file.Path;
+
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
@@ -26,7 +28,8 @@ class OutcomesTest {
     @Test
     void passes() throws Exception {
         Class<?> runner = Class.forName("org.citrusframework.distribution.runner.TestRunnerMain");
-        System.out.println("Test runner: " + runner.getProtectionDomain().getCodeSource().getLocation().getPath());
+        System.out.println("Test runner: "
+                + Path.of(runner.getProtectionDomain().getCodeSource().getLocation().toURI()));
         System.out.println("Parent process: " + ProcessHandle.current().parent().orElseThrow().pid());
     }
 

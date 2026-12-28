@@ -46,7 +46,6 @@ import org.citrusframework.distribution.model.PartitionCompletedPayload;
 import org.citrusframework.distribution.model.PartitionRecord;
 import org.citrusframework.distribution.model.PartitionState;
 import org.citrusframework.distribution.model.SessionStatus;
-import org.citrusframework.distribution.model.SubmitWorkRequest;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
 import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.model.WorkerRecord;
@@ -553,7 +552,7 @@ class CoordinatorPoolExhaustionTest {
             throws Exception {
         ArtifactRef artifact = AuthenticatedTestCluster.artifact(128);
         assertThat(postJson(server.baseUrl() + "/api/v1/sessions/" + session.sessionId() + "/work",
-                withRunner(new SubmitWorkRequest("sub-1", "citrus-http", List.of(artifact), Map.of(), List.of(unit), 1, 0)))
+                withRunner(TestWork.submission("sub-1", "citrus-http", List.of(artifact), Map.of(), List.of(unit), 1, 0)))
                 .statusCode()).isEqualTo(200);
     }
 

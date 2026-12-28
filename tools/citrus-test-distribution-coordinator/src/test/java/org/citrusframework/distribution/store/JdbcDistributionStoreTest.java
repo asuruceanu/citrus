@@ -28,6 +28,7 @@ import java.util.UUID;
 
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.RunnerContract;
+import org.citrusframework.distribution.coordinator.TestWork;
 import org.citrusframework.distribution.model.AgentPoolRecord;
 import org.citrusframework.distribution.model.BuildSessionRecord;
 import org.citrusframework.distribution.model.CoordinatorEvent;
@@ -483,7 +484,7 @@ class JdbcDistributionStoreTest {
             var partition = new PartitionRecord("needs-25", "waiting", null, PartitionState.PENDING, 0, 100, 0, 0,
                     Map.of("os", "linux", "jdk", "25"), List.of());
             store.saveWorkSubmission(new DistributionStore.RecoverableWork("waiting",
-                            new SubmitWorkRequest("tests", "module", List.of(), Map.of(), List.of(), 0, 0),
+                            TestWork.submission("tests", "module", List.of(), Map.of(), List.of(), 0, 0),
                             new SubmitWorkResponse("tests", 1, List.of("needs-25"), 0, 0), 0), List.of(partition),
                     new CoordinatorEvent(0, "work.submitted", "waiting", null, null, 2, Map.of()));
             assertThat(reservations.demand(reservations.placement("waiting"), 3)).isNotEmpty();
@@ -520,7 +521,7 @@ class JdbcDistributionStoreTest {
             var partition = new PartitionRecord("needs-25", "fresh", null, PartitionState.PENDING, 0, 100, 0, 0,
                     Map.of("os", "linux", "jdk", "25"), List.of());
             store.saveWorkSubmission(new DistributionStore.RecoverableWork("fresh",
-                            new SubmitWorkRequest("tests", "module", List.of(), Map.of(), List.of(), 0, 0),
+                            TestWork.submission("tests", "module", List.of(), Map.of(), List.of(), 0, 0),
                             new SubmitWorkResponse("tests", 1, List.of("needs-25"), 0, 0), 0), List.of(partition),
                     new CoordinatorEvent(0, "work.submitted", "fresh", null, null, 5, Map.of()));
             assertThat(reservations.demand(reservations.placement("fresh"), 5)).isNotEmpty();
@@ -584,7 +585,7 @@ class JdbcDistributionStoreTest {
                 var anyJdk = new PartitionRecord(id + "-any", id, null, PartitionState.PENDING, 0, 100, 0, 0,
                         Map.of("os", "linux"), List.of());
                 store.saveWorkSubmission(new DistributionStore.RecoverableWork(id,
-                                new SubmitWorkRequest("tests", "module", List.of(), Map.of(), List.of(), 0, 0),
+                                TestWork.submission("tests", "module", List.of(), Map.of(), List.of(), 0, 0),
                                 new SubmitWorkResponse("tests", 2, List.of(needs25.partitionId(), anyJdk.partitionId()), 0, 0), 0),
                         List.of(needs25, anyJdk), new CoordinatorEvent(0, "work.submitted", id, null, null, 2, Map.of()));
             }
@@ -624,7 +625,7 @@ class JdbcDistributionStoreTest {
         var partition = new PartitionRecord("p-" + session, session, null, PartitionState.PENDING, 0, 100, 0, 0,
                 requirements, List.of());
         store.saveWorkSubmission(new DistributionStore.RecoverableWork(session,
-                        new SubmitWorkRequest("tests", "module", List.of(), Map.of(), List.of(), 0, 0),
+                        TestWork.submission("tests", "module", List.of(), Map.of(), List.of(), 0, 0),
                         new SubmitWorkResponse("tests", 1, List.of(partition.partitionId()), 0, 0), 0), List.of(partition),
                 new CoordinatorEvent(0, "work.submitted", session, null, null, 2, Map.of()));
     }
@@ -831,7 +832,7 @@ class JdbcDistributionStoreTest {
         var partition = new PartitionRecord("needs-25", "second", null, PartitionState.PENDING, 0, 100, 0, 0,
                 Map.of("os", "linux", "jdk", "25"), List.of());
         store.saveWorkSubmission(new DistributionStore.RecoverableWork("second",
-                        new SubmitWorkRequest("tests", "module", List.of(), Map.of(), List.of(), 0, 0),
+                        TestWork.submission("tests", "module", List.of(), Map.of(), List.of(), 0, 0),
                         new SubmitWorkResponse("tests", 1, List.of("needs-25"), 0, 0), 0), List.of(partition),
                 new CoordinatorEvent(0, "work.submitted", "second", null, null, 2, Map.of()));
         var builtIns = Map.of("jdk", "21", "citrus.workspace.v1", "true");
@@ -1003,7 +1004,7 @@ class JdbcDistributionStoreTest {
             store.initialize();
             store.saveSession(new BuildSessionRecord("s", "core", "main", "abc", SessionStatus.RUNNING,
                     1, 0, 0, 0, 0, 0, 0, 0, 0, 0));
-            var request = new org.citrusframework.distribution.model.SubmitWorkRequest("sub", "module", List.of(),
+            var request = TestWork.submission("sub", "module", List.of(),
                     Map.of("skipITs", "true", "private.setting", "secret"), List.of(unit("A", 1L)), 0, 0);
             var response = new org.citrusframework.distribution.model.SubmitWorkResponse("sub", 1, List.of("p"), 0, 0);
             store.saveWorkSubmission(new DistributionStore.RecoverableWork("s", request, response, 1), List.of(),
@@ -1017,7 +1018,7 @@ class JdbcDistributionStoreTest {
     @Test
     void persistsLendingPreferencesWithTheSubmissionAndDeletesThemWithTheSession() {
         String url = newDatabaseUrl();
-        var request = new org.citrusframework.distribution.model.SubmitWorkRequest("sub", "core", List.of(), Map.of(),
+        var request = TestWork.submission("sub", "core", List.of(), Map.of(),
                 List.of(unit("A", 1L), unit("B", 1L)), 0, 0);
         var response = new org.citrusframework.distribution.model.SubmitWorkResponse("sub", 2, List.of("initial", "extra"), 0, 0);
         var preference = new DistributionStore.LendingPreference("extra", "s", List.of("initial"), List.of("busy-a", "busy-b"));

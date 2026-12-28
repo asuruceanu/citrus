@@ -131,7 +131,7 @@ class ProtocolModelSerializationTest {
         assertRoundTrip(new SubmitWorkRequest("s1", "m1", List.of(), Map.of(), List.of(), 0, 0, List.of(), List.of(),
                 true, PartitionPolicy.LPT, "", null, 0, runner), SubmitWorkRequest.class);
         assertRoundTrip(new PartitionAssignPayload("p1", "s1", 1, List.of(), Map.of(), List.of(), List.of(), List.of(),
-                true, "", "m1", runner), PartitionAssignPayload.class);
+                "", "m1", runner), PartitionAssignPayload.class);
     }
 
     @Test

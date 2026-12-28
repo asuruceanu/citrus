@@ -344,7 +344,7 @@ class CoordinatorBlobClientCacheTest {
                 };
             });
             ForkedPartitionRunner runner = new ForkedPartitionRunner(config, cache, blobs);
-            PartitionAssignPayload assignment = SuppliedRunner.assign(new PartitionAssignPayload("p-" + UUID.randomUUID(), "s1", 1,
+            PartitionAssignPayload assignment = SuppliedRunner.assign(SuppliedRunner.partition("p-" + UUID.randomUUID(), "s1", 1,
                     classpath(packaged), Map.of(), List.of(unit(TrivialFixture.class, "passes"))),
                     SuppliedRunner.create().bundle());
 
@@ -388,7 +388,7 @@ class CoordinatorBlobClientCacheTest {
              CoordinatorBlobClient blobs = new CoordinatorBlobClient(config, cache);
              ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
             ForkedPartitionRunner runner = new ForkedPartitionRunner(config, cache, blobs);
-            PartitionAssignPayload assignment = SuppliedRunner.assign(new PartitionAssignPayload("p-stall", "s1", 1,
+            PartitionAssignPayload assignment = SuppliedRunner.assign(SuppliedRunner.partition("p-stall", "s1", 1,
                     classpath(classes), Map.of(), List.of(unit(TrivialFixture.class, "passes"))),
                     SuppliedRunner.create().bundle());
             var execution = executor.submit(() -> execute(runner, assignment, new CancellationSignal(), e -> { }));
@@ -509,7 +509,7 @@ class CoordinatorBlobClientCacheTest {
             assertNothingStored(cache);
 
             ForkedPartitionRunner runner = new ForkedPartitionRunner(config, cache, blobs);
-            PartitionAssignPayload assignment = SuppliedRunner.assign(new PartitionAssignPayload("p-enospc", "s1", 1,
+            PartitionAssignPayload assignment = SuppliedRunner.assign(SuppliedRunner.partition("p-enospc", "s1", 1,
                     classpath(classes), Map.of(), List.of(unit(TrivialFixture.class, "passes"))),
                     SuppliedRunner.create().bundle());
             var failed = execute(runner, assignment, new CancellationSignal(), e -> { });
@@ -552,7 +552,7 @@ class CoordinatorBlobClientCacheTest {
              CoordinatorBlobClient blobs = new CoordinatorBlobClient(config, cache)) {
             ForkedPartitionRunner runner = new ForkedPartitionRunner(config, cache, blobs);
             for (int run = 0; run < 2; run++) {
-                PartitionAssignPayload assignment = SuppliedRunner.assign(new PartitionAssignPayload("p-" + UUID.randomUUID(), "s1", 1,
+                PartitionAssignPayload assignment = SuppliedRunner.assign(SuppliedRunner.partition("p-" + UUID.randomUUID(), "s1", 1,
                         classpath(classes, jar), Map.of(), List.of(unit(JarResourceFixture.class, "readsJarResource"))),
                     SuppliedRunner.create().bundle());
                 PartitionExecutionResult result = execute(runner, assignment, new CancellationSignal(), e -> { });
@@ -575,7 +575,7 @@ class CoordinatorBlobClientCacheTest {
         AtomicLong usable = new AtomicLong(Long.MAX_VALUE);
         try (WorkerFileCache cache = WorkerFileCache.open(cacheDir, true, 1L, p -> usable.get(), Clock.systemUTC());
              CoordinatorBlobClient blobs = new CoordinatorBlobClient(config, cache)) {
-            PartitionAssignPayload assignment = SuppliedRunner.assign(new PartitionAssignPayload("p-" + UUID.randomUUID(), "s1", 1,
+            PartitionAssignPayload assignment = SuppliedRunner.assign(SuppliedRunner.partition("p-" + UUID.randomUUID(), "s1", 1,
                     classpath(classes, jar), Map.of(), List.of(unit(JarResourceFixture.class, "readsJarResource"))),
                     SuppliedRunner.create().bundle());
             PartitionExecutionResult result = execute(new ForkedPartitionRunner(config, cache, blobs), assignment, new CancellationSignal(), e -> { });

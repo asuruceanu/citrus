@@ -1024,7 +1024,7 @@ class DistributionWorkerClientTest {
         byte[] expected = new byte[1024];
         ArtifactRef artifact = new ArtifactRef("stalled.jar", ClasspathPackager.sha256Hex(expected),
                 ArtifactKind.REGULAR_FILE, expected.length);
-        PartitionAssignPayload assignment = SuppliedRunner.assign(new PartitionAssignPayload("stalled-partition", "s1", 1,
+        PartitionAssignPayload assignment = SuppliedRunner.assign(SuppliedRunner.partition("stalled-partition", "s1", 1,
                 List.of(artifact), Map.of(), List.of(unit(SampleRemoteTest.class, "shouldPassOnWorker"))), SuppliedRunner.NO_FILES);
         @SuppressWarnings("unchecked")
         Map<String, Object> payload = DistributionJson.convert(assignment, Map.class);

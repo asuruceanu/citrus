@@ -26,7 +26,6 @@ import java.util.Map;
 
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.RunnerContract;
-import org.citrusframework.distribution.model.PartitionAssignPayload;
 import org.citrusframework.distribution.model.WorkerTestEventPayload;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -43,7 +42,7 @@ class RunRequestFileTest {
 
     @Test
     void writesTheRecordedRequestWithTheWorkUnitsUnchanged(@TempDir Path directory) throws Exception {
-        var assignment = new PartitionAssignPayload("partition-1", "session-1", 2, List.of(), Map.of(), List.of());
+        var assignment = SuppliedRunner.partition("partition-1", "session-1", 2, List.of(), Map.of(), List.of());
         Map<String, String> properties = new HashMap<>();
         properties.put("greeting", "Grüße \"λ\"\nC:\\temp");
         properties.put("cleared", null);
@@ -79,7 +78,7 @@ class RunRequestFileTest {
         assertThat(events).isNotEmpty();
         for (String event : events) {
             var ids = DistributionJson.fromJson(event, WorkerTestEventPayload.class);
-            var assignment = new PartitionAssignPayload(ids.partitionId(), ids.sessionId(), ids.attempt(), List.of(), Map.of(), List.of());
+            var assignment = SuppliedRunner.partition(ids.partitionId(), ids.sessionId(), ids.attempt(), List.of(), Map.of(), List.of());
 
             var forwarded = TestEventMessage.parse(event, assignment);
 
@@ -98,7 +97,7 @@ class RunRequestFileTest {
             "{\"partitionId\":\"p\",\"sessionId\":\"s\",\"attempt\":1}",
             "null"})
     void refusesAnEventOfAnotherAttemptOrWithoutAStatus(String event) {
-        var assignment = new PartitionAssignPayload("p", "s", 1, List.of(), Map.of(), List.of());
+        var assignment = SuppliedRunner.partition("p", "s", 1, List.of(), Map.of(), List.of());
         assertThatThrownBy(() -> TestEventMessage.parse(event, assignment)).isInstanceOf(IOException.class);
     }
 

@@ -71,7 +71,8 @@ final class SecondRunnerJar {
                 "RunEventJson.event(event).replaceFirst(\"\\\\{\", \"{\\\"" + FIELD + "\\\":\\\"" + FIELD_VALUE + "\\\",\")");
         String startCapture = "capture = ChildCapture.start(request);";
         return replaceOnce(withField, startCapture, startCapture + " System.out.println(\"" + LOG_PREFIX + "\" + "
-                + TestRunnerMain.class.getSimpleName() + ".class.getProtectionDomain().getCodeSource().getLocation().getPath());");
+                + "java.nio.file.Path.of(" + TestRunnerMain.class.getSimpleName()
+                + ".class.getProtectionDomain().getCodeSource().getLocation().toURI()));");
     }
 
     private static String replaceOnce(String source, String code, String replacement) {

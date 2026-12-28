@@ -696,7 +696,7 @@ class DistributionCoordinatorServerTest {
             WorkUnitSpec unit = new WorkUnitSpec("org.example.SlowIT", "org.example.SlowIT", null, null, Map.of(), 1_000L);
             ArtifactRef artifact = AuthenticatedTestCluster.artifact(128);
             assertThat(postJson(server.baseUrl() + "/api/v1/sessions/" + session.sessionId() + "/work",
-                    withRunner(new SubmitWorkRequest("sub-1", "citrus-http", List.of(artifact), Map.of(), List.of(unit), 1, 0)))
+                    withRunner(TestWork.submission("sub-1", "citrus-http", List.of(artifact), Map.of(), List.of(unit), 1, 0)))
                     .statusCode()).isEqualTo(200);
 
             WsCollector collector = new WsCollector();
@@ -1291,7 +1291,7 @@ class DistributionCoordinatorServerTest {
             WorkUnitSpec unit = new WorkUnitSpec("org.example.NoisyIT", "org.example.NoisyIT", null, null, Map.of(), 1_000L);
             ArtifactRef artifact = AuthenticatedTestCluster.artifact(128);
             assertThat(postJson(server.baseUrl() + "/api/v1/sessions/" + session.sessionId() + "/work",
-                    withRunner(new SubmitWorkRequest("sub-1", "citrus-http", List.of(artifact), Map.of(), List.of(unit), 1, 0)))
+                    withRunner(TestWork.submission("sub-1", "citrus-http", List.of(artifact), Map.of(), List.of(unit), 1, 0)))
                     .statusCode()).isEqualTo(200);
 
             WsCollector collector = new WsCollector();
@@ -1343,7 +1343,7 @@ class DistributionCoordinatorServerTest {
             String session = createSession(server);
             WorkUnitSpec unit = new WorkUnitSpec("org.example.LaterIT", "org.example.LaterIT", null, null, Map.of(), 1_000L);
             assertThat(postJson(server.baseUrl() + "/api/v1/sessions/" + session + "/work",
-                    withRunner(new SubmitWorkRequest("sub-1", "module", List.of(AuthenticatedTestCluster.artifact(128)), Map.of(), List.of(unit), 1, 0)))
+                    withRunner(TestWork.submission("sub-1", "module", List.of(AuthenticatedTestCluster.artifact(128)), Map.of(), List.of(unit), 1, 0)))
                     .statusCode()).isEqualTo(200);
             WsCollector collector = new WsCollector();
             WebSocket ws = connectWorker(server.wsUrl(), collector, new WorkerRegisterPayload("worker-later", "host", Map.of()));
@@ -1404,7 +1404,7 @@ class DistributionCoordinatorServerTest {
         var ack = collector.nextMessage();
         logWorkers.put(run, (String)ack.payload().get("connectionCredential"));
         var unit = new WorkUnitSpec("logs","logs",null,null,Map.of(),1000);
-        server.coordinator().submitWork(run,withRunner(new SubmitWorkRequest("logs","logs",List.of(),Map.of(),List.of(unit),1,0)));
+        server.coordinator().submitWork(run,withRunner(TestWork.submission("logs","logs",List.of(),Map.of(),List.of(unit),1,0)));
         assertThat(collector.nextMessage().type()).isEqualTo(WorkerWsMessage.PARTITION_ASSIGN);
     }
 
@@ -1501,7 +1501,7 @@ class DistributionCoordinatorServerTest {
                     2_000L);
             ArtifactRef artifact = AuthenticatedTestCluster.artifact(128);
 
-            SubmitWorkRequest submitReq = withRunner(new SubmitWorkRequest(
+            SubmitWorkRequest submitReq = withRunner(TestWork.submission(
                     "sub-1",
                     "citrus-http",
                     List.of(artifact),
@@ -1645,7 +1645,7 @@ class DistributionCoordinatorServerTest {
             SubmitWorkRequest conflicting = withRunner(new SubmitWorkRequest("sub-single", "citrus-http", List.of(), Map.of(),
                     List.of(new WorkUnitSpec("u1", "pkg.A", "m", null, Map.of("os", "linux"), 0L),
                             new WorkUnitSpec("u2", "pkg.B", "m", null, Map.of("os", "windows"), 0L)),
-                    0, 0, List.of(), List.of("target/shared"), false, PartitionPolicy.LPT));
+                    0, 0, List.of(), List.of("target/shared"), false, PartitionPolicy.LPT, "", null, 0, null));
             HttpResponse<String> response = postJson(
                     server.baseUrl() + "/api/v1/sessions/" + session.sessionId() + "/work", conflicting);
 
@@ -1717,7 +1717,7 @@ class DistributionCoordinatorServerTest {
             String caller = AuthenticatedTestCluster.forUri(URI.create(server.baseUrl())).bearer;
 
             HttpResponse<String> response = submit(server, caller, createSession(server, caller),
-                    new SubmitWorkRequest("no-work", "module", List.of(), Map.of(), List.of(), 0, 0));
+                    TestWork.submission("no-work", "module", List.of(), Map.of(), List.of(), 0, 0));
 
             assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
         }
@@ -1861,7 +1861,7 @@ class DistributionCoordinatorServerTest {
                 Map.of(),
                 1_000L);
         ArtifactRef artifact = AuthenticatedTestCluster.artifact(256);
-        SubmitWorkRequest submitReq = withRunner(new SubmitWorkRequest(
+        SubmitWorkRequest submitReq = withRunner(TestWork.submission(
                 "sub-restart-1",
                 "citrus-http",
                 List.of(artifact),

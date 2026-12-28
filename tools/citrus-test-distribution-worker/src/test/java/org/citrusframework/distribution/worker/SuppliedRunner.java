@@ -36,6 +36,7 @@ import org.citrusframework.distribution.config.RunnerContract;
 import org.citrusframework.distribution.model.ArtifactRef;
 import org.citrusframework.distribution.model.PartitionAssignPayload;
 import org.citrusframework.distribution.model.RunnerBundle;
+import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.model.WorkerTestEventPayload;
 
 import tools.jackson.core.type.TypeReference;
@@ -155,10 +156,17 @@ final class SuppliedRunner {
         return bundle();
     }
 
+    /** A partition without a workspace. It names no test runner, see {@link #assign}. */
+    static PartitionAssignPayload partition(String partitionId, String sessionId, int attempt, List<ArtifactRef> classpath,
+                                            Map<String, String> systemProperties, List<WorkUnitSpec> workUnits) {
+        return new PartitionAssignPayload(partitionId, sessionId, attempt, classpath, systemProperties, workUnits, List.of(),
+                List.of(), "", null, null);
+    }
+
     static PartitionAssignPayload assign(PartitionAssignPayload partition, RunnerBundle runner) {
         return new PartitionAssignPayload(partition.partitionId(), partition.sessionId(), partition.attempt(),
                 partition.classpathArtifacts(), partition.systemProperties(), partition.workUnits(),
-                partition.inputArtifacts(), partition.outputPaths(), partition.forkWorkspace(),
+                partition.inputArtifacts(), partition.outputPaths(),
                 partition.workingDirectory(), partition.moduleName(), runner);
     }
 

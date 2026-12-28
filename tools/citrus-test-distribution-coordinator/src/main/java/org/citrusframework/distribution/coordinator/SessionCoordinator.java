@@ -2835,7 +2835,6 @@ public final class SessionCoordinator {
                     pr.record.workUnits(),
                     pr.inputArtifacts,
                     pr.outputPaths,
-                    pr.forkWorkspace,
                     pr.workingDirectory, pr.moduleName, pr.runner
             );
             @SuppressWarnings("unchecked")

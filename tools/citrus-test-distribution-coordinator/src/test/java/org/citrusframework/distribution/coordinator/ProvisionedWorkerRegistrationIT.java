@@ -299,7 +299,7 @@ class ProvisionedWorkerRegistrationIT {
     void partitionOfAWorkerThatLeavesIsRequeued() throws Exception {
         onNewRevision(Map.of("os", "linux"), null, provisioned -> {
             var server = provisioned.server();
-            server.coordinator().submitWork(provisioned.session(), withRunner(new SubmitWorkRequest("tests", "module", List.of(),
+            server.coordinator().submitWork(provisioned.session(), withRunner(TestWork.submission("tests", "module", List.of(),
                     Map.of(), List.of(new WorkUnitSpec("pkg.Test", "pkg.Test", null, null, Map.of(), 100L)), 0, 0)));
             try (var worker = new WorkerSocket(server, provisioned.key())) {
                 worker.send(WorkerWsMessage.WORKER_REGISTER, provisioned.registration(Map.of("os", "linux")));
@@ -420,7 +420,7 @@ class ProvisionedWorkerRegistrationIT {
                 if (required != null) {
                     var partition = new PartitionRecord("needs", session, null, PartitionState.PENDING, 0, 100, 0, 0, required, List.of());
                     server.store().saveWorkSubmission(new org.citrusframework.distribution.store.DistributionStore.RecoverableWork(session,
-                                    new SubmitWorkRequest("tests", "module", List.of(), Map.of(), List.of(), 0, 0),
+                                    TestWork.submission("tests", "module", List.of(), Map.of(), List.of(), 0, 0),
                                     new SubmitWorkResponse("tests", 1, List.of("needs"), 0, 0), 0), List.of(partition),
                             new CoordinatorEvent(0, "work.submitted", session, null, null, 1000, Map.of()));
                 }

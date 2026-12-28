@@ -94,7 +94,7 @@ class HostedPartitionRunnerTest {
     private static final PartitionAssignPayload ASSIGNMENT = assignment(Map.of());
 
     private static PartitionAssignPayload assignment(Map<String, String> properties) {
-        return SuppliedRunner.assign(new PartitionAssignPayload("partition", "session", 1, List.of(), properties, List.of()),
+        return SuppliedRunner.assign(SuppliedRunner.partition("partition", "session", 1, List.of(), properties, List.of()),
                 SuppliedRunner.NO_FILES);
     }
 
@@ -671,9 +671,9 @@ class HostedPartitionRunnerTest {
     void namesTheRunnerFileThatIsMissingOrDamagedAndHidesOtherErrors() throws Exception {
         var file = new ArtifactRef("file.jar", "a".repeat(64), ArtifactKind.JAR, 1);
         var withRunnerFile = SuppliedRunner.assign(ASSIGNMENT, new RunnerBundle(1, List.of(), List.of(file)));
-        var withSharedFile = SuppliedRunner.assign(new PartitionAssignPayload("partition", "session", 1, List.of(file),
+        var withSharedFile = SuppliedRunner.assign(SuppliedRunner.partition("partition", "session", 1, List.of(file),
                 Map.of(), List.of()), withRunnerFile.runner());
-        var withClasspathFile = SuppliedRunner.assign(new PartitionAssignPayload("partition", "session", 1, List.of(file),
+        var withClasspathFile = SuppliedRunner.assign(SuppliedRunner.partition("partition", "session", 1, List.of(file),
                 Map.of(), List.of()), SuppliedRunner.NO_FILES);
         var answer = new AtomicReference<byte[]>();
         HttpServer coordinator = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);

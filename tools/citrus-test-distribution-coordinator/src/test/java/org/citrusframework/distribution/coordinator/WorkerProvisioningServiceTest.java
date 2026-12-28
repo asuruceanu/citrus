@@ -33,7 +33,6 @@ import org.citrusframework.distribution.model.PartitionRecord;
 import org.citrusframework.distribution.model.PartitionState;
 import org.citrusframework.distribution.model.SessionStatus;
 import org.citrusframework.distribution.model.SessionSummary;
-import org.citrusframework.distribution.model.SubmitWorkRequest;
 import org.citrusframework.distribution.model.SubmitWorkResponse;
 import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.model.WorkerDemandRequest;
@@ -569,7 +568,7 @@ class WorkerProvisioningServiceTest {
     }
 
     private void saveSubmission(JdbcDistributionStore db, String session, String submission, List<PartitionRecord> partitions) {
-        var req = new SubmitWorkRequest(submission, "module", List.of(), Map.of(), List.of(), 0, 0);
+        var req = TestWork.submission(submission, "module", List.of(), Map.of(), List.of(), 0, 0);
         var receipt = new SubmitWorkResponse(submission, partitions.size(), partitions.stream().map(PartitionRecord::partitionId).toList(), 0, 0);
         var event = new CoordinatorEvent(0, "work.submitted", session, null, null, provider.now, Map.of());
         db.saveWorkSubmission(new DistributionStore.RecoverableWork(session, req, receipt, 0), partitions, event);
