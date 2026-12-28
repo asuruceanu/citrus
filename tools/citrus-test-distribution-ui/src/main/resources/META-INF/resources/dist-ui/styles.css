@@ -2168,7 +2168,7 @@ tbody + .shard-group > tr:first-child > td,
   display: inline-flex;
   align-items: center;
   gap: 0.45rem;
-  margin-bottom: 0.75rem;
+  margin: 0 1.5rem 0.75rem 0;
   color: var(--text-secondary);
   font-size: 0.85rem;
   cursor: pointer;
