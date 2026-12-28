@@ -13,16 +13,8 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 POOL_NAME = "Local Docker"
-# The coordinator matches partition requirements against both the pool and its workers.
-POOL_CAPABILITIES = {
-    "jdk": "21",
-    "citrus.workspace.v1": "true",
-    "citrus.workspace.jvm-layout.v1": "true",
-    "citrus.workspace.jvm-options.v1": "true",
-    "citrus.workspace.quarkus.v1": "true",
-    "citrus-worker": "true",
-    "docker": "true",
-}
+# The pool declares only what its workers' launcher provides. Workers report jdk and citrus.workspace.* themselves.
+POOL_CAPABILITIES = {"docker": "true"}
 CREDENTIALS = Path("/registration/credentials")
 
 

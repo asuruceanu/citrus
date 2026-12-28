@@ -29,10 +29,13 @@ const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 // Full session detail can be several MB for large suites: reload it at most this often during live updates.
 const DETAIL_MIN_INTERVAL_MS = 2000;
 const VALID_DETAIL_TABS = new Set(['waterfall', 'tests', 'failures', 'files']);
-const INTERNAL_WORKSPACE_CAPABILITIES = new Set(['citrus.workspace.v1', 'citrus.workspace.quarkus.v1', 'citrus.workspace.jvm-options.v1', 'citrus.workspace.jvm-layout.v1', 'citrus.workspace.jacoco.v1']);
+// Workers and builds use these to agree on supported features; nobody has to read or set them.
+function isInternalCapability(key) {
+  return key === 'citrus-worker' || key.startsWith('citrus.workspace.');
+}
 
 function visibleCapabilities(capabilities) {
-  return Object.entries(capabilities || {}).filter(([key]) => !INTERNAL_WORKSPACE_CAPABILITIES.has(key));
+  return Object.entries(capabilities || {}).filter(([key]) => !isInternalCapability(key));
 }
 
 const state = {
@@ -2512,7 +2515,7 @@ function newPoolDraft(pool) {
     maxSlotsPerWorker: pool?.maxSlotsPerWorker ?? null,
     minWorkers: String(pool?.minWorkers ?? ''),
     maxWorkers: String(pool?.maxWorkers ?? ''),
-    capabilities: { chips: { ...pool?.capabilities }, input: '' }
+    capabilities: { chips: { ...pool?.capabilities }, saved: pool?.capabilities, input: '' }
   };
 }
 
@@ -2674,6 +2677,11 @@ function commitCapabilityChips(editor) {
 
 const capabilityRules = { capabilities: value => !capabilityEntries(value) && capabilityHint };
 
+// Internal capabilities saved on a pool are hidden but kept. One that the user enters or changes is shown.
+function editableCapabilities({ chips, saved }) {
+  return Object.entries(chips).filter(([key, value]) => !isInternalCapability(key) || saved?.[key] !== value);
+}
+
 // With `attrs`, the caller renders the label, help and error, and `attrs` identifies and describes the input.
 function renderCapabilityEditor({ label, id, editor, touched, disabled, onChange, onInput, onInvalid, attrs }) {
   const add = () => {
@@ -2693,7 +2701,7 @@ function renderCapabilityEditor({ label, id, editor, touched, disabled, onChange
         <button class="btn btn-sm" type="button" disabled=${disabled} onClick=${add}>Add</button>
       </div>
       <div class="dashboard-actions">
-        ${Object.entries(editor.chips).map(([key, value]) => html`
+        ${editableCapabilities(editor).map(([key, value]) => html`
           <span class="tag mono">
             ${key}=${value}
             <button type="button" class="chip-remove" disabled=${disabled}
@@ -2708,7 +2716,7 @@ function renderCapabilityEditor({ label, id, editor, touched, disabled, onChange
 }
 
 function renderReadOnlyCapabilities(capabilities) {
-  const entries = Object.entries(capabilities || {});
+  const entries = visibleCapabilities(capabilities);
   return html`
     <div class="capability-editor">
       <span class="dashboard-label" id="pool-capabilities-label">Mandatory capabilities</span>
@@ -2907,7 +2915,7 @@ function renderAgentPoolTable() {
           <th scope="col">Actions</th>
         </tr></thead>
         <tbody>${pools.map((pool, i) => {
-          const caps = Object.entries(pool.capabilities || {});
+          const caps = visibleCapabilities(pool.capabilities);
           return html`
             <tr onDragOver=${e => {
               if (state.draggedPoolId) { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; }
