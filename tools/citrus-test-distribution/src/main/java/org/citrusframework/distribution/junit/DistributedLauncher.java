@@ -19,7 +19,6 @@ package org.citrusframework.distribution.junit;
 import java.io.File;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
-import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -30,7 +29,6 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
@@ -55,6 +53,7 @@ import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.ForkedJvmOptions;
 import org.citrusframework.distribution.config.JacocoAgent;
 import org.citrusframework.distribution.config.QuarkusWorkspace;
+import org.citrusframework.distribution.config.RunnerContract;
 import org.citrusframework.distribution.logs.TestLogReader;
 import org.citrusframework.distribution.model.ArtifactRef;
 import org.citrusframework.distribution.model.CoordinatorEvent;
@@ -62,6 +61,7 @@ import org.citrusframework.distribution.model.BuildSessionResponse;
 import org.citrusframework.distribution.model.CompleteSessionRequest;
 import org.citrusframework.distribution.model.CreateSessionRequest;
 import org.citrusframework.distribution.model.PartitionPolicy;
+import org.citrusframework.distribution.model.RunnerBundle;
 import org.citrusframework.distribution.model.SubmitWorkRequest;
 import org.citrusframework.distribution.model.SubmitWorkResponse;
 import org.citrusframework.distribution.model.TestOutputState;
@@ -150,7 +150,10 @@ public class DistributedLauncher implements Launcher {
             return;
         }
 
-        JacksonClasspathCheck.conflicts(Thread.currentThread().getContextClassLoader())
+        // Before anything else uses these classes: running locally instead would hide the mistake.
+        ProtocolClasspathCheck.requireOwnVersion();
+        ClassLoader classpath = Thread.currentThread().getContextClassLoader();
+        Stream.concat(ProtocolClasspathCheck.conflicts(classpath).stream(), JacksonClasspathCheck.conflicts(classpath).stream())
                 .forEach(conflict -> LOG.log(System.Logger.Level.WARNING, "Citrus Test Distribution: {0}", conflict));
         DiscoveredWorkExtractor.ExtractedWork extractedWork = DiscoveredWorkExtractor.extract(
                 testPlan, DistributionSettings.getDefaultTestDurationMs(),
@@ -291,8 +294,9 @@ public class DistributedLauncher implements Launcher {
             WorkerCoverage coverage = WorkerCoverage.of(ManagementFactory.getRuntimeMXBean().getInputArguments(),
                     DistributionSettings.isCoverageRequired()).orElse(null);
             Map<Path, String> mavenOutputs = mavenOutputDirectories();
-            TestJvmClasspath launchClasspath = TestJvmClasspath.capture(
-                    Stream.concat(workspace.additionalClasspath().stream(), olderJUnitLauncher().stream()).toList());
+            TestJvmClasspath launchClasspath = TestJvmClasspath.capture(workspace.additionalClasspath());
+            RunnerPackage runner = RunnerPackage.resolve(launchClasspath.classpathFiles(),
+                    Thread.currentThread().getContextClassLoader());
             Map<String, String> properties = PathRewriter.rewriteHostProperties(
                     collectPropagatedProperties(), workspace.hostBaseDir(), workspace.hostBuildDir(),
                     workspace.externalBuildDirectory());
@@ -337,7 +341,7 @@ public class DistributedLauncher implements Launcher {
                     AtomicBoolean maySubmit = new AtomicBoolean(true);
                     Callable<SubmitWorkResponse> remoteSubmission = () -> prepareAndSubmit(
                             client, activeSessionId, submission, rerun, moduleName, managed, workspace, testJvmOptions, coverage,
-                            launchClasspath, jvmLayout, mavenOutputs, properties, extracted.remoteUnits(), maySubmit);
+                            launchClasspath, runner, jvmLayout, mavenOutputs, properties, extracted.remoteUnits(), maySubmit);
                     SubmitWorkResponse submitted;
                     if (extracted.localUnits().isEmpty()) {
                         submitted = remoteSubmission.call();
@@ -498,15 +502,22 @@ public class DistributedLauncher implements Launcher {
     private static SubmitWorkResponse prepareAndSubmit(
             CoordinatorHttpClient client, String sessionId, String submission, int rerun, String moduleName, boolean managed,
             WorkspaceSettings workspace, List<String> testJvmOptions, WorkerCoverage coverage, TestJvmClasspath launchClasspath,
-            ForkedJvmOptions.Layout jvmLayout, Map<Path, String> mavenOutputs, Map<String, String> properties,
+            RunnerPackage runner, ForkedJvmOptions.Layout jvmLayout, Map<Path, String> mavenOutputs, Map<String, String> properties,
             List<WorkUnitSpec> selectedUnits, AtomicBoolean maySubmit) throws IOException, InterruptedException {
-        PackagedClasspath packaged = packageCurrentClasspath(launchClasspath.artifacts(), mavenOutputs);
-        TestJvmClasspath.JavaRelease javaRelease = launchClasspath.javaRelease(testJvmOptions.contains("--enable-preview"));
+        PackagedFiles packaged = packageFiles(launchClasspath.artifacts(), mavenOutputs);
+        PackagedFiles runnerArtifacts = packageFiles(runner.artifacts(), mavenOutputs);
+        PackagedFiles runnerLibraries = packageFiles(runner.libraries(), mavenOutputs);
+        TestJvmClasspath.JavaRelease javaRelease = launchClasspath.javaRelease(
+                testJvmOptions.contains("--enable-preview"), runner.all());
         Map<String, ClasspathPackager.PackagedArtifact> uploadable = new LinkedHashMap<>(packaged.byDigest());
+        // The test classpath can contain the same files; each is offered and counted once.
+        runnerArtifacts.byDigest().forEach(uploadable::putIfAbsent);
+        runnerLibraries.byDigest().forEach(uploadable::putIfAbsent);
         List<WorkspaceFileSet> inputs = new ArrayList<>(workspace.inputArtifacts());
         boolean requireFork = jvmLayout != null || !testJvmOptions.isEmpty() || coverage != null;
         boolean requireJvmLayout = requireFork || properties.containsKey(ForkedJvmOptions.ASSERTIONS_PROPERTY);
-        List<WorkUnitSpec> remoteUnits = selectedUnits.stream().map(unit -> requireJava(unit, javaRelease, requireJvmLayout)).toList();
+        List<WorkUnitSpec> remoteUnits = selectedUnits.stream().map(unit -> requireJava(unit, javaRelease, requireJvmLayout))
+                .map(unit -> requireCapabilities(unit, Map.of(RunnerContract.capability(RunnerContract.CURRENT), "true"))).toList();
         if (workspace.quarkusModel() != null) {
             QuarkusBootstrapInputs quarkus = QuarkusBootstrapInputs.prepare(workspace.quarkusModel(),
                     workspace.hostBaseDir(), workspace.hostBuildDir(), packaged.paths(), mavenOutputs.keySet(),
@@ -552,9 +563,10 @@ public class DistributedLauncher implements Launcher {
                     uploadedCount,
                     inputs,
                     workspace.outputPaths(),
-                    workspace.forkWorkspace() || requireFork || olderJUnitLauncher().isPresent(),
+                    workspace.forkWorkspace() || requireFork,
                     workspace.partitionPolicy(),
-                    workspace.workingDirectory(), notice == null ? null : notice.submission, rerun));
+                    workspace.workingDirectory(), notice == null ? null : notice.submission, rerun,
+                    new RunnerBundle(RunnerContract.CURRENT, runnerArtifacts.artifacts(), runnerLibraries.artifacts())));
         }
     }
 
@@ -874,7 +886,7 @@ public class DistributedLauncher implements Launcher {
         return all;
     }
 
-    private record PackagedClasspath(
+    private record PackagedFiles(
             List<Path> paths,
             List<ArtifactRef> artifacts,
             Map<String, ClasspathPackager.PackagedArtifact> byDigest) {
@@ -940,24 +952,6 @@ public class DistributedLauncher implements Launcher {
                 unit.estimatedDurationMs(), unit.enclosingClassNames(), unit.isolated());
     }
 
-    /**
-     * The JUnit launcher this JVM runs on when the module's JUnit Platform is older than 6, the version of the workers.
-     * Its test engines call internals that the workers' platform no longer has, so they need a JVM of their own with the
-     * module's platform. Surefire keeps the launcher off the test classpath, so it has to be sent along.
-     */
-    private static Optional<Path> olderJUnitLauncher() {
-        ClassLoader tests = Thread.currentThread().getContextClassLoader();
-        if (tests.getResource("org/junit/platform/engine/TestEngine.class") == null
-                || tests.getResource("org/junit/platform/engine/CancellationToken.class") != null) {
-            return Optional.empty();
-        }
-        try {
-            return Optional.of(Path.of(Launcher.class.getProtectionDomain().getCodeSource().getLocation().toURI()));
-        } catch (URISyntaxException e) {
-            throw new IllegalStateException("Cannot locate the JUnit launcher", e);
-        }
-    }
-
     private static WorkUnitSpec requireJava(WorkUnitSpec unit, TestJvmClasspath.JavaRelease release,
                                             boolean requireJvmLayout) {
         Map<String, String> capabilities = new LinkedHashMap<>(unit.requiredCapabilities());
@@ -970,16 +964,15 @@ public class DistributedLauncher implements Launcher {
                 IsolatedTestLock.requiresIsolation(unit, Thread.currentThread().getContextClassLoader()));
     }
 
-    private static PackagedClasspath packageCurrentClasspath(List<Path> classpath,
-                                                             Map<Path, String> mavenOutputs) throws IOException {
+    private static PackagedFiles packageFiles(List<Path> files, Map<Path, String> mavenOutputs) throws IOException {
         List<ArtifactRef> artifacts = new ArrayList<>();
         Map<String, ClasspathPackager.PackagedArtifact> byDigest = new LinkedHashMap<>();
-        for (Path path : classpath) {
+        for (Path path : files) {
             ClasspathPackager.PackagedArtifact packaged = ClasspathPackager.packagePath(path, mavenOutputs.get(path));
             artifacts.add(packaged.ref());
             byDigest.putIfAbsent(packaged.ref().sha256(), packaged);
         }
-        return new PackagedClasspath(List.copyOf(classpath), artifacts, byDigest);
+        return new PackagedFiles(List.copyOf(files), artifacts, byDigest);
     }
 
     private static final java.util.Set<String> HOST_SYSTEM_PROPERTY_PREFIXES = java.util.Set.of(

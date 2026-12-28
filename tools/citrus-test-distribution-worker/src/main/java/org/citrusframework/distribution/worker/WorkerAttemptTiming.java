@@ -26,15 +26,10 @@ final class WorkerAttemptTiming {
     private Boolean reusedJvm;
     private long launchStart;
     private Long startupMs;
-    private PartitionJUnitLauncher.JUnitMeasurements junit;
+    private RunResult.Timing junit;
     private long reportingStart;
     private boolean hosted;
     private PartitionTiming child;
-
-    void reuseJvm() {
-        reusedJvm = true;
-        startupMs = 0L;
-    }
 
     void launching() {
         reusedJvm = false;
@@ -45,7 +40,7 @@ final class WorkerAttemptTiming {
         startupMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - launchStart);
     }
 
-    void junitFinished(PartitionJUnitLauncher.JUnitMeasurements measurements) {
+    void junitFinished(RunResult.Timing measurements) {
         reportingStart = System.nanoTime();
         junit = measurements;
     }

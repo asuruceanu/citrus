@@ -16,6 +16,8 @@
 
 package org.citrusframework.distribution.model;
 
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -23,6 +25,7 @@ import java.util.Map;
 
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
+import org.citrusframework.distribution.config.DistributionSettings.OutputCaptureMode;
 import org.citrusframework.distribution.factory.TestFactoryShard;
 import org.junit.jupiter.api.Test;
 
@@ -117,6 +120,33 @@ class ProtocolModelSerializationTest {
         assertThat(WorkerWsMessage.WORKER_REJECTED).isEqualTo("worker.rejected");
         assertThat(WorkerWsMessage.WORKER_RENEW).isEqualTo("worker.renew");
         assertThat(WorkerWsMessage.WORKER_RENEWED).isEqualTo("worker.renewed");
+    }
+
+    @Test
+    void carriesTheTestRunnerFromTheBuildToTheWorker() {
+        var runner = new RunnerBundle(1,
+                List.of(new ArtifactRef("runner.jar", "a1", ArtifactKind.JAR, 10L)),
+                List.of(new ArtifactRef("junit-platform-launcher.jar", "b2", ArtifactKind.JAR, 20L)));
+
+        assertRoundTrip(new SubmitWorkRequest("s1", "m1", List.of(), Map.of(), List.of(), 0, 0, List.of(), List.of(),
+                true, PartitionPolicy.LPT, "", null, 0, runner), SubmitWorkRequest.class);
+        assertRoundTrip(new PartitionAssignPayload("p1", "s1", 1, List.of(), Map.of(), List.of(), List.of(), List.of(),
+                "", "m1", runner), PartitionAssignPayload.class);
+    }
+
+    @Test
+    void readsWorkWithoutATestRunner() {
+        assertThat(DistributionJson.fromJson("{\"submissionId\":\"s1\"}", SubmitWorkRequest.class).runner()).isNull();
+        assertThat(DistributionJson.fromJson("{\"partitionId\":\"p1\"}", PartitionAssignPayload.class).runner()).isNull();
+    }
+
+    @Test
+    void listsRunnerFilesInClasspathOrder() {
+        var artifact = new ArtifactRef("runner.jar", "a1", ArtifactKind.JAR, 10L);
+        var library = new ArtifactRef("junit-platform-launcher.jar", "b2", ArtifactKind.JAR, 20L);
+
+        assertThat(new RunnerBundle(1, List.of(artifact), List.of(library)).all()).containsExactly(artifact, library);
+        assertThat(DistributionJson.fromJson("{\"contract\":1}", RunnerBundle.class).all()).isEmpty();
     }
 
     @Test
@@ -421,6 +451,27 @@ class ProtocolModelSerializationTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Invalid value 'x' for " + DistributionSettings.OUTPUT_CAPTURE_PROPERTY
                         + " - expected one of ALL, FAILED, NONE");
+    }
+
+    @Test
+    void outputCaptureModeComesFromThePartitionsProperties() {
+        assertThat(OutputCaptureMode.of(null)).isEqualTo(OutputCaptureMode.ALL);
+        assertThat(OutputCaptureMode.of(Map.of())).isEqualTo(OutputCaptureMode.ALL);
+        assertThat(OutputCaptureMode.of(Map.of(DistributionSettings.OUTPUT_CAPTURE_PROPERTY, "failed")))
+                .isEqualTo(OutputCaptureMode.FAILED);
+        assertThat(OutputCaptureMode.of(Map.of(DistributionSettings.OUTPUT_CAPTURE_PROPERTY, "x")))
+                .as("an invalid value never fails the partition").isEqualTo(OutputCaptureMode.ALL);
+    }
+
+    @Test
+    void outputCaptureModeIsReadWithoutStartingALoggingFramework() throws Exception {
+        URL protocolOnly = OutputCaptureMode.class.getProtectionDomain().getCodeSource().getLocation();
+        // SLF4J is missing here, so anything that starts logging fails with a NoClassDefFoundError.
+        try (var loader = new URLClassLoader(new URL[] {protocolOnly}, ClassLoader.getPlatformClassLoader())) {
+            var of = loader.loadClass(OutputCaptureMode.class.getName()).getMethod("of", Map.class);
+            assertThat(of.invoke(null, Map.of(DistributionSettings.OUTPUT_CAPTURE_PROPERTY, "NONE"))).hasToString("NONE");
+            assertThat(of.invoke(null, Map.of(DistributionSettings.OUTPUT_CAPTURE_PROPERTY, "x"))).hasToString("ALL");
+        }
     }
 
     @Test

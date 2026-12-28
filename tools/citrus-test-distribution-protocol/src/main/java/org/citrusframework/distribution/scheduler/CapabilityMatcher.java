@@ -27,6 +27,7 @@ import java.util.regex.Pattern;
 import org.citrusframework.distribution.annotations.AgentRequirement;
 import org.citrusframework.distribution.annotations.LocalOnly;
 import org.citrusframework.distribution.annotations.RemoteOnly;
+import org.citrusframework.distribution.config.RunnerContract;
 
 /**
  * Evaluates test placement annotations and matches required capabilities against worker attributes.
@@ -135,6 +136,22 @@ public final class CapabilityMatcher {
             });
         }
         return builtIns;
+    }
+
+    /**
+     * The requirements other than the contract of the build's test runner. What an earlier worker reported says nothing
+     * about the contracts of the next one, so remembered capabilities are compared with these only.
+     */
+    public static Map<String, String> withoutRunnerContract(Map<String, String> requirements) {
+        Map<String, String> others = new LinkedHashMap<>();
+        if (requirements != null) {
+            requirements.forEach((key, value) -> {
+                if (!RunnerContract.isCapability(key)) {
+                    others.put(key, value);
+                }
+            });
+        }
+        return others;
     }
 
     /**

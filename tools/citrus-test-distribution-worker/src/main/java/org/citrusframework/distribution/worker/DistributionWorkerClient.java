@@ -40,7 +40,6 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import org.citrusframework.distribution.config.ProtocolVersion;
 import org.citrusframework.distribution.config.DistributionJson;
-import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.model.PartitionAssignPayload;
 import org.citrusframework.distribution.model.PartitionCompletedPayload;
 import org.citrusframework.distribution.model.ResultJournal;
@@ -49,9 +48,7 @@ import org.citrusframework.distribution.model.WorkerHeartbeatPayload;
 import org.citrusframework.distribution.model.WorkerRegisterPayload;
 import org.citrusframework.distribution.model.WorkerRejectedPayload;
 import org.citrusframework.distribution.model.WorkerRenewPayload;
-import org.citrusframework.distribution.model.WorkerTestEventPayload;
 import org.citrusframework.distribution.model.WorkerWsMessage;
-import org.junit.platform.engine.CancellationToken;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -59,8 +56,8 @@ import org.slf4j.LoggerFactory;
  * Persistent WebSocket worker client that registers host capabilities with the Citrus Test
  * Distribution Coordinator, executes assigned partitions, and supports graceful SIGTERM draining.
  * <p>
- * The client owns the worker's exclusive {@link WorkerFileCache} and one {@link CoordinatorBlobClient}, shared by the
- * in-process and forked runners. {@link #start()} locks the cache directory before connecting (failing fast when
+ * The client owns the worker's exclusive {@link WorkerFileCache} and one {@link CoordinatorBlobClient}, which its
+ * partition runner uses. {@link #start()} locks the cache directory before connecting (failing fast when
  * another worker holds it); {@link #close()} releases it after in-flight partitions have ended. Cache statistics are
  * attached to registration and heartbeats.
  */
@@ -96,7 +93,6 @@ public final class DistributionWorkerClient implements AutoCloseable {
     // Opened by the first start(), released by close(); partitions only run while they are set.
     private volatile WorkerFileCache workerCache;
     private volatile CoordinatorBlobClient blobClient;
-    private volatile IsolatedPartitionRunner inProcessRunner;
     private volatile ForkedPartitionRunner forkedRunner;
     private HostedPartitionRunner hostedRunner;
     private boolean registrationSent;
@@ -167,7 +163,6 @@ public final class DistributionWorkerClient implements AutoCloseable {
                 hostedRunner = new HostedPartitionRunner(config.hosted().exchange(), config.hosted().image(), cache, blobs,
                         config.executorOptions());
             }
-            inProcessRunner = new IsolatedPartitionRunner(config, cache, blobs);
             forkedRunner = new ForkedPartitionRunner(config, cache, blobs, (assignment, preparation) ->
                     sendMessageSafe(WorkerWsMessage.PARTITION_INPUTS_READY, Map.of(
                             "partitionId", assignment.partitionId(), "attempt", assignment.attempt(),
@@ -457,17 +452,6 @@ public final class DistributionWorkerClient implements AutoCloseable {
         scheduler.schedule(this::connectInternal, config.reconnectDelayMs(), TimeUnit.MILLISECONDS);
     }
 
-    /**
-     * Whether {@code assign} runs in a forked JVM: always with {@code forkMode=ALWAYS}, otherwise when it needs a
-     * workspace (fork requested, inputs or outputs declared).
-     */
-    static boolean requiresFork(DistributionWorkerConfig config, PartitionAssignPayload assign) {
-        return config.forkMode() == DistributionSettings.WorkerForkMode.ALWAYS
-                || assign.forkWorkspace()
-                || !assign.inputArtifacts().isEmpty()
-                || !assign.outputPaths().isEmpty();
-    }
-
     private void sendHeartbeatSafe() {
         if (!running.get() || !isConnected()) {
             return;
@@ -554,23 +538,21 @@ public final class DistributionWorkerClient implements AutoCloseable {
      * The events as the coordinator may receive them: without captured output for one that did not advertise
      * {@link WorkerWsMessage#TEST_OUTPUT}, whose WebSocket frame limit a failed test's output could exceed.
      */
-    static List<WorkerTestEventPayload> forCoordinator(List<WorkerTestEventPayload> events, boolean outputAccepted) {
+    static List<TestEventMessage> forCoordinator(List<TestEventMessage> events, boolean outputAccepted) {
         return outputAccepted ? events
-                : events.stream().map(event -> event.output() == null ? event : event.withoutOutput()).toList();
+                : events.stream().map(TestEventMessage::withoutOutput).toList();
     }
 
-    private void sendTestEvent(WorkerTestEventPayload event) {
-        @SuppressWarnings("unchecked")
-        Map<String, Object> data = DistributionJson.convert(forCoordinator(List.of(event), supportsTestOutput).getFirst(),
-                Map.class);
-        sendDurable(WorkerWsMessage.TEST_EVENT, data);
+    private void sendTestEvent(TestEventMessage event) {
+        sendDurable(WorkerWsMessage.TEST_EVENT, forCoordinator(List.of(event), supportsTestOutput).getFirst().fields());
     }
 
-    private void sendTestEvents(List<WorkerTestEventPayload> events) {
+    private void sendTestEvents(List<TestEventMessage> events) {
         if (events.size() == 1) {
             sendTestEvent(events.getFirst());
         } else {
-            sendDurable(WorkerWsMessage.TEST_EVENTS, Map.of("events", forCoordinator(events, supportsTestOutput)));
+            sendDurable(WorkerWsMessage.TEST_EVENTS, Map.of("events",
+                    forCoordinator(events, supportsTestOutput).stream().map(TestEventMessage::fields).toList()));
         }
     }
 
@@ -605,7 +587,8 @@ public final class DistributionWorkerClient implements AutoCloseable {
             case WorkerWsMessage.RESULT_ACK -> resultOutbox.acknowledge(
                     (String) message.payload().get(WorkerWsMessage.DELIVERY_ID));
             case WorkerWsMessage.PARTITION_ASSIGN -> {
-                PartitionAssignPayload assign = DistributionJson.convert(message.payload(), PartitionAssignPayload.class);
+                WorkerAssignment work = WorkerAssignment.from(message.payload());
+                PartitionAssignPayload assign = work.payload();
                 if (closed.get()) {
                     return;
                 }
@@ -617,8 +600,8 @@ public final class DistributionWorkerClient implements AutoCloseable {
                     return;
                 }
                 ActiveAssignmentTracker.Assignment assignment = assignments.start(assign.partitionId(), assign.attempt());
-                CancellationToken token = assignment.token();
-                PartitionRunner runner = hostedRunner != null ? hostedRunner : requiresFork(config, assign) ? forkedRunner : inProcessRunner;
+                CancellationSignal cancellation = assignment.cancellation();
+                PartitionRunner runner = hostedRunner != null ? hostedRunner : forkedRunner;
                 if (runner == null) {
                     LOG.warn("Worker {} rejects partition {}: not started", config.workerId(), assign.partitionId());
                     assignments.finish(assignment);
@@ -633,9 +616,9 @@ public final class DistributionWorkerClient implements AutoCloseable {
                                 "sessionId", assign.sessionId(),
                                 "attempt", assign.attempt()));
                         var timing = new WorkerAttemptTiming();
-                        IsolatedPartitionRunner.PartitionExecutionResult result = token.isCancellationRequested()
-                                ? new IsolatedPartitionRunner.PartitionExecutionResult(false, "Partition cancelled before it started")
-                                : runner.execute(assign, token, supportsEventBatches
+                        PartitionExecutionResult result = cancellation.isCancellationRequested()
+                                ? new PartitionExecutionResult(false, "Partition cancelled before it started")
+                                : runner.execute(work, cancellation, supportsEventBatches
                                     ? (ForkedPartitionRunner.BatchSink) this::sendTestEvents : this::sendTestEvent, timing);
                         PartitionCompletedPayload completed = new PartitionCompletedPayload(assign.partitionId(),
                                 assign.sessionId(), assign.attempt(), result.success(), result.errorMessage(),
@@ -705,11 +688,11 @@ public final class DistributionWorkerClient implements AutoCloseable {
         }
         if (WorkerWsMessage.WORKER_REGISTERED.equals(message.type())) {
             Map<String, Object> acknowledgement = message.payload() == null ? Map.of() : message.payload();
-            if (!ProtocolVersion.matches(acknowledgement.get("protocolVersion"))) {
+            if (!ProtocolVersion.matchesWorker(acknowledgement.get("protocolVersion"))) {
                 return new WorkerRejectedPayload(ProtocolVersion.MISMATCH_CODE, sanitizeReason(ProtocolVersion.mismatch(
                         Objects.toString(acknowledgement.get("protocolVersion"), null),
                         Objects.toString(acknowledgement.get("version"), null),
-                        "worker", Integer.toString(ProtocolVersion.CURRENT), config.version())));
+                        "worker", Integer.toString(ProtocolVersion.WORKER), config.version())));
             }
         }
         if (requiresPoolConfirmation()) {

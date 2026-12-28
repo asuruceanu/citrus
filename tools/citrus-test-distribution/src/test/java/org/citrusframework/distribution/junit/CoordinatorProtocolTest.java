@@ -84,7 +84,7 @@ class CoordinatorProtocolTest {
         var client = coordinator(200, null, "{\"partitionIds\":[]}");
 
         assertThatThrownBy(() -> client.submitWork("sess-1", new SubmitWorkRequest("s", "m", List.of(), java.util.Map.of(),
-                List.of(), 0, 0, List.of(), List.of(), false, null)))
+                List.of(), 0, 0, List.of(), List.of(), false, null, "", null, 0, null)))
                 .isInstanceOf(ProtocolMismatchException.class);
     }
 

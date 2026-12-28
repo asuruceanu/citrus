@@ -35,6 +35,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 import org.citrusframework.distribution.testsupport.PostgresTestDatabase;
+import org.citrusframework.distribution.coordinator.TestWork;
 import org.citrusframework.distribution.model.AgentPoolRecord;
 import org.citrusframework.distribution.model.BuildSessionRecord;
 import org.citrusframework.distribution.model.CoordinatorEvent;
@@ -44,7 +45,6 @@ import org.citrusframework.distribution.model.PartitionRecord;
 import org.citrusframework.distribution.model.PartitionState;
 import org.citrusframework.distribution.model.SessionStatus;
 import org.citrusframework.distribution.model.SessionSummary;
-import org.citrusframework.distribution.model.SubmitWorkRequest;
 import org.citrusframework.distribution.model.SubmitWorkResponse;
 import org.citrusframework.distribution.model.TestExecutionRecord;
 import org.citrusframework.distribution.model.TestHistorySummary;
@@ -603,7 +603,7 @@ class JdbcDistributionStorePostgresIT {
     @Test
     void persistsLendingPreferencesAcrossRestartAndDeletesThemWithTheSession() {
         String url = PostgresTestDatabase.newDatabaseUrl();
-        var request = new SubmitWorkRequest("sub", "core", List.of(), Map.of(),
+        var request = TestWork.submission("sub", "core", List.of(), Map.of(),
                 List.of(unit("A", 1L), unit("B", 1L), unit("C", 1L)), 0, 0);
         var response = new SubmitWorkResponse("sub", 3, List.of("initial", "extra-1", "extra-2"), 0, 0);
         var first = new DistributionStore.LendingPreference("extra-1", "s", List.of("initial"), List.of("busy-a", "busy-b"));
@@ -617,7 +617,7 @@ class JdbcDistributionStorePostgresIT {
             store.saveWorkSubmission(new DistributionStore.RecoverableWork("s", request, response, 1), List.of(),
                     List.of(first, second), new CoordinatorEvent(0, "work.submitted", "s", null, null, 1, Map.of()));
             var otherResponse = new SubmitWorkResponse("sub-t", 2, List.of("other-initial", "other-extra"), 0, 0);
-            var otherRequest = new SubmitWorkRequest("sub-t", "core", List.of(), Map.of(),
+            var otherRequest = TestWork.submission("sub-t", "core", List.of(), Map.of(),
                     List.of(unit("A", 1L), unit("B", 1L)), 0, 0);
             store.saveWorkSubmission(new DistributionStore.RecoverableWork("t", otherRequest, otherResponse, 1), List.of(),
                     List.of(other), new CoordinatorEvent(0, "work.submitted", "t", null, null, 1, Map.of()));

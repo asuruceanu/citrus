@@ -57,6 +57,7 @@ import org.citrusframework.distribution.model.ResultJournal;
 import org.citrusframework.distribution.model.WorkerWsMessage;
 import org.citrusframework.distribution.junit.CoordinatorHttpClient;
 import org.citrusframework.distribution.model.SessionStatus;
+import org.citrusframework.distribution.runner.TestRunnerMain;
 import org.codehaus.plexus.util.xml.Xpp3Dom;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -660,6 +661,12 @@ class TestDistributionMavenExtensionTest {
                 .anyMatch(name -> name.startsWith("jackson-core-"))
                 .anyMatch(name -> name.startsWith("jackson-databind-"))
                 .anyMatch(name -> name.startsWith("jackson-annotations-"));
+    }
+
+    @Test
+    void shouldInjectTheTestRunnerThatTheLauncherSendsToTheWorkers() throws Exception {
+        assertThat(TestDistributionLifecycleParticipant.resolveInterceptorClasspathJars())
+                .contains(Path.of(TestRunnerMain.class.getProtectionDomain().getCodeSource().getLocation().toURI()));
     }
 
     @Test

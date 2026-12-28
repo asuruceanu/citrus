@@ -40,6 +40,7 @@ import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.junit.CoordinatorHttpClient;
 import org.citrusframework.distribution.junit.LocalResultDelivery;
 import org.citrusframework.distribution.junit.DistributionLauncherInterceptor;
+import org.citrusframework.distribution.runner.TestRunnerMain;
 import org.citrusframework.distribution.model.BuildSessionRecord;
 import org.citrusframework.distribution.model.BuildSessionResponse;
 import org.citrusframework.distribution.model.SessionStatus;
@@ -566,12 +567,14 @@ public class TestDistributionLifecycleParticipant extends AbstractMavenLifecycle
 
     /**
      * Jars appended to the Surefire/Failsafe test classpath so the launcher interceptor can run in modules that do not
-     * depend on Test Distribution themselves: the launcher, the protocol and Jackson. The module supplies JUnit Platform.
+     * depend on Test Distribution themselves: the launcher, the protocol, the test runner and Jackson. The
+     * module supplies JUnit Platform.
      */
     static List<Path> resolveInterceptorClasspathJars() {
         List<Path> paths = new ArrayList<>();
         addCodeSourceLocation(DistributionLauncherInterceptor.class, paths);
         addCodeSourceLocation(DistributionSettings.class, paths);
+        addCodeSourceLocation(TestRunnerMain.class, paths);
         addCodeSourceLocation(tools.jackson.core.JsonParser.class, paths);
         addCodeSourceLocation(tools.jackson.databind.ObjectMapper.class, paths);
         addCodeSourceLocation(com.fasterxml.jackson.annotation.JsonProperty.class, paths);

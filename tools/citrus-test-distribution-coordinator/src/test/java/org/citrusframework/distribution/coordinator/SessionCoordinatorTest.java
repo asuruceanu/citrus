@@ -43,6 +43,7 @@ import org.citrusframework.distribution.config.ProtocolVersion;
 import org.citrusframework.distribution.auth.SessionService;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
+import org.citrusframework.distribution.config.RunnerContract;
 import org.citrusframework.distribution.model.InputPreparation;
 import org.citrusframework.distribution.model.AgentPoolRecord;
 import org.citrusframework.distribution.model.ArtifactKind;
@@ -60,10 +61,12 @@ import org.citrusframework.distribution.model.PoolDemand;
 import org.citrusframework.distribution.model.ReportLocalTestsRequest;
 import org.citrusframework.distribution.model.FailureOutput;
 import org.citrusframework.distribution.model.OutputChunk;
+import org.citrusframework.distribution.model.RunnerBundle;
 import org.citrusframework.distribution.model.TestLogRecord;
 import org.citrusframework.distribution.model.SessionStatus;
 import org.citrusframework.distribution.model.SessionSummary;
 import org.citrusframework.distribution.model.SubmitWorkRequest;
+import org.citrusframework.distribution.model.SubmitWorkResponse;
 import org.citrusframework.distribution.model.TestExecutionRecord;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
 import org.citrusframework.distribution.model.TestOutputState;
@@ -89,8 +92,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import static org.citrusframework.distribution.coordinator.SubmittedRunner.withRunner;
 import static org.citrusframework.distribution.testsupport.PostgresTestDatabase.newDatabaseUrl;
 import static org.citrusframework.distribution.testsupport.PostgresTestDatabase.username;
 import static org.citrusframework.distribution.testsupport.PostgresTestDatabase.password;
@@ -216,7 +221,7 @@ class SessionCoordinatorTest {
         renamed.add(new WorkUnitSpec("K4", "K4", null, null, Map.of("os", "linux"), 10_000L));
 
         var session = coordinator.createSession(new CreateSessionRequest("sample", "main", "abc", List.of(), 0, 0)).sessionId();
-        coordinator.submitWork(session, new SubmitWorkRequest("first", "module", List.of(), Map.of(), renamed, 0, 0));
+        coordinator.submitWork(session, withRunner(TestWork.submission("first", "module", List.of(), Map.of(), renamed, 0, 0)));
 
         assertThat(store.listPartitions(session)).hasSizeGreaterThan(1);
     }
@@ -232,7 +237,7 @@ class SessionCoordinatorTest {
         var request = new CreateSessionRequest("sample", "main", "abc", List.of(), 0, 0, List.of(), null, "shards");
         var first = coordinator.createSession(request).sessionId();
         var sibling = coordinator.createSession(request).sessionId();
-        var work = new SubmitWorkRequest("first", "module", List.of(), Map.of(), units, 0, 0);
+        var work = withRunner(TestWork.submission("first", "module", List.of(), Map.of(), units, 0, 0));
         coordinator.submitWork(first, work);
         assertThat(store.listPartitions(first)).hasSize(2);
         for (var worker : workers) {
@@ -269,9 +274,9 @@ class SessionCoordinatorTest {
                 List.of(), 0, 0, List.of(), null, "next-group"));
         register("other", "other", Map.of("os", "windows"));
         String unrelated = newSession(1);
-        coordinator.submitWork(unrelated, new SubmitWorkRequest("windows-only", "windows", List.of(), Map.of(),
-                List.of(new WorkUnitSpec("W", "W", null, null, Map.of("os", "windows"), 100)), 0, 0));
-        coordinator.submitWork(shortShard, new SubmitWorkRequest("submission", "phase", List.of(), Map.of(), balanced, 0, 0));
+        coordinator.submitWork(unrelated, withRunner(TestWork.submission("windows-only", "windows", List.of(), Map.of(),
+                List.of(new WorkUnitSpec("W", "W", null, null, Map.of("os", "windows"), 100)), 0, 0)));
+        coordinator.submitWork(shortShard, withRunner(TestWork.submission("submission", "phase", List.of(), Map.of(), balanced, 0, 0)));
         assertThat(store.listPartitions(shortShard)).hasSize(2);
 
         // Two workers are occupied when this measured phase arrives. The other two start it.
@@ -313,11 +318,11 @@ class SessionCoordinatorTest {
                     40_000, 1, 40_001, Map.of(), units, "phase", false, "", List.of(), List.of(), List.of(), null));
             String other = coordinator.createSession(new CreateSessionRequest("other", "main", "abc", List.of(), 0, 1)).sessionId();
             register("busy-connection", "busy", Map.of());
-            coordinator.submitWork(other, new SubmitWorkRequest("other", "other", List.of(), Map.of(), List.of(unit("pkg.OtherIT")), 0, 0));
+            coordinator.submitWork(other, withRunner(TestWork.submission("other", "other", List.of(), Map.of(), List.of(unit("pkg.OtherIT")), 0, 0)));
             register("idle-connection", "idle", Map.of());
 
             String lending = coordinator.createSession(new CreateSessionRequest("lending", "main", "abc", List.of(), 0, 1)).sessionId();
-            coordinator.submitWork(lending, new SubmitWorkRequest("phase", "phase", List.of(), Map.of(), units, 0, 0));
+            coordinator.submitWork(lending, withRunner(TestWork.submission("phase", "phase", List.of(), Map.of(), units, 0, 0)));
             var batches = running.listPartitions(lending);
             assertThat(batches).extracting(PartitionRecord::state)
                     .containsExactlyInAnyOrder(PartitionState.ASSIGNED, PartitionState.PENDING);
@@ -392,7 +397,7 @@ class SessionCoordinatorTest {
                 60_000, 1, 60_001, Map.of(), units, "phase", false, "", List.of(), List.of(), List.of(), null));
         String other = coordinator.createSession(new CreateSessionRequest("other", "main", "abc", List.of(), 0, 1)).sessionId();
         Worker busy = register("busy-connection", "busy", Map.of());
-        coordinator.submitWork(other, new SubmitWorkRequest("other", "other", List.of(), Map.of(), List.of(unit("pkg.OtherIT")), 0, 0));
+        coordinator.submitWork(other, withRunner(TestWork.submission("other", "other", List.of(), Map.of(), List.of(unit("pkg.OtherIT")), 0, 0)));
         var otherBatch = busy.lastAssignment();
         List<Worker> idle = IntStream.range(0, 3).mapToObj(i -> register("idle-connection-" + i, "idle-" + i, Map.of())).toList();
 
@@ -400,7 +405,7 @@ class SessionCoordinatorTest {
         var request = new CreateSessionRequest("loan", "main", "abc", List.of(), 0, 1, List.of(), null, "shards");
         String loaning = coordinator.createSession(request).sessionId();
         coordinator.createSession(request);
-        coordinator.submitWork(loaning, new SubmitWorkRequest("phase", "phase", List.of(), Map.of(), units, 0, 0));
+        coordinator.submitWork(loaning, withRunner(TestWork.submission("phase", "phase", List.of(), Map.of(), units, 0, 0)));
         var batches = store.listPartitions(loaning);
         assertThat(batches).extracting(PartitionRecord::state).containsExactlyInAnyOrder(
                 PartitionState.ASSIGNED, PartitionState.ASSIGNED, PartitionState.PENDING);
@@ -440,7 +445,7 @@ class SessionCoordinatorTest {
                 60_000, 1, 60_001, Map.of(), units, "phase", false, "", List.of(), List.of(), List.of(), null));
         String other = coordinator.createSession(new CreateSessionRequest("other", "main", "abc", List.of(), 0, 1)).sessionId();
         Worker busy = register("busy-connection", "busy", Map.of());
-        coordinator.submitWork(other, new SubmitWorkRequest("other", "other", List.of(), Map.of(), List.of(unit("pkg.OtherIT")), 0, 0));
+        coordinator.submitWork(other, withRunner(TestWork.submission("other", "other", List.of(), Map.of(), List.of(unit("pkg.OtherIT")), 0, 0)));
         var otherBatch = busy.lastAssignment();
         List<Worker> idle = IntStream.range(0, 3).mapToObj(i -> register("idle-connection-" + i, "idle-" + i, Map.of())).toList();
 
@@ -448,7 +453,7 @@ class SessionCoordinatorTest {
         var request = new CreateSessionRequest("loan", "main", "abc", List.of(), 0, 1, List.of(), null, "shards");
         String loaning = coordinator.createSession(request).sessionId();
         coordinator.createSession(request);
-        coordinator.submitWork(loaning, new SubmitWorkRequest("phase", "phase", List.of(), Map.of(), units, 0, 0));
+        coordinator.submitWork(loaning, withRunner(TestWork.submission("phase", "phase", List.of(), Map.of(), units, 0, 0)));
         var batches = store.listPartitions(loaning);
         assertThat(batches).extracting(PartitionRecord::state).containsExactlyInAnyOrder(
                 PartitionState.ASSIGNED, PartitionState.ASSIGNED, PartitionState.PENDING);
@@ -469,7 +474,7 @@ class SessionCoordinatorTest {
         join("w1", pool.pool().poolId(), pool.generatedKey().secretKey(), Map.of());
         join("w2", pool.pool().poolId(), pool.generatedKey().secretKey(), Map.of());
         String session = coordinator.createSession(new CreateSessionRequest("loan", "main", "abc", List.of(), 0, 1)).sessionId();
-        coordinator.submitWork(session, new SubmitWorkRequest("phase", "phase", List.of(), Map.of(), headroomUnits(HEADROOM_UNITS), 0, 0));
+        coordinator.submitWork(session, withRunner(TestWork.submission("phase", "phase", List.of(), Map.of(), headroomUnits(HEADROOM_UNITS), 0, 0)));
 
         assertThat(store.listPartitions(session)).extracting(PartitionRecord::state).containsExactlyInAnyOrder(
                 PartitionState.ASSIGNED, PartitionState.ASSIGNED, PartitionState.PENDING, PartitionState.PENDING);
@@ -489,7 +494,7 @@ class SessionCoordinatorTest {
         join("w1", pool.pool().poolId(), pool.generatedKey().secretKey(), Map.of());
         join("w2", pool.pool().poolId(), pool.generatedKey().secretKey(), Map.of());
         String session = coordinator.createSession(new CreateSessionRequest("loan", "main", "abc", List.of(), 0, 1)).sessionId();
-        coordinator.submitWork(session, new SubmitWorkRequest("phase", "phase", List.of(), Map.of(), headroomUnits(6), 0, 0));
+        coordinator.submitWork(session, withRunner(TestWork.submission("phase", "phase", List.of(), Map.of(), headroomUnits(6), 0, 0)));
 
         assertThat(store.listPartitions(session)).extracting(PartitionRecord::state)
                 .containsExactly(PartitionState.ASSIGNED, PartitionState.ASSIGNED);
@@ -502,7 +507,7 @@ class SessionCoordinatorTest {
         Worker first = join("w1", pool.pool().poolId(), pool.generatedKey().secretKey(), Map.of());
         Worker second = join("w2", pool.pool().poolId(), pool.generatedKey().secretKey(), Map.of());
         String session = coordinator.createSession(new CreateSessionRequest("loan", "main", "abc", List.of(), 0, 1)).sessionId();
-        coordinator.submitWork(session, new SubmitWorkRequest("phase", "phase", List.of(), Map.of(), headroomUnits(HEADROOM_UNITS), 0, 0));
+        coordinator.submitWork(session, withRunner(TestWork.submission("phase", "phase", List.of(), Map.of(), headroomUnits(HEADROOM_UNITS), 0, 0)));
         assertThat(store.listPartitions(session)).hasSize(4);
 
         Set<String> ran = new HashSet<>();
@@ -531,7 +536,7 @@ class SessionCoordinatorTest {
         join("w1", pool.pool().poolId(), pool.generatedKey().secretKey(), Map.of());
         join("w2", pool.pool().poolId(), pool.generatedKey().secretKey(), Map.of());
         String session = coordinator.createSession(new CreateSessionRequest("loan", "main", "abc", List.of(), 0, 1)).sessionId();
-        coordinator.submitWork(session, new SubmitWorkRequest("phase", "phase", List.of(), Map.of(), headroomUnits(6), 0, 0));
+        coordinator.submitWork(session, withRunner(TestWork.submission("phase", "phase", List.of(), Map.of(), headroomUnits(6), 0, 0)));
 
         assertThat(store.listPartitions(session)).hasSize(1);
         assertThat(store.listLendingPreferences(session)).isEmpty();
@@ -593,7 +598,7 @@ class SessionCoordinatorTest {
         var units = IntStream.range(0, 4).mapToObj(i ->
                 new WorkUnitSpec("H" + i, "H" + i, null, null, Map.of(), 30_000L)).toList();
 
-        owner.get().submitWork(session, new SubmitWorkRequest("history", "phase", List.of(), Map.of(), units, 0, 0));
+        owner.get().submitWork(session, withRunner(TestWork.submission("history", "phase", List.of(), Map.of(), units, 0, 0)));
 
         assertThat(reads).contains("durations", "wall");
         assertThat(lockedReads).isEmpty();
@@ -648,8 +653,8 @@ class SessionCoordinatorTest {
                     DistributionCoordinatorConfig.builder().defaultMaxPartitionSize(4).minPartitionDurationMs(5_000L).build(),
                     after, new CoordinatorEventStreamHub(after));
             List<WorkUnitSpec> units = IntStream.range(0, 6).mapToObj(i -> unit("pkg.RestartTest" + i)).toList();
-            restarted.submitWork(sessionId, new SubmitWorkRequest("sub-after-restart", "module", List.of(), Map.of(),
-                    units, 0, 0));
+            restarted.submitWork(sessionId, withRunner(TestWork.submission("sub-after-restart", "module", List.of(), Map.of(),
+                    units, 0, 0)));
 
             assertThat(after.listPartitions(sessionId)).hasSize(partitionCount)
                     .allSatisfy(partition -> assertThat(partition.workUnits()).hasSize(largestPartition));
@@ -666,8 +671,8 @@ class SessionCoordinatorTest {
                 "{\"submissionId\":\"legacy\",\"partitionsCreated\":0,\"partitionIds\":[],\"cachedBlobs\":0,\"uploadedBlobs\":0}",
                 org.citrusframework.distribution.model.SubmitWorkResponse.class).afterSequence()).isZero();
         Long firstSubmittedAt;
-        SubmitWorkRequest request = new SubmitWorkRequest("stable-submission", "module", List.of(),
-                Map.of("test.setting", "durable"), List.of(unit("pkg.First"), unit("pkg.Second")), 0, 0);
+        SubmitWorkRequest request = withRunner(TestWork.submission("stable-submission", "module", List.of(),
+                Map.of("test.setting", "durable"), List.of(unit("pkg.First"), unit("pkg.Second")), 0, 0));
         try (var running = new JdbcDistributionStore(jdbcUrl, username(), password())) {
             running.initialize();
             coordinator = newCoordinator(config, running, new CoordinatorEventStreamHub(running));
@@ -1209,8 +1214,8 @@ class SessionCoordinatorTest {
         var units = IntStream.range(0, 24)
                 .mapToObj(i -> new WorkUnitSpec("unit" + i, "Class" + i, null, null, docker, 100L))
                 .toList();
-        coordinator.submitWork(session, new SubmitWorkRequest("available", "module", List.of(), Map.of(),
-                units, 0, 0, List.of(), List.of(), false, PartitionPolicy.AVAILABLE_WORKERS, "target"));
+        coordinator.submitWork(session, withRunner(new SubmitWorkRequest("available", "module", List.of(), Map.of(),
+                units, 0, 0, List.of(), List.of(), false, PartitionPolicy.AVAILABLE_WORKERS, "target", null, 0, null)));
 
         assertThat(store.listPartitions(session)).hasSize(2)
                 .allSatisfy(partition -> assertThat(partition.workUnits()).hasSize(12));
@@ -1303,7 +1308,6 @@ class SessionCoordinatorTest {
         assertThat(assign.attempt()).isEqualTo(1);
         assertThat(assign.inputArtifacts()).isEqualTo(inputs);
         assertThat(assign.outputPaths()).containsExactly("target/docs");
-        assertThat(assign.forkWorkspace()).isFalse();
         assertThat(assign.workingDirectory()).isEqualTo("target");
 
         submit(sessionId, "sub-fork-only", List.of(), List.of(), true, unit("fork.B"));
@@ -1312,6 +1316,254 @@ class SessionCoordinatorTest {
         submit(sessionId, "sub-plain", List.of(), List.of(), false, unit("plain.C"));
         assertThat(legacy.assignments()).singleElement()
                 .satisfies(a -> assertThat(a.workUnits()).extracting(WorkUnitSpec::key).containsExactly("plain.C"));
+    }
+
+    @Test
+    void assignmentCarriesTheSubmittedRunner() {
+        String sessionId = newSession(1);
+        Worker worker = register("conn-1", "worker-1", Map.of());
+        RunnerBundle runner = runnerBundle();
+
+        submitWithRunner(sessionId, runner);
+
+        assertThat(worker.lastAssignment().runner()).isEqualTo(runner);
+    }
+
+    @Test
+    void assignmentAfterACoordinatorRestartCarriesTheRunner() {
+        String sessionId = newSession(1);
+        register("conn-1", "worker-1", Map.of());
+        RunnerBundle runner = runnerBundle();
+        submitWithRunner(sessionId, runner);
+
+        restart();
+        Worker recovered = register("conn-2", "worker-1", Map.of());
+
+        assertThat(recovered.lastAssignment().attempt()).isEqualTo(2);
+        assertThat(recovered.lastAssignment().runner()).isEqualTo(runner);
+    }
+
+    private static final Map<String, String> CONTRACT_1 = Map.of(RunnerContract.capability(1), "true");
+    private static final Map<String, String> CONTRACT_2 = Map.of(RunnerContract.capability(2), "true");
+
+    @Test
+    void refusesABuildWhoseRunnerNoConnectedWorkerCanStart() {
+        register("conn-1", "worker-1", CONTRACT_2);
+        String session = newSession(1);
+
+        assertThatThrownBy(() -> demand(session, "work", CONTRACT_1)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("RUNNER_CONTRACT_MISMATCH: this build's test runner needs contract 1, the workers support contract 2. "
+                        + "Upgrade Test Distribution in the build.");
+
+        register("conn-2", "worker-2", Map.of(RunnerContract.capability(3), "true"));
+        assertThatThrownBy(() -> demand(session, "work", CONTRACT_1)).hasMessage(RunnerContract.mismatch(1, List.of(2, 3)));
+        assertThat(store.listPartitions(session)).isEmpty();
+    }
+
+    @Test
+    void refusesABuildWhenThePoolsWorkersSupportNoRunnerContract() {
+        useControlledClock(false);
+        var pool = coordinator.createAgentPool("Local", JDK, true, "");
+        joinPool("old", pool, JDK);
+        String session = newSession(1);
+        var requirements = new java.util.HashMap<>(JDK);
+        requirements.putAll(CONTRACT_1);
+
+        assertThatThrownBy(() -> demand(session, "work", requirements))
+                .hasMessage("RUNNER_CONTRACT_MISMATCH: this build's test runner needs contract 1, the workers support none. "
+                        + "Upgrade the workers.");
+    }
+
+    @Test
+    void givesTheWorkToTheConnectedWorkerThatCanStartItsRunner() {
+        Worker newer = register("conn-1", "worker-1", CONTRACT_2);
+        Worker matching = register("conn-2", "worker-2", CONTRACT_1);
+
+        demand(newSession(1), "work", CONTRACT_1);
+
+        assertThat(matching.assignments()).hasSize(1);
+        assertThat(newer.assignments()).isEmpty();
+    }
+
+    @Test
+    void waitsWhenNoConnectedWorkerCouldRunTheWorkAnyway() {
+        String session = newSession(1);
+        demand(session, "nobody", CONTRACT_1);
+
+        // This worker lacks another capability too, so its contracts say nothing about the build.
+        Worker other = register("conn-1", "worker-1", Map.of("jdk", "21", RunnerContract.capability(2), "true"));
+        demand(session, "newer-java", Map.of("jdk", ">=25", RunnerContract.capability(1), "true"));
+
+        assertThat(store.listPartitions(session)).hasSize(2).allMatch(partition -> partition.state() == PartitionState.PENDING);
+        assertThat(other.assignments()).isEmpty();
+    }
+
+    @Test
+    void drainingWorkersSayNothingAboutTheRunnerContract() {
+        String session = newSession(1);
+        register("conn-1", "worker-1", CONTRACT_2);
+        coordinator.drainWorker("worker-1");
+        demand(session, "waits", CONTRACT_1);
+        assertThat(partition(session).state()).isEqualTo(PartitionState.PENDING);
+
+        register("conn-2", "worker-2", CONTRACT_1);
+        coordinator.drainWorker("worker-2");
+        register("conn-3", "worker-3", CONTRACT_2);
+        assertThatThrownBy(() -> demand(session, "refused", CONTRACT_1)).hasMessage(RunnerContract.mismatch(1, List.of(2)));
+    }
+
+    @Test
+    void aWorkerThatIsStillStoppingACancelledPartitionCanStartTheRunnerLater() {
+        register("conn-1", "worker-1", CONTRACT_1);
+        String cancelled = newSession(1);
+        demand(cancelled, "cancelled", CONTRACT_1);
+        coordinator.abortSession(cancelled, "stop");
+        register("conn-2", "worker-2", CONTRACT_2);
+
+        String session = newSession(1);
+        demand(session, "work", CONTRACT_1);
+
+        assertThat(partition(session).state()).isEqualTo(PartitionState.PENDING);
+    }
+
+    @Test
+    void workersOfAnOnDemandSessionSayNothingAboutOtherBuilds() {
+        String onDemand = newSession(1);
+        var binding = reserveTwoSlotWorker(onDemand);
+        var worker = new Worker("bound");
+        coordinator.registerBoundWorker("bound", binding, new WorkerRegisterPayload("bound", "host", "1", "pool", null,
+                CONTRACT_2, null, false, null, "r", onDemand, "credential",
+                RegistrationKeyCrypto.generateSecret().sha256Hex()), worker.received::add, () -> {});
+        assertThat(worker.messagesOfType(WorkerWsMessage.WORKER_REGISTERED)).hasSize(1);
+
+        String session = newSession(1);
+        demand(session, "work", CONTRACT_1);
+
+        assertThat(partition(session).state()).isEqualTo(PartitionState.PENDING);
+    }
+
+    @Test
+    void anOnDemandBuildGoesOnWhenOnlyItsSecondWorkerLacksTheRunnerContract() {
+        String session = newSession(1);
+        var key = AgentPoolRegistry.issueKey("pool", "", 1);
+        store.insertAgentPool(new AgentPoolRecord("pool", "Managed", Map.of(), 1, 1, 1), key.stored(),
+                new JdbcWorkerReservationStore.Configuration("example-provider", Map.of(), Map.of(), 2, 600_000));
+        long now = fixtureClock.get();
+        var ledger = store.workerReservations();
+        ledger.bindSession(session, "pool", 1, "launcher", "verifier", now + 60_000, now);
+        coordinator = newCoordinator(DistributionCoordinatorConfig.builder().clock(fixtureClock::get)
+                .poolUseGrants(Map.of("pool", Set.of("launcher"))).build(), store, hub);
+        demand(session, "one", CONTRACT_1);
+        demand(session, "two", CONTRACT_1);
+
+        List<Worker> workers = new ArrayList<>();
+        for (var capabilities : List.of(CONTRACT_1, CONTRACT_2)) {
+            String name = "w" + workers.size();
+            store.provisioningAudit().open(name, "pool", session, "launcher", "DEMAND", now);
+            assertThat(ledger.reserve(name, session, name, "ACCEPTED", Map.of(), now)).isTrue();
+            assertThat(ledger.claimDispatch(name, now)).isTrue();
+            ledger.observe(name, "queued-" + name, new WorkerReservation.Result(WorkerReservation.State.QUEUED, name, "",
+                    Instant.ofEpochMilli(now)));
+            assertThat(ledger.authorizeRegistration(name, "pool", name, "1", SessionService.digest(name), now + 60_000, now)).isTrue();
+            var worker = new Worker(name);
+            coordinator.registerBoundWorker(name, new SessionCoordinator.WorkerBinding("pool", key.stored().metadata().keyId()),
+                    new WorkerRegisterPayload(name, "host", "1", "pool", null, capabilities, null, false, null, name, session, name,
+                            RegistrationKeyCrypto.generateSecret().sha256Hex()), worker.received::add, () -> {});
+            assertThat(worker.messagesOfType(WorkerWsMessage.WORKER_REGISTERED)).hasSize(1);
+            workers.add(worker);
+        }
+        Worker matching = workers.getFirst();
+        var first = matching.lastAssignment();
+        matching.complete(first, first.attempt(), List.of());
+
+        assertThat(matching.assignments()).hasSize(2);
+        assertThat(workers.getLast().assignments()).isEmpty();
+        assertThat(ledger.placement(session).closed()).isFalse();
+    }
+
+    @Test
+    void aPoolScaledToZeroStillGrowsAfterTheRunnerContractChanged() {
+        useControlledClock(false);
+        var pool = scalingPool("A", 1, 0, 20);
+        joinPool("old", pool, Map.of("jdk", "21"));
+        coordinator.handleWorkerDisconnect("old");
+        String session = newSession(1);
+
+        demand(session, "work", Map.of("jdk", "21", RunnerContract.capability(1), "true"));
+
+        assertThat(poolDemand(pool).wantedWorkers()).isEqualTo(1);
+    }
+
+    @Test
+    void aPoolDoesNotGrowWhileItsNewestWorkerIsConnectedAndLacksTheRunnerContract() {
+        useControlledClock(false);
+        var pool = scalingPool("A", 1, 0, 20);
+        demand(newSession(1), "work", Map.of("jdk", "21", RunnerContract.capability(1), "true"));
+
+        joinPool("old", pool, Map.of("jdk", "21"));
+        assertThat(poolDemand(pool).waitingPartitions()).isZero();
+
+        coordinator.handleWorkerDisconnect("old");
+        assertThat(poolDemand(pool).wantedWorkers()).isEqualTo(1);
+    }
+
+    /** Work as a coordinator from before builds sent their runner stored it. */
+    private void saveWorkWithoutRunner(String session, String submission, PartitionState state) {
+        boolean started = state != PartitionState.PENDING;
+        var partition = new PartitionRecord("p-" + submission, session, started ? "old-worker" : null, state, 1, 100L,
+                started ? 1L : 0L, state == PartitionState.COMPLETED ? 2L : 0L, Map.of(), List.of(unit(submission)));
+        store.saveWorkSubmission(new DistributionStore.RecoverableWork(session,
+                TestWork.submission(submission, "module", List.of(), Map.of(), List.of(unit(submission)), 0, 0),
+                new SubmitWorkResponse(submission, 1, List.of(partition.partitionId()), 0, 0), 1), List.of(partition),
+                new CoordinatorEvent(0, "work.submitted", session, null, null, 1L, Map.of()));
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = PartitionState.class, names = {"PENDING", "ASSIGNED", "RUNNING"})
+    void restartEndsABuildWithUnfinishedWorkThatHasNoRunner(PartitionState state) {
+        String old = newSession(1);
+        saveWorkWithoutRunner(old, "old", state);
+        demand(old, "new", Map.of());
+        String other = newSession(1);
+        demand(other, "other", Map.of());
+
+        restart();
+        Worker worker = register("conn", "worker", Map.of());
+
+        var ended = store.findSession(old).orElseThrow();
+        assertThat(ended.status()).isEqualTo(SessionStatus.ABORTED);
+        assertThat(ended.failureReason())
+                .isEqualTo("This build was started before the coordinator was upgraded. Run it again with the new version.");
+        assertThat(store.listPartitions(old)).hasSize(2).allMatch(partition -> partition.state() == PartitionState.LOST);
+        assertThat(lastEvent(old, "session.aborted").data()).containsEntry("reason", ended.failureReason());
+        assertThat(worker.assignments()).extracting(PartitionAssignPayload::sessionId).containsExactly(other);
+    }
+
+    @Test
+    void restartKeepsBuildsWhoseWorkWithoutARunnerIsFinished() {
+        String running = newSession(1);
+        saveWorkWithoutRunner(running, "old", PartitionState.COMPLETED);
+        demand(running, "new", Map.of());
+        String finished = newSession(1);
+        saveWorkWithoutRunner(finished, "older", PartitionState.COMPLETED);
+        var before = coordinator.completeSession(finished, new CompleteSessionRequest(0, 0, 0, 0L));
+
+        restart();
+        Worker worker = register("conn", "worker", Map.of());
+
+        assertThat(store.findSession(finished)).contains(before);
+        assertThat(store.findSession(running).orElseThrow().status()).isEqualTo(SessionStatus.RUNNING);
+        assertThat(worker.lastAssignment().sessionId()).isEqualTo(running);
+    }
+
+    private static RunnerBundle runnerBundle() {
+        return new RunnerBundle(1, List.of(new ArtifactRef("runner.jar", "a".repeat(64), ArtifactKind.JAR, 10L)),
+                List.of(new ArtifactRef("library.jar", "b".repeat(64), ArtifactKind.JAR, 20L)));
+    }
+
+    private void submitWithRunner(String sessionId, RunnerBundle runner) {
+        coordinator.submitWork(sessionId, new SubmitWorkRequest("sub-runner", "module", List.of(), Map.of(),
+                List.of(unit("runner.A")), 0, 0, List.of(), List.of(), false, PartitionPolicy.LPT, "", null, 0, runner));
     }
 
     @Test
@@ -1729,7 +1981,7 @@ class SessionCoordinatorTest {
         var shared = new CreateSessionRequest("paired", "main", "abc", List.of(), 0, 0, List.of(), null, "pair-group");
         var measured = coordinator.createSession(shared).sessionId();
         coordinator.createSession(shared);
-        coordinator.submitWork(measured, new SubmitWorkRequest("paired", "paired-phase", List.of(), Map.of(), units, 0, 0));
+        coordinator.submitWork(measured, withRunner(TestWork.submission("paired", "paired-phase", List.of(), Map.of(), units, 0, 0)));
         assertThat(store.listPartitions(measured)).hasSize(2).allMatch(p -> p.state() == PartitionState.ASSIGNED);
         assertThat(store.listPartitions(measured)).flatExtracting(PartitionRecord::workUnits)
                 .extracting(WorkUnitSpec::key).containsExactlyInAnyOrderElementsOf(units.stream().map(WorkUnitSpec::key).toList());
@@ -1840,9 +2092,9 @@ class SessionCoordinatorTest {
     void shouldGateSubmissionsCarryingTheWorkspaceTokenAwayFromLegacyWorkers() {
         String sessionId = newSession(1);
         Worker legacy = register("legacy", "worker-legacy", Map.of());
-        coordinator.submitWork(sessionId, new SubmitWorkRequest("sub-token", "module", List.of(),
+        coordinator.submitWork(sessionId, withRunner(TestWork.submission("sub-token", "module", List.of(),
                 Map.of("project.build.directory", DistributionSettings.WORKSPACE_TOKEN + "/target"),
-                List.of(unit("t.T")), 0, 0));
+                List.of(unit("t.T")), 0, 0)));
         assertThat(legacy.assignments()).as("an older worker cannot expand the token").isEmpty();
 
         Worker modern = register("modern", "worker-modern", WORKSPACE_CAPS);
@@ -1876,8 +2128,9 @@ class SessionCoordinatorTest {
     void shouldScheduleSharedOutputsAndRejectConflictsWithoutSideEffects() {
         String sessionId = coordinator.createSession(new CreateSessionRequest(
                 "citrus", "main", "abc", List.of(), 0, 1)).sessionId();
-        coordinator.submitWork(sessionId, new SubmitWorkRequest("sub-single", "m", List.of(), Map.of(),
-                List.of(unit("a.A"), unit("b.B"), unit("c.C")), 0, 0, List.of(), List.of("target/shared"), false, PartitionPolicy.LPT));
+        coordinator.submitWork(sessionId, withRunner(new SubmitWorkRequest("sub-single", "m", List.of(), Map.of(),
+                List.of(unit("a.A"), unit("b.B"), unit("c.C")), 0, 0, List.of(), List.of("target/shared"), false,
+                PartitionPolicy.LPT, "", null, 0, null)));
         assertThat(store.listPartitions(sessionId)).singleElement()
                 .satisfies(p -> assertThat(p.workUnits()).hasSize(3));
 
@@ -1886,16 +2139,16 @@ class SessionCoordinatorTest {
         for (int i = 0; i < 3; i++) {
             register("output-" + i, "output-" + i, Map.of(DistributionSettings.WORKSPACE_CAPABILITY_KEY, "true"));
         }
-        coordinator.submitWork(spreadSession, new SubmitWorkRequest("spread-shared", "m", List.of(), Map.of(),
+        coordinator.submitWork(spreadSession, withRunner(new SubmitWorkRequest("spread-shared", "m", List.of(), Map.of(),
                 List.of(unit("x.X"), unit("y.Y")), 0, 0, List.of(), List.of("target/shared"),
-                false, PartitionPolicy.AVAILABLE_WORKERS));
+                false, PartitionPolicy.AVAILABLE_WORKERS, "", null, 0, null)));
         assertThat(store.listPartitions(spreadSession)).singleElement()
                 .satisfies(p -> assertThat(p.workUnits()).hasSize(2));
 
-        SubmitWorkRequest conflicting = new SubmitWorkRequest("sub-conflict", "m", List.of(), Map.of(),
+        SubmitWorkRequest conflicting = withRunner(new SubmitWorkRequest("sub-conflict", "m", List.of(), Map.of(),
                 List.of(new WorkUnitSpec("x", "pkg.X", null, null, Map.of("os", "linux"), 0L),
                         new WorkUnitSpec("y", "pkg.Y", null, null, Map.of("os", "windows"), 0L)),
-                3, 4, List.of(), List.of("target/shared"), false, PartitionPolicy.LPT);
+                3, 4, List.of(), List.of("target/shared"), false, PartitionPolicy.LPT, "", null, 0, null));
         assertThatThrownBy(() -> coordinator.submitWork(sessionId, conflicting))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("os");
@@ -2052,7 +2305,7 @@ class SessionCoordinatorTest {
 
         ArtifactRef inputBlob = new ArtifactRef("res.zip", "a".repeat(64), ArtifactKind.DIRECTORY_ZIP, 12L);
         List<WorkspaceFileSet> inputs = List.of(new WorkspaceFileSet("src/test/resources", inputBlob));
-        coordinator.submitWork(sessionId, new SubmitWorkRequest(
+        coordinator.submitWork(sessionId, withRunner(new SubmitWorkRequest(
                 "sub-live",
                 "citrus-http",
                 List.of(),
@@ -2064,7 +2317,7 @@ class SessionCoordinatorTest {
                 List.of("target/docs"),
                 true,
                 PartitionPolicy.LPT,
-                "target"));
+                "target", null, 0, null)));
 
         coordinator.flushWritesForTest();
         BuildSessionRecord liveAfterSubmit = store.findSession(sessionId).orElseThrow();
@@ -2253,8 +2506,8 @@ class SessionCoordinatorTest {
             assertThat(java.util.concurrent.CompletableFuture.supplyAsync(slow::listAgentPools)
                     .get(5, java.util.concurrent.TimeUnit.SECONDS)).isEmpty();
             // The shard being deleted takes no new work and is not deleted twice.
-            assertThatThrownBy(() -> slow.submitWork(finished, new SubmitWorkRequest("late", "module", List.of(),
-                    Map.of(), List.of(unit("pkg.LateIT")), 0, 0))).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> slow.submitWork(finished, withRunner(TestWork.submission("late", "module", List.of(),
+                    Map.of(), List.of(unit("pkg.LateIT")), 0, 0)))).isInstanceOf(IllegalArgumentException.class);
             assertThat(slow.deleteSession(finished)).isEqualTo(SessionCoordinator.Deletion.CHANGED);
             assertThat(deletion).isNotDone();
         } finally {
@@ -2839,7 +3092,7 @@ class SessionCoordinatorTest {
 
     @Test
     void rejectsAWorkerThatSpeaksAnotherProtocol() {
-        for (Integer protocol : new Integer[] {null, ProtocolVersion.CURRENT + 1}) {
+        for (Integer protocol : new Integer[] {null, ProtocolVersion.WORKER + 1}) {
             String id = "old-" + protocol;
             var worker = new Worker(id);
             coordinator.registerWorker(id, new WorkerRegisterPayload(id, "host", "5.2.0", null, null, JDK, null, false,
@@ -2852,10 +3105,21 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void refusesAWorkerFromBeforeTheSeparateWorkerNumber() {
+        var worker = new Worker("old");
+        coordinator.registerWorker("old", new WorkerRegisterPayload("old", "host", "5.4.0", null, null, JDK, null, false,
+                null, null, null, null, null, 2), worker.received::add, () -> worker.closed = true);
+
+        assertRejected(worker, ProtocolVersion.MISMATCH_CODE);
+        assertThat(worker.received.getFirst().payload().get("message").toString())
+                .contains("coordinator uses protocol 3", "worker uses protocol 2").endsWith("Upgrade the worker.");
+    }
+
+    @Test
     void refusalCannotForgeLogLines() {
         var worker = new Worker("forger");
         coordinator.registerWorker("forger", new WorkerRegisterPayload("forger", "host", "5.4.0\nINFO forged", null, null,
-                JDK, null, false, null, null, null, null, null, ProtocolVersion.CURRENT + 1), worker.received::add,
+                JDK, null, false, null, null, null, null, null, ProtocolVersion.WORKER + 1), worker.received::add,
                 () -> worker.closed = true);
 
         assertRejected(worker, ProtocolVersion.MISMATCH_CODE);
@@ -2869,7 +3133,7 @@ class SessionCoordinatorTest {
         coordinator.registerWorker("current", new WorkerRegisterPayload("current", "host", JDK), worker.received::add);
 
         assertThat(worker.messagesOfType(WorkerWsMessage.WORKER_REGISTERED)).singleElement()
-                .satisfies(m -> assertThat(m.payload()).containsEntry("protocolVersion", ProtocolVersion.CURRENT)
+                .satisfies(m -> assertThat(m.payload()).containsEntry("protocolVersion", ProtocolVersion.WORKER)
                         .containsEntry("version", ProtocolVersion.releaseVersion()));
     }
 
@@ -3682,8 +3946,8 @@ class SessionCoordinatorTest {
         for (boolean isolated : List.of(false, true)) {
             var units = IntStream.range(0, 4).mapToObj(i -> new WorkUnitSpec("test" + i, "Test" + i, null,
                     null, Map.of(), 100L, List.of(), isolated)).toList();
-            var response = coordinator.submitWork(session, new SubmitWorkRequest("batch-" + isolated, "module",
-                    List.of(), Map.of(), units, 0, 0));
+            var response = coordinator.submitWork(session, withRunner(TestWork.submission("batch-" + isolated, "module",
+                    List.of(), Map.of(), units, 0, 0)));
             assertThat(response.partitionsCreated()).isEqualTo(isolated ? 1 : 2);
         }
     }
@@ -4169,8 +4433,8 @@ class SessionCoordinatorTest {
                         null, "r", session, "credential", continuity.sha256Hex()),
                 primary.received::add, () -> primary.closed = true);
         for (String module : List.of("orders", "payments")) {
-            coordinator.submitWork(session, new SubmitWorkRequest(module, module, List.of(), Map.of(),
-                    List.of(unit(module + ".ServiceIT")), 0, 0));
+            coordinator.submitWork(session, withRunner(TestWork.submission(module, module, List.of(), Map.of(),
+                    List.of(unit(module + ".ServiceIT")), 0, 0)));
         }
         var first = primary.lastAssignment();
         var second = overflow.lastAssignment();
@@ -4575,7 +4839,7 @@ class SessionCoordinatorTest {
         joinPool("w2", pool, Map.of());
         connect("w2-overflow", "w2", pool, true);
         String session = coordinator.createSession(new CreateSessionRequest("loan", "main", "abc", List.of(), 0, 1)).sessionId();
-        coordinator.submitWork(session, new SubmitWorkRequest("phase", "phase", List.of(), Map.of(), headroomUnits(HEADROOM_UNITS), 0, 0));
+        coordinator.submitWork(session, withRunner(TestWork.submission("phase", "phase", List.of(), Map.of(), headroomUnits(HEADROOM_UNITS), 0, 0)));
 
         // 2 busy + ceil(2 waiting / 2 slots): neither second slot may take a headroom batch yet.
         assertThat(poolDemand(pool)).isEqualTo(new PoolDemand(id, 2, 2, 2, 2, 2, 3, 0, 20));
@@ -4599,7 +4863,7 @@ class SessionCoordinatorTest {
         joinPool("w1", pool, Map.of());
         joinPool("w2", pool, Map.of());
         String session = coordinator.createSession(new CreateSessionRequest("loan", "main", "abc", List.of(), 0, 1)).sessionId();
-        coordinator.submitWork(session, new SubmitWorkRequest("phase", "phase", List.of(), Map.of(), headroomUnits(HEADROOM_UNITS), 0, 0));
+        coordinator.submitWork(session, withRunner(TestWork.submission("phase", "phase", List.of(), Map.of(), headroomUnits(HEADROOM_UNITS), 0, 0)));
         restart();
 
         // No worker is back yet: all four batches wait, two per worker.
@@ -4622,14 +4886,14 @@ class SessionCoordinatorTest {
         var second = scalingPool("B", 1, 0, 20);
         String other = coordinator.createSession(new CreateSessionRequest("other", "main", "abc", List.of(), 0, 1)).sessionId();
         joinPool("busy", second, Map.of());
-        coordinator.submitWork(other, new SubmitWorkRequest("other", "other", List.of(), Map.of(), List.of(unit("pkg.OtherIT")), 0, 0));
+        coordinator.submitWork(other, withRunner(TestWork.submission("other", "other", List.of(), Map.of(), List.of(unit("pkg.OtherIT")), 0, 0)));
         List<Worker> idle = IntStream.range(0, 3).mapToObj(i -> joinPool("idle-" + i, second, Map.of())).toList();
 
         // The sibling shard keeps one idle worker reserved, so the phase starts on two and lends one more batch.
         var request = new CreateSessionRequest("loan", "main", "abc", List.of(), 0, 1, List.of(), null, "shards");
         String loaning = coordinator.createSession(request).sessionId();
         coordinator.createSession(request);
-        coordinator.submitWork(loaning, new SubmitWorkRequest("phase", "phase", List.of(), Map.of(), headroomUnits(6), 0, 0));
+        coordinator.submitWork(loaning, withRunner(TestWork.submission("phase", "phase", List.of(), Map.of(), headroomUnits(6), 0, 0)));
         assertThat(idle).filteredOn(worker -> worker.assignments().isEmpty()).hasSize(1);
 
         assertThat(poolDemand(first)).isEqualTo(new PoolDemand(first.pool().poolId(), 1, 0, 0, 0, 1, 1, 0, 20));
@@ -4882,8 +5146,8 @@ class SessionCoordinatorTest {
 
     /** What the build sends when it repeats failed tests: new work for the failed tests only. */
     private void submitRerun(String sessionId, String submissionId, int rerun, WorkUnitSpec... units) {
-        coordinator.submitWork(sessionId, new SubmitWorkRequest(submissionId, "module", List.of(), Map.of(),
-                List.of(units), 0, 0, List.of(), List.of(), false, PartitionPolicy.LPT, "target", null, rerun));
+        coordinator.submitWork(sessionId, withRunner(new SubmitWorkRequest(submissionId, "module", List.of(), Map.of(),
+                List.of(units), 0, 0, List.of(), List.of(), false, PartitionPolicy.LPT, "target", null, rerun, null)));
     }
 
     private static WorkerTestEventPayload methodResult(PartitionAssignPayload assignment, String unit, String method,
@@ -4933,6 +5197,83 @@ class SessionCoordinatorTest {
                     assertThat(result.partitionId()).isEqualTo(second.partitionId());
                     assertThat(result.attempt()).as("attempt of its partition").isEqualTo(second.attempt());
                 });
+    }
+
+    private static Map<String, Object> unreadableBatch(PartitionAssignPayload assignment, String delivery) {
+        return Map.of(WorkerWsMessage.DELIVERY_ID, delivery, "events", List.of(
+                DistributionJson.convert(methodResult(assignment, "pkg.Test", "readable", TestOutcomeStatus.PASSED), Map.class),
+                Map.of("partitionId", assignment.partitionId(), "sessionId", assignment.sessionId(),
+                        "attempt", assignment.attempt(), "status", "FUTURE_STATUS")));
+    }
+
+    @Test
+    void unreadableEventReplayedAfterAReconnectIsAcknowledgedAndLeavesTheNextAttemptAlone() {
+        String session = newSession(1);
+        submit(session, "work", List.of(), List.of(), false, unit("pkg.Test"));
+        var first = register("before", "worker-a", WORKSPACE_CAPS).lastAssignment();
+        coordinator.handleWorkerDisconnect("before");
+        assertThat(store.listPartitions(session)).filteredOn(p -> p.attempt() == first.attempt())
+                .extracting(PartitionRecord::state).containsExactly(PartitionState.LOST);
+        Worker worker = register("after", "worker-a", WORKSPACE_CAPS);
+        var second = worker.lastAssignment();
+        assertThat(second.attempt()).isEqualTo(first.attempt() + 1);
+
+        worker.send(WorkerWsMessage.TEST_EVENTS, unreadableBatch(first, "0000000000000000001-00000000-0000-0000-0000-000000000001"));
+        worker.complete(second, second.attempt(), List.of());
+
+        assertThat(worker.messagesOfType(WorkerWsMessage.RESULT_ACK)).hasSize(1);
+        assertThat(store.listTestExecutions(session)).extracting(TestExecutionRecord::testName).containsExactly("readable");
+        assertThat(partition(session).state()).isEqualTo(PartitionState.COMPLETED);
+    }
+
+    @Test
+    void unreadableEventFailsThePartitionEvenWhenItsNeighboursAreNotStoredYet() {
+        var failCommits = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var failing = new JdbcDistributionStore(newDatabaseUrl(), username(), password()) {
+            @Override
+            public List<Long> appendTestEvents(String deliveryId, List<TestEventWrite> events) {
+                if (failCommits.get()) {
+                    throw new IllegalStateException("database unavailable");
+                }
+                return super.appendTestEvents(deliveryId, events);
+            }
+        };
+        failing.initialize();
+        store = failing;
+        hub = new CoordinatorEventStreamHub(store);
+        useControlledClock(false);
+        String session = newSession(1);
+        submit(session, "work", List.of(), List.of(), false, unit("pkg.Test"));
+        Worker worker = register("connection", "worker-a", Map.of());
+        var assignment = worker.lastAssignment();
+        var batch = unreadableBatch(assignment, "0000000000000000001-00000000-0000-0000-0000-000000000001");
+        assertThatThrownBy(() -> worker.send(WorkerWsMessage.TEST_EVENTS, batch)).hasMessage("database unavailable");
+        assertThat(worker.messagesOfType(WorkerWsMessage.RESULT_ACK)).isEmpty();
+
+        worker.complete(assignment, assignment.attempt(), List.of());
+        failCommits.set(false);
+        worker.send(WorkerWsMessage.TEST_EVENTS, batch);
+
+        assertThat(partition(session).state()).isEqualTo(PartitionState.FAILED);
+        assertThat(partition(session).errorMessage()).isEqualTo("The test runner reported a result that the coordinator cannot read.");
+        assertThat(store.listTestExecutions(session)).extracting(TestExecutionRecord::testName).containsExactly("readable");
+        assertThat(worker.messagesOfType(WorkerWsMessage.RESULT_ACK)).hasSize(1);
+    }
+
+    @Test
+    void unreadableEventForAPartitionThatTheWorkerDoesNotHoldChangesNothing() {
+        String session = newSession(1);
+        submit(session, "work", List.of(), List.of(), false, unit("pkg.Test"));
+        Worker holder = register("holder", "worker-a", WORKSPACE_CAPS);
+        Worker other = register("other", "worker-b", WORKSPACE_CAPS);
+        var assignment = holder.lastAssignment();
+
+        other.send(WorkerWsMessage.TEST_EVENTS, unreadableBatch(assignment, "0000000000000000001-00000000-0000-0000-0000-000000000001"));
+        holder.complete(assignment, assignment.attempt(), List.of());
+
+        assertThat(other.messagesOfType(WorkerWsMessage.RESULT_ACK)).isEmpty();
+        assertThat(store.listTestExecutions(session)).isEmpty();
+        assertThat(partition(session).state()).isEqualTo(PartitionState.COMPLETED);
     }
 
     @Test
@@ -5011,8 +5352,8 @@ class SessionCoordinatorTest {
 
     private void submit(String sessionId, String submissionId, List<WorkspaceFileSet> inputs, List<String> outputs,
                         boolean fork, WorkUnitSpec... units) {
-        coordinator.submitWork(sessionId, new SubmitWorkRequest(submissionId, "module", List.of(), Map.of(),
-                List.of(units), 0, 0, inputs, outputs, fork, PartitionPolicy.LPT, "target"));
+        coordinator.submitWork(sessionId, withRunner(new SubmitWorkRequest(submissionId, "module", List.of(), Map.of(),
+                List.of(units), 0, 0, inputs, outputs, fork, PartitionPolicy.LPT, "target", null, 0, null)));
     }
 
     /**

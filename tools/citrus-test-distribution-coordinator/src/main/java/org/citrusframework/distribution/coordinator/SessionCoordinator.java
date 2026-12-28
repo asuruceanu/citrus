@@ -42,6 +42,7 @@ import java.util.function.UnaryOperator;
 import java.util.stream.Stream;
 
 import org.citrusframework.distribution.config.ProtocolVersion;
+import org.citrusframework.distribution.config.RunnerContract;
 import org.citrusframework.distribution.TestExecutionIdentity;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
@@ -66,6 +67,7 @@ import org.citrusframework.distribution.model.PartitionState;
 import org.citrusframework.distribution.model.PoolDemand;
 import org.citrusframework.distribution.model.RegistrationKeyRecord;
 import org.citrusframework.distribution.model.ReportLocalTestsRequest;
+import org.citrusframework.distribution.model.RunnerBundle;
 import org.citrusframework.distribution.model.SessionDetailResponse;
 import org.citrusframework.distribution.model.SessionStatus;
 import org.citrusframework.distribution.model.SessionSummary;
@@ -101,6 +103,8 @@ import org.citrusframework.distribution.store.StoredRegistrationKey;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import tools.jackson.core.JacksonException;
+
 /**
  * Thread-safe coordinator for build sessions, LPT partition scheduling, worker matching, and fault recovery.
  */
@@ -109,6 +113,9 @@ public final class SessionCoordinator {
     private static final Logger LOG = LoggerFactory.getLogger(SessionCoordinator.class);
     /** How long finishing a session waits for test result batches that are being written. */
     private static final long PENDING_RESULTS_WAIT_MS = 30_000L;
+    private static final String UNREADABLE_RESULT = "The test runner reported a result that the coordinator cannot read.";
+    private static final String STARTED_BEFORE_UPGRADE =
+            "This build was started before the coordinator was upgraded. Run it again with the new version.";
 
     private final DistributionCoordinatorConfig config;
     private final DistributionStore store;
@@ -270,7 +277,7 @@ public final class SessionCoordinator {
         Map<String, Map<String, PartitionRecord>> latest = new HashMap<>();
         List<PartitionRuntime> interrupted = new ArrayList<>();
         List<RecoverableWork> reruns = new ArrayList<>();
-        for (RecoverableWork work : store.listRecoverableWork()) {
+        for (RecoverableWork work : endBuildsWithoutRunner(store.listRecoverableWork())) {
             if (work.request().rerun() > 0) {
                 reruns.add(work);
             }
@@ -286,8 +293,7 @@ public final class SessionCoordinator {
             });
             for (String partitionId : work.response().partitionIds()) {
                 PartitionRecord record = records.get(partitionId);
-                if (record == null || (record.state() != PartitionState.PENDING
-                        && record.state() != PartitionState.ASSIGNED && record.state() != PartitionState.RUNNING)) {
+                if (record == null || !isUnfinished(record.state())) {
                     continue;
                 }
                 PartitionRuntime runtime = new PartitionRuntime(record, work.request(), work.maxRetries());
@@ -312,6 +318,37 @@ public final class SessionCoordinator {
             restoreInFlightTests(runtime);
             requeueOrLosePartition(runtime, runtime.record.workerId(), "Coordinator restarted during execution");
         }
+    }
+
+    /**
+     * Ends the builds with unfinished work that came without a test runner, because no worker can start it. Returns the
+     * work of all other builds. Runs before any work is restored, so no worker gets such work in between.
+     */
+    private List<RecoverableWork> endBuildsWithoutRunner(List<RecoverableWork> recoverable) {
+        Set<String> ended = new HashSet<>();
+        for (RecoverableWork work : recoverable) {
+            String sessionId = work.sessionId();
+            if (!namesRunner(work.request()) && !ended.contains(sessionId) && hasUnfinishedPartition(work)) {
+                LOG.warn("Ending session {}: its unfinished work names no test runner", sessionId);
+                abortSession(sessionId, STARTED_BEFORE_UPGRADE);
+                ended.add(sessionId);
+            }
+        }
+        return recoverable.stream().filter(work -> !ended.contains(work.sessionId())).toList();
+    }
+
+    private boolean hasUnfinishedPartition(RecoverableWork work) {
+        return store.listPartitions(work.sessionId()).stream()
+                .anyMatch(partition -> isUnfinished(partition.state()) && work.response().partitionIds().contains(partition.partitionId()));
+    }
+
+    private static boolean isUnfinished(PartitionState state) {
+        return state == PartitionState.PENDING || state == PartitionState.ASSIGNED || state == PartitionState.RUNNING;
+    }
+
+    private static boolean namesRunner(SubmitWorkRequest request) {
+        var runner = request.runner();
+        return runner != null && runner.contract() >= 1 && !runner.artifacts().isEmpty();
     }
 
     /**
@@ -440,11 +477,15 @@ public final class SessionCoordinator {
         synchronized (this) {
             verifyOwner.run();
             SessionRuntime session = requireSession(sessionId);
+            units = submittedUnits(request);
+            if (!units.isEmpty() && !namesRunner(request)) {
+                throw new IllegalArgumentException(
+                        "This submission names no test runner. Upgrade Test Distribution in the build.");
+            }
             Optional<SubmitWorkResponse> persisted = store.findWorkSubmission(sessionId, request.submissionId());
             if (persisted.isPresent()) {
                 return persisted.get();
             }
-            units = submittedUnits(request);
             historyScope = session.historyScope;
             measureWidth = session.requestedMaxPartitionSize <= 0 && request.outputPaths().isEmpty()
                     && request.partitionPolicy() == PartitionPolicy.LPT && config.minPartitionDurationMs() > 0;
@@ -540,7 +581,9 @@ public final class SessionCoordinator {
             }
             capacity = caps -> isolatedGroups.contains(caps) ? runnerLimit : (int) Math.min(Integer.MAX_VALUE, slotLimit);
         } else {
-            requireOfferingPool(units.stream().map(WorkUnitSpec::requiredCapabilities).distinct().toList());
+            var groups = units.stream().map(WorkUnitSpec::requiredCapabilities).distinct().toList();
+            requireOfferingPool(groups);
+            requireRunnerContract(groups);
         }
 
         // Validate shared workspace requirements before recording the submission.
@@ -1384,6 +1427,8 @@ public final class SessionCoordinator {
     private PoolDemandCalculator.Pool demandInput(AgentPoolRecord pool,
             Collection<List<WorkerConnection>> connectedWorkers, long now) {
         int running = 0;
+        var reported = reportedByPool.get(pool.poolId());
+        boolean newestIsConnected = false;
         List<PoolDemandCalculator.Worker> available = new ArrayList<>();
         for (var connections : connectedWorkers) {
             if (!displayedWorker(connections).inPool(pool.poolId())) {
@@ -1391,13 +1436,15 @@ public final class SessionCoordinator {
             }
             running += (int) connections.stream().filter(conn -> conn.activePartitionId != null).count();
             if (connections.stream().noneMatch(conn -> conn.state == WorkerState.DRAINING)) {
+                newestIsConnected |= connections.stream()
+                        .anyMatch(conn -> CapabilityMatcher.builtIns(conn.capabilities).equals(reported));
                 available.add(new PoolDemandCalculator.Worker(connections.getFirst().workerId,
                         connections.stream().anyMatch(SessionCoordinator::slotOccupied), !allowsIsolatedWork(connections),
                         freeSlots(connections, now),
                         requirements -> connections.stream().anyMatch(conn -> eligible(conn, requirements, now))));
             }
         }
-        return new PoolDemandCalculator.Pool(pool, reportedByPool.get(pool.poolId()), running, available);
+        return new PoolDemandCalculator.Pool(pool, reported, newestIsConnected, running, available);
     }
 
     /** IDs of workers that could take other work now, but not the batches of this loan. */
@@ -1739,9 +1786,9 @@ public final class SessionCoordinator {
             reject(workerId, sender, closer, RegistrationFailure.INVALID_WORKER_METADATA);
             return;
         }
-        if (!ProtocolVersion.matches(payload.protocolVersion())) {
+        if (!ProtocolVersion.matchesWorker(payload.protocolVersion())) {
             // Checked first: nothing else in the message can be trusted from a part speaking another protocol.
-            String message = ProtocolVersion.mismatch(Integer.toString(ProtocolVersion.CURRENT), ProtocolVersion.releaseVersion(),
+            String message = ProtocolVersion.mismatch(Integer.toString(ProtocolVersion.WORKER), ProtocolVersion.releaseVersion(),
                     "worker", Objects.toString(payload.protocolVersion(), null), payload.version());
             LOG.warn("Refused worker {}: {}", workerId.replaceAll("[\\p{Cc}\\p{Zl}\\p{Zp}]", " "), message);
             if (binding != null && payload.reservationId() != null) {
@@ -1851,7 +1898,7 @@ public final class SessionCoordinator {
             acknowledgement.put("connectionCredential", "ctdw_" + connectionId + "." + secret.secretKey());
         }
         acknowledgement = new LinkedHashMap<>(acknowledgement);
-        acknowledgement.put("protocolVersion", ProtocolVersion.CURRENT);
+        acknowledgement.put("protocolVersion", ProtocolVersion.WORKER);
         acknowledgement.put("version", ProtocolVersion.releaseVersion());
         sender.accept(new WorkerWsMessage(WorkerWsMessage.WORKER_REGISTERED, acknowledgement));
         if (managed && reconnect) {
@@ -1898,8 +1945,7 @@ public final class SessionCoordinator {
                 if (method.equals("PUT") && transfer.equals(conn.outputAssignment) && conn.declaredOutputs.contains(digest)) {
                     return transfer;
                 }
-                if (method.equals("GET") && (partition.classpathArtifacts.stream().anyMatch(a -> digest.equals(a.sha256()))
-                        || partition.inputArtifacts.stream().anyMatch(a -> digest.equals(a.artifact().sha256())))) {
+                if (method.equals("GET") && partition.needsFile(digest)) {
                     return transfer;
                 }
             }
@@ -2222,6 +2268,16 @@ public final class SessionCoordinator {
                                   String partitionId, int attempt, SessionRuntime session, boolean countsResults) {
     }
 
+    /** The partition attempt that a test event names. */
+    private record TestEventSource(String partitionId, String sessionId, int attempt) {
+
+        @SuppressWarnings("unchecked")
+        static TestEventSource of(Map<?, ?> fields) {
+            Map<String, Object> event = (Map<String, Object>) fields;
+            return new TestEventSource(stringField(event, "partitionId"), stringField(event, "sessionId"), intField(event, "attempt"));
+        }
+    }
+
     /** Phase 1 of {@link #handleTestEvents}. Call under this monitor. Returns {@code null} when nothing is written. */
     private TestEventBatch prepareTestEvents(WorkerConnection conn, WorkerWsMessage message, String deliveryId,
                                              boolean delivered) {
@@ -2235,7 +2291,7 @@ public final class SessionCoordinator {
                 return null;
             }
         }
-        List<WorkerTestEventPayload> events;
+        List<?> received;
         if (WorkerWsMessage.TEST_EVENTS.equals(message.type())) {
             if (deliveryId == null) {
                 return null;
@@ -2246,19 +2302,37 @@ public final class SessionCoordinator {
                         + WorkerWsMessage.MAX_BATCH_EVENTS + " events");
                 return null;
             }
-            events = entries.stream().map(entry -> DistributionJson.convert(entry, WorkerTestEventPayload.class)).toList();
+            received = entries;
         } else {
-            events = List.of(DistributionJson.convert(payload, WorkerTestEventPayload.class));
+            received = List.of(payload);
         }
-        var evt = events.getFirst();
-        if (evt == null || events.stream().anyMatch(event -> event == null || event.status() == null
-                || !Objects.equals(evt.partitionId(), event.partitionId()) || evt.attempt() != event.attempt()
-                || !Objects.equals(evt.sessionId(), event.sessionId()))) {
+        List<WorkerTestEventPayload> events = new ArrayList<>(received.size());
+        Set<TestEventSource> sources = new HashSet<>();
+        boolean valid = true;
+        for (Object entry : received) {
+            try {
+                var event = DistributionJson.convert(entry, WorkerTestEventPayload.class);
+                valid &= event != null && event.status() != null;
+                if (valid) {
+                    sources.add(new TestEventSource(event.partitionId(), event.sessionId(), event.attempt()));
+                    events.add(event);
+                }
+            } catch (JacksonException unreadable) {
+                // A newer test runner can send values that this release does not know.
+                valid &= entry instanceof Map;
+                if (entry instanceof Map<?, ?> fields) {
+                    sources.add(TestEventSource.of(fields));
+                }
+            }
+        }
+        if (!valid || sources.size() != 1) {
             if (deliveryId != null) {
                 rejectTestEvents(conn, deliveryId, "events without a status or for more than one partition attempt");
             }
             return null;
         }
+        var evt = sources.iterator().next();
+        int unreadable = received.size() - events.size();
         PartitionRuntime runtime = partitions.get(evt.partitionId());
         boolean live = acceptsAttempt(runtime, conn, evt.attempt());
         PartitionRecord record = live ? runtime.record : null;
@@ -2274,6 +2348,20 @@ public final class SessionCoordinator {
         }
         if (live) {
             runtime.lastProgressAt = now();
+        }
+        if (unreadable > 0) {
+            LOG.warn("Worker {} sent {} test event(s) that cannot be read for partition {} attempt {}", conn.workerId,
+                    unreadable, record.partitionId(), record.attempt());
+            if (live) {
+                // Set before the other events are stored, so the completion cannot pass if that fails.
+                runtime.unreadableResultAttempt = record.attempt();
+            }
+            if (events.isEmpty()) {
+                if (deliveryId != null) {
+                    acknowledgeResult(conn, deliveryId);
+                }
+                return null;
+            }
         }
         boolean running = live || store.findSession(record.sessionId()).map(s -> s.status() == SessionStatus.RUNNING).orElse(false);
         SessionRuntime session = running ? getOrRehydrateSession(record.sessionId()) : null;
@@ -2452,8 +2540,9 @@ public final class SessionCoordinator {
                 return;
             }
         }
-        boolean accepted = acceptsAttempt(partitions.get(done.partitionId()), conn, done.attempt());
-        boolean completed = accepted && completePartition(conn, done, deliveryId);
+        PartitionRuntime runtime = partitions.get(done.partitionId());
+        boolean accepted = acceptsAttempt(runtime, conn, done.attempt());
+        boolean completed = accepted && completePartition(conn, countingUnreadableResults(runtime, done), deliveryId);
         if (done.partitionId() != null && done.partitionId().equals(conn.cancelledPartitionId)
                 && (conn.reservationId == null || Objects.equals(done.sessionId(), conn.cancelledSessionId))
                 && (done.attempt() == conn.cancelledAttempt || (done.attempt() == 0 && conn.allowLegacyCancelAck))) {
@@ -2470,6 +2559,15 @@ public final class SessionCoordinator {
         if (deliveryId != null) {
             acknowledgeResult(conn, deliveryId);
         }
+    }
+
+    /** The completion as reported, or a failed one when a result of the attempt is missing: that can be a failed test. */
+    private static PartitionCompletedPayload countingUnreadableResults(PartitionRuntime runtime, PartitionCompletedPayload done) {
+        if (!done.success() || runtime.unreadableResultAttempt != runtime.record.attempt()) {
+            return done;
+        }
+        return new PartitionCompletedPayload(done.partitionId(), done.sessionId(), done.attempt(), false, UNREADABLE_RESULT,
+                List.of(), done.inputPreparation(), done.testLogs(), done.outputCapture(), done.timing());
     }
 
     /** A restarted worker may flush its result journal for attempts originally assigned through its pool key. */
@@ -2737,8 +2835,7 @@ public final class SessionCoordinator {
                     pr.record.workUnits(),
                     pr.inputArtifacts,
                     pr.outputPaths,
-                    pr.forkWorkspace,
-                    pr.workingDirectory, pr.moduleName
+                    pr.workingDirectory, pr.moduleName, pr.runner
             );
             @SuppressWarnings("unchecked")
             Map<String, Object> payloadMap = DistributionJson.convert(assignPayload, Map.class);
@@ -2844,10 +2941,14 @@ public final class SessionCoordinator {
     }
 
     private boolean eligible(WorkerConnection conn, Map<String, String> requirements, long now) {
+        return conn.cancelledPartitionId == null && staysEligible(conn, requirements, now);
+    }
+
+    /** Whether the worker may run such work now, or as soon as it has stopped a cancelled partition. */
+    private boolean staysEligible(WorkerConnection conn, Map<String, String> requirements, long now) {
         AgentPoolRecord current = conn.pool == null ? null : pools.get(conn.poolId());
         return !conn.recoveryOnly && (conn.state == WorkerState.IDLE || conn.state == WorkerState.BUSY)
                 && !(conn.overflowSlot && current != null && Integer.valueOf(1).equals(current.maxSlotsPerWorker()))
-                && conn.cancelledPartitionId == null
                 && !conn.warnings.containsKey(WorkerWarningCode.POOL_DELETED)
                 // A revoked key stops new work at once; the grace period only lets a busy worker finish its partition.
                 && !conn.warnings.containsKey(WorkerWarningCode.KEY_REVOKED)
@@ -2982,6 +3083,27 @@ public final class SessionCoordinator {
             }
             throw new IllegalArgumentException("UNSATISFIABLE_POOL_CAPABILITIES: no worker pool offers "
                     + String.join(", ", missing));
+        }
+    }
+
+    /**
+     * Rejects work whose test runner none of the connected workers can start, although they could run it otherwise.
+     * When no such worker is connected the work waits, because the next worker may support the contract.
+     */
+    private void requireRunnerContract(Collection<Map<String, String>> groups) {
+        long now = now();
+        for (var requirements : groups) {
+            var required = RunnerContract.supportedBy(requirements == null ? Map.of() : requirements);
+            if (required.isEmpty()) {
+                continue;
+            }
+            var others = CapabilityMatcher.withoutRunnerContract(requirements);
+            var candidates = workers.values().stream()
+                    .filter(conn -> conn.boundSession == null && staysEligible(conn, others, now)).toList();
+            if (!candidates.isEmpty() && candidates.stream().noneMatch(conn -> staysEligible(conn, requirements, now))) {
+                throw new IllegalArgumentException(RunnerContract.mismatch(required.last(), candidates.stream()
+                        .flatMap(conn -> RunnerContract.supportedBy(conn.capabilities).stream()).toList()));
+            }
         }
     }
 
@@ -3396,6 +3518,8 @@ public final class SessionCoordinator {
         private final List<String> outputPaths;
         private final boolean forkWorkspace;
         private final String workingDirectory;
+        /** The build's test runner; {@code null} when the build sent none. */
+        private final RunnerBundle runner;
         private final int maxRetries;
         private int retriesUsed;
         private long lastProgressAt;
@@ -3403,6 +3527,11 @@ public final class SessionCoordinator {
         private String activeConnectionId;
         /** Tests currently started on this attempt, reconstructed from events on restart. */
         private final Set<String> inFlightTestKeys = new HashSet<>();
+        /**
+         * The latest attempt with a test event that could not be read; 0 when there is none. It need not survive a
+         * restart, which ends every running attempt.
+         */
+        private int unreadableResultAttempt;
         /** Worker that received the most recent attempt. */
         private String lastAssignedWorkerId;
         private String assignmentOrigin;
@@ -3422,7 +3551,15 @@ public final class SessionCoordinator {
             this.outputPaths = request.outputPaths();
             this.forkWorkspace = request.forkWorkspace();
             this.workingDirectory = request.workingDirectory();
+            this.runner = request.runner();
             this.maxRetries = maxRetries;
+        }
+
+        /** True for the files that the worker running this partition may download. */
+        private boolean needsFile(String digest) {
+            return classpathArtifacts.stream().anyMatch(a -> digest.equals(a.sha256()))
+                    || inputArtifacts.stream().anyMatch(a -> digest.equals(a.artifact().sha256()))
+                    || (runner != null && runner.all().stream().anyMatch(a -> digest.equals(a.sha256())));
         }
 
         private PartitionRecord buildRecord(String workerId,

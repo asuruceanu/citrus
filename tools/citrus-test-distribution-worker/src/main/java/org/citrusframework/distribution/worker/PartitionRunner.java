@@ -18,27 +18,12 @@ package org.citrusframework.distribution.worker;
 
 import java.util.function.Consumer;
 
-import org.citrusframework.distribution.model.PartitionAssignPayload;
-import org.citrusframework.distribution.model.WorkerTestEventPayload;
-import org.junit.platform.engine.CancellationToken;
-
 /**
  * Executes one partition attempt on a worker.
  */
 interface PartitionRunner {
 
-    /**
-     * Runs {@code assignment}, streaming test events to {@code eventSink}, and stops early once
-     * {@code cancellationToken} is cancelled.
-     */
-    default IsolatedPartitionRunner.PartitionExecutionResult execute(PartitionAssignPayload assignment,
-                                                             CancellationToken cancellationToken,
-                                                             Consumer<WorkerTestEventPayload> eventSink) {
-        return execute(assignment, cancellationToken, eventSink, new WorkerAttemptTiming());
-    }
-
-    IsolatedPartitionRunner.PartitionExecutionResult execute(PartitionAssignPayload assignment,
-                                                             CancellationToken cancellationToken,
-                                                             Consumer<WorkerTestEventPayload> eventSink,
-                                                             WorkerAttemptTiming timing);
+    /** Runs {@code assignment}, streaming test events to {@code eventSink}, and stops early once it is cancelled. */
+    PartitionExecutionResult execute(WorkerAssignment assignment, CancellationSignal cancellation,
+                                     Consumer<TestEventMessage> eventSink, WorkerAttemptTiming timing);
 }

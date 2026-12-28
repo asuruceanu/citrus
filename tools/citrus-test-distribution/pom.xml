@@ -35,6 +35,12 @@
       <artifactId>citrus-test-distribution-protocol</artifactId>
       <version>${project.version}</version>
     </dependency>
+    <!-- Sent to the workers with every build. -->
+    <dependency>
+      <groupId>org.citrusframework</groupId>
+      <artifactId>citrus-test-distribution-runner</artifactId>
+      <version>${project.version}</version>
+    </dependency>
     <dependency>
       <groupId>org.junit.jupiter</groupId>
       <artifactId>junit-jupiter-api</artifactId>

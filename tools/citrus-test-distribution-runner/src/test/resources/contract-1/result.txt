@@ -1,0 +1,2 @@
+RESULT {"success":true,"errorMessage":null,"eventCount":4,"timing":{"startupMs":120,"executionMs":30,"testSumMs":25,"reportingMs":3}}
+RESULT {"success":false,"errorMessage":"Test class not found: \"λ\"\nC:\\temp","eventCount":0,"timing":{"startupMs":null,"executionMs":null,"testSumMs":0,"reportingMs":null}}

@@ -33,11 +33,8 @@ import java.util.List;
 import java.util.Objects;
 import java.util.function.Consumer;
 
-import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.model.PartitionAssignPayload;
-import org.citrusframework.distribution.model.WorkerTestEventPayload;
 import org.citrusframework.distribution.model.WorkerWsMessage;
-import tools.jackson.databind.DeserializationFeature;
 
 /** Reads complete JSON lines from one append-only workload file across successive supervisor polls. */
 final class HostedEventStream implements Closeable {
@@ -48,14 +45,14 @@ final class HostedEventStream implements Closeable {
     private final Object fileKey;
     private final FileChannel channel;
     private final PartitionAssignPayload assignment;
-    private final Consumer<WorkerTestEventPayload> sink;
+    private final Consumer<TestEventMessage> sink;
     private final ByteBuffer buffer = ByteBuffer.allocate(8192);
     private final ByteArrayOutputStream frame = new ByteArrayOutputStream();
-    private final List<WorkerTestEventPayload> batch = new ArrayList<>();
+    private final List<TestEventMessage> batch = new ArrayList<>();
     private int batchBytes;
-    private boolean missingStatus;
+    private TestEventMessage.MissingStatusException missingStatus;
 
-    HostedEventStream(Path file, PartitionAssignPayload assignment, Consumer<WorkerTestEventPayload> sink) throws IOException {
+    HostedEventStream(Path file, PartitionAssignPayload assignment, Consumer<TestEventMessage> sink) throws IOException {
         this.file = file;
         this.assignment = assignment;
         this.sink = sink;
@@ -87,7 +84,7 @@ final class HostedEventStream implements Closeable {
             flush();
         }
         if (finished && frame.size() != 0) throw new IOException("Incomplete partition event frame");
-        if (finished && missingStatus) throw new IOException("Partition returned a test event without a status");
+        if (finished && missingStatus != null) throw new IOException(missingStatus.getMessage(), missingStatus);
     }
 
     private BasicFileAttributes attributes() throws IOException {
@@ -113,15 +110,15 @@ final class HostedEventStream implements Closeable {
     }
 
     private void acceptFrame() throws IOException {
-        WorkerTestEventPayload event = DistributionJson.mapper().readerFor(WorkerTestEventPayload.class)
-                .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readValue(frame.toString(StandardCharsets.UTF_8));
-        if (event == null || !assignment.sessionId().equals(event.sessionId())
-                || !assignment.partitionId().equals(event.partitionId()) || assignment.attempt() != event.attempt()) {
-            throw new IOException("Unrelated partition result");
+        TestEventMessage event;
+        try {
+            event = TestEventMessage.parse(frame.toString(StandardCharsets.UTF_8), assignment);
+        } catch (TestEventMessage.MissingStatusException e) {
+            // Its neighbours are still delivered. The partition fails once the file is read.
+            missingStatus = e;
+            return;
         }
-        if (event.status() == null) {
-            missingStatus = true;
-        } else if (sink instanceof ForkedPartitionRunner.BatchSink) {
+        if (sink instanceof ForkedPartitionRunner.BatchSink) {
             if (batch.size() == WorkerWsMessage.MAX_BATCH_EVENTS || batchBytes + frame.size() > ForkedPartitionRunner.EVENT_BATCH_BYTES) {
                 flush();
             }

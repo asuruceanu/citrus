@@ -37,6 +37,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
@@ -58,10 +59,14 @@ import org.citrusframework.distribution.cache.BlobCacheDirectory;
 import org.citrusframework.distribution.cache.ClasspathPackager;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
+import org.citrusframework.distribution.config.RunnerContract;
 import org.citrusframework.distribution.workspace.WorkspaceLease;
 import org.citrusframework.distribution.model.ArtifactRef;
 import org.citrusframework.distribution.model.CreateSessionRequest;
+import org.citrusframework.distribution.model.MissingDigestsRequest;
+import org.citrusframework.distribution.model.MissingDigestsResponse;
 import org.citrusframework.distribution.model.ReportLocalTestsRequest;
+import org.citrusframework.distribution.model.RunnerBundle;
 import org.citrusframework.distribution.model.PartitionPolicy;
 import org.citrusframework.distribution.model.SubmitWorkRequest;
 import org.citrusframework.distribution.model.SubmitWorkResponse;
@@ -70,6 +75,7 @@ import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.model.WorkerCacheStats;
 import org.citrusframework.distribution.model.WorkerRecord;
 import org.citrusframework.distribution.model.WorkerTestEventPayload;
+import org.citrusframework.distribution.runner.TestRunnerMain;
 import org.citrusframework.distribution.worker.DistributionWorkerClient;
 import org.citrusframework.distribution.worker.DistributionWorkerConfig;
 import org.junit.jupiter.api.AfterEach;
@@ -178,12 +184,14 @@ class DistributedLauncherTest {
             Files.writeString(module.resolve("src/test/resources/data.txt"), "remote-data");
 
             String sessionId = cluster.createSession();
-            // A sibling module on the same reactor session: a failing in-process test and a crashing forked partition.
+            // A sibling module on the same reactor session: two partitions whose test class the worker does not find.
+            RunnerBundle runner = uploadRunner(cluster.client, sessionId);
             cluster.client.submitWork(sessionId, new SubmitWorkRequest("sibling-1", "sibling", List.of(), Map.of(),
-                    List.of(unit(SiblingFailingFixture.class)), 0, 0));
+                    List.of(unit(SiblingFailingFixture.class)), 0, 0, List.of(), List.of(), false, PartitionPolicy.LPT,
+                    "", null, 0, runner));
             cluster.client.submitWork(sessionId, new SubmitWorkRequest("sibling-2", "sibling", List.of(), Map.of(),
                     List.of(new WorkUnitSpec("missing", "org.example.Missing", null, null, Map.of(), 0L)), 0, 0,
-                    List.of(), List.of("target/citrus-docs"), true, PartitionPolicy.LPT));
+                    List.of(), List.of("target/citrus-docs"), true, PartitionPolicy.LPT, "", null, 0, runner));
             // A succeeding sibling partition that writes a different file under the same output path.
             cluster.client.submitWork(sessionId, cluster.siblingWithOutputs(sessionId, SiblingOutputFixture.class));
 
@@ -601,7 +609,8 @@ class DistributedLauncherTest {
                 classpath.add(packaged.ref());
             }
             return new SubmitWorkRequest("sibling-3", "sibling", classpath, Map.of(), List.of(unit(fixture)), 0, 0,
-                    List.of(), List.of("target/citrus-docs"), true, PartitionPolicy.LPT);
+                    List.of(), List.of("target/citrus-docs"), true, PartitionPolicy.LPT, "", null, 0,
+                    uploadRunner(client, sessionId));
         }
 
         String createSession() throws Exception {
@@ -613,6 +622,24 @@ class DistributedLauncherTest {
             workers.forEach(DistributionWorkerClient::close);
             coordinator.close();
         }
+    }
+
+    /** The test runner of a build whose module has no libraries of its own. */
+    private static RunnerBundle uploadRunner(CoordinatorHttpClient client, String sessionId) throws Exception {
+        RunnerPackage runner = RunnerPackage.resolve(List.of(), DistributedLauncherTest.class.getClassLoader());
+        List<List<ArtifactRef>> uploaded = new ArrayList<>();
+        for (List<Path> files : List.of(runner.artifacts(), runner.libraries())) {
+            List<ArtifactRef> refs = new ArrayList<>();
+            for (Path file : files) {
+                ClasspathPackager.PackagedArtifact packaged = ClasspathPackager.packagePath(file);
+                if (!client.findMissingDigests(sessionId, List.of(packaged.ref().sha256())).isEmpty()) {
+                    client.uploadArtifact(sessionId, packaged);
+                }
+                refs.add(packaged.ref());
+            }
+            uploaded.add(refs);
+        }
+        return new RunnerBundle(RunnerContract.CURRENT, uploaded.getFirst(), uploaded.getLast());
     }
 
     @Test
@@ -656,6 +683,7 @@ class DistributedLauncherTest {
                 DistributedLauncher distributed = new DistributedLauncher(rawLauncher);
 
                 AtomicInteger passedCount = new AtomicInteger();
+                Map<String, TestExecutionResult> notPassed = new ConcurrentHashMap<>();
                 LauncherDiscoveryRequest request = LauncherDiscoveryRequestBuilder.request()
                         .selectors(
                                 DiscoverySelectors.selectClass(RemoteSampleFixture.class),
@@ -672,6 +700,8 @@ class DistributedLauncherTest {
                         public void executionFinished(TestIdentifier id, TestExecutionResult result) {
                             if (id.isTest() && result.getStatus() == TestExecutionResult.Status.SUCCESSFUL) {
                                 passedCount.incrementAndGet();
+                            } else if (result.getStatus() != TestExecutionResult.Status.SUCCESSFUL) {
+                                notPassed.put(id.getDisplayName(), result);
                             }
                         }
                     });
@@ -679,9 +709,10 @@ class DistributedLauncherTest {
                     LocalPinnedFixture.workerFinished = null;
                 }
 
+                assertThat(notPassed).as("tests that did not pass, with their exceptions").isEmpty();
                 assertThat(passedCount.get()).isEqualTo(2);
                 assertThat(LocalPinnedFixture.EXECUTED_ON_LAUNCHER_HOST.get()).isTrue();
-                // RemoteSampleFixture ran inside IsolatedPartitionRunner's child ClassLoader, NOT coordinator static!
+                // RemoteSampleFixture ran in the partition's own process, so this process never set the flag.
                 assertThat(RemoteSampleFixture.EXECUTED_ON_LAUNCHER_HOST.get()).isFalse();
 
                 Path xmlReport = reportDir.resolve("TEST-" + RemoteSampleFixture.class.getName() + ".xml");
@@ -788,41 +819,129 @@ class DistributedLauncherTest {
     }
 
     @Test
-    void forksAndSendsTheJUnitLauncherOnlyWhenTheModuleHasAnOlderJUnitThanTheWorker() throws Exception {
+    void sendsTheJUnitLauncherThatSurefireKeepsOffTheTestClasspath() throws Exception {
         ClassLoader own = Thread.currentThread().getContextClassLoader();
-        var olderJUnit = new ClassLoader(own) {
-            @Override
-            public java.net.URL getResource(String name) {
-                return name.endsWith("/CancellationToken.class") ? null : super.getResource(name);
-            }
-        };
-        String launcher = ClasspathPackager.sha256Hex(
-                Path.of(Launcher.class.getProtectionDomain().getCodeSource().getLocation().toURI()));
-        String surefireClasspath = System.getProperty("surefire.test.class.path");
-        String classpath = surefireClasspath != null ? surefireClasspath : System.getProperty("java.class.path");
+        String launcher = ClasspathPackager.sha256Hex(locationOf(Launcher.class));
         try (Cluster cluster = Cluster.start(tempDir)) {
             System.setProperty(DistributionSettings.COORDINATOR_URL_PROPERTY, cluster.coordinator.baseUrl());
-            // In a module without its own launcher dependency, Surefire keeps the launcher off the test classpath.
-            System.setProperty("surefire.test.class.path", java.util.Arrays.stream(classpath.split(File.pathSeparator))
-                    .filter(entry -> !entry.contains("junit-platform-launcher"))
-                    .collect(java.util.stream.Collectors.joining(File.pathSeparator)));
-            for (ClassLoader module : List.of(own, olderJUnit)) {
-                String session = cluster.createSession();
-                System.setProperty(DistributionSettings.SESSION_ID_PROPERTY, session);
-                Thread.currentThread().setContextClassLoader(module);
-                assertThat(run(RemoteSampleFixture.class)).isEqualTo(new Outcome(1, 0));
-                assertThat(cluster.coordinator.store().listPartitions(session)).singleElement()
-                        .satisfies(partition -> assertThat(partition.forkWorkspace()).isEqualTo(module == olderJUnit));
-                assertThat(cluster.client.findMissingDigests(session, List.of(launcher)).isEmpty())
-                        .as("launcher sent").isEqualTo(module == olderJUnit);
-            }
+            String session = cluster.createSession();
+            System.setProperty(DistributionSettings.SESSION_ID_PROPERTY, session);
+            // A module on a JUnit Platform before 6, which has no CancellationToken.
+            Thread.currentThread().setContextClassLoader(new ClassLoader(own) {
+                @Override
+                public java.net.URL getResource(String name) {
+                    return name.endsWith("/CancellationToken.class") ? null : super.getResource(name);
+                }
+            });
+
+            Outcome outcome = withTestClasspath(entry -> !entry.contains("junit-platform-launcher"),
+                    () -> run(RemoteSampleFixture.class));
+
+            assertThat(outcome).isEqualTo(new Outcome(1, 0));
+            assertThat(cluster.client.findMissingDigests(session, List.of(launcher))).as("launcher not sent").isEmpty();
+            assertThat(cluster.coordinator.store().listPartitions(session)).singleElement()
+                    .satisfies(partition -> assertThat(partition.forkWorkspace())
+                            .as("the JUnit version alone asks for no workspace").isFalse());
+        } finally {
+            Thread.currentThread().setContextClassLoader(own);
+        }
+    }
+
+    @Test
+    void sendsTheRunnerWithTheBuild() throws Exception {
+        try (LogStubCoordinator coordinator = LogStubCoordinator.start(false, null)) {
+            coordinator.configure(tempDir);
+            coordinator.cacheEmpty = true;
+
+            withTestClasspath(entry -> !entry.contains("junit-platform-launcher"), () -> run(RemoteSampleFixture.class));
+
+            SubmitWorkRequest submission = coordinator.submission.get();
+            RunnerBundle runner = submission.runner();
+            assertThat(runner.contract()).isEqualTo(1);
+            assertThat(runner.artifacts()).extracting(ArtifactRef::sha256).containsExactly(
+                    ClasspathPackager.packagePath(locationOf(TestRunnerMain.class)).ref().sha256(),
+                    ClasspathPackager.packagePath(locationOf(ProtocolVersion.class)).ref().sha256());
+            assertThat(runner.libraries()).extracting(ArtifactRef::sha256)
+                    .containsExactly(ClasspathPackager.sha256Hex(locationOf(Launcher.class)));
+            assertThat(coordinator.offeredDigests).containsAll(runner.all().stream().map(ArtifactRef::sha256).toList());
+            assertThat(coordinator.requests).containsAll(runner.all().stream()
+                    .map(file -> "PUT /api/v1/sessions/" + LogStubCoordinator.SESSION_ID + "/cache/blobs/" + file.sha256()).toList());
+            // The runner is on the test classpath too, but each file is offered and counted once.
+            assertThat(coordinator.offeredDigests).doesNotHaveDuplicates().hasSize(submission.uploadedBlobs());
+            assertThat(submission.cachedBlobs()).isZero();
+        }
+    }
+
+    @Test
+    void sendsTheRunnerWithoutTheMavenExtension() throws Exception {
+        try (LogStubCoordinator coordinator = LogStubCoordinator.start(false, null)) {
+            coordinator.configure(tempDir);
+            // The extension opens the session. Without it, the launcher opens its own.
+            System.clearProperty(DistributionSettings.SESSION_ID_PROPERTY);
+
+            run(RemoteSampleFixture.class);
+
+            assertThat(coordinator.requests).contains("POST /api/v1/sessions");
+            RunnerBundle runner = coordinator.submission.get().runner();
+            assertThat(runner.contract()).isEqualTo(1);
+            assertThat(runner.artifacts()).hasSize(2);
+            assertThat(coordinator.submission.get().classpathArtifacts())
+                    .as("the runner came as a dependency").containsAll(runner.artifacts());
+            assertThat(runner.libraries()).isEmpty();
+        }
+    }
+
+    @Test
+    void runnerClassesCountTowardsTheRequiredJavaVersion() throws Exception {
+        Path runner = tempDir.resolve("runner/target/classes");
+        String mainClass = TestRunnerMain.class.getName().replace('.', '/') + ".class";
+        Files.createDirectories(runner.resolve(mainClass).getParent());
+        byte[] bytecode;
+        try (var in = TestRunnerMain.class.getResourceAsStream("TestRunnerMain.class")) {
+            bytecode = in.readAllBytes();
+        }
+        Files.write(runner.resolve(mainClass), bytecode);
+        byte[] newer = bytecode.clone();
+        newer[7] = (byte) (44 + 99);
+        Files.write(runner.resolve(mainClass).resolveSibling("Newer.class"), newer);
+        ClassLoader own = Thread.currentThread().getContextClassLoader();
+        try (LogStubCoordinator coordinator = LogStubCoordinator.start(false, null);
+             var tests = new java.net.URLClassLoader(new java.net.URL[] {runner.toUri().toURL()}, own) {
+                 @Override
+                 public Class<?> loadClass(String name) throws ClassNotFoundException {
+                     return name.equals(TestRunnerMain.class.getName()) ? findClass(name) : super.loadClass(name);
+                 }
+             }) {
+            coordinator.configure(tempDir);
+            Thread.currentThread().setContextClassLoader(tests);
+
+            run(RemoteSampleFixture.class);
+
+            assertThat(coordinator.submission.get().workUnits()).isNotEmpty()
+                    .allSatisfy(unit -> assertThat(unit.requiredCapabilities()).containsEntry("jdk", ">=99"));
+        } finally {
+            Thread.currentThread().setContextClassLoader(own);
+        }
+    }
+
+    private static Path locationOf(Class<?> type) throws Exception {
+        return Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
+    }
+
+    /** Runs {@code action} with the matching entries of this JVM's test classpath, as Surefire passes them. */
+    private static <T> T withTestClasspath(Predicate<String> entries, java.util.concurrent.Callable<T> action) throws Exception {
+        String surefireClasspath = System.getProperty("surefire.test.class.path");
+        String classpath = surefireClasspath != null ? surefireClasspath : System.getProperty("java.class.path");
+        System.setProperty("surefire.test.class.path", java.util.Arrays.stream(classpath.split(File.pathSeparator))
+                .filter(entries).collect(java.util.stream.Collectors.joining(File.pathSeparator)));
+        try {
+            return action.call();
         } finally {
             if (surefireClasspath != null) {
                 System.setProperty("surefire.test.class.path", surefireClasspath);
             } else {
                 System.clearProperty("surefire.test.class.path");
             }
-            Thread.currentThread().setContextClassLoader(own);
         }
     }
 
@@ -1089,6 +1208,19 @@ class DistributedLauncherTest {
     }
 
     @Test
+    void everyRemoteUnitRequiresAWorkerThatCanStartTheRunner() throws Exception {
+        try (LogStubCoordinator coordinator = LogStubCoordinator.start(false, null)) {
+            coordinator.configure(tempDir);
+
+            run(RemoteSampleFixture.class, CapabilityFixture.class);
+
+            assertThat(coordinator.submission.get().workUnits()).hasSizeGreaterThan(1)
+                    .allSatisfy(unit -> assertThat(unit.requiredCapabilities())
+                            .containsEntry("citrus.workspace.runner.v1", "true"));
+        }
+    }
+
+    @Test
     void moduleRequirementDisablesColdLocalPlacement() throws Exception {
         try (LogStubCoordinator coordinator = LogStubCoordinator.start(false, null)) {
             coordinator.configure(tempDir);
@@ -1236,6 +1368,9 @@ class DistributedLauncherTest {
 
         final AtomicReference<SubmitWorkRequest> submission = new AtomicReference<>();
         final List<String> requests = new CopyOnWriteArrayList<>();
+        final List<String> offeredDigests = new CopyOnWriteArrayList<>();
+        /** Asks for every offered file instead of having them all. */
+        volatile boolean cacheEmpty;
         volatile Map<String, Long> history = Map.of();
         volatile Runnable beforeCacheResponse = () -> {};
         volatile Runnable onSubmission = () -> {};
@@ -1265,7 +1400,17 @@ class DistributedLauncherTest {
             server.createContext("/api/v1/sessions/" + SESSION_ID + "/cache/missing", exchange -> {
                 try (exchange) {
                     stub.beforeCacheResponse.run();
-                    respond(exchange, 200, "{\"missing\":[]}");
+                    List<String> offered = DistributionJson.fromJson(new String(exchange.getRequestBody().readAllBytes(),
+                            StandardCharsets.UTF_8), MissingDigestsRequest.class).digests();
+                    stub.offeredDigests.addAll(offered);
+                    respond(exchange, 200, DistributionJson.toJson(
+                            new MissingDigestsResponse(stub.cacheEmpty ? offered : List.of())));
+                }
+            });
+            server.createContext("/api/v1/sessions", exchange -> {
+                try (exchange) {
+                    stub.requests.add(exchange.getRequestMethod() + " " + exchange.getRequestURI().getPath());
+                    respond(exchange, 200, DistributionJson.toJson(Map.of("sessionId", SESSION_ID)));
                 }
             });
             server.createContext("/api/v1/sessions/" + SESSION_ID + "/", exchange -> {
@@ -1288,6 +1433,11 @@ class DistributedLauncherTest {
                                     stub.submission.get().submissionId(), createPartition ? 1 : 0,
                                     createPartition ? List.of("p1") : List.of(), 0, 0)));
                         }
+                    } else if (path.contains("/cache/blobs/")) {
+                        exchange.getRequestBody().readAllBytes();
+                        respond(exchange, 200, "{}");
+                    } else if (path.endsWith("/complete")) {
+                        respond(exchange, 200, "{}");
                     } else if (path.endsWith("/local-tests")) {
                         exchange.sendResponseHeaders(204, -1);
                     } else if (path.endsWith("/events")) {
@@ -1984,7 +2134,7 @@ class DistributedLauncherTest {
                 Set<String> partitions = Set.copyOf(client.submitWork(sessionId, new SubmitWorkRequest(
                         "warm-2", "default", classpath, Map.of(), List.of(unit(WarmCacheFixture.class)),
                         classpath.size() + 1, 0, workspace.inputArtifacts(), List.of(), true, PartitionPolicy.LPT,
-                        workspace.workingDirectory())).partitionIds());
+                        workspace.workingDirectory(), null, 0, uploadRunner(client, sessionId))).partitionIds());
 
                 List<String> testStatuses = new CopyOnWriteArrayList<>();
                 List<String> partitionStates = new CopyOnWriteArrayList<>();
@@ -2301,7 +2451,8 @@ class DistributedLauncherTest {
         @Test
         void shouldStayOnLauncherHost() throws InterruptedException {
             if (workerFinished != null) {
-                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+                // Only guards against a hang; a busy machine may need much of it to start the remote test's process.
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
                 while (!workerFinished.getAsBoolean() && System.nanoTime() < deadline) {
                     Thread.sleep(50);
                 }

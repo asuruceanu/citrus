@@ -85,7 +85,7 @@ class WorkerWorkspaceLeaseTest {
     @EnabledOnOs({OS.LINUX, OS.MAC})
     void shouldKeepExistingSameJvmLeasesUsableAfterRetiringTheTicket() throws IOException {
         try (WorkerFileCache cache = WorkerFileCache.open(tempDir.resolve("cache"), false, 0L);
-             WorkerWorkspaceRegistry.Workspace workspace = cache.createWorkspace(false, true)) {
+             WorkerWorkspaceRegistry.Workspace workspace = cache.createWorkspace(true)) {
             Path expected = Files.createDirectories(workspace.root().resolve("workspace"));
             Files.writeString(expected.resolve(SENTINEL), SENTINEL);
             Path ticket = workspace.leaseTicket();
@@ -201,7 +201,7 @@ class WorkerWorkspaceLeaseTest {
                 if (args.length == 1) {
                     return;
                 }
-                try (WorkerWorkspaceRegistry.Workspace workspace = cache.createWorkspace(true, true)) {
+                try (WorkerWorkspaceRegistry.Workspace workspace = cache.createWorkspace(true)) {
                     Path path = Files.createDirectories(workspace.root().resolve("workspace"));
                     Files.writeString(path.resolve(SENTINEL), SENTINEL);
                     Path ready = Path.of(args[1]);

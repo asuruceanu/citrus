@@ -37,6 +37,7 @@ import java.util.concurrent.TimeUnit;
 import org.citrusframework.distribution.cache.ClasspathPackager;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.ProtocolVersion;
+import org.citrusframework.distribution.config.RunnerContract;
 import org.citrusframework.distribution.model.*;
 import org.citrusframework.distribution.provisioning.ProviderDescriptor;
 import org.citrusframework.distribution.store.JdbcDistributionStore;
@@ -44,6 +45,7 @@ import org.citrusframework.distribution.store.JdbcWorkerReservationStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import static org.citrusframework.distribution.coordinator.SubmittedRunner.withRunner;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -153,6 +155,23 @@ class ProvisionedWorkerRegistrationIT {
     }
 
     @Test
+    void workerWithoutTheRunnerContractFailsItsSessionWithTheReason() throws Exception {
+        registerOnNewRevision(Map.of("os", "linux"), Map.of("os", "linux", "jdk", "21", RunnerContract.capability(1), "true"),
+                Map.of("os", "linux", "jdk", "21", RunnerContract.capability(2), "true"), registered -> {
+            assertThat(registered.reply().type()).isEqualTo(WorkerWsMessage.WORKER_REJECTED);
+            var ledger = registered.server().store().workerReservations();
+            var placement = ledger.placement(registered.session());
+            assertThat(placement.closed()).isTrue();
+            assertThat(placement.receipt().startupState()).isEqualTo(WorkerStartupState.FAILED);
+            assertThat(placement.receipt().failureReason()).isEqualTo("RUNNER_CONTRACT_MISMATCH: this build's test runner "
+                    + "needs contract 1, the workers support contract 2. Upgrade Test Distribution in the build.");
+            assertThat(ledger.placement(registered.bystander()).closed()).isFalse();
+            assertThat(registered.suspended()).isFalse();
+            assertRegistrationRefused(registered);
+        });
+    }
+
+    @Test
     void workerWithoutDockerOnDockerRevisionIsRejected() throws Exception {
         registerOnNewRevision(Map.of("os", "linux", "docker", "true"), null,
                 Map.of("os", "linux", "jdk", "21"), registered -> {
@@ -194,6 +213,20 @@ class ProvisionedWorkerRegistrationIT {
         });
     }
 
+    /** The pinned image of an on-demand pool may be from before an upgrade. */
+    @Test
+    void workerOfAnOlderReleaseFailsItsWaitingSessionAtOnce() throws Exception {
+        onNewRevision(Map.of("os", "linux"), Map.of("os", "linux"), provisioned -> {
+            refusedFrame(provisioned, provisioned.credential(), ProtocolVersion.WORKER - 1);
+
+            var placement = provisioned.server().store().workerReservations().placement(provisioned.session());
+            assertThat(placement.closed()).isTrue();
+            assertThat(placement.receipt().startupState()).isEqualTo(WorkerStartupState.FAILED);
+            assertThat(placement.receipt().failureReason()).isEqualTo("Protocol mismatch: the coordinator uses protocol "
+                    + ProtocolVersion.WORKER + ", this worker uses protocol " + (ProtocolVersion.WORKER - 1) + ". Upgrade the worker.");
+        });
+    }
+
     @Test
     void workerWithAnotherProtocolIsReleasedBeforeWorkIsSubmitted() throws Exception {
         onNewRevision(Map.of("os", "linux"), null, provisioned -> {
@@ -210,9 +243,13 @@ class ProvisionedWorkerRegistrationIT {
     }
 
     private WorkerWsMessage refusedFrame(Provisioned provisioned, String credential) throws Exception {
+        return refusedFrame(provisioned, credential, ProtocolVersion.WORKER + 1);
+    }
+
+    private WorkerWsMessage refusedFrame(Provisioned provisioned, String credential, int protocol) throws Exception {
         var registration = new WorkerRegisterPayload("w", "host", "9.9.9", "pool", null, Map.of("os", "linux"), null, false,
                 "local", provisioned.reservationId(), provisioned.session(), credential,
-                RegistrationKeyCrypto.generateSecret().sha256Hex(), ProtocolVersion.CURRENT + 1);
+                RegistrationKeyCrypto.generateSecret().sha256Hex(), protocol);
         return frame(provisioned.server(), provisioned.key(), WorkerWsMessage.WORKER_REGISTER, registration);
     }
 
@@ -262,8 +299,8 @@ class ProvisionedWorkerRegistrationIT {
     void partitionOfAWorkerThatLeavesIsRequeued() throws Exception {
         onNewRevision(Map.of("os", "linux"), null, provisioned -> {
             var server = provisioned.server();
-            server.coordinator().submitWork(provisioned.session(), new SubmitWorkRequest("tests", "module", List.of(),
-                    Map.of(), List.of(new WorkUnitSpec("pkg.Test", "pkg.Test", null, null, Map.of(), 100L)), 0, 0));
+            server.coordinator().submitWork(provisioned.session(), withRunner(TestWork.submission("tests", "module", List.of(),
+                    Map.of(), List.of(new WorkUnitSpec("pkg.Test", "pkg.Test", null, null, Map.of(), 100L)), 0, 0)));
             try (var worker = new WorkerSocket(server, provisioned.key())) {
                 worker.send(WorkerWsMessage.WORKER_REGISTER, provisioned.registration(Map.of("os", "linux")));
                 assertThat(worker.next(WorkerWsMessage.WORKER_REGISTERED)).isNotNull();
@@ -383,7 +420,7 @@ class ProvisionedWorkerRegistrationIT {
                 if (required != null) {
                     var partition = new PartitionRecord("needs", session, null, PartitionState.PENDING, 0, 100, 0, 0, required, List.of());
                     server.store().saveWorkSubmission(new org.citrusframework.distribution.store.DistributionStore.RecoverableWork(session,
-                                    new SubmitWorkRequest("tests", "module", List.of(), Map.of(), List.of(), 0, 0),
+                                    TestWork.submission("tests", "module", List.of(), Map.of(), List.of(), 0, 0),
                                     new SubmitWorkResponse("tests", 1, List.of("needs"), 0, 0), 0), List.of(partition),
                             new CoordinatorEvent(0, "work.submitted", session, null, null, 1000, Map.of()));
                 }

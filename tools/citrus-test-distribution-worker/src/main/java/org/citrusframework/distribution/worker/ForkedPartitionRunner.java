@@ -27,22 +27,17 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
-import java.net.URISyntaxException;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
-import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
-import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.SecureRandom;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.Comparator;
 import java.util.Deque;
-import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -53,14 +48,11 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
-import java.util.jar.JarFile;
-import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import org.citrusframework.distribution.cache.BlobCacheDirectory;
@@ -72,15 +64,14 @@ import org.citrusframework.distribution.config.ForkedJvmOptions;
 import org.citrusframework.distribution.config.JacocoAgent;
 import org.citrusframework.distribution.config.TransferRetry;
 import org.citrusframework.distribution.config.QuarkusWorkspace;
+import org.citrusframework.distribution.config.RunnerContract;
 import org.citrusframework.distribution.model.InputPreparation;
 import org.citrusframework.distribution.model.ArtifactKind;
 import org.citrusframework.distribution.model.ArtifactRef;
 import org.citrusframework.distribution.model.PartitionAssignPayload;
 import org.citrusframework.distribution.model.TestOutputState;
-import org.citrusframework.distribution.model.WorkerTestEventPayload;
 import org.citrusframework.distribution.model.WorkerWsMessage;
 import org.citrusframework.distribution.model.WorkspaceFileSet;
-import org.junit.platform.engine.CancellationToken;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -114,46 +105,6 @@ final class ForkedPartitionRunner implements PartitionRunner {
     private static final int STDERR_TAIL_LINES = 50;
     private static final long POST_RESULT_EXIT_WAIT_MS = 10_000L;
     static final String TEST_LOG_FILE = "logs/test-output.gz";
-    private static final int MAX_JAR_RESOURCE_CACHE_ENTRIES = 4_096;
-    private static final String TEST_ENGINE_RESOURCE = "org/junit/platform/engine/TestEngine.class";
-    /** Added in JUnit Platform 6. */
-    private static final String CANCELLATION_TOKEN_RESOURCE = "org/junit/platform/engine/CancellationToken.class";
-    /** Added in JUnit Platform 1.10. */
-    private static final String LAUNCHER_INTERCEPTOR_RESOURCE = "org/junit/platform/launcher/LauncherInterceptor.class";
-
-    /**
-     * Classes the child needs from the worker runtime, added to its classpath only when the partition classpath does
-     * not already provide them (so the module under test keeps its own library versions).
-     */
-    private static final List<String> WORKER_RUNTIME = List.of(
-            "org.citrusframework.distribution.worker.ForkedPartitionMain",
-            "org.citrusframework.distribution.config.DistributionJson");
-
-    private static final List<String> RUNTIME_ANCHORS = List.of(
-            "tools.jackson.databind.ObjectMapper",
-            "tools.jackson.core.JsonParser",
-            "com.fasterxml.jackson.annotation.JsonProperty",
-            "org.junit.platform.launcher.core.LauncherFactory",
-            "org.junit.platform.engine.TestEngine",
-            "org.junit.platform.commons.JUnitException",
-            "org.opentest4j.TestAbortedException",
-            "org.slf4j.LoggerFactory");
-
-    private static final Set<String> RUNTIME_ANCHOR_RESOURCES = RUNTIME_ANCHORS.stream()
-            .map(ForkedPartitionRunner::classResourceName)
-            .collect(Collectors.toUnmodifiableSet());
-    private static final Set<String> WATCHED_RESOURCES = Stream.concat(RUNTIME_ANCHOR_RESOURCES.stream(),
-            Stream.of(CANCELLATION_TOKEN_RESOURCE, LAUNCHER_INTERCEPTOR_RESOURCE)).collect(Collectors.toUnmodifiableSet());
-
-    private static final Map<JarResourceCacheKey, Set<String>> JAR_RESOURCE_CACHE =
-            Collections.synchronizedMap(new LinkedHashMap<>(256, 0.75f, true) {
-                @Override
-                protected boolean removeEldestEntry(Map.Entry<JarResourceCacheKey, Set<String>> eldest) {
-                    return size() > MAX_JAR_RESOURCE_CACHE_ENTRIES;
-                }
-            });
-    private static final Map<String, Optional<Path>> CODE_SOURCE_CACHE = new ConcurrentHashMap<>();
-    private static final LongAdder JAR_OPEN_COUNT = new LongAdder();
 
     private static final Set<ActiveFork> ACTIVE_FORKS = ConcurrentHashMap.newKeySet();
     private static final ReentrantReadWriteLock JVM_FORK_START_FENCE = new ReentrantReadWriteLock();
@@ -221,38 +172,42 @@ final class ForkedPartitionRunner implements PartitionRunner {
     }
 
     @Override
-    public IsolatedPartitionRunner.PartitionExecutionResult execute(PartitionAssignPayload assignment,
-                                                                    CancellationToken cancellationToken,
-                                                                    Consumer<WorkerTestEventPayload> eventSink, WorkerAttemptTiming timing) {
-        if (jvmStopping || stopping || cancelled(cancellationToken)) {
+    public PartitionExecutionResult execute(WorkerAssignment assignment, CancellationSignal cancellation,
+                                            Consumer<TestEventMessage> eventSink, WorkerAttemptTiming timing) {
+        if (jvmStopping || stopping || cancellation.isCancellationRequested()) {
             return cancelledResult();
         }
+        String runnerProblem = assignment.runnerProblem().orElse(null);
+        if (runnerProblem != null) {
+            return new PartitionExecutionResult(false, runnerProblem);
+        }
         if (sharedCache != null) {
-            return execute(assignment, cancellationToken, eventSink, sharedCache, sharedBlobs, timing);
+            return execute(assignment, cancellation, eventSink, sharedCache, sharedBlobs, timing);
         }
         WorkerFileCache cache;
         try {
             cache = WorkerFileCache.open(config.cacheDir(), config.cacheCleanup(), config.cacheFreeSpaceBufferBytes(),
                     config.forkTempDir());
         } catch (RuntimeException e) {
-            LOG.warn("Forked partition {} failed: cannot open the worker cache", assignment.partitionId(), e);
-            return new IsolatedPartitionRunner.PartitionExecutionResult(false,
+            LOG.warn("Forked partition {} failed: cannot open the worker cache", assignment.payload().partitionId(), e);
+            return new PartitionExecutionResult(false,
                     e.getMessage() != null ? e.getMessage() : e.getClass().getName());
         }
         try (cache; CoordinatorBlobClient blobs = new CoordinatorBlobClient(config, cache)) {
-            return execute(assignment, cancellationToken, eventSink, cache, blobs, timing);
+            return execute(assignment, cancellation, eventSink, cache, blobs, timing);
         }
     }
 
     /**
-     * Runs the partition. Classpath and input digests are pinned before the first download, output digests as they
-     * are staged; all pins are held until the child's process tree is gone and the outputs are uploaded.
+     * Runs the partition. Classpath, runner and input digests are pinned before the first download, output digests as
+     * they are staged; all pins are held until the child's process tree is gone and the outputs are uploaded.
      */
-    private IsolatedPartitionRunner.PartitionExecutionResult execute(PartitionAssignPayload assignment,
-                                                                     CancellationToken cancellationToken,
-                                                                     Consumer<WorkerTestEventPayload> eventSink,
-                                                                     WorkerFileCache cache,
-                                                                     PartitionBlobs blobs, WorkerAttemptTiming timing) {
+    private PartitionExecutionResult execute(WorkerAssignment work,
+                                             CancellationSignal cancellation,
+                                             Consumer<TestEventMessage> eventSink,
+                                             WorkerFileCache cache,
+                                             PartitionBlobs blobs, WorkerAttemptTiming timing) {
+        PartitionAssignPayload assignment = work.payload();
         ActiveFork fork = new ActiveFork();
         Lock startLock = JVM_FORK_START_FENCE.readLock();
         startLock.lock();
@@ -268,7 +223,7 @@ final class ForkedPartitionRunner implements PartitionRunner {
         WorkerInputMetrics inputMetrics = timing.inputs;
         InputPreparation preparation = null;
         WorkerFileCache.PinLease pins = null;
-        OutputCaptureMode captureMode = PartitionJUnitLauncher.outputCaptureMode(assignment.systemProperties());
+        OutputCaptureMode captureMode = OutputCaptureMode.of(assignment.systemProperties());
         TestOutputState captureState = captureMode == OutputCaptureMode.NONE
                 ? TestOutputState.DISABLED : TestOutputState.CAPTURED;
         try {
@@ -277,6 +232,7 @@ final class ForkedPartitionRunner implements PartitionRunner {
                     ? assignment.classpathArtifacts() : List.of();
             List<String> pinned = new ArrayList<>();
             classpathArtifacts.forEach(artifact -> pinned.add(artifact.sha256()));
+            assignment.runner().all().forEach(file -> pinned.add(file.sha256()));
             assignment.inputArtifacts().forEach(input -> pinned.add(input.artifact().sha256()));
             pins = cache.pinAll(pinned);
 
@@ -287,8 +243,8 @@ final class ForkedPartitionRunner implements PartitionRunner {
                 if (jvmStopping) {
                     return cancelledResult();
                 }
-                fork.workspace = cache.createWorkspace(true,
-                        IsolatedPartitionRunner.workspaceLeaseRequested(assignment.systemProperties()));
+                fork.workspace = cache.createWorkspace(
+                        PartitionWorkspaceProperties.workspaceLeaseRequested(assignment.systemProperties()));
                 fork.partitionRoot = fork.workspace.root();
                 fork.tmpDir = fork.workspace.childTmpDir();
                 workspace = Files.createDirectories(fork.partitionRoot.resolve("workspace"));
@@ -357,6 +313,16 @@ final class ForkedPartitionRunner implements PartitionRunner {
                     }
                 }
             }
+            List<Path> runnerFiles = new ArrayList<>();
+            for (ArtifactRef file : assignment.runner().all()) {
+                Path verified = blobs.ensureCached(file, inputMetrics);
+                synchronized (fork.cleanupMonitor) {
+                    if (jvmStopping) {
+                        return cancelledResult();
+                    }
+                    runnerFiles.add(cache.materializeForClasspath(file, verified, fork.partitionRoot));
+                }
+            }
             for (WorkspaceFileSet input : assignment.inputArtifacts()) {
                 Path verified = blobs.ensureCached(input.artifact(), inputMetrics);
                 synchronized (fork.cleanupMonitor) {
@@ -377,19 +343,15 @@ final class ForkedPartitionRunner implements PartitionRunner {
             }
             Map<String, String> baseline = WorkspacePackager.snapshotBaselineHashes(workspace, assignment.outputPaths());
             List<Path> runtimeClasspath = jvmLayout == null ? classpath : selectArtifacts(classpath, jvmLayout.classpath());
-            Set<String> provided = presentResources(runtimeClasspath, WATCHED_RESOURCES);
-            if (jvmLayout == null) {
-                verifyJUnitPlatform(provided);
-            } else {
-                verifyJUnitPlatform(classpath);
-            }
-            String classpathLine = argfileClasspathLine(childClasspath(runtimeClasspath, provided)) + System.lineSeparator();
+            int artifacts = assignment.runner().artifacts().size();
+            String classpathLine = argfileClasspathLine(childClasspath(runnerFiles.subList(0, artifacts), runtimeClasspath,
+                    runnerFiles.subList(artifacts, runnerFiles.size()))) + System.lineSeparator();
 
             byte[] secret = new byte[32];
             new SecureRandom().nextBytes(secret);
             String token = HexFormat.of().formatHex(secret);
             Map<String, String> properties = new LinkedHashMap<>(
-                    IsolatedPartitionRunner.workspaceOverrides(assignment.systemProperties(), workspace));
+                    PartitionWorkspaceProperties.workspaceOverrides(assignment.systemProperties(), workspace));
             properties.remove(QuarkusWorkspace.PROPERTY);
             properties.remove(ForkedJvmOptions.LAYOUT_PROPERTY);
             String optionsJson = properties.remove(ForkedJvmOptions.PROPERTY);
@@ -408,13 +370,10 @@ final class ForkedPartitionRunner implements PartitionRunner {
                 properties.put(QuarkusWorkspace.MODEL_PROPERTY, quarkusModel.toString());
                 properties.put(QuarkusWorkspace.MODEL_FORMAT_PROPERTY, "json");
             }
-            IsolatedPartitionRunner.addWorkspaceLeaseTicket(properties, fork.workspace);
+            PartitionWorkspaceProperties.addWorkspaceLeaseTicket(properties, fork.workspace);
             properties.put(DistributionSettings.ROLE_PROPERTY, DistributionSettings.ROLE_WORKER);
-            byte[] requestBytes = ForkAssignmentFile.encode(new ForkedPartitionMain.ForkRequest(assignment.partitionId(),
-                    assignment.sessionId(), assignment.attempt(), token, properties, assignment.workUnits(),
-                    testLog != null ? testLog.toString() : null, captureMode.name()));
             Path argfile = ipc.resolve("classpath.argfile");
-            Path request = ipc.resolve("assignment.bin");
+            Path request = ipc.resolve("request.json");
             Path workingDirectory;
             synchronized (fork.cleanupMonitor) {
                 if (jvmStopping) {
@@ -422,18 +381,19 @@ final class ForkedPartitionRunner implements PartitionRunner {
                 }
                 workingDirectory = childWorkingDirectory(workspace, assignment.workingDirectory());
                 ownerOnly(Files.writeString(argfile, classpathLine, argfileCharset()));
-                ownerOnly(Files.write(request, requestBytes));
+                RunRequestFile.write(request, assignment, token, properties, work.workUnits(), testLog);
+                ownerOnly(request);
             }
 
             inputMetrics.finishPreparation();
 
-            ForkedPartitionMain.ForkedExecutionSummary summary;
+            RunResult summary;
             try (ServerSocket server = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
                 // Publish the child before either worker close or JVM shutdown can collect it for cleanup.
                 synchronized (forkStartMonitor) {
                     startLock.lock();
                     try {
-                        if (jvmStopping || stopping || cancelled(cancellationToken)) {
+                        if (jvmStopping || stopping || cancellation.isCancellationRequested()) {
                             return cancelledResult();
                         }
                         fork.workspace.markLaunching();
@@ -450,22 +410,22 @@ final class ForkedPartitionRunner implements PartitionRunner {
                             throw e;
                         }
                         fork.workspace.markLaunched(fork.process.toHandle());
-                        fork.watcher = processWatcher(fork, cancellationToken);
+                        fork.watcher = processWatcher(fork, cancellation);
                     } finally {
                         startLock.unlock();
                     }
                 }
-                summary = runProtocol(server, fork, token, cancellationToken, eventSink, timing);
+                summary = runProtocol(server, fork, token, assignment, cancellation, eventSink, timing);
             }
 
-            if (cancelled(cancellationToken)) {
+            if (cancellation.isCancellationRequested()) {
                 return cancelledResult();
             }
             if (summary == null) {
                 String diagnostic = crashDiagnostic(fork);
                 fork.killAll();
                 // The crashed child's partial log still holds every test it flushed.
-                return new IsolatedPartitionRunner.PartitionExecutionResult(false, diagnostic, List.of(), preparation)
+                return new PartitionExecutionResult(false, diagnostic, List.of(), preparation)
                         .withTestOutput(uploadTestLog(blobs, assignment, testLog, testOutputAccepted.getAsBoolean()), captureState);
             }
             awaitExit(fork, POST_RESULT_EXIT_WAIT_MS);
@@ -473,32 +433,32 @@ final class ForkedPartitionRunner implements PartitionRunner {
             fork.killAll();
             ArtifactRef testLogs = uploadTestLog(blobs, assignment, testLog, testOutputAccepted.getAsBoolean());
             if (!summary.success()) {
-                return new IsolatedPartitionRunner.PartitionExecutionResult(false, summary.errorMessage(), List.of(), preparation)
+                return new PartitionExecutionResult(false, summary.errorMessage(), List.of(), preparation)
                         .withTestOutput(testLogs, captureState);
             }
 
             List<WorkspaceFileSet> outputs = new ArrayList<>();
             for (String outputPath : assignment.outputPaths()) {
-                if (cancelled(cancellationToken)) {
+                if (cancellation.isCancellationRequested()) {
                     return cancelledResult();
                 }
                 cache.stageAndPinOutput(workspace, outputPath, baseline, pins::pin).ifPresent(outputs::add);
             }
-            if (cancelled(cancellationToken)) {
+            if (cancellation.isCancellationRequested()) {
                 return cancelledResult();
             }
             blobs.uploadMissing(outputs.stream().map(o -> o.artifact().sha256()).toList());
             if (coverageOptions != null) {
                 uploadCoverage(blobs, assignment, workspace, testOutputAccepted.getAsBoolean()).ifPresent(outputs::add);
             }
-            return new IsolatedPartitionRunner.PartitionExecutionResult(true, null, outputs, preparation)
+            return new PartitionExecutionResult(true, null, outputs, preparation)
                     .withTestOutput(testLogs, captureState);
         } catch (Throwable t) {
             if (t instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
             }
             LOG.warn("Forked partition {} failed", assignment.partitionId(), t);
-            return new IsolatedPartitionRunner.PartitionExecutionResult(false,
+            return new PartitionExecutionResult(false,
                     t.getMessage() != null ? t.getMessage() : t.getClass().getName(), List.of(), preparation);
         } finally {
             try {
@@ -638,10 +598,6 @@ final class ForkedPartitionRunner implements PartitionRunner {
         active.stream().sorted(Comparator.comparing(fork -> fork.process == null)).forEach(ActiveFork::cleanUp);
     }
 
-    private static boolean cancelled(CancellationToken cancellationToken) {
-        return cancellationToken != null && cancellationToken.isCancellationRequested();
-    }
-
     private static Path privateClasspathDirectory(Path privateInputs, ArtifactRef artifact, Path workspace,
                                                   String mapped) throws IOException {
         Path extracted = privateInputs.resolve(artifact.sha256());
@@ -666,8 +622,8 @@ final class ForkedPartitionRunner implements PartitionRunner {
         return target;
     }
 
-    private static IsolatedPartitionRunner.PartitionExecutionResult cancelledResult() {
-        return new IsolatedPartitionRunner.PartitionExecutionResult(false, "Partition cancelled");
+    private static PartitionExecutionResult cancelledResult() {
+        return new PartitionExecutionResult(false, "Partition cancelled");
     }
 
     /**
@@ -679,24 +635,6 @@ final class ForkedPartitionRunner implements PartitionRunner {
             return name != null ? Charset.forName(name) : Charset.defaultCharset();
         } catch (IllegalArgumentException e) {
             return Charset.defaultCharset();
-        }
-    }
-
-    /**
-     * Fails clearly when the child JVM could not run the partition's JUnit Platform, instead of letting it die with a
-     * linkage error: below version 6 the partition must also bring the launcher, because the worker's fits only its own
-     * version, and that launcher must be at least 1.10, the oldest the build host supports.
-     */
-    static void verifyJUnitPlatform(List<Path> partitionClasspath) {
-        verifyJUnitPlatform(presentResources(partitionClasspath, Set.of(TEST_ENGINE_RESOURCE, CANCELLATION_TOKEN_RESOURCE,
-                LAUNCHER_INTERCEPTOR_RESOURCE)));
-    }
-
-    private static void verifyJUnitPlatform(Set<String> found) {
-        if (found.contains(TEST_ENGINE_RESOURCE) && !found.contains(CANCELLATION_TOKEN_RESOURCE)
-                && !found.contains(LAUNCHER_INTERCEPTOR_RESOURCE)) {
-            throw new IllegalStateException("The partition's test classpath needs JUnit Platform 1.10 or newer, "
-                    + "including junit-platform-launcher in the same version");
         }
     }
 
@@ -722,121 +660,11 @@ final class ForkedPartitionRunner implements PartitionRunner {
     }
 
     /**
-     * The child classpath: the worker's own runtime (fork entry point and wire protocol) first, so the module's copy
-     * of the protocol jar cannot shadow it; then the partition classpath in order; then worker locations for libraries
-     * the partition does not provide itself (keeping the module's own versions where it does).
+     * The runner's own jars go first, so that a module's copy cannot win. Its libraries go last, so that a module keeps
+     * its own versions.
      */
-    static List<Path> childClasspath(List<Path> partitionClasspath) {
-        return childClasspath(partitionClasspath, presentResources(partitionClasspath, RUNTIME_ANCHOR_RESOURCES));
-    }
-
-    private static List<Path> childClasspath(List<Path> partitionClasspath, Set<String> provided) {
-        List<Path> result = new ArrayList<>();
-        WORKER_RUNTIME.forEach(anchor -> codeSource(anchor).filter(location -> !result.contains(location)).ifPresent(result::add));
-        partitionClasspath.stream().filter(entry -> !result.contains(entry)).forEach(result::add);
-        for (String anchor : RUNTIME_ANCHORS) {
-            if (!provided.contains(classResourceName(anchor))) {
-                codeSource(anchor).filter(location -> !result.contains(location)).ifPresent(result::add);
-            }
-        }
-        return result;
-    }
-
-    private static String classResourceName(String className) {
-        return className.replace('.', '/') + ".class";
-    }
-
-    /**
-     * Which of {@code resources} at least one classpath entry contains.
-     */
-    private static Set<String> presentResources(List<Path> classpath, Set<String> resources) {
-        Set<String> found = new HashSet<>();
-        List<String> unwatched = resources.stream().filter(resource -> !WATCHED_RESOURCES.contains(resource)).toList();
-        for (Path entry : classpath) {
-            if (found.size() == resources.size()) {
-                break;
-            }
-            if (Files.isDirectory(entry)) {
-                resources.stream().filter(r -> Files.isRegularFile(entry.resolve(r))).forEach(found::add);
-                continue;
-            }
-            collectJarResources(entry, resources, unwatched, found);
-        }
-        return found;
-    }
-
-    private static void collectJarResources(Path entry, Set<String> resources, List<String> unwatched, Set<String> found) {
-        try {
-            Path real = entry.toRealPath();
-            BasicFileAttributes attrs = Files.readAttributes(real, BasicFileAttributes.class);
-            if (!attrs.isRegularFile()) {
-                return;
-            }
-            boolean contentAddressed = isContentAddressedCacheJar(entry) || isContentAddressedCacheJar(real);
-            // WorkerFileCache updates mtime on access, including on the inode shared with a named cache JAR.
-            JarResourceCacheKey key = new JarResourceCacheKey(real, attrs.size(),
-                    contentAddressed ? 0L : attrs.lastModifiedTime().toMillis(), attrs.fileKey(),
-                    contentAddressed && attrs.fileKey() == null ? attrs.creationTime().toMillis() : 0L);
-            Set<String> present = JAR_RESOURCE_CACHE.get(key);
-            if (present == null || !unwatched.isEmpty()) {
-                present = scanJarResources(real, unwatched);
-                Set<String> watched = unwatched.isEmpty() ? present : present.stream()
-                        .filter(WATCHED_RESOURCES::contains)
-                        .collect(Collectors.toUnmodifiableSet());
-                JAR_RESOURCE_CACHE.put(key, watched);
-            }
-            present.stream().filter(resources::contains).forEach(found::add);
-        } catch (NoSuchFileException e) {
-            LOG.debug("Could not inspect missing classpath entry {}", entry, e);
-        } catch (IOException e) {
-            throw new UncheckedIOException("Could not inspect classpath archive " + entry, e);
-        }
-    }
-
-    private static Set<String> scanJarResources(Path real, List<String> unwatched) throws IOException {
-        JAR_OPEN_COUNT.increment();
-        try (JarFile jar = new JarFile(real.toFile())) {
-            return Stream.concat(WATCHED_RESOURCES.stream(), unwatched.stream())
-                    .filter(resource -> jar.getEntry(resource) != null)
-                    .collect(Collectors.toUnmodifiableSet());
-        }
-    }
-
-    private static boolean isContentAddressedCacheJar(Path path) {
-        Path digest = path.getParent();
-        Path classpath = digest != null ? digest.getParent() : null;
-        Path classpathName = classpath != null ? classpath.getFileName() : null;
-        return classpathName != null && "classpath".equals(classpathName.toString())
-                && BlobCacheDirectory.SHA256_HEX_PATTERN.matcher(digest.getFileName().toString()).matches();
-    }
-
-    private record JarResourceCacheKey(Path realPath, long size, long lastModifiedMillis, Object fileKey,
-                                       long creationMillis) {
-    }
-
-    static long jarOpenCountForTesting() {
-        return JAR_OPEN_COUNT.sum();
-    }
-
-    static int jarResourceCacheSizeForTesting() {
-        return JAR_RESOURCE_CACHE.size();
-    }
-
-    private static Optional<Path> codeSource(String className) {
-        return CODE_SOURCE_CACHE.computeIfAbsent(className, ForkedPartitionRunner::resolveCodeSource);
-    }
-
-    private static Optional<Path> resolveCodeSource(String className) {
-        try {
-            Class<?> type = Class.forName(className, false, ForkedPartitionRunner.class.getClassLoader());
-            if (type.getProtectionDomain().getCodeSource() == null) {
-                return Optional.empty();
-            }
-            return Optional.of(Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI()));
-        } catch (ClassNotFoundException | URISyntaxException | IllegalArgumentException e) {
-            LOG.debug("Runtime class {} not available for forked partitions", className, e);
-            return Optional.empty();
-        }
+    static List<Path> childClasspath(List<Path> runnerArtifacts, List<Path> testClasspath, List<Path> runnerLibraries) {
+        return Stream.of(runnerArtifacts, testClasspath, runnerLibraries).flatMap(List::stream).distinct().toList();
     }
 
     /**
@@ -907,7 +735,7 @@ final class ForkedPartitionRunner implements PartitionRunner {
         command.add("-Djava.io.tmpdir=" + tmpDir);
         command.addAll(CHILD_SYSTEM_PROPERTIES);
         command.add("-Dbasedir=" + workspace);
-        command.add(ForkedPartitionMain.class.getName());
+        command.add(RunnerContract.MAIN_CLASS);
         command.add(request.toString());
         command.add(String.valueOf(port));
         var child = new ProcessBuilder(command).directory(workingDirectory.toFile());
@@ -918,11 +746,11 @@ final class ForkedPartitionRunner implements PartitionRunner {
         return child.start();
     }
 
-    interface BatchSink extends Consumer<WorkerTestEventPayload> {
-        void send(List<WorkerTestEventPayload> events);
+    interface BatchSink extends Consumer<TestEventMessage> {
+        void send(List<TestEventMessage> events);
 
         @Override
-        default void accept(WorkerTestEventPayload event) {
+        default void accept(TestEventMessage event) {
             send(List.of(event));
         }
     }
@@ -931,31 +759,30 @@ final class ForkedPartitionRunner implements PartitionRunner {
      * Accepts connections until the child authenticates or the handshake times out, then reads events until the
      * result line. Returns {@code null} when the child never reports a result.
      */
-    private ForkedPartitionMain.ForkedExecutionSummary runProtocol(ServerSocket server, ActiveFork fork, String token,
-                                                                   CancellationToken cancellationToken,
-                                                                   Consumer<WorkerTestEventPayload> eventSink, WorkerAttemptTiming timing) throws IOException {
+    private RunResult runProtocol(ServerSocket server, ActiveFork fork, String token,
+                                  PartitionAssignPayload assignment, CancellationSignal cancellation,
+                                  Consumer<TestEventMessage> eventSink, WorkerAttemptTiming timing) throws IOException {
         fork.drains.add(drain(fork.process.getInputStream(), fork, "stdout"));
         fork.drains.add(drain(fork.process.getErrorStream(), fork, "stderr"));
 
-        AuthenticatedChild authenticated = awaitAuthenticatedChild(server, fork, token, cancellationToken);
+        AuthenticatedChild authenticated = awaitAuthenticatedChild(server, fork, token, cancellation);
         if (authenticated == null) {
             return null;
         }
         try (Socket child = authenticated.socket()) {
             timing.ready();
-            child.getOutputStream().write(ForkedPartitionMain.LAUNCH_ACK);
+            child.getOutputStream().write(RunnerContract.LAUNCH_ACK);
             ProtocolReader reader = authenticated.reader();
             child.setSoTimeout(0);
-            var pending = new ArrayList<WorkerTestEventPayload>();
+            var pending = new ArrayList<TestEventMessage>();
             int pendingBytes = 0;
             long flushDeadline = 0;
             boolean firstEvent = true;
             try {
                 String line;
                 while ((line = reader.readLine(MAX_EVENT_LINE)) != null) {
-                    if (line.startsWith(ForkedPartitionMain.EVENT)) {
-                        var event = DistributionJson.fromJson(line.substring(ForkedPartitionMain.EVENT.length()),
-                                WorkerTestEventPayload.class);
+                    if (line.startsWith(RunnerContract.EVENT)) {
+                        TestEventMessage event = readEvent(line.substring(RunnerContract.EVENT.length()), assignment);
                         if (eventSink instanceof BatchSink sink) {
                             int eventBytes = line.getBytes(StandardCharsets.UTF_8).length;
                             if (!pending.isEmpty() && pendingBytes + eventBytes > EVENT_BATCH_BYTES) {
@@ -979,9 +806,9 @@ final class ForkedPartitionRunner implements PartitionRunner {
                         } else {
                             eventSink.accept(event);
                         }
-                    } else if (line.startsWith(ForkedPartitionMain.RESULT)) {
-                        var summary = DistributionJson.fromJson(line.substring(ForkedPartitionMain.RESULT.length()),
-                                ForkedPartitionMain.ForkedExecutionSummary.class);
+                    } else if (line.startsWith(RunnerContract.RESULT)) {
+                        var summary = DistributionJson.fromJson(line.substring(RunnerContract.RESULT.length()),
+                                RunResult.class);
                         timing.junitFinished(summary.timing());
                         return summary;
                     }
@@ -1000,13 +827,22 @@ final class ForkedPartitionRunner implements PartitionRunner {
         return null;
     }
 
+    private static TestEventMessage readEvent(String json, PartitionAssignPayload assignment) {
+        try {
+            return TestEventMessage.parse(json, assignment);
+        } catch (IOException e) {
+            // Not a lost connection: the message says what is wrong with the event.
+            throw new UncheckedIOException(e.getMessage(), e);
+        }
+    }
+
     private AuthenticatedChild awaitAuthenticatedChild(ServerSocket server, ActiveFork fork, String token,
-                                           CancellationToken cancellationToken) throws IOException {
+                                           CancellationSignal cancellation) throws IOException {
         long deadline = System.currentTimeMillis() + handshakeTimeoutMs;
         server.setSoTimeout(200);
         boolean lastChance = false;
         while (System.currentTimeMillis() < deadline) {
-            if (cancelled(cancellationToken)) {
+            if (cancellation.isCancellationRequested()) {
                 return null;
             }
             if (!fork.process.isAlive()) {
@@ -1027,7 +863,7 @@ final class ForkedPartitionRunner implements PartitionRunner {
                 socket.setSoTimeout((int) Math.min(5_000L, remaining));
                 ProtocolReader reader = new ProtocolReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
                 String hello = reader.readLine(MAX_HELLO_LINE);
-                if ((ForkedPartitionMain.HELLO + token).equals(hello)) {
+                if ((RunnerContract.HELLO + token).equals(hello)) {
                     return new AuthenticatedChild(socket, reader);
                 }
             } catch (IOException e) {
@@ -1120,7 +956,7 @@ final class ForkedPartitionRunner implements PartitionRunner {
      * Until the partition is cleaned up: remembers every process the child starts (they are re-parented, and so no
      * longer its descendants, once the child exits) and kills the tree as soon as the partition is cancelled.
      */
-    private static Thread processWatcher(ActiveFork fork, CancellationToken cancellationToken) {
+    private static Thread processWatcher(ActiveFork fork, CancellationSignal cancellation) {
         Thread watcher = new Thread(() -> {
             try {
                 while (!Thread.currentThread().isInterrupted()) {
@@ -1128,7 +964,7 @@ final class ForkedPartitionRunner implements PartitionRunner {
                     if (fork.process.isAlive()) {
                         fork.process.toHandle().descendants().forEach(fork.seen::add);
                     }
-                    if (cancelled(cancellationToken)) {
+                    if (cancellation.isCancellationRequested()) {
                         fork.killAll();
                         return;
                     }

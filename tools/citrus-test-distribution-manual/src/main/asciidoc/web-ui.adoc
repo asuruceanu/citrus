@@ -56,7 +56,7 @@ Maven loads the submitting extension before it builds the reactor. For shards us
 tools/citrus-test-distribution/docker/bootstrap-maven-extension.sh "$seed_repository"
 ----
 
-Run each shard with its copy as `-Dmaven.repo.local` and the extension enabled in `.mvn/extensions.xml`. An older extension can have the same SNAPSHOT version and submit a session without its Maven flags. Updating the coordinator alone cannot supply those flags. The Docker test runner performs this bootstrap automatically.
+Run each shard with its copy as `-Dmaven.repo.local` and the extension enabled in `.mvn/extensions.xml`. An older extension can have the same SNAPSHOT version, and the coordinator refuses its builds when the protocol number differs. The Docker test runner performs this bootstrap automatically.
 
 
 A session page (`#session/<sessionId>/<tab>`) shows five counts: *Passed Tests*, *Failed Tests*, *Flaky Recovered*, *Total session time* (with its serial sum) and *Blob Cache Hit*. While the session is `RUNNING`, *✕ Abort Session* stops it. A `FAILED` session shows a banner with the failure reason, for example the failing module and its number of failed tests. The page has four tabs: *Waterfall & Partitions* (`waterfall`), *Test Executions* (`tests`), *Failing Tests* (`failures`) and *Changed Files* (`files`).
@@ -89,9 +89,9 @@ Select a bar or partition ID for the attempt number, assigned worker, required c
 [.ctd-guide-shot]
 image::ctd/partition.png[Partition detail showing assignment and work units,link={imagesdir}/ctd/partition.png]
 
-*Where the time went* shows coordinator elapsed time from assignment to completion. The worker reports input download time, bytes received from the coordinator, download count, local cache hits, file preparation, executor and JUnit startup, test execution, and reporting. A worker that reuses its JVM can report zero JVM startup time. Managed executor startup includes launching the isolated container and its test JVM. Reporting includes worker-side teardown and output collection. Completion journaling and delivery occur after the worker takes its final reading.
+*Where the time went* shows coordinator elapsed time from assignment to completion. The worker reports input download time, bytes received from the coordinator, download count, local cache hits, file preparation, executor and JUnit startup, test execution, and reporting. Partitions recorded by an earlier version can show zero JVM startup time, because its workers could run tests in their own JVM. Managed executor startup includes launching the isolated container and its test JVM. Reporting includes worker-side teardown and output collection. Completion journaling and delivery occur after the worker takes its final reading.
 Test execution spans the first test start through the last finish. The sum of individual test durations can exceed this span when tests run concurrently.
-Unattributed time is the remainder after measured phases are counted once, allowing for overlap. Missing measurements appear as *Unavailable*, including on older workers and unfinished attempts. A historical attempt can still show the sum of its recorded test durations.
+Unattributed time is the remainder after measured phases are counted once, allowing for overlap. Missing measurements appear as *Unavailable*, including for unfinished attempts and for partitions recorded by an earlier version. A historical attempt can still show the sum of its recorded test durations.
 
 The partition detail window shows the state, attempt number, worker, required capabilities, the failure or eviction reason (`errorMessage`), the work units and the tests that ran. Under *Workspace & External Test Resources* it lists the module (`moduleName`), the recorded isolation mode, `workingDirectory`, the materialized `inputPaths`, the declared `outputPaths` and the collected `producedOutputs`.
 
@@ -113,7 +113,7 @@ Open *Failing Tests* for the assertion message and available stack trace. Here, 
 [.ctd-guide-shot]
 image::ctd/failures.png[Failing Tests with the unexpected order status and a link to logs,link={imagesdir}/ctd/failures.png]
 
-Each failed test has *Copy Trace* and *View logs*. When a partition fails or is lost with an `errorMessage`, a diagnostic card shows it even if no test finished: for example a crashed forked JVM, a `ClassNotFoundException`, a write to an undeclared working directory (`cwdCheck=FAIL`) or an aborted partition.
+Each failed test has *Copy Trace* and *View logs*. When a partition fails or is lost with an `errorMessage`, a diagnostic card shows it even if no test finished: for example a crashed forked JVM, a `ClassNotFoundException`, a test runner that the worker cannot start or an aborted partition.
 
 === Execution logs
 
@@ -216,7 +216,7 @@ Administrators can open *Administration → Provisioning audit log*, search by p
 
 The coordinator gives each pool a unique, stable pool ID; copy it into the worker configuration. For example, a pool with `docker` and `jdk=21` admits Java 21 workers that advertise `docker=true`. A bare capability means `true`. In a REST request, give the values as strings, for example `{"displayName":"Container workers","capabilities":{"docker":"true","jdk":"21"},"generateRegistrationKey":true}`.
 
-A partition runs on a pooled worker only when the worker's advertised capabilities satisfy every requirement of the partition, and the pool's capabilities satisfy every requirement except `jdk` and the `citrus.workspace.*` capabilities. The build adds those to every forked partition, and every worker reports them about itself, so a pool does not need to declare them. Declare everything else a job needs on the pool, for example `docker`: a worker advertising `docker=true` in a pool without `docker` does not get jobs that need Docker. Workers may advertise more capabilities than the pool. Values match regardless of case. Numeric `cpuCores` and `memoryMb` requirements are minimums.
+A partition runs on a pooled worker only when the worker's advertised capabilities satisfy every requirement of the partition, and the pool's capabilities satisfy every requirement except `jdk` and the `citrus.workspace.*` capabilities. The build adds those to every partition, and every worker reports them about itself, so a pool does not need to declare them. Declare everything else a job needs on the pool, for example `docker`: a worker advertising `docker=true` in a pool without `docker` does not get jobs that need Docker. Workers may advertise more capabilities than the pool. Values match regardless of case. Numeric `cpuCores` and `memoryMb` requirements are minimums.
 
 An on-demand pool declares its capabilities in its provisioning settings instead (<<tools-test-distribution-on-demand-capabilities>>).
 

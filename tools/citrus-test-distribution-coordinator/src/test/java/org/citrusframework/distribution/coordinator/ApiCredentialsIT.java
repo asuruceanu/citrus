@@ -175,8 +175,9 @@ class ApiCredentialsIT extends AccountHttpFixture {
             String manifest = """
                     {"submissionId":"staged","moduleName":"fixture","classpathArtifacts":[
                     {"name":"input.txt","sha256":"%s","sizeBytes":4,"kind":"REGULAR_FILE"}],
-                    "workUnits":[{"key":"probe","className":"Probe","estimatedDurationMs":1}]}
-                    """.formatted(digest);
+                    "workUnits":[{"key":"probe","className":"Probe","estimatedDurationMs":1}],
+                    "runner":{"contract":1,"artifacts":[{"name":"runner.jar","sha256":"%s","sizeBytes":4,"kind":"JAR"}]}}
+                    """.formatted(digest, digest);
             var receipt = browser("POST", root+later+"/work", "", manifest, "Authorization", a, "Content-Type", "application/json",
                     ProtocolVersion.PROTOCOL_HEADER, Integer.toString(ProtocolVersion.CURRENT));
             assertThat(receipt.statusCode()).isEqualTo(200);
