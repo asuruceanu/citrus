@@ -37,6 +37,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
@@ -660,6 +661,7 @@ class DistributedLauncherTest {
                 DistributedLauncher distributed = new DistributedLauncher(rawLauncher);
 
                 AtomicInteger passedCount = new AtomicInteger();
+                Map<String, TestExecutionResult> notPassed = new ConcurrentHashMap<>();
                 LauncherDiscoveryRequest request = LauncherDiscoveryRequestBuilder.request()
                         .selectors(
                                 DiscoverySelectors.selectClass(RemoteSampleFixture.class),
@@ -676,6 +678,8 @@ class DistributedLauncherTest {
                         public void executionFinished(TestIdentifier id, TestExecutionResult result) {
                             if (id.isTest() && result.getStatus() == TestExecutionResult.Status.SUCCESSFUL) {
                                 passedCount.incrementAndGet();
+                            } else if (result.getStatus() != TestExecutionResult.Status.SUCCESSFUL) {
+                                notPassed.put(id.getDisplayName(), result);
                             }
                         }
                     });
@@ -683,6 +687,7 @@ class DistributedLauncherTest {
                     LocalPinnedFixture.workerFinished = null;
                 }
 
+                assertThat(notPassed).as("tests that did not pass, with their exceptions").isEmpty();
                 assertThat(passedCount.get()).isEqualTo(2);
                 assertThat(LocalPinnedFixture.EXECUTED_ON_LAUNCHER_HOST.get()).isTrue();
                 // RemoteSampleFixture ran in the partition's own process, so this process never set the flag.
@@ -2411,7 +2416,8 @@ class DistributedLauncherTest {
         @Test
         void shouldStayOnLauncherHost() throws InterruptedException {
             if (workerFinished != null) {
-                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+                // Only guards against a hang; a busy machine may need much of it to start the remote test's process.
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
                 while (!workerFinished.getAsBoolean() && System.nanoTime() < deadline) {
                     Thread.sleep(50);
                 }
