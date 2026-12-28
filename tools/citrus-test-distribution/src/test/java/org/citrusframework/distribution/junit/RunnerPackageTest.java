@@ -26,9 +26,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.jar.Attributes;
 import java.util.jar.JarOutputStream;
-import java.util.jar.Manifest;
 import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
 
@@ -132,13 +130,12 @@ class RunnerPackageTest {
     }
 
     @Test
-    void refusesALauncherOfAnotherVersionThanTheModulesJUnitPlatform() throws Exception {
-        List<Path> testClasspath = with(otherLibraries, copy(TestEngine.class, "1.14.1"), copy(JUnitException.class, "1.14.1"));
-        Path launcher = copy(Launcher.class, "6.0.3");
-        List<Path> process = with(testClasspath, runner, protocol, launcher);
+    void addsTheLauncherOfTheTestProcessWhenItsVersionDiffersFromTheModulesEngine() throws Exception {
+        List<Path> testClasspath = with(otherLibraries, copy(TestEngine.class, "6.0.1"), copy(JUnitException.class, "6.0.1"));
+        Path launcher = copy(Launcher.class, "6.1.3");
 
-        assertThatThrownBy(() -> resolve(testClasspath, process)).isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("1.14.1").hasMessageContaining("6.0.3");
+        assertThat(resolve(testClasspath, with(testClasspath, runner, protocol, launcher)).libraries())
+                .containsExactly(launcher);
     }
 
     @Test
@@ -173,18 +170,15 @@ class RunnerPackageTest {
         return Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
     }
 
-    /** The library that contains {@code type} as another version of it, without the file {@code omitted}. */
+    /** The library that contains {@code type}, in a jar that stands for {@code version} and lacks the files {@code omitted}. */
     private Path copy(Class<?> type, String version, String... omitted) throws Exception {
         Path classes = tempDir.resolve(type.getSimpleName() + "-" + version);
         copyClasses(locationOf(type), classes);
         for (String file : omitted) {
             Files.delete(classes.resolve(file));
         }
-        Manifest manifest = new Manifest();
-        manifest.getMainAttributes().put(Attributes.Name.MANIFEST_VERSION, "1.0");
-        manifest.getMainAttributes().put(Attributes.Name.IMPLEMENTATION_VERSION, version);
         Path jar = tempDir.resolve(classes.getFileName() + ".jar");
-        try (var out = new JarOutputStream(Files.newOutputStream(jar), manifest); var files = Files.walk(classes)) {
+        try (var out = new JarOutputStream(Files.newOutputStream(jar)); var files = Files.walk(classes)) {
             for (Path file : files.filter(Files::isRegularFile).toList()) {
                 out.putNextEntry(new ZipEntry(classes.relativize(file).toString().replace('\\', '/')));
                 Files.copy(file, out);
