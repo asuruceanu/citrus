@@ -139,6 +139,9 @@ trap 'rm -r "$settings_dir"' 0
 trap 'exit 130' INT
 trap 'exit 143' TERM
 cp -R .mvn "$settings_dir/.mvn"
+# The build looks for the Citrus JBang script below Maven's base directory, which is this temporary one.
+mkdir -p "$settings_dir/tools/jbang"
+ln -s "$repo_dir/tools/jbang/dist" "$settings_dir/tools/jbang/dist"
 awk -v version="$version" -v artifact="$extension_id" '
     index($0, "<artifactId>" artifact "</artifactId>") { found = 1 }
     /<\/extensions>[[:space:]]*$/ && !found {
@@ -197,7 +200,8 @@ if [ "$mode" = -shards ]; then
     else
         set -- --launch-connected "$@"
     fi
-    MAVEN_BASEDIR="$settings_dir" python3 .github/scripts/test-shards.py "$@" || status=$?
+    # JBang takes the Citrus modules of this checkout from the repository that they were just installed to.
+    JBANG_REPO="$local_repo" MAVEN_BASEDIR="$settings_dir" python3 .github/scripts/test-shards.py "$@" || status=$?
     report_test_failures || exit 1
     exit $status
 fi

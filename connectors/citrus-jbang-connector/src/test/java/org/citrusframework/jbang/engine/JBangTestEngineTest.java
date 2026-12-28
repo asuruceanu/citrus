@@ -24,11 +24,13 @@ import org.citrusframework.TestSource;
 import org.citrusframework.exceptions.CitrusRuntimeException;
 import org.citrusframework.api.main.TestEngine;
 import org.citrusframework.api.main.TestRunConfiguration;
+import org.citrusframework.distribution.annotations.LocalOnly;
 import org.citrusframework.spi.Resources;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 
+@LocalOnly(reason = "Runs the JBang script and the installed modules of the checkout")
 @Isolated("JBang execution shares ~/.jbang cache and process output")
 public class JBangTestEngineTest {
 

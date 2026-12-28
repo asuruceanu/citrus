@@ -33,6 +33,7 @@ import java.util.spi.ToolProvider;
 import java.util.zip.ZipEntry;
 
 import com.sun.net.httpserver.HttpServer;
+import org.citrusframework.distribution.annotations.LocalOnly;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.ProtocolVersion;
 import org.junit.jupiter.api.Test;
@@ -46,6 +47,7 @@ import org.junit.platform.launcher.core.LauncherFactory;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+@LocalOnly(reason = "Compiles a source file of the protocol module, which workers do not have")
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class ProtocolClasspathCheckTest {
 

@@ -109,6 +109,7 @@ FAKE_MAVEN = """#!/bin/sh
 case " $* " in *" help:evaluate "*) printf 1.0; exit 0 ;; esac
 record=$(mktemp "$RECORDS/call.XXXXXX")
 printf '%s\\n' "secret=${CTD_SHARD_BUILD_SECRET:-}" "basedir=${MAVEN_BASEDIR:-}" "$@" > "$record"
+[ ! -f "${MAVEN_BASEDIR:-}/tools/jbang/dist/CitrusJBang.java" ] || echo JBANG_SCRIPT=found >> "$record"
 case " $* " in *" -pl ${FAIL_MODULE:-none} "*) exit 1 ;; esac
 if [ -n "${FAILED_TEST_MODULE:-}" ]; then
     mkdir -p "$FAILED_TEST_MODULE/target/surefire-reports"
@@ -215,6 +216,18 @@ class LaunchTest(unittest.TestCase):
         self.assertEqual(self.run_tests("-shards").returncode, 0)
         for lines in self.calls().values():
             self.assertEqual(self.value(lines, "-Dcitrus.test.distribution.connectTimeoutMs="), ["15000"])
+
+    def test_the_build_finds_the_jbang_script_below_the_maven_base_directory(self):
+        self.write("tools/jbang/dist/CitrusJBang.java", "// the script\n")
+        for mode in ("-shards", "-all"):
+            self.run_tests(mode)
+        bases = [lines for lines in self.recorded() if "verify" in lines]
+        self.assertEqual(len(bases), 3)
+        for lines in bases:
+            self.assertIn("JBANG_SCRIPT=found", lines)
+            # The ls command of Citrus lists every process with this name in its command line.
+            self.assertFalse([line for line in lines if "CitrusJBang" in line])
+        self.assertTrue(os.path.exists(os.path.join(self.repo, "tools/jbang/dist/CitrusJBang.java")))
 
     def test_shards_alone_is_enough(self):
         self.assertEqual(self.run_tests("-shards").returncode, 0)

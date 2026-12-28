@@ -739,11 +739,19 @@ final class ForkedPartitionRunner implements PartitionRunner {
         command.add(request.toString());
         command.add(String.valueOf(port));
         var child = new ProcessBuilder(command).directory(workingDirectory.toFile());
-        // Registration belongs to the worker. A test that starts its own worker must register independently.
-        child.environment().keySet().removeAll(List.of(DistributionSettings.WORKER_POOL_ENV,
-                DistributionSettings.WORKER_REGISTRATION_KEY_ENV, DistributionSettings.DEVELOCITY_AGENT_POOL_ENV,
-                DistributionSettings.DEVELOCITY_AGENT_REGISTRATION_KEY_ENV));
+        removeWorkerSettings(child.environment());
         return child.start();
+    }
+
+    /**
+     * Registration and slots belong to the worker. A test that starts its own worker must register independently and
+     * must not use the directory of this worker's second slot.
+     */
+    static void removeWorkerSettings(Map<String, String> environment) {
+        environment.keySet().removeAll(List.of(DistributionSettings.WORKER_POOL_ENV,
+                DistributionSettings.WORKER_REGISTRATION_KEY_ENV, DistributionSettings.DEVELOCITY_AGENT_POOL_ENV,
+                DistributionSettings.DEVELOCITY_AGENT_REGISTRATION_KEY_ENV,
+                "CITRUS_DIST_WORKER_MAX_SLOTS", "CITRUS_DIST_WORKER_OVERFLOW_DIR"));
     }
 
     interface BatchSink extends Consumer<TestEventMessage> {

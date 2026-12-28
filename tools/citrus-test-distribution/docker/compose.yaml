@@ -103,7 +103,7 @@ services:
     environment:
       CITRUS_DIST_WORKER_JAVA_OPTS: ${CITRUS_DIST_WORKER_JAVA_OPTS:-}
       CITRUS_DIST_WORKER_FORK_JVM_ARGS: ${CITRUS_DIST_WORKER_FORK_JVM_ARGS:-}
-      CITRUS_DIST_WORKER_MAX_SLOTS: ${CITRUS_DIST_WORKER_MAX_SLOTS:-1}
+      CITRUS_DIST_WORKER_MAX_SLOTS: ${CITRUS_DIST_WORKER_MAX_SLOTS:-2}
       CITRUS_DIST_WORKER_HANDSHAKE_TIMEOUT_MS: ${CITRUS_DIST_WORKER_HANDSHAKE_TIMEOUT_MS:-90000}
       CITRUS_DIST_WORKER_DRAIN_TIMEOUT: ${CITRUS_DIST_WORKER_DRAIN_TIMEOUT:-10m}
       CITRUS_DIST_SHARED_INPUTS_DIR: /var/lib/citrus/shared-inputs
@@ -132,7 +132,7 @@ services:
         condition: service_healthy
       pool-init:
         condition: service_completed_successfully
-    scale: ${CITRUS_DIST_WORKERS:-4}
+    scale: ${CITRUS_DIST_WORKERS:-6}
     stop_grace_period: ${CITRUS_DIST_WORKER_DRAIN_TIMEOUT:-10m}
     init: true
     restart: on-failure

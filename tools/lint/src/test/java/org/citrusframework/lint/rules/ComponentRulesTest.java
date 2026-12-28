@@ -22,6 +22,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 
+import org.citrusframework.distribution.annotations.LocalOnly;
 import org.citrusframework.lint.analysis.Operation;
 import org.citrusframework.lint.analysis.Operations;
 import org.citrusframework.lint.catalog.CatalogBundle;
@@ -42,6 +43,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+@LocalOnly(reason = "Reads test resources of other modules")
 class ComponentRulesTest {
     private static CatalogBundle assets;
     private ComponentRules rules;

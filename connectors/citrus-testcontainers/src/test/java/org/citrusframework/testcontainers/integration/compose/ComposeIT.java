@@ -28,6 +28,7 @@ import org.citrusframework.TestCaseRunner;
 import org.citrusframework.annotations.CitrusResource;
 import org.citrusframework.annotations.CitrusTest;
 import org.citrusframework.context.TestContext;
+import org.citrusframework.distribution.annotations.LocalOnly;
 import org.citrusframework.exceptions.CitrusRuntimeException;
 import org.citrusframework.spi.Resources;
 import org.citrusframework.testcontainers.integration.AbstractTestcontainersIT;
@@ -35,6 +36,7 @@ import org.citrusframework.util.FileUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+@LocalOnly(reason = "Reaches the container on a fixed localhost port")
 public class ComposeIT extends AbstractTestcontainersIT implements TestActionSupport {
 
     @Test

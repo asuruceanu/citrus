@@ -18,11 +18,13 @@ package org.citrusframework.testcontainers.integration.yaml;
 
 import org.citrusframework.TestCase;
 import org.citrusframework.TestCaseMetaInfo;
+import org.citrusframework.distribution.annotations.LocalOnly;
 import org.citrusframework.testcontainers.compose.ComposeUpAction;
 import org.citrusframework.yaml.YamlTestLoader;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+@LocalOnly(reason = "Reaches the container on a fixed localhost port")
 public class ComposeTest extends AbstractYamlActionTest {
 
     @Test
