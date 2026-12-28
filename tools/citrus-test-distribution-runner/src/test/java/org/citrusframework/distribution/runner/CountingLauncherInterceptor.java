@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package org.citrusframework.distribution.worker;
+package org.citrusframework.distribution.runner;
 
 import java.util.concurrent.atomic.AtomicInteger;
 

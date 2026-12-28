@@ -16,6 +16,8 @@
 
 package org.citrusframework.distribution.model;
 
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -23,6 +25,7 @@ import java.util.Map;
 
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
+import org.citrusframework.distribution.config.DistributionSettings.OutputCaptureMode;
 import org.citrusframework.distribution.factory.TestFactoryShard;
 import org.junit.jupiter.api.Test;
 
@@ -448,6 +451,27 @@ class ProtocolModelSerializationTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Invalid value 'x' for " + DistributionSettings.OUTPUT_CAPTURE_PROPERTY
                         + " - expected one of ALL, FAILED, NONE");
+    }
+
+    @Test
+    void outputCaptureModeComesFromThePartitionsProperties() {
+        assertThat(OutputCaptureMode.of(null)).isEqualTo(OutputCaptureMode.ALL);
+        assertThat(OutputCaptureMode.of(Map.of())).isEqualTo(OutputCaptureMode.ALL);
+        assertThat(OutputCaptureMode.of(Map.of(DistributionSettings.OUTPUT_CAPTURE_PROPERTY, "failed")))
+                .isEqualTo(OutputCaptureMode.FAILED);
+        assertThat(OutputCaptureMode.of(Map.of(DistributionSettings.OUTPUT_CAPTURE_PROPERTY, "x")))
+                .as("an invalid value never fails the partition").isEqualTo(OutputCaptureMode.ALL);
+    }
+
+    @Test
+    void outputCaptureModeIsReadWithoutStartingALoggingFramework() throws Exception {
+        URL protocolOnly = OutputCaptureMode.class.getProtectionDomain().getCodeSource().getLocation();
+        // SLF4J is missing here, so anything that starts logging fails with a NoClassDefFoundError.
+        try (var loader = new URLClassLoader(new URL[] {protocolOnly}, ClassLoader.getPlatformClassLoader())) {
+            var of = loader.loadClass(OutputCaptureMode.class.getName()).getMethod("of", Map.class);
+            assertThat(of.invoke(null, Map.of(DistributionSettings.OUTPUT_CAPTURE_PROPERTY, "NONE"))).hasToString("NONE");
+            assertThat(of.invoke(null, Map.of(DistributionSettings.OUTPUT_CAPTURE_PROPERTY, "x"))).hasToString("ALL");
+        }
     }
 
     @Test

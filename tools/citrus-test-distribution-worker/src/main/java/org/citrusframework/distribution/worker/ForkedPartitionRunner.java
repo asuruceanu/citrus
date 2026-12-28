@@ -72,6 +72,7 @@ import org.citrusframework.distribution.config.ForkedJvmOptions;
 import org.citrusframework.distribution.config.JacocoAgent;
 import org.citrusframework.distribution.config.TransferRetry;
 import org.citrusframework.distribution.config.QuarkusWorkspace;
+import org.citrusframework.distribution.config.RunnerContract;
 import org.citrusframework.distribution.model.InputPreparation;
 import org.citrusframework.distribution.model.ArtifactKind;
 import org.citrusframework.distribution.model.ArtifactRef;
@@ -126,7 +127,7 @@ final class ForkedPartitionRunner implements PartitionRunner {
      * not already provide them (so the module under test keeps its own library versions).
      */
     private static final List<String> WORKER_RUNTIME = List.of(
-            "org.citrusframework.distribution.worker.ForkedPartitionMain",
+            RunnerContract.MAIN_CLASS,
             "org.citrusframework.distribution.config.DistributionJson");
 
     private static final List<String> RUNTIME_ANCHORS = List.of(
@@ -268,7 +269,7 @@ final class ForkedPartitionRunner implements PartitionRunner {
         WorkerInputMetrics inputMetrics = timing.inputs;
         InputPreparation preparation = null;
         WorkerFileCache.PinLease pins = null;
-        OutputCaptureMode captureMode = PartitionJUnitLauncher.outputCaptureMode(assignment.systemProperties());
+        OutputCaptureMode captureMode = OutputCaptureMode.of(assignment.systemProperties());
         TestOutputState captureState = captureMode == OutputCaptureMode.NONE
                 ? TestOutputState.DISABLED : TestOutputState.CAPTURED;
         try {
@@ -410,11 +411,10 @@ final class ForkedPartitionRunner implements PartitionRunner {
             }
             PartitionWorkspaceProperties.addWorkspaceLeaseTicket(properties, fork.workspace);
             properties.put(DistributionSettings.ROLE_PROPERTY, DistributionSettings.ROLE_WORKER);
-            byte[] requestBytes = ForkAssignmentFile.encode(new ForkedPartitionMain.ForkRequest(assignment.partitionId(),
-                    assignment.sessionId(), assignment.attempt(), token, properties, assignment.workUnits(),
-                    testLog != null ? testLog.toString() : null, captureMode.name()));
+            List<Map<String, Object>> workUnits = DistributionJson.mapper().convertValue(assignment.workUnits(),
+                    new TypeReference<List<Map<String, Object>>>() {});
             Path argfile = ipc.resolve("classpath.argfile");
-            Path request = ipc.resolve("assignment.bin");
+            Path request = ipc.resolve("request.json");
             Path workingDirectory;
             synchronized (fork.cleanupMonitor) {
                 if (jvmStopping) {
@@ -422,12 +422,13 @@ final class ForkedPartitionRunner implements PartitionRunner {
                 }
                 workingDirectory = childWorkingDirectory(workspace, assignment.workingDirectory());
                 ownerOnly(Files.writeString(argfile, classpathLine, argfileCharset()));
-                ownerOnly(Files.write(request, requestBytes));
+                RunRequestFile.write(request, assignment, token, properties, workUnits, testLog);
+                ownerOnly(request);
             }
 
             inputMetrics.finishPreparation();
 
-            ForkedPartitionMain.ForkedExecutionSummary summary;
+            RunResult summary;
             try (ServerSocket server = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
                 // Publish the child before either worker close or JVM shutdown can collect it for cleanup.
                 synchronized (forkStartMonitor) {
@@ -722,7 +723,7 @@ final class ForkedPartitionRunner implements PartitionRunner {
     }
 
     /**
-     * The child classpath: the worker's own runtime (fork entry point and wire protocol) first, so the module's copy
+     * The child classpath: the test runner and the wire protocol first, so the module's copy
      * of the protocol jar cannot shadow it; then the partition classpath in order; then worker locations for libraries
      * the partition does not provide itself (keeping the module's own versions where it does).
      */
@@ -907,7 +908,7 @@ final class ForkedPartitionRunner implements PartitionRunner {
         command.add("-Djava.io.tmpdir=" + tmpDir);
         command.addAll(CHILD_SYSTEM_PROPERTIES);
         command.add("-Dbasedir=" + workspace);
-        command.add(ForkedPartitionMain.class.getName());
+        command.add(RunnerContract.MAIN_CLASS);
         command.add(request.toString());
         command.add(String.valueOf(port));
         var child = new ProcessBuilder(command).directory(workingDirectory.toFile());
@@ -931,9 +932,9 @@ final class ForkedPartitionRunner implements PartitionRunner {
      * Accepts connections until the child authenticates or the handshake times out, then reads events until the
      * result line. Returns {@code null} when the child never reports a result.
      */
-    private ForkedPartitionMain.ForkedExecutionSummary runProtocol(ServerSocket server, ActiveFork fork, String token,
-                                                                   CancellationToken cancellationToken,
-                                                                   Consumer<WorkerTestEventPayload> eventSink, WorkerAttemptTiming timing) throws IOException {
+    private RunResult runProtocol(ServerSocket server, ActiveFork fork, String token,
+                                  CancellationToken cancellationToken,
+                                  Consumer<WorkerTestEventPayload> eventSink, WorkerAttemptTiming timing) throws IOException {
         fork.drains.add(drain(fork.process.getInputStream(), fork, "stdout"));
         fork.drains.add(drain(fork.process.getErrorStream(), fork, "stderr"));
 
@@ -943,7 +944,7 @@ final class ForkedPartitionRunner implements PartitionRunner {
         }
         try (Socket child = authenticated.socket()) {
             timing.ready();
-            child.getOutputStream().write(ForkedPartitionMain.LAUNCH_ACK);
+            child.getOutputStream().write(RunnerContract.LAUNCH_ACK);
             ProtocolReader reader = authenticated.reader();
             child.setSoTimeout(0);
             var pending = new ArrayList<WorkerTestEventPayload>();
@@ -953,8 +954,8 @@ final class ForkedPartitionRunner implements PartitionRunner {
             try {
                 String line;
                 while ((line = reader.readLine(MAX_EVENT_LINE)) != null) {
-                    if (line.startsWith(ForkedPartitionMain.EVENT)) {
-                        var event = DistributionJson.fromJson(line.substring(ForkedPartitionMain.EVENT.length()),
+                    if (line.startsWith(RunnerContract.EVENT)) {
+                        var event = DistributionJson.fromJson(line.substring(RunnerContract.EVENT.length()),
                                 WorkerTestEventPayload.class);
                         if (eventSink instanceof BatchSink sink) {
                             int eventBytes = line.getBytes(StandardCharsets.UTF_8).length;
@@ -979,9 +980,9 @@ final class ForkedPartitionRunner implements PartitionRunner {
                         } else {
                             eventSink.accept(event);
                         }
-                    } else if (line.startsWith(ForkedPartitionMain.RESULT)) {
-                        var summary = DistributionJson.fromJson(line.substring(ForkedPartitionMain.RESULT.length()),
-                                ForkedPartitionMain.ForkedExecutionSummary.class);
+                    } else if (line.startsWith(RunnerContract.RESULT)) {
+                        var summary = DistributionJson.fromJson(line.substring(RunnerContract.RESULT.length()),
+                                RunResult.class);
                         timing.junitFinished(summary.timing());
                         return summary;
                     }
@@ -1027,7 +1028,7 @@ final class ForkedPartitionRunner implements PartitionRunner {
                 socket.setSoTimeout((int) Math.min(5_000L, remaining));
                 ProtocolReader reader = new ProtocolReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
                 String hello = reader.readLine(MAX_HELLO_LINE);
-                if ((ForkedPartitionMain.HELLO + token).equals(hello)) {
+                if ((RunnerContract.HELLO + token).equals(hello)) {
                     return new AuthenticatedChild(socket, reader);
                 }
             } catch (IOException e) {

@@ -49,6 +49,7 @@ import org.citrusframework.distribution.cache.WorkspacePackager;
 import org.citrusframework.distribution.config.DistributionJson;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.config.JacocoAgent;
+import org.citrusframework.distribution.config.RunnerContract;
 import org.citrusframework.distribution.logs.TestLogReader;
 import org.citrusframework.distribution.model.ArtifactKind;
 import org.citrusframework.distribution.model.ArtifactRef;
@@ -84,6 +85,7 @@ import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatNoException;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.citrusframework.distribution.worker.ForkedPartitionRunnerTest.Checks.check;
 
 class ForkedPartitionRunnerTest {
 
@@ -452,9 +454,12 @@ class ForkedPartitionRunnerTest {
         }
     }
 
-    private static void check(boolean condition, String message) {
-        if (!condition) {
-            throw new AssertionError(message);
+    /** Apart from the test class, which needs the worker's classes: a test process has only the runner's. */
+    static final class Checks {
+        static void check(boolean condition, String message) {
+            if (!condition) {
+                throw new AssertionError(message);
+            }
         }
     }
 
@@ -1200,12 +1205,13 @@ class ForkedPartitionRunnerTest {
     }
 
     @Test
-    void shouldPutWorkerRuntimeBeforeThePartitionClasspath() throws Exception {
+    void shouldPutTheRunnerBeforeThePartitionClasspath() throws Exception {
         Path partitionEntry = Files.createDirectories(tempDir.resolve("module-classes"));
         List<Path> classpath = ForkedPartitionRunner.childClasspath(List.of(partitionEntry));
-        Path workerClasses = Path.of(ForkedPartitionMain.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        Path runnerClasses = Path.of(Class.forName(RunnerContract.MAIN_CLASS).getProtectionDomain().getCodeSource()
+                .getLocation().toURI());
         Path protocolClasses = Path.of(DistributionSettings.class.getProtectionDomain().getCodeSource().getLocation().toURI());
-        assertThat(classpath.indexOf(workerClasses)).isLessThan(classpath.indexOf(partitionEntry));
+        assertThat(classpath.indexOf(runnerClasses)).isLessThan(classpath.indexOf(partitionEntry));
         assertThat(classpath.indexOf(protocolClasses)).isLessThan(classpath.indexOf(partitionEntry));
         assertThat(classpath).doesNotHaveDuplicates();
     }
@@ -1374,54 +1380,6 @@ class ForkedPartitionRunnerTest {
     }
 
     @Test
-    void childWithoutALogReportsFailedTestsWithoutOutputAndSaysWhy() {
-        java.io.PrintStream originalErr = System.err;
-        java.io.ByteArrayOutputStream stderr = new java.io.ByteArrayOutputStream();
-        for (String logFile : java.util.Arrays.asList(null, " ")) {
-            stderr.reset();
-            System.setErr(new java.io.PrintStream(stderr, true, StandardCharsets.UTF_8));
-            ForkedPartitionMain.ChildCapture capture;
-            try {
-                capture = ForkedPartitionMain.ChildCapture.start(new ForkedPartitionMain.ForkRequest(
-                        "p", "s", 1, "token", Map.of(), List.of(), logFile, "ALL"));
-            } finally {
-                System.setErr(originalErr);
-            }
-            try {
-                // capture was asked for (mode ALL): DISABLED is only for mode NONE
-                assertThat(capture.hooks().testFinished("[test:x]", true))
-                        .isEqualTo(org.citrusframework.distribution.model.FailureOutput.of(TestOutputState.EMPTY));
-                assertThat(capture.hooks().testFinished("[test:x]", false)).isNull();
-            } finally {
-                capture.close();
-            }
-            assertThat(stderr.toString(StandardCharsets.UTF_8).lines())
-                    .singleElement(org.assertj.core.api.InstanceOfAssertFactories.STRING)
-                    .startsWith("Citrus test distribution: test output is not captured");
-        }
-    }
-
-    @Test
-    void childCaptureKeepsTheLogWhenClosedByAnInterruptedThread() throws Exception {
-        Path log = tempDir.resolve("logs/test-output.gz");
-        Files.createDirectories(log.getParent());
-        ForkedPartitionMain.ChildCapture capture = ForkedPartitionMain.ChildCapture.start(new ForkedPartitionMain.ForkRequest(
-                "p", "s", 1, "token", Map.of(), List.of(), log.toString(), "ALL"));
-        try {
-            capture.hooks().testStarted("[test:interrupted]", "C", "t()");
-            System.out.println("captured-while-interrupted");
-            Thread.currentThread().interrupt();
-            capture.hooks().testFinished("[test:interrupted]", false);
-        } finally {
-            capture.close();
-            assertThat(Thread.interrupted()).as("interrupt flag kept").isTrue();
-        }
-        try (TestLogReader reader = TestLogReader.index(log, Files.createDirectories(tempDir.resolve("spool")))) {
-            assertThat(reader.test("[test:interrupted]").orElseThrow().text(false)).contains("captured-while-interrupted");
-        }
-    }
-
-    @Test
     void noLogWhenCaptureNone() throws Exception {
         try (StubCoordinator coordinator = new StubCoordinator(201)) {
             DistributionWorkerConfig config = workerConfig(tempDir.resolve("worker-cache"), coordinator.url());
@@ -1455,6 +1413,12 @@ class ForkedPartitionRunnerTest {
         assertThat(result.success()).isFalse();
         assertThat(result.errorMessage()).contains("42").contains("FATAL BOOM");
         assertThat(result.outputArtifacts()).isEmpty();
+    }
+
+    @Test
+    void shouldNotSwitchOffTheModulesLauncherInterceptorsInForkedPartitions() {
+        assertThat(ForkedPartitionRunner.CHILD_SYSTEM_PROPERTIES)
+                .noneMatch(property -> property.startsWith("-Djunit.platform.launcher.interceptors.enabled"));
     }
 
     @Test

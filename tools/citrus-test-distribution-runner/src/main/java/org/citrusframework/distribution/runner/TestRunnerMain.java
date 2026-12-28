@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package org.citrusframework.distribution.worker;
+package org.citrusframework.distribution.runner;
 
 import java.io.BufferedWriter;
 import java.io.IOException;
@@ -33,66 +33,50 @@ import java.util.concurrent.locks.LockSupport;
 
 import org.citrusframework.distribution.config.DistributionSettings.OutputCaptureMode;
 import org.citrusframework.distribution.config.ForkedJvmOptions;
+import org.citrusframework.distribution.config.RunnerContract;
 import org.citrusframework.distribution.logs.TestLogWriter;
 import org.citrusframework.distribution.logs.TestOutputCapture;
 import org.citrusframework.distribution.logs.TestOutputHooks;
 import org.citrusframework.distribution.model.FailureOutput;
 import org.citrusframework.distribution.model.TestOutputState;
-import org.citrusframework.distribution.model.WorkUnitSpec;
 import org.citrusframework.distribution.workspace.WorkspaceLease;
 
 /**
- * Entry point of a forked partition JVM started by {@link ForkedPartitionRunner}.
+ * Entry point of a partition's test process, started by the worker as {@link RunnerContract} describes.
  * <p>
- * Usage: {@code ForkedPartitionMain <assignment.bin> <port>}. Connects to the worker on the loopback port,
+ * Usage: {@code TestRunnerMain <request file> <port>}. Connects to the worker on the loopback port,
  * prepares its capture and system properties, authenticates with {@code HELLO <token>}, then runs the work units with
  * {@link PartitionJUnitLauncher} streaming {@code EVENT <json>} lines, sends {@code RESULT <json>} and exits.
  * The working directory is the partition workspace, set by the parent.
  * <p>
  * Unless output capture is {@code NONE}, {@code System.out} and {@code System.err} are captured per test into the
- * gzip log {@link ForkRequest#testLogFile()} (stderr is still copied to the real stderr, so the parent's crash
+ * gzip log {@link RunRequest#testLogFile()} (stderr is still copied to the real stderr, so the parent's crash
  * diagnostics keep seeing it). The log is flushed after every finished test and once a second, so a JVM that dies
  * leaves a readable partial log, and closed before the result is sent.
  */
-public final class ForkedPartitionMain {
-
-    /** What the parent asks the child to run. */
-    public record ForkRequest(String partitionId, String sessionId, int attempt, String authToken,
-                              Map<String, String> systemProperties, List<WorkUnitSpec> workUnits,
-                              String testLogFile, String outputCapture) {
-
-        public ForkRequest(String partitionId, String sessionId, int attempt, String authToken,
-                           Map<String, String> systemProperties, List<WorkUnitSpec> workUnits) {
-            this(partitionId, sessionId, attempt, authToken, systemProperties, workUnits, null, null);
-        }
-    }
+public final class TestRunnerMain {
 
     /** Final line sent by the child. */
-    public record ForkedExecutionSummary(boolean success, String errorMessage, int eventCount,
-                                         PartitionJUnitLauncher.JUnitMeasurements timing) {
+    record RunSummary(boolean success, String errorMessage, int eventCount,
+                      PartitionJUnitLauncher.JUnitMeasurements timing) {
     }
-
-    static final int LAUNCH_ACK = 1;
-    static final String HELLO = "HELLO ";
-    static final String EVENT = "EVENT ";
-    static final String RESULT = "RESULT ";
 
     private static final long LOG_FLUSH_INTERVAL_MS = 1_000L;
 
     /** Set before this JVM closes the socket itself, so the parent watch does not mistake that for a lost parent. */
     private static volatile boolean finishing;
 
-    private ForkedPartitionMain() {
+    private TestRunnerMain() {
     }
 
     public static void main(String[] args) throws IOException {
         if (args.length != 2) {
-            System.err.println("Usage: ForkedPartitionMain <assignment.bin> <port>");
+            System.err.println("Usage: TestRunnerMain <request file> <port>");
             System.exit(2);
         }
         // Runs on every exit, including System.exit from a test: processes started by tests must not outlive us.
-        Runtime.getRuntime().addShutdownHook(new Thread(ForkedPartitionMain::destroyDescendants, "citrus-dist-child-cleanup"));
-        ForkRequest request = ForkAssignmentFile.read(Path.of(args[0]));
+        Runtime.getRuntime().addShutdownHook(new Thread(TestRunnerMain::destroyDescendants, "citrus-dist-child-cleanup"));
+        RunRequest request = RunRequestReader.read(Path.of(args[0]));
         int exitCode = 0;
         ChildCapture capture = null;
         try (Socket socket = new Socket(InetAddress.getLoopbackAddress(), Integer.parseInt(args[1]));
@@ -101,8 +85,8 @@ public final class ForkedPartitionMain {
                 applySystemProperties(request.systemProperties());
                 capture = ChildCapture.start(request);
 
-                send(out, HELLO + request.authToken());
-                if (socket.getInputStream().read() != LAUNCH_ACK) {
+                send(out, RunnerContract.HELLO + request.token());
+                if (socket.getInputStream().read() != RunnerContract.LAUNCH_ACK) {
                     throw new IOException("Worker disconnected before starting JUnit");
                 }
                 haltWhenParentDisappears(socket);
@@ -111,7 +95,7 @@ public final class ForkedPartitionMain {
                         request.partitionId(), request.sessionId(), request.attempt(), request.workUnits(),
                         ClassLoader.getSystemClassLoader(), event -> {
                             events.incrementAndGet();
-                            sendQuietly(out, EVENT + ForkEventJson.event(event));
+                            sendQuietly(out, RunnerContract.EVENT + RunEventJson.event(event));
                         }, capture.hooks());
                 long cleanupStart = System.nanoTime();
                 // Complete the log before the result: the parent reads it once this JVM has exited.
@@ -124,8 +108,8 @@ public final class ForkedPartitionMain {
                             timing.testSumMs(), timing.reportingMs() + TimeUnit.NANOSECONDS
                                     .toMillis(System.nanoTime() - cleanupStart));
                 }
-                send(out, RESULT + ForkEventJson.result(
-                        new ForkedExecutionSummary(summary.success(), summary.errorMessage(), events.get(), timing)));
+                send(out, RunnerContract.RESULT + RunEventJson.result(
+                        new RunSummary(summary.success(), summary.errorMessage(), events.get(), timing)));
             } finally {
                 // Before the socket closes on either path: from here on, System.exit and its hooks do the cleanup.
                 finishing = true;
@@ -222,16 +206,11 @@ public final class ForkedPartitionMain {
             this.flusher = flusher;
         }
 
-        static ChildCapture start(ForkRequest request) {
+        static ChildCapture start(RunRequest request) {
             // Nothing before TestOutputCapture.install may start a logging framework: its console appender would
             // keep the original System.out and every logged line would bypass the capture. So no DistributionSettings
             // here, whose static logger starts SLF4J.
-            OutputCaptureMode mode = OutputCaptureMode.ALL;
-            try {
-                mode = OutputCaptureMode.parse(request.outputCapture());
-            } catch (IllegalArgumentException e) {
-                System.err.println("Citrus test distribution: " + e.getMessage() + "; capturing all test output");
-            }
+            OutputCaptureMode mode = OutputCaptureMode.of(request.systemProperties());
             if (mode == OutputCaptureMode.NONE) {
                 return new ChildCapture(PartitionJUnitLauncher.uncapturedOutput(TestOutputState.DISABLED), null, null);
             }

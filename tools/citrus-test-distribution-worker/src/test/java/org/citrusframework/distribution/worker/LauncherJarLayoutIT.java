@@ -26,19 +26,20 @@ import java.util.jar.Attributes;
 import java.util.jar.JarFile;
 import java.util.stream.Stream;
 
+import org.citrusframework.distribution.config.RunnerContract;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * Checks the packaged layout after {@code package}: {@code target/<artifactId>.jar} is a thin launcher whose manifest
- * points to {@code lib/}, and the module classes live in a {@code lib/} jar without a {@code Class-Path}, so forked
- * partition JVMs that put that jar on their classpath do not also get every worker library.
+ * points to {@code lib/}. The test runner is a {@code lib/} jar without a {@code Class-Path}, so partition JVMs that put
+ * that jar on their classpath do not also get every worker library.
  */
 class LauncherJarLayoutIT {
 
     private static final String ARTIFACT_ID = "citrus-test-distribution-worker";
-    private static final String FORK_MAIN = "org/citrusframework/distribution/worker/ForkedPartitionMain.class";
+    private static final String RUNNER_MAIN = RunnerContract.MAIN_CLASS.replace('.', '/') + ".class";
 
     private final Path target = Path.of(System.getProperty("basedir", ".")).resolve("target");
 
@@ -60,19 +61,20 @@ class LauncherJarLayoutIT {
     }
 
     @Test
-    void forkEntryPointJarHasNoClassPath() throws IOException {
-        List<Path> withForkMain = new ArrayList<>();
+    void runnerJarHasNoClassPath() throws IOException {
+        List<Path> withRunner = new ArrayList<>();
         try (Stream<Path> libs = Files.list(target.resolve("lib"))) {
             for (Path lib : libs.filter(path -> path.toString().endsWith(".jar")).toList()) {
                 try (JarFile jar = new JarFile(lib.toFile())) {
-                    if (jar.getEntry(FORK_MAIN) != null) {
-                        withForkMain.add(lib);
+                    if (jar.getEntry(RUNNER_MAIN) != null) {
+                        withRunner.add(lib);
                         assertThat(jar.getManifest().getMainAttributes().getValue(Attributes.Name.CLASS_PATH))
                                 .as("Class-Path of %s", lib).isNull();
                     }
                 }
             }
         }
-        assertThat(withForkMain).extracting(path -> path.getFileName().toString()).containsExactly(ARTIFACT_ID + ".jar");
+        assertThat(withRunner).singleElement().satisfies(path ->
+                assertThat(path.getFileName().toString()).startsWith("citrus-test-distribution-runner-"));
     }
 }

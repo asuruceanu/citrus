@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package org.citrusframework.distribution.worker;
+package org.citrusframework.distribution.runner;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -416,12 +416,6 @@ class PartitionJUnitLauncherTest {
                     assertThat(selector.getMethodName()).isEqualTo("named");
                     assertThat(selector.getClassLoader()).isNull();
                 });
-    }
-
-    @Test
-    void shouldNotSwitchOffTheModulesLauncherInterceptorsInForkedPartitions() {
-        assertThat(ForkedPartitionRunner.CHILD_SYSTEM_PROPERTIES)
-                .noneMatch(property -> property.startsWith("-Djunit.platform.launcher.interceptors.enabled"));
     }
 
     @Test

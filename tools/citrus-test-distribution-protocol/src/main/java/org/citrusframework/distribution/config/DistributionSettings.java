@@ -328,6 +328,20 @@ public final class DistributionSettings {
             throw new IllegalArgumentException("Invalid value '" + value + "' for " + OUTPUT_CAPTURE_PROPERTY
                     + " - expected one of " + String.join(", ", Arrays.stream(values()).map(Enum::name).toList()));
         }
+
+        /**
+         * The capture mode in a partition's system properties; {@link #ALL} when unset or invalid, because an invalid
+         * value never fails the partition. Like {@link #parse} this must not start a logging framework, so the warning
+         * goes to {@code System.err}.
+         */
+        public static OutputCaptureMode of(Map<String, String> systemProperties) {
+            try {
+                return parse(systemProperties == null ? null : systemProperties.get(OUTPUT_CAPTURE_PROPERTY));
+            } catch (IllegalArgumentException e) {
+                System.err.println("Citrus test distribution: " + e.getMessage() + "; capturing all test output");
+                return ALL;
+            }
+        }
     }
 
     /**

@@ -168,7 +168,7 @@ mkdir -p target
 Use the PID reported by `jcmd -l` and choose a new output file. Profile the coordinator for scheduling, HTTP,
 and database activity. Profile a worker slot for artifact preparation and result reporting. For tests in a
 forked JVM, list the processes in the assigned worker container while the partition runs and select
-`ForkedPartitionMain`. That JVM includes any coordinator instantiated inside the test.
+`TestRunnerMain`. That JVM includes any coordinator instantiated inside the test.
 
 ## Run tests from the checkout
 

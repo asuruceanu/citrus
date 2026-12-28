@@ -1,0 +1,41 @@
+{
+  "partitionId": "partition-1",
+  "sessionId": "session-1",
+  "attempt": 2,
+  "token": "0123abcd",
+  "systemProperties": {
+    "greeting": "Grüße \"λ\"\nC:\\temp",
+    "cleared": null
+  },
+  "workUnits": [
+    {
+      "key": "nested",
+      "className": "com.example.Outer$Inner",
+      "methodName": "tests(java.lang.String)",
+      "testFactoryShard": "2/4",
+      "requiredCapabilities": {
+        "db": "PostgreSQL \"16\"\nλ"
+      },
+      "estimatedDurationMs": 9876543210,
+      "enclosingClassNames": [
+        "com.example.Outer"
+      ],
+      "isolated": true,
+      "futureField": {
+        "a": [
+          1
+        ]
+      }
+    },
+    {
+      "key": "plain",
+      "className": "com.example.Plain"
+    }
+  ],
+  "futureField": {
+    "a": [
+      1
+    ]
+  },
+  "testLogFile": "test-output.gz"
+}

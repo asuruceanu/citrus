@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package org.citrusframework.distribution.worker;
+package org.citrusframework.distribution.runner;
 
 import java.io.PrintWriter;
 import java.io.StringWriter;
@@ -29,8 +29,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
-import org.citrusframework.distribution.config.DistributionSettings;
-import org.citrusframework.distribution.config.DistributionSettings.OutputCaptureMode;
 import org.citrusframework.distribution.config.ReportedEndpoints;
 import org.citrusframework.distribution.factory.TestFactoryShard;
 import org.citrusframework.distribution.logs.TestOutputHooks;
@@ -61,7 +59,7 @@ import org.slf4j.LoggerFactory;
  * JUnit Platform discovery and execution of a partition's work units in the partition's own JVM. The worker cancels a
  * partition by ending that JVM, so nothing here can be cancelled.
  */
-public final class PartitionJUnitLauncher {
+final class PartitionJUnitLauncher {
 
     private static final Logger LOG = LoggerFactory.getLogger(PartitionJUnitLauncher.class);
 
@@ -69,14 +67,14 @@ public final class PartitionJUnitLauncher {
      * Outcome of executing a partition's work units. {@code success} is {@code false} only when execution itself
      * failed (for example a test class could not be loaded); failing tests are reported as test events.
      */
-    public record ExecutionSummary(boolean success, String errorMessage, JUnitMeasurements timing) {
-        public ExecutionSummary(boolean success, String errorMessage) {
+    record ExecutionSummary(boolean success, String errorMessage, JUnitMeasurements timing) {
+        ExecutionSummary(boolean success, String errorMessage) {
             this(success, errorMessage, null);
         }
     }
 
     /** Durations only. The fork and its parent never exchange absolute clock readings. */
-    public record JUnitMeasurements(Long startupMs, Long executionMs, long testSumMs, Long reportingMs) {
+    record JUnitMeasurements(Long startupMs, Long executionMs, long testSumMs, Long reportingMs) {
     }
 
     private static final class TestClock {
@@ -112,20 +110,6 @@ public final class PartitionJUnitLauncher {
     }
 
     private PartitionJUnitLauncher() {
-    }
-
-    /**
-     * The partition's output capture mode from {@link DistributionSettings#OUTPUT_CAPTURE_PROPERTY} in its system
-     * properties; {@code ALL} when unset or invalid (an invalid value never fails the partition).
-     */
-    static OutputCaptureMode outputCaptureMode(Map<String, String> systemProperties) {
-        String raw = systemProperties == null ? null : systemProperties.get(DistributionSettings.OUTPUT_CAPTURE_PROPERTY);
-        try {
-            return DistributionSettings.parseOutputCaptureMode(raw);
-        } catch (IllegalArgumentException e) {
-            LOG.warn("{}; capturing all test output", e.getMessage());
-            return OutputCaptureMode.ALL;
-        }
     }
 
     /**
@@ -168,12 +152,12 @@ public final class PartitionJUnitLauncher {
      * partition, as it does in a local Surefire run. Shares of a test factory run afterwards, one at a time,
      * because each needs its own JUnit execution.
      */
-    public static ExecutionSummary executeWorkUnits(String partitionId,
-                                                    String sessionId,
-                                                    int attempt,
-                                                    List<WorkUnitSpec> workUnits,
-                                                    ClassLoader testClassLoader,
-                                                    Consumer<WorkerTestEventPayload> eventSink) {
+    static ExecutionSummary executeWorkUnits(String partitionId,
+                                             String sessionId,
+                                             int attempt,
+                                             List<WorkUnitSpec> workUnits,
+                                             ClassLoader testClassLoader,
+                                             Consumer<WorkerTestEventPayload> eventSink) {
         return executeWorkUnits(partitionId, sessionId, attempt, workUnits, testClassLoader, eventSink,
                 TestOutputHooks.NONE);
     }
@@ -183,13 +167,13 @@ public final class PartitionJUnitLauncher {
      * {@code hooks} when tests and test classes start and finish. A failed test's or class's event carries what
      * {@code hooks} returns for it as {@link WorkerTestEventPayload#output()}.
      */
-    public static ExecutionSummary executeWorkUnits(String partitionId,
-                                                    String sessionId,
-                                                    int attempt,
-                                                    List<WorkUnitSpec> workUnits,
-                                                    ClassLoader testClassLoader,
-                                                    Consumer<WorkerTestEventPayload> eventSink,
-                                                    TestOutputHooks hooks) {
+    static ExecutionSummary executeWorkUnits(String partitionId,
+                                             String sessionId,
+                                             int attempt,
+                                             List<WorkUnitSpec> workUnits,
+                                             ClassLoader testClassLoader,
+                                             Consumer<WorkerTestEventPayload> eventSink,
+                                             TestOutputHooks hooks) {
         TestClock clock = new TestClock();
         ExecutionSummary outcome = run(partitionId, sessionId, attempt, workUnits, testClassLoader, eventSink, hooks, clock);
         return new ExecutionSummary(outcome.success(), outcome.errorMessage(), clock.snapshot());

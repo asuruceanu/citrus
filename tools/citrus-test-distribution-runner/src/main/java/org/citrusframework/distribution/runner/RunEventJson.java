@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package org.citrusframework.distribution.worker;
+package org.citrusframework.distribution.runner;
 
 import java.io.StringWriter;
 
@@ -26,10 +26,10 @@ import tools.jackson.core.ObjectWriteContext;
 import tools.jackson.core.json.JsonFactory;
 
 /** Writes the common child messages without initializing a data-binding mapper in every fresh JVM. */
-final class ForkEventJson {
+final class RunEventJson {
     private static final JsonFactory JSON = new JsonFactory();
 
-    private ForkEventJson() {
+    private RunEventJson() {
     }
 
     static String event(WorkerTestEventPayload event) {
@@ -65,7 +65,7 @@ final class ForkEventJson {
         return text.toString();
     }
 
-    static String result(ForkedPartitionMain.ForkedExecutionSummary summary) {
+    static String result(TestRunnerMain.RunSummary summary) {
         var text = new StringWriter();
         try (var json = JSON.createGenerator(ObjectWriteContext.empty(), text)) {
             json.writeStartObject();
