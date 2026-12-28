@@ -31,8 +31,9 @@ import java.util.stream.Collectors;
  *   <li><b>Start.</b> The worker runs {@code java <options> -cp <artifacts, test classpath, libraries>}
  *       {@link #MAIN_CLASS} {@code <request file> <port>} in the partition's working directory.</li>
  *   <li><b>Request file.</b> JSON with the partition, session, attempt, token, system properties, work units and log
- *       file path. The worker copies the work units unchanged, including fields it does not know. The runner reads the
- *       file with a streaming parser, because loading full JSON mapping would slow every start.
+ *       file path. The worker copies the work units with all fields, including those it does not know. Only a decimal
+ *       number in an unknown field is not exact: the worker reads it as a double, so {@code 1.10} becomes {@code 1.1}.
+ *       The runner reads the file with a streaming parser, because loading full JSON mapping would slow every start.
  *       <ul>
  *         <li>{@code workUnits} is required.</li>
  *         <li>A system property with the value null is cleared.</li>
@@ -45,7 +46,8 @@ import java.util.stream.Collectors;
  *       token. The worker answers with the byte {@link #LAUNCH_ACK}. The runner then sends {@link #EVENT} lines and one
  *       {@link #RESULT} line, each with JSON. A closed socket means stop.</li>
  *   <li><b>Events pass through.</b> The worker reads only the fields it needs to check and batch an event, and forwards
- *       the rest unchanged. A new event field therefore needs no new worker.</li>
+ *       the rest unchanged. A new event field therefore needs no new worker. When the worker sends an event again after a
+ *       lost connection, decimal numbers in unknown fields are not exact, as in the work units.</li>
  *   <li><b>Shared files.</b> Several versions on one machine use the lock for {@code @Isolated} tests and the workspace
  *       lease folder, so the format of both belongs to the contract.</li>
  * </ol>

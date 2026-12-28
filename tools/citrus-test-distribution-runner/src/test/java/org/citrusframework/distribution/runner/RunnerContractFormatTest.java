@@ -16,10 +16,12 @@
 package org.citrusframework.distribution.runner;
 
 import java.io.IOException;
+import java.lang.reflect.RecordComponent;
 import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -136,6 +138,64 @@ class RunnerContractFormatTest {
             assertThat(DistributionJson.mapper().readTree(RunEventJson.event(event)))
                     .isEqualTo(DistributionJson.mapper().readTree(DistributionJson.toJson(event)));
         }
+    }
+
+    /**
+     * The reader names every field by hand, so it would drop a new one without an error. Here each field has a value that
+     * differs from the one it gets when it is absent.
+     */
+    @Test
+    void readsEveryFieldOfTheRequestAndItsWorkUnits() throws Exception {
+        RunRequest request = sample(RunRequest.class);
+        Path file = Files.writeString(tempDir.resolve("request.json"), DistributionJson.toJson(request));
+
+        assertThat(RunRequestReader.read(file)).isEqualTo(request);
+        var recorded = DistributionJson.mapper().readTree(Files.readString(recorded("request.json")));
+        assertThat(recorded.propertyNames()).as("the recorded request").containsAll(componentsOf(RunRequest.class));
+        assertThat(recorded.get("workUnits").get(0).propertyNames()).as("the recorded work unit")
+                .containsAll(componentsOf(WorkUnitSpec.class));
+    }
+
+    /** The common events and the result are written by hand too, so a new field would be missing without an error. */
+    @Test
+    void writesEveryFieldOfEventsAndResults() {
+        var event = new WorkerTestEventPayload("partition", "session", 1, "unit", "Class", "test", TestOutcomeStatus.PASSED, 1,
+                null, null, List.of(), "unique");
+        List<String> written = new ArrayList<>(componentsOf(WorkerTestEventPayload.class));
+        // An event with one of the first two is written by the common mapper. The coordinator adds the last one.
+        assertThat(written.removeAll(List.of("failureKind", "output", "rerun"))).isTrue();
+        var result = DistributionJson.mapper().readTree(RunEventJson.result(new TestRunnerMain.RunSummary(true, null, 0,
+                new PartitionJUnitLauncher.JUnitMeasurements(null, null, 0L, null))));
+
+        assertThat(DistributionJson.mapper().readTree(RunEventJson.event(event)).propertyNames())
+                .containsExactlyInAnyOrderElementsOf(written);
+        assertThat(result.propertyNames()).containsExactlyInAnyOrderElementsOf(componentsOf(TestRunnerMain.RunSummary.class));
+        assertThat(result.get("timing").propertyNames())
+                .containsExactlyInAnyOrderElementsOf(componentsOf(PartitionJUnitLauncher.JUnitMeasurements.class));
+    }
+
+    private static List<String> componentsOf(Class<? extends Record> type) {
+        return Arrays.stream(type.getRecordComponents()).map(RecordComponent::getName).toList();
+    }
+
+    /** A record in which no component has the value of an absent field. */
+    private static <T extends Record> T sample(Class<T> type) throws ReflectiveOperationException {
+        List<Class<?>> types = new ArrayList<>();
+        List<Object> values = new ArrayList<>();
+        for (RecordComponent component : type.getRecordComponents()) {
+            types.add(component.getType());
+            values.add(switch (component.getGenericType().getTypeName()) {
+                case "java.lang.String" -> component.getName();
+                case "int" -> 7;
+                case "long" -> 7L;
+                case "boolean", "java.lang.Boolean" -> true;
+                case "java.util.List<java.lang.String>" -> List.of(component.getName());
+                case "java.util.Map<java.lang.String, java.lang.String>" -> Map.of(component.getName(), "value");
+                case "java.util.List<org.citrusframework.distribution.model.WorkUnitSpec>" -> List.of(sample(WorkUnitSpec.class));
+                default -> throw new AssertionError("No sample value for " + component);
+            });
+        }
+        return type.getDeclaredConstructor(types.toArray(Class<?>[]::new)).newInstance(values.toArray());
     }
 
     private static Path recorded(String name) throws URISyntaxException {
