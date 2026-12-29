@@ -96,15 +96,21 @@ class BackgroundTestsTest {
     private final CountDownLatch started = new CountDownLatch(1);
     private final CountDownLatch testJvmEnds = new CountDownLatch(1);
     private volatile Thread lane;
+    /** Set when the build that runs this test uses background tests itself. */
+    private final String settingOfThisBuild = System.getProperty(DistributionSettings.BACKGROUND_TESTS_PROPERTY);
 
     @BeforeEach
     void prepareSession() {
+        System.clearProperty(DistributionSettings.BACKGROUND_TESTS_PROPERTY);
         session.setProjects(List.of(library, consumer));
         request.setExecutionListener(mavenListener);
     }
 
     @AfterEach
     void endBuild() {
+        if (settingOfThisBuild != null) {
+            System.setProperty(DistributionSettings.BACKGROUND_TESTS_PROPERTY, settingOfThisBuild);
+        }
         // A test that interrupts must not disturb the next one.
         Thread.interrupted();
         testJvmEnds.countDown();
