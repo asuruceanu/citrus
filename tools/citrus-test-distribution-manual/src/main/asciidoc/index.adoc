@@ -540,9 +540,10 @@ Give the two background test settings with `-D` or in `.mvn/maven.config`. A pro
 is no environment variable for them.
 
 Maven waits for all tests before it prints the module list and the final result. The result, the reports, the module
-list and the order of the failures are the same as without the setting. One exception: after a test JVM crash, the
-modules that depend on the crashed one can show a different result in the module list (see the limits below). The log
-lines of modules that run at the same time are mixed.
+list and the order of the failures are the same as without the setting. One exception: a test step can break instead
+of reporting failed tests, for example because the test JVM crashed, or because workers were lost and their tests could
+not run another way. Then the modules that depend on that module can show a different result in the module list (see the
+limits below). The log lines of modules that run at the same time are mixed.
 
 ==== When it is on
 
@@ -598,16 +599,22 @@ JVM. The maximum applies to each Maven build, so six shards with 4 can run up to
 When all places are busy, as many modules again can wait for a place. After that, Maven waits too. At the end of the
 build, a log line that starts with `Background tests:` shows how many modules ran at once and how long Maven waited.
 Lower the maximum if the build host runs short of memory or processors. Raise it only if the host has room and Maven
-waited long for a free place.
+waited long for a free place. More places help little when the tests in them wait for each other, as `@Isolated` test
+classes can (see the limits below).
 
 ==== Limits
 
 * Do not use background tests if a module reads a file that *the tests of another module* write. Maven's build plan does
   not show this link, so the reading module can start before the file is there.
-* Tests that stay on the build host must use free ports, not fixed ones, because tests of several modules can run there
-  at the same time.
-* If a test JVM crashes in the background, Maven does not skip the modules that depend on that module. They may already
-  be built, and the others are built too. The build still fails.
+* Tests must use free ports, not fixed ones. Tests of two modules of one build can now run at the same time on the
+  build host, and on one worker that runs two partitions (groups of test classes) at the same time.
+* CTD does not run two test classes that are marked with JUnit's `@Isolated` at the same time on one machine, neither on
+  the build host nor on a worker, as long as their test JVMs use the same user home folder. This does not apply to a
+  module with `citrus.test.distribution.skip=true`. Tests without the mark can still run at the same time as a marked
+  one. For how CTD places marked classes on workers, see <<tools-test-distribution-partition-policies>>.
+* If a test step breaks in the background, for example because the test JVM crashed, or because workers were lost and
+  their tests could not run another way, Maven does not skip the modules that depend on that module. They may already be
+  built, and the others are built too. The build still fails.
 
 [[tools-test-distribution-ci]]
 === Running shards in CI
