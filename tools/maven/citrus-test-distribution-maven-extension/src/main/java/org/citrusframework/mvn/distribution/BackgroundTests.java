@@ -45,7 +45,8 @@ import org.slf4j.LoggerFactory;
 
 /**
  * Lets Maven build the next modules while the tests of finished modules still run in {@link BackgroundTestLanes}.
- * There is one per build, kept in the session data. All methods but {@link #insideModule} are for Maven's thread.
+ * There is one per build, kept in the session data. All methods but {@link #insideModule} and
+ * {@link #isResultComplete} are for Maven's thread.
  */
 final class BackgroundTests {
 
@@ -63,9 +64,11 @@ final class BackgroundTests {
     private final Thread shutdownHook;
     private final ThreadLocal<Boolean> insideModule = ThreadLocal.withInitial(() -> false);
     private int modulesInUsualOrder;
-    /** An interrupt already failed a module and stopped the lanes. */
+    /** The build was interrupted. From then on nothing waits for the tests. */
     private boolean interrupted;
     private boolean finished;
+    /** Guarded by the result of the build: tests that end from now on must not change it. */
+    private boolean resultComplete;
 
     private BackgroundTests(int maxLanes) {
         lanes = new BackgroundTestLanes(maxLanes);
@@ -117,6 +120,11 @@ final class BackgroundTests {
     /** Whether this thread already runs steps of a module, so that the steps they start must not be split again. */
     boolean insideModule() {
         return insideModule.get();
+    }
+
+    /** Whether tests must not change the result of the build any more. The caller holds the lock of that result. */
+    boolean isResultComplete() {
+        return resultComplete;
     }
 
     /** Runs the steps of the current module; its test steps may still run when this returns. */
@@ -209,11 +217,12 @@ final class BackgroundTests {
     /** A module that cannot get its turn fails, and with it the build. */
     private void whileWaiting(MavenProject module, Waiting waiting) throws LifecycleExecutionException {
         try {
+            if (interrupted) {
+                throw new RejectedExecutionException("The build was interrupted");
+            }
             waiting.await();
         } catch (InterruptedException e) {
-            interrupted = true;
-            lanes.cancel();
-            Thread.currentThread().interrupt();
+            stopAfterInterrupt();
             throw new LifecycleExecutionException("The build was interrupted before it finished "
                     + module.getArtifactId(), null, module, e);
         } catch (RejectedExecutionException e) {
@@ -222,7 +231,16 @@ final class BackgroundTests {
         }
     }
 
-    /** Waits for all background tests and puts their outcome into the result of the build. Later calls do nothing. */
+    private void stopAfterInterrupt() {
+        interrupted = true;
+        lanes.cancel();
+        Thread.currentThread().interrupt();
+    }
+
+    /**
+     * Waits for all background tests and puts their outcome into the result of the build. Later calls do nothing.
+     * An interrupted build does not wait: tests that have not ended by then count as failed.
+     */
     void finish(MavenSession session) {
         if (finished) {
             return;
@@ -230,7 +248,11 @@ final class BackgroundTests {
         finished = true;
         try {
             MavenExecutionResult result = session.getResult();
-            awaitOutcomes(result).forEach(outcome -> record(outcome, result));
+            List<BackgroundTestLanes.Outcome> outcomes = awaitOutcomes(result);
+            synchronized (result) {
+                resultComplete = true;
+            }
+            outcomes.forEach(outcome -> record(outcome, result));
             result.getExceptions().sort(Comparator.comparingInt(failure -> position(failure, session.getProjects())));
             BackgroundTestLanes.Statistics statistics = lanes.statistics();
             LOG.info("Background tests: {} modules in the background, {} in the usual order, at most {} at once and {} "
@@ -244,26 +266,16 @@ final class BackgroundTests {
     }
 
     private List<BackgroundTestLanes.Outcome> awaitOutcomes(MavenExecutionResult result) {
-        try {
-            return lanes.finish();
-        } catch (InterruptedException e) {
-            if (!interrupted) {
+        if (!interrupted) {
+            try {
+                return lanes.finish();
+            } catch (InterruptedException e) {
                 result.addException(e);
-                lanes.cancel();
+                stopAfterInterrupt();
             }
-            return awaitInterruptedLanes();
         }
-    }
-
-    /** The interrupted steps still stop their test JVMs and say how they ended. A second interrupt ends this wait. */
-    private List<BackgroundTestLanes.Outcome> awaitInterruptedLanes() {
-        try {
-            return lanes.finish();
-        } catch (InterruptedException e) {
-            return List.of();
-        } finally {
-            Thread.currentThread().interrupt();
-        }
+        // No further wait: a test step may go on after an interrupt for as long as its test JVM lives.
+        return lanes.outcomes();
     }
 
     private static void record(BackgroundTestLanes.Outcome outcome, MavenExecutionResult result) {
@@ -272,11 +284,19 @@ final class BackgroundTests {
         BuildSummary foreground = result.getBuildSummary(module);
         long time = (foreground == null ? 0 : foreground.getTime()) + outcome.elapsedMs();
         if (outcome.failure() != null) {
-            result.addException(outcome.failure());
-            result.addBuildSummary(new BuildFailure(module, time, outcome.failure()));
+            LifecycleExecutionException failure = ofModule(outcome.failure(), module);
+            result.addException(failure);
+            result.addBuildSummary(new BuildFailure(module, time, failure));
         } else if (foreground instanceof BuildSuccess) {
             result.addBuildSummary(new BuildSuccess(module, time));
         }
+    }
+
+    /** Maven's hint to resume the build needs the module of a failure. Failures of test steps already have it. */
+    private static LifecycleExecutionException ofModule(Throwable failure, MavenProject module) {
+        return failure instanceof LifecycleExecutionException known ? known
+                : new LifecycleExecutionException("The background tests of " + module.getArtifactId() + " failed: "
+                        + failure.getMessage(), null, module, failure);
     }
 
     /**

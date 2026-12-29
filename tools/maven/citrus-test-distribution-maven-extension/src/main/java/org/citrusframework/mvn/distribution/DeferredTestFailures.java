@@ -83,7 +83,12 @@ public final class DeferredTestFailures extends DefaultMojosExecutionStrategy {
                     throw failure;
                 }
                 // Maven reads these exceptions for its final verdict. Only throwing here would blacklist dependents.
+                BackgroundTests backgroundTests = BackgroundTests.of(session);
                 synchronized (session.getResult()) {
+                    if (backgroundTests != null && backgroundTests.isResultComplete()) {
+                        // The build ended without these tests, so the steps after them are of no use.
+                        throw failure;
+                    }
                     session.getResult().addException(failure);
                 }
                 LOG.warn("Deferring test failure in {} ({}) until the reactor finishes",

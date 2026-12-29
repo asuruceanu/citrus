@@ -33,6 +33,7 @@ import org.apache.maven.MavenExecutionException;
 import org.apache.maven.execution.AbstractExecutionListener;
 import org.apache.maven.execution.BuildFailure;
 import org.apache.maven.execution.BuildSuccess;
+import org.apache.maven.execution.BuildSummary;
 import org.apache.maven.execution.DefaultMavenExecutionRequest;
 import org.apache.maven.execution.DefaultMavenExecutionResult;
 import org.apache.maven.execution.ExecutionEvent;
@@ -62,7 +63,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.citrusframework.mvn.distribution.BackgroundTestLanesTest.awaitDespiteInterrupts;
 import static org.junit.jupiter.params.provider.Arguments.arguments;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
@@ -73,11 +74,11 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
-@Timeout(30)
+// On a thread of its own, because the usual time limit only interrupts, and here code that ignores that is tested.
+@Timeout(value = 30, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class BackgroundTestsTest {
 
     private static final long FOREGROUND_MS = 100;
-    private static final String STOPPED = "The test JVM was stopped";
 
     @TempDir
     Path directory;
@@ -93,6 +94,7 @@ class BackgroundTestsTest {
     /** The goals that ran on the thread of the test, which stands for Maven's thread. */
     private final List<String> foreground = new ArrayList<>();
     private final CountDownLatch started = new CountDownLatch(1);
+    private final CountDownLatch testJvmEnds = new CountDownLatch(1);
     private volatile Thread lane;
 
     @BeforeEach
@@ -105,6 +107,7 @@ class BackgroundTestsTest {
     void endBuild() {
         // A test that interrupts must not disturb the next one.
         Thread.interrupted();
+        testJvmEnds.countDown();
         BackgroundTests tests = BackgroundTests.of(session);
         if (tests != null) {
             // Stops the work of a test that failed too early to end it.
@@ -373,7 +376,7 @@ class BackgroundTestsTest {
     @Test
     void reportsAFailureOfAModuleThatMavenDidNotRecord() throws Exception {
         BackgroundTests.enable(session, 1);
-        IllegalStateException crash = new IllegalStateException("The test JVM crashed");
+        LifecycleExecutionException crash = failureOf(library, "The test JVM crashed");
         inBackground(copy -> {
             throw crash;
         });
@@ -424,82 +427,150 @@ class BackgroundTestsTest {
     }
 
     @Test
-    void interruptedWaitCancelsAndFailsTheBuild() throws Exception {
+    void interruptedBuildEndsWithoutWaitingForItsTests() throws Exception {
         BackgroundTests.enable(session, 1);
-        inBackgroundUntilInterrupted();
+        inBackgroundUntilReleased();
         build(library);
+        build(consumer);
         started.await();
 
         Thread.currentThread().interrupt();
         finish();
 
         assertThat(Thread.interrupted()).as("the flag is set again").isTrue();
-        assertThat(session.getResult().getExceptions()).satisfiesExactly(
-                interrupt -> assertThat(interrupt).isInstanceOf(InterruptedException.class),
-                stopped -> assertThat(stopped).hasMessage(STOPPED));
-        assertThat(session.getResult().getBuildSummary(library)).isInstanceOf(BuildFailure.class);
+        assertInterruptedBuild();
     }
 
     @Test
-    void failureBeforeAnInterruptedWaitIsStillReported() throws Exception {
-        BackgroundTests.enable(session, 2);
-        CountDownLatch crashed = new CountDownLatch(1);
-        IllegalStateException crash = new IllegalStateException("The test JVM crashed");
-        inBackground(copy -> {
-            if (copy.getCurrentProject() == library) {
-                crashed.countDown();
-                throw crash;
-            }
-            started.countDown();
-            new CountDownLatch(1).await();
-        });
-        build(library);
-        build(consumer);
-        crashed.await();
-        started.await();
-
-        Thread.currentThread().interrupt();
-        finish();
-
-        assertThat(session.getResult().getExceptions()).contains(crash);
-        assertThat(session.getResult().getBuildSummary(library)).isInstanceOf(BuildFailure.class);
-    }
-
-    @Test
-    void interruptedHandOverCancelsAndFailsTheModule() throws Exception {
+    void secondInterruptChangesNothing() throws Exception {
         BackgroundTests.enable(session, 1);
         Thread mavenThread = Thread.currentThread();
-        CountDownLatch consumerFailed = new CountDownLatch(1);
+        CountDownLatch interruptedAgain = new CountDownLatch(1);
         inBackground(copy -> {
             started.countDown();
             try {
-                new CountDownLatch(1).await();
+                testJvmEnds.await();
             } catch (InterruptedException e) {
-                // Still stopping when the wait at the end of the build begins. That wait clears the flag.
-                consumerFailed.await();
-                while (mavenThread.isInterrupted()) {
-                    Thread.onSpinWait();
-                }
-                throw new IllegalStateException(STOPPED);
+                // The first interrupt of Maven's thread led to this one.
+                mavenThread.interrupt();
+                interruptedAgain.countDown();
+                awaitDespiteInterrupts(testJvmEnds);
             }
         });
+        build(library);
+        build(consumer);
+        started.await();
+
+        mavenThread.interrupt();
+        finish();
+
+        assertThat(mavenThread.isInterrupted()).as("the flag is set again").isTrue();
+        awaitDespiteInterrupts(interruptedAgain);
+        assertInterruptedBuild();
+    }
+
+    private void assertInterruptedBuild() {
+        assertThat(session.getResult().getExceptions()).satisfiesExactly(
+                ofLibrary -> assertThat(ofLibrary).isInstanceOfSatisfying(LifecycleExecutionException.class,
+                        failure -> assertThat(failure.getProject()).isSameAs(library))
+                        .hasMessageContaining("library").rootCause().hasMessageContaining("cut off"),
+                ofConsumer -> assertThat(ofConsumer).isInstanceOfSatisfying(LifecycleExecutionException.class,
+                        failure -> assertThat(failure.getProject()).isSameAs(consumer)),
+                interrupt -> assertThat(interrupt).isInstanceOf(InterruptedException.class));
+        assertThat(session.getResult().getBuildSummary(library)).isInstanceOf(BuildFailure.class);
+        assertThat(session.getResult().getBuildSummary(consumer)).isInstanceOf(BuildFailure.class);
+    }
+
+    @Test
+    void interruptKeepsTheOutcomesThatAreKnown() throws Exception {
+        MavenProject passed = module("passed");
+        MavenProject crashed = module("crashed");
+        session.setProjects(List.of(passed, crashed, library));
+        BackgroundTests.enable(session, 1);
+        LifecycleExecutionException crash = failureOf(crashed, "The test JVM crashed");
+        inBackground(copy -> {
+            if (copy.getCurrentProject() == crashed) {
+                throw crash;
+            }
+            if (copy.getCurrentProject() == library) {
+                started.countDown();
+                awaitDespiteInterrupts(testJvmEnds);
+            }
+        });
+        build(passed);
+        build(crashed);
+        build(library);
+        // There is one lane, so the tests of the other two have ended.
+        started.await();
+
+        Thread.currentThread().interrupt();
+        finish();
+
+        assertThat(session.getResult().getBuildSummary(passed)).isInstanceOf(BuildSuccess.class);
+        assertThat(session.getResult().getBuildSummary(crashed)).isInstanceOfSatisfying(BuildFailure.class,
+                summary -> assertThat(summary.getCause()).isSameAs(crash));
+        assertThat(session.getResult().getBuildSummary(library)).isInstanceOf(BuildFailure.class);
+        assertThat(session.getResult().getExceptions()).hasSize(3).first().isSameAs(crash);
+    }
+
+    @Test
+    void testsThatEndAfterAnInterruptedBuildChangeNothing() throws Exception {
+        BackgroundTests.enable(session, 1);
+        DeferredTestFailures.enable(session);
+        DeferredTestFailures strategy = new DeferredTestFailures(() -> maven);
+        List<String> ran = new CopyOnWriteArrayList<>();
+        doAnswer(call -> {
+            lane = Thread.currentThread();
+            List<MojoExecution> twice = List.of(step("1"), step("1"));
+            strategy.execute(twice, call.getArgument(0), step -> {
+                ran.add(step.getGoal());
+                started.countDown();
+                awaitDespiteInterrupts(testJvmEnds);
+                throw new LifecycleExecutionException(step, library, new MojoFailureException("There are test failures"));
+            });
+            return null;
+        }).when(maven).execute(any(), any(), any());
+        session.setCurrentProject(library);
+        strategy.execute(steps("1"), session, step -> { });
+        session.getResult().addBuildSummary(new BuildSuccess(library, FOREGROUND_MS));
+        started.await();
+        Thread.currentThread().interrupt();
+        finish();
+        Thread.interrupted();
+        List<Throwable> exceptions = List.copyOf(session.getResult().getExceptions());
+        BuildSummary summary = session.getResult().getBuildSummary(library);
+
+        testJvmEnds.countDown();
+        lane.join();
+
+        assertThat(session.getResult().getExceptions()).isEqualTo(exceptions);
+        assertThat(session.getResult().getBuildSummary(library)).isSameAs(summary);
+        assertThat(ran).as("the steps after it do not start").containsExactly("test");
+    }
+
+    @Test
+    void interruptedHandOverEndsTheBuildWithoutWaiting() throws Exception {
+        BackgroundTests.enable(session, 1);
+        inBackgroundUntilReleased();
         build(library);
         started.await();
 
         Thread.currentThread().interrupt();
-        Throwable failure = catchThrowable(() -> build(consumer));
-        boolean flagIsSetAgain = mavenThread.isInterrupted();
-        consumerFailed.countDown();
-        assertThat(failure).isInstanceOf(LifecycleExecutionException.class)
+        assertThatThrownBy(() -> build(consumer)).isInstanceOf(LifecycleExecutionException.class)
                 .hasMessageContaining("consumer").hasCauseInstanceOf(InterruptedException.class);
-        assertThat(flagIsSetAgain).isTrue();
+        // Maven may clear the flag before the next module. There is still nothing to wait for.
+        assertThat(Thread.interrupted()).as("the flag is set again").isTrue();
+        assertThatThrownBy(() -> build(consumer)).isInstanceOf(LifecycleExecutionException.class)
+                .hasMessageContaining("consumer");
+        session.setCurrentProject(consumer);
+        assertThatThrownBy(() -> BackgroundTests.of(session).execute(steps("2"), session, this::runInForeground, maven))
+                .as("a module in the usual order").isInstanceOf(LifecycleExecutionException.class)
+                .hasMessageContaining("consumer");
         finish();
 
-        assertThat(Thread.interrupted()).as("the flag is still set").isTrue();
-        assertThat(session.getResult().getExceptions()).as("Maven itself records the failure of consumer")
-                .singleElement().satisfies(stopped -> assertThat(stopped).hasMessage(STOPPED));
-        assertThatThrownBy(() -> build(consumer)).as("the build is stopping")
-                .isInstanceOf(LifecycleExecutionException.class).hasMessageContaining("consumer");
+        assertThat(session.getResult().getExceptions()).as("Maven itself records the failures of consumer")
+                .singleElement().satisfies(ofLibrary -> assertThat(ofLibrary).rootCause().hasMessageContaining("cut off"));
+        assertThat(session.getResult().getBuildSummary(library)).isInstanceOf(BuildFailure.class);
     }
 
     @Test
@@ -637,7 +708,10 @@ class BackgroundTestsTest {
     @Test
     void stopsTheTestsWhenTheJvmEndsAndLeavesNothingBehind() throws Exception {
         BackgroundTests.enable(session, 1);
-        inBackgroundUntilInterrupted();
+        inBackground(copy -> {
+            started.countDown();
+            testJvmEnds.await();
+        });
         build(library);
         started.await();
         Thread hook = BackgroundTests.of(session).shutdownHook();
@@ -646,7 +720,8 @@ class BackgroundTestsTest {
         finish();
 
         assertThat(session.getResult().getExceptions()).singleElement()
-                .satisfies(stopped -> assertThat(stopped).hasMessage(STOPPED));
+                .satisfies(stopped -> assertThat(stopped).hasMessageContaining("library")
+                        .hasCauseInstanceOf(InterruptedException.class));
         assertThat(Runtime.getRuntime().removeShutdownHook(hook)).as("already removed").isFalse();
         lane.join();
         assertThat(lane.isAlive()).isFalse();
@@ -656,7 +731,7 @@ class BackgroundTestsTest {
     void waitsAlsoWhenAnotherExtensionReplacedTheListener() throws Exception {
         BackgroundTests.enable(session, 1);
         request.setExecutionListener(mavenListener);
-        IllegalStateException crash = new IllegalStateException("The test JVM crashed");
+        LifecycleExecutionException crash = failureOf(library, "The test JVM crashed");
         inBackground(copy -> {
             throw crash;
         });
@@ -671,15 +746,11 @@ class BackgroundTestsTest {
         void run(MavenSession copy) throws Exception;
     }
 
-    /** Tests that run until they are interrupted, and then fail like a test JVM that was stopped. */
-    private void inBackgroundUntilInterrupted() throws LifecycleExecutionException {
+    /** Tests that go on after an interrupt. Surefire waits for its test JVM in the same way. */
+    private void inBackgroundUntilReleased() throws LifecycleExecutionException {
         inBackground(copy -> {
             started.countDown();
-            try {
-                new CountDownLatch(1).await();
-            } catch (InterruptedException e) {
-                throw new IllegalStateException(STOPPED);
-            }
+            awaitDespiteInterrupts(testJvmEnds);
         });
     }
 

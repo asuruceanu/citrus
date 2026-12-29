@@ -284,33 +284,43 @@ class BackgroundTestLanesTest {
             lanes.close();
             cleanedUp.countDown();
 
-            assertThat(lanes.finish()).singleElement().satisfies(outcome -> assertThat(outcome.failure()).isNull());
+            // The work itself ended without a failure, but it did not do all it should.
+            assertThat(lanes.finish()).singleElement()
+                    .satisfies(outcome -> assertThat(outcome.failure()).hasMessageContaining("cut off"));
         }
     }
 
     @RepeatedTest(20)
-    void finishCanBeRepeatedAfterAnInterrupt() throws Exception {
-        List<MavenProject> modules = List.of(module("first"), module("second"));
+    void outcomesDoNotWaitForWorkThatIgnoresTheInterrupt() throws Exception {
+        List<MavenProject> modules = List.of(module("passed"), module("failed"), module("running"), module("waiting"));
+        AssertionError error = new AssertionError("failed");
         CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
         try (BackgroundTestLanes lanes = new BackgroundTestLanes(1)) {
-            lanes.submit(modules.get(0), () -> {
-                started.countDown();
-                new CountDownLatch(1).await();
+            lanes.submit(modules.get(0), () -> { });
+            lanes.submit(modules.get(1), () -> {
+                throw error;
             });
-            lanes.submit(modules.get(1), () -> { });
+            lanes.drain();
+            lanes.submit(modules.get(2), () -> {
+                started.countDown();
+                awaitDespiteInterrupts(release);
+            });
+            lanes.submit(modules.get(3), () -> { });
             started.await();
-            Caller finish = new Caller(lanes::finish);
-            finish.awaitWaiting();
-
-            finish.interrupt();
-            finish.join();
-            assertThat(finish.failure()).isInstanceOf(InterruptedException.class);
+            letTheClockRun();
             lanes.cancel();
 
-            List<BackgroundTestLanes.Outcome> outcomes = lanes.finish();
+            List<BackgroundTestLanes.Outcome> outcomes = lanes.outcomes();
+
             assertThat(outcomes).extracting(BackgroundTestLanes.Outcome::module).containsExactlyElementsOf(modules);
-            assertThat(outcomes.get(0).failure()).isInstanceOf(InterruptedException.class);
-            assertThat(outcomes.get(1).failure()).isInstanceOf(CancellationException.class);
+            assertThat(outcomes.get(0).failure()).isNull();
+            assertThat(outcomes.get(1).failure()).isSameAs(error);
+            assertThat(outcomes.get(2).failure()).hasMessageContaining("cut off");
+            assertThat(outcomes.get(2).elapsedMs()).isPositive();
+            assertThat(outcomes.get(3).failure()).isInstanceOf(CancellationException.class);
+        } finally {
+            release.countDown();
         }
     }
 
@@ -332,7 +342,7 @@ class BackgroundTestLanesTest {
         return module;
     }
 
-    private static void awaitDespiteInterrupts(CountDownLatch latch) {
+    static void awaitDespiteInterrupts(CountDownLatch latch) {
         boolean ended = false;
         while (!ended) {
             try {

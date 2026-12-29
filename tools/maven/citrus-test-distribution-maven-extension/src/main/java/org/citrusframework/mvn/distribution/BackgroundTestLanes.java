@@ -109,6 +109,11 @@ final class BackgroundTestLanes implements AutoCloseable {
         return jobs.stream().map(job -> job.outcome).toList();
     }
 
+    /** The outcomes in the order of submission, without waiting. Work that has not ended yet counts as cut off. */
+    synchronized List<Outcome> outcomes() {
+        return jobs.stream().map(Job::outcomeSoFar).toList();
+    }
+
     /** Takes no new work, drops the waiting work and interrupts the running work. */
     synchronized void cancel() {
         closed = true;
@@ -178,6 +183,7 @@ final class BackgroundTestLanes implements AutoCloseable {
         // Guarded by the lanes: the thread is set while the work runs, the flag once it was
         // interrupted, the outcome once it ended.
         private Thread thread;
+        private long startNanos;
         private boolean interrupted;
         private Outcome outcome;
 
@@ -193,9 +199,9 @@ final class BackgroundTestLanes implements AutoCloseable {
                     return;
                 }
                 thread = Thread.currentThread();
+                startNanos = System.nanoTime();
                 mostRunning = Math.max(mostRunning, ++running);
             }
-            long start = System.nanoTime();
             Throwable failure = null;
             try {
                 work.run();
@@ -203,12 +209,24 @@ final class BackgroundTestLanes implements AutoCloseable {
                 // Also errors: the caller reports them, and the lane stays usable.
                 failure = problem;
             }
-            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
             synchronized (BackgroundTestLanes.this) {
+                // Work that ends quietly after an interrupt did not do all it should.
+                end(this, elapsedMs(), failure == null && interrupted ? cutOff() : failure);
                 thread = null;
                 running--;
-                end(this, elapsedMs, failure);
             }
+        }
+
+        private Outcome outcomeSoFar() {
+            return outcome != null ? outcome : new Outcome(module, elapsedMs(), cutOff());
+        }
+
+        private long elapsedMs() {
+            return thread == null ? 0 : TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+        }
+
+        private static CancellationException cutOff() {
+            return new CancellationException("The tests were cut off, because the build was stopped");
         }
     }
 }
