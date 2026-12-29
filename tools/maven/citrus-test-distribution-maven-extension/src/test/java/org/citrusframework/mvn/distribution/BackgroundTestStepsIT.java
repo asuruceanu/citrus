@@ -20,6 +20,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.stream.Stream;
+import java.util.jar.JarFile;
 import java.util.zip.ZipFile;
 
 import org.citrusframework.distribution.annotations.LocalOnly;
@@ -83,6 +84,10 @@ class BackgroundTestStepsIT {
         assertThat(build.reports().testNames()).contains("sample.library.LibraryTest", "sample.library.LibraryIT",
                 "sample.consumer.ConsumerTest", "sample.consumer.ConsumerIT");
         assertThat(build.project().resolve("library/target/library-1-javadoc.jar")).isRegularFile();
+        assertThat(build.log()).contains("Tests of consumer continue in the background");
+        try (JarFile launcher = new JarFile(build.project().resolve("consumer/target/launcher.jar").toFile())) {
+            assertThat(launcher.getManifest().getMainAttributes().getValue("Class-Path")).isEqualTo("lib/library-1.jar");
+        }
     }
 
     @ParameterizedTest

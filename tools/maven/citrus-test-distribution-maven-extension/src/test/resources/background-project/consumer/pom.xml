@@ -35,4 +35,62 @@
       <version>1</version>
     </dependency>
   </dependencies>
+  <!-- A launcher JAR beside a folder with the libraries, built while the tests of library run. -->
+  <build>
+    <plugins>
+      <plugin>
+        <artifactId>maven-dependency-plugin</artifactId>
+        <executions>
+          <execution>
+            <phase>package</phase>
+            <goals>
+              <goal>copy-dependencies</goal>
+            </goals>
+            <configuration>
+              <includeScope>runtime</includeScope>
+              <outputDirectory>${project.build.directory}/lib</outputDirectory>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+      <plugin>
+        <artifactId>maven-antrun-plugin</artifactId>
+        <executions>
+          <execution>
+            <id>empty-lib</id>
+            <phase>prepare-package</phase>
+            <goals>
+              <goal>run</goal>
+            </goals>
+            <configuration>
+              <target>
+                <delete dir="${project.build.directory}/lib"/>
+              </target>
+            </configuration>
+          </execution>
+          <execution>
+            <id>launcher-jar</id>
+            <phase>package</phase>
+            <goals>
+              <goal>run</goal>
+            </goals>
+            <configuration>
+              <target>
+                <manifestclasspath property="launcher.classpath" jarfile="${project.build.directory}/launcher.jar">
+                  <classpath>
+                    <fileset dir="${project.build.directory}/lib" includes="*.jar"/>
+                  </classpath>
+                </manifestclasspath>
+                <jar destfile="${project.build.directory}/launcher.jar" whenmanifestonly="create">
+                  <manifest>
+                    <attribute name="Class-Path" value="${launcher.classpath}"/>
+                  </manifest>
+                </jar>
+              </target>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+    </plugins>
+  </build>
 </project>

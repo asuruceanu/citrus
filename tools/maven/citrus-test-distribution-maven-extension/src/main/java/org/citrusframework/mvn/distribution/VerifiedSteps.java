@@ -20,6 +20,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 import org.apache.maven.plugin.MojoExecution;
 import org.citrusframework.distribution.config.DistributionSettings;
@@ -34,13 +35,16 @@ final class VerifiedSteps {
     private static final Set<String> PACKAGING_PHASES = Set.of("prepare-package", "package");
 
     private static final List<Verified> VERIFIED = List.of(
-            new Verified("maven-jar-plugin", "jar", "package", "3.5.1", VerifiedSteps::jarProblem),
-            new Verified("maven-source-plugin", "jar-no-fork", "package", "3.4.0", VerifiedSteps::noProblem),
-            new Verified("maven-javadoc-plugin", "jar", "package", "3.12.0", VerifiedSteps::noProblem),
-            new Verified("maven-surefire-plugin", "test", "test", "3.5.6", VerifiedSteps::testRunProblem),
-            new Verified("maven-failsafe-plugin", "integration-test", "integration-test", "3.5.6",
+            new Verified("maven-jar-plugin", "jar", Set.of("package"), "3.5.1", VerifiedSteps::jarProblem),
+            new Verified("maven-source-plugin", "jar-no-fork", Set.of("package"), "3.4.0", VerifiedSteps::noProblem),
+            new Verified("maven-javadoc-plugin", "jar", Set.of("package"), "3.12.0", VerifiedSteps::noProblem),
+            new Verified("maven-dependency-plugin", "copy-dependencies", Set.of("package"), "3.11.0",
+                    VerifiedSteps::copyProblem),
+            new Verified("maven-antrun-plugin", "run", PACKAGING_PHASES, "3.2.0", VerifiedSteps::scriptProblem),
+            new Verified("maven-surefire-plugin", "test", Set.of("test"), "3.5.6", VerifiedSteps::testRunProblem),
+            new Verified("maven-failsafe-plugin", "integration-test", Set.of("integration-test"), "3.5.6",
                     VerifiedSteps::testRunProblem),
-            new Verified("maven-failsafe-plugin", "verify", "verify", "3.5.6", VerifiedSteps::noProblem));
+            new Verified("maven-failsafe-plugin", "verify", Set.of("verify"), "3.5.6", VerifiedSteps::noProblem));
 
     private VerifiedSteps() {
     }
@@ -61,7 +65,7 @@ final class VerifiedSteps {
     }
 
     /** Why this step may not be moved past or into the background; empty when it is verified. */
-    static Optional<String> problemWith(MojoExecution step, String outputDirectory,
+    static Optional<String> problemWith(MojoExecution step, List<MojoExecution> steps, String outputDirectory,
                                         ModuleTestPlan.Parameters parameters) {
         Optional<Verified> verified = VERIFIED.stream()
                 .filter(candidate -> is(step, candidate.artifactId(), candidate.goal()))
@@ -69,11 +73,11 @@ final class VerifiedSteps {
         if (verified.isPresent() && !verified.get().version().equals(step.getVersion())) {
             return Optional.of(step.getArtifactId() + ":" + step.getVersion() + " is not a verified version");
         }
-        if (verified.isEmpty() || !verified.get().phase().equals(step.getLifecyclePhase())) {
+        if (verified.isEmpty() || !verified.get().phases().contains(step.getLifecyclePhase())) {
             String risk = isPackagingStep(step) ? " may need test results" : " may change files other modules use";
             return Optional.of(name(step) + " in " + step.getLifecyclePhase() + risk);
         }
-        return verified.get().configuration().problem(step, outputDirectory, parameters)
+        return verified.get().configuration().problem(step, steps, outputDirectory, parameters)
                 .map(problem -> name(step) + " " + problem);
     }
 
@@ -88,12 +92,12 @@ final class VerifiedSteps {
                 && goal.equals(step.getGoal());
     }
 
-    private static Optional<String> noProblem(MojoExecution step, String outputDirectory,
+    private static Optional<String> noProblem(MojoExecution step, List<MojoExecution> steps, String outputDirectory,
                                               ModuleTestPlan.Parameters parameters) {
         return Optional.empty();
     }
 
-    private static Optional<String> jarProblem(MojoExecution step, String outputDirectory,
+    private static Optional<String> jarProblem(MojoExecution step, List<MojoExecution> steps, String outputDirectory,
                                                ModuleTestPlan.Parameters parameters) {
         String classes = parameters.read(step, "classesDirectory");
         if (classes == null || !Path.of(classes).normalize().equals(Path.of(outputDirectory).normalize())) {
@@ -105,7 +109,7 @@ final class VerifiedSteps {
         return Optional.empty();
     }
 
-    private static Optional<String> testRunProblem(MojoExecution step, String outputDirectory,
+    private static Optional<String> testRunProblem(MojoExecution step, List<MojoExecution> steps, String outputDirectory,
                                                    ModuleTestPlan.Parameters parameters) {
         String forkCount = parameters.read(step, "forkCount");
         if (!"1".equals(forkCount)) {
@@ -118,11 +122,41 @@ final class VerifiedSteps {
         return Optional.empty();
     }
 
-    private record Verified(String artifactId, String goal, String phase, String version, Configuration configuration) {
+    private static Optional<String> copyProblem(MojoExecution step, List<MojoExecution> steps, String outputDirectory,
+                                                ModuleTestPlan.Parameters parameters) {
+        return libraryFolder(step, outputDirectory, parameters).isPresent()
+                ? Optional.empty() : Optional.of("does not copy to a folder of its own in the build directory");
+    }
+
+    private static Optional<String> scriptProblem(MojoExecution step, List<MojoExecution> steps, String outputDirectory,
+                                                  ModuleTestPlan.Parameters parameters) {
+        Set<Path> libraries = steps.stream()
+                .filter(other -> is(other, "maven-dependency-plugin", "copy-dependencies"))
+                .flatMap(other -> libraryFolder(other, outputDirectory, parameters).stream())
+                .collect(Collectors.toSet());
+        return LauncherScript.usesOnlyJars(step.getConfiguration(), buildDirectory(outputDirectory), libraries)
+                ? Optional.empty() : Optional.of("in " + step.getLifecyclePhase() + " may need test results");
+    }
+
+    /** The folder below the build directory that receives the libraries, unless it also holds compiled classes. */
+    private static Optional<Path> libraryFolder(MojoExecution copyStep, String outputDirectory,
+                                                ModuleTestPlan.Parameters parameters) {
+        Path build = buildDirectory(outputDirectory);
+        return Optional.ofNullable(parameters.read(copyStep, "outputDirectory"))
+                .map(folder -> Path.of(folder).normalize())
+                .filter(folder -> build.equals(folder.getParent()) && !folder.equals(Path.of(outputDirectory).normalize()));
+    }
+
+    private static Path buildDirectory(String outputDirectory) {
+        return Path.of(outputDirectory).normalize().getParent();
+    }
+
+    private record Verified(String artifactId, String goal, Set<String> phases, String version, Configuration configuration) {
     }
 
     /** The configuration a verified step is allowed to have. */
     private interface Configuration {
-        Optional<String> problem(MojoExecution step, String outputDirectory, ModuleTestPlan.Parameters parameters);
+        Optional<String> problem(MojoExecution step, List<MojoExecution> steps, String outputDirectory,
+                                 ModuleTestPlan.Parameters parameters);
     }
 }

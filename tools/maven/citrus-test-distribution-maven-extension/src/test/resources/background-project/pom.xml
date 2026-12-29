@@ -80,6 +80,10 @@
           <artifactId>maven-antrun-plugin</artifactId>
           <version>@maven.antrun.plugin.version@</version>
         </plugin>
+        <plugin>
+          <artifactId>maven-dependency-plugin</artifactId>
+          <version>@maven.dependency.plugin.version@</version>
+        </plugin>
       </plugins>
     </pluginManagement>
     <plugins>
