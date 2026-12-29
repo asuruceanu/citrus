@@ -143,17 +143,18 @@ class BackgroundTestLanesTest {
         }
     }
 
-    @Test
+    @RepeatedTest(20)
     void finishReturnsOutcomesInSubmitOrder() throws Exception {
-        List<MavenProject> modules = List.of(new MavenProject(), new MavenProject(), new MavenProject());
+        List<MavenProject> modules = List.of(module("first"), module("second"), module("third"));
+        CountDownLatch thirdRan = new CountDownLatch(1);
         AssertionError error = new AssertionError("failed");
-        try (BackgroundTestLanes lanes = new BackgroundTestLanes(1)) {
-            lanes.submit(modules.get(0), () -> { });
+        try (BackgroundTestLanes lanes = new BackgroundTestLanes(2)) {
+            // Ends last: the third work gets the lane of the second only after that one ended.
+            lanes.submit(modules.get(0), thirdRan::await);
             lanes.submit(modules.get(1), () -> {
                 throw error;
             });
-            // Needs the place and the lane of the failed work.
-            lanes.submit(modules.get(2), () -> { });
+            lanes.submit(modules.get(2), thirdRan::countDown);
 
             List<BackgroundTestLanes.Outcome> outcomes = lanes.finish();
 
@@ -164,7 +165,25 @@ class BackgroundTestLanesTest {
         }
     }
 
-    @Test
+    @RepeatedTest(20)
+    void failedWorkKeepsNeitherItsLaneNorItsPlace() throws Exception {
+        CountDownLatch release = new CountDownLatch(1);
+        try (BackgroundTestLanes lanes = new BackgroundTestLanes(1)) {
+            lanes.submit(new MavenProject(), () -> {
+                throw new AssertionError("failed");
+            });
+            lanes.drain();
+
+            // Both places are needed: a submit would wait for ever if one was still taken.
+            lanes.submit(new MavenProject(), release::await);
+            lanes.submit(new MavenProject(), () -> { });
+            release.countDown();
+
+            assertThat(lanes.finish()).hasSize(3);
+        }
+    }
+
+    @RepeatedTest(20)
     void cancelInterruptsRunningAndDropsWaitingWork() throws Exception {
         CountDownLatch started = new CountDownLatch(1);
         AtomicBoolean ran = new AtomicBoolean();
@@ -186,12 +205,17 @@ class BackgroundTestLanesTest {
         }
     }
 
-    @Test
-    void cancelEndsAWaitingSubmitAndAWaitingDrain() throws Exception {
+    @RepeatedTest(20)
+    void cancelEndsAWaitingSubmitWhileTheRunningWorkGoesOn() throws Exception {
+        CountDownLatch started = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         try (BackgroundTestLanes lanes = new BackgroundTestLanes(1)) {
-            lanes.submit(new MavenProject(), () -> awaitDespiteInterrupts(release));
+            lanes.submit(new MavenProject(), () -> {
+                started.countDown();
+                awaitDespiteInterrupts(release);
+            });
             lanes.submit(new MavenProject(), () -> { });
+            started.await();
             Caller submit = new Caller(() -> lanes.submit(new MavenProject(), () -> { }));
             submit.awaitWaiting();
 
@@ -210,11 +234,71 @@ class BackgroundTestLanesTest {
         }
     }
 
-    @Test
-    void finishCanBeRepeatedAfterAnInterrupt() throws Exception {
-        CountDownLatch release = new CountDownLatch(1);
+    @RepeatedTest(20)
+    void cancelEndsAWaitingDrainAndAWaitingFinish() throws Exception {
+        CountDownLatch started = new CountDownLatch(1);
         try (BackgroundTestLanes lanes = new BackgroundTestLanes(1)) {
-            lanes.submit(new MavenProject(), release::await);
+            lanes.submit(new MavenProject(), () -> {
+                started.countDown();
+                new CountDownLatch(1).await();
+            });
+            lanes.submit(new MavenProject(), () -> { });
+            started.await();
+            Caller drain = new Caller(lanes::drain);
+            drain.awaitWaiting();
+            AtomicInteger outcomes = new AtomicInteger();
+            Caller finish = new Caller(() -> outcomes.set(lanes.finish().size()));
+            finish.awaitWaiting();
+
+            lanes.cancel();
+            drain.join();
+            finish.join();
+
+            assertThat(drain.failure()).isNull();
+            assertThat(finish.failure()).isNull();
+            assertThat(outcomes).hasValue(2);
+        }
+    }
+
+    @RepeatedTest(20)
+    void runningWorkIsInterruptedOnlyOnce() throws Exception {
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch cleaningUp = new CountDownLatch(1);
+        CountDownLatch cleanedUp = new CountDownLatch(1);
+        try (BackgroundTestLanes lanes = new BackgroundTestLanes(1)) {
+            lanes.submit(new MavenProject(), () -> {
+                try {
+                    started.countDown();
+                    new CountDownLatch(1).await();
+                } catch (InterruptedException stop) {
+                    cleaningUp.countDown();
+                    // A second interrupt would end this wait and be the failure of the work.
+                    cleanedUp.await();
+                }
+            });
+            started.await();
+            lanes.cancel();
+            cleaningUp.await();
+
+            lanes.cancel();
+            lanes.close();
+            cleanedUp.countDown();
+
+            assertThat(lanes.finish()).singleElement().satisfies(outcome -> assertThat(outcome.failure()).isNull());
+        }
+    }
+
+    @RepeatedTest(20)
+    void finishCanBeRepeatedAfterAnInterrupt() throws Exception {
+        List<MavenProject> modules = List.of(module("first"), module("second"));
+        CountDownLatch started = new CountDownLatch(1);
+        try (BackgroundTestLanes lanes = new BackgroundTestLanes(1)) {
+            lanes.submit(modules.get(0), () -> {
+                started.countDown();
+                new CountDownLatch(1).await();
+            });
+            lanes.submit(modules.get(1), () -> { });
+            started.await();
             Caller finish = new Caller(lanes::finish);
             finish.awaitWaiting();
 
@@ -223,7 +307,10 @@ class BackgroundTestLanesTest {
             assertThat(finish.failure()).isInstanceOf(InterruptedException.class);
             lanes.cancel();
 
-            assertThat(lanes.finish()).hasSize(1);
+            List<BackgroundTestLanes.Outcome> outcomes = lanes.finish();
+            assertThat(outcomes).extracting(BackgroundTestLanes.Outcome::module).containsExactlyElementsOf(modules);
+            assertThat(outcomes.get(0).failure()).isInstanceOf(InterruptedException.class);
+            assertThat(outcomes.get(1).failure()).isInstanceOf(CancellationException.class);
         }
     }
 
@@ -236,6 +323,13 @@ class BackgroundTestLanesTest {
                     .isInstanceOf(RejectedExecutionException.class);
             assertThat(lanes.statistics().modules()).isZero();
         }
+    }
+
+    /** MavenProject compares by coordinates, so modules that must be told apart need their own. */
+    private static MavenProject module(String artifactId) {
+        MavenProject module = new MavenProject();
+        module.setArtifactId(artifactId);
+        return module;
     }
 
     private static void awaitDespiteInterrupts(CountDownLatch latch) {

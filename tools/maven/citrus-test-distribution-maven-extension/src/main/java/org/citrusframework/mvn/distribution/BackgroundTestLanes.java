@@ -114,7 +114,11 @@ final class BackgroundTestLanes implements AutoCloseable {
         closed = true;
         for (Job job : jobs) {
             if (job.thread != null) {
-                job.thread.interrupt();
+                // Only once: a second interrupt could break the clean-up that follows the first.
+                if (!job.interrupted) {
+                    job.interrupted = true;
+                    job.thread.interrupt();
+                }
             } else if (job.outcome == null) {
                 end(job, 0, new CancellationException("Dropped before it started"));
             }
@@ -132,7 +136,8 @@ final class BackgroundTestLanes implements AutoCloseable {
     @Override
     public void close() {
         cancel();
-        executor.shutdownNow();
+        // Not shutdownNow(), which would interrupt the running work again.
+        executor.shutdown();
     }
 
     private void rejectWhenClosed() {
@@ -170,8 +175,10 @@ final class BackgroundTestLanes implements AutoCloseable {
 
         private final MavenProject module;
         private final Work work;
-        // Guarded by the lanes: the thread is set while the work runs, the outcome once it ended.
+        // Guarded by the lanes: the thread is set while the work runs, the flag once it was
+        // interrupted, the outcome once it ended.
         private Thread thread;
+        private boolean interrupted;
         private Outcome outcome;
 
         private Job(MavenProject module, Work work) {
