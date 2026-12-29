@@ -68,12 +68,14 @@ public class TestDistributionLifecycleParticipant extends AbstractMavenLifecycle
 
     @Override
     public void afterProjectsRead(MavenSession session) throws MavenExecutionException {
-        if (!isDistributionEnabled(session)) {
+        boolean enabled = isDistributionEnabled(session);
+        boolean deferredFailures = enabled && onlyVerifiesAndFailsAtEnd(session);
+        OptionalInt backgroundTestsMax = backgroundTestsMax(session, deferredFailures);
+        if (!enabled) {
             return;
         }
 
-        if (session.getRequest() != null && MavenExecutionRequest.REACTOR_FAIL_AT_END.equals(
-                session.getRequest().getReactorFailureBehavior()) && List.of("verify").equals(session.getGoals())) {
+        if (deferredFailures) {
             DeferredTestFailures.enable(session);
         }
 
@@ -296,6 +298,35 @@ public class TestDistributionLifecycleParticipant extends AbstractMavenLifecycle
                         session.getUserProperties(), System::getenv);
             }
         }
+        // After the modules are configured, because the decision for a module reads that configuration.
+        if (backgroundTestsMax.isPresent()) {
+            BackgroundTests.enable(session, backgroundTestsMax.getAsInt());
+        }
+    }
+
+    private static boolean onlyVerifiesAndFailsAtEnd(MavenSession session) {
+        return session.getRequest() != null
+                && MavenExecutionRequest.REACTOR_FAIL_AT_END.equals(session.getRequest().getReactorFailureBehavior())
+                && List.of("verify").equals(session.getGoals());
+    }
+
+    /** How many modules may run their tests in the background; empty when the build does not ask for it or cannot. */
+    private static OptionalInt backgroundTestsMax(MavenSession session, boolean deferredFailures) throws MavenExecutionException {
+        int max;
+        try {
+            if (!DistributionSettings.isBackgroundTests(name -> resolveProperty(session, name, null))) {
+                return OptionalInt.empty();
+            }
+            max = DistributionSettings.getBackgroundTestsMax(name -> resolveProperty(session, name, null));
+        } catch (IllegalArgumentException e) {
+            throw new MavenExecutionException(e.getMessage(), e);
+        }
+        Optional<String> whyOff = BackgroundTests.whyOff(session, deferredFailures);
+        if (whyOff.isPresent()) {
+            LOG.info("Background tests are off for this build: {}", whyOff.get());
+            return OptionalInt.empty();
+        }
+        return OptionalInt.of(max);
     }
 
     private static void addOutputDirectory(Map<String, String> directories, MavenProject project, String output) {
@@ -307,6 +338,11 @@ public class TestDistributionLifecycleParticipant extends AbstractMavenLifecycle
 
     @Override
     public void afterSessionEnd(MavenSession session) {
+        BackgroundTests backgroundTests = BackgroundTests.of(session);
+        if (backgroundTests != null) {
+            // Usually done already. Another extension may have replaced the listener that waits for the tests.
+            backgroundTests.finish(session);
+        }
         String sessionId = this.activeSessionId;
         CoordinatorHttpClient client = this.activeCoordinatorClient;
         if (sessionId == null || client == null) return;
@@ -597,7 +633,7 @@ public class TestDistributionLifecycleParticipant extends AbstractMavenLifecycle
         }
     }
 
-    private static boolean isDistributionEnabled(MavenSession session) {
+    static boolean isDistributionEnabled(MavenSession session) {
         String val = resolveProperty(session, DistributionSettings.ENABLED_PROPERTY, null);
         if (val != null) {
             return Boolean.parseBoolean(val);

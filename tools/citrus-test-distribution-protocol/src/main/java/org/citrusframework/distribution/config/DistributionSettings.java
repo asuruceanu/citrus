@@ -58,6 +58,12 @@ public final class DistributionSettings {
     public static final String ROLE_WORKER = "worker";
     public static final String ROLE_COORDINATOR = "coordinator";
 
+    /** Whether Maven builds the next modules while the tests of finished modules still run. */
+    public static final String BACKGROUND_TESTS_PROPERTY = "citrus.test.distribution.backgroundTests";
+    /** How many modules may run their tests at the same time while Maven goes on. */
+    public static final String BACKGROUND_TESTS_MAX_PROPERTY = "citrus.test.distribution.backgroundTests.max";
+    public static final int DEFAULT_BACKGROUND_TESTS_MAX = 4;
+
     public static final String POOL_ID_PROPERTY = "citrus.test.distribution.poolId";
     public static final String PREWARM_PROPERTY = "citrus.test.distribution.prewarm";
     public static final String RESUME_SESSION_ID_PROPERTY = "citrus.test.distribution.resumeSessionId";
@@ -508,6 +514,36 @@ public final class DistributionSettings {
     public static boolean isCoverageRequired(UnaryOperator<String> prop, UnaryOperator<String> env) {
         String raw = getString(prop, env, COVERAGE_REQUIRED_PROPERTY, COVERAGE_REQUIRED_ENV, null);
         return raw != null && parseBooleanStrict(raw, COVERAGE_REQUIRED_PROPERTY + " / " + COVERAGE_REQUIRED_ENV);
+    }
+
+    /**
+     * Whether Maven builds the next modules while the tests of finished modules still run (default {@code false}).
+     *
+     * @throws IllegalArgumentException for a value other than true or false
+     */
+    public static boolean isBackgroundTests(UnaryOperator<String> prop) {
+        String raw = prop.apply(BACKGROUND_TESTS_PROPERTY);
+        return raw != null && !raw.isBlank() && parseBooleanStrict(raw, BACKGROUND_TESTS_PROPERTY);
+    }
+
+    /**
+     * How many modules may run their tests at the same time while Maven goes on
+     * (default {@value #DEFAULT_BACKGROUND_TESTS_MAX}).
+     *
+     * @throws IllegalArgumentException for a value that is not a positive whole number
+     */
+    public static int getBackgroundTestsMax(UnaryOperator<String> prop) {
+        String raw = prop.apply(BACKGROUND_TESTS_MAX_PROPERTY);
+        if (raw == null || raw.isBlank()) {
+            return DEFAULT_BACKGROUND_TESTS_MAX;
+        }
+        // A text that is no number gives 0, which is refused like any other value below 1.
+        int max = parseInt(raw.trim(), 0);
+        if (max < 1) {
+            throw new IllegalArgumentException("Invalid value '" + raw + "' for " + BACKGROUND_TESTS_MAX_PROPERTY
+                    + " - expected a positive whole number");
+        }
+        return max;
     }
 
     /**

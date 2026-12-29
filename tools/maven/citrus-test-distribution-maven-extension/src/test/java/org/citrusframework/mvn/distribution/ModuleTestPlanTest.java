@@ -42,7 +42,7 @@ import static org.citrusframework.mvn.distribution.ModuleTestPlan.Mode.USUAL_ORD
 class ModuleTestPlanTest {
 
     private static final String APACHE = "org.apache.maven.plugins";
-    private static final String OUTPUT_DIRECTORY = "/module/target/classes";
+    static final String OUTPUT_DIRECTORY = "/module/target/classes";
     private static final String OUTPUTS = "maven-surefire-plugin:systemPropertyVariables/citrus.test.distribution.outputs";
 
     @Test
@@ -187,7 +187,7 @@ class ModuleTestPlanTest {
         return step("maven-resources-plugin", "3.5.0", "resources", "process-resources");
     }
 
-    private static MojoExecution compile() {
+    static MojoExecution compile() {
         return step("maven-compiler-plugin", "3.16.0", "compile", "compile");
     }
 
@@ -195,11 +195,11 @@ class ModuleTestPlanTest {
         return step("maven-compiler-plugin", "3.16.0", "testCompile", "test-compile");
     }
 
-    private static MojoExecution surefire() {
+    static MojoExecution surefire() {
         return step("maven-surefire-plugin", "3.5.6", "test", "test");
     }
 
-    private static MojoExecution jar() {
+    static MojoExecution jar() {
         return step("maven-jar-plugin", "3.5.1", "jar", "package");
     }
 

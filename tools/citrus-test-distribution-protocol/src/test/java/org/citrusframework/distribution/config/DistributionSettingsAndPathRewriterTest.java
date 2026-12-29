@@ -102,6 +102,30 @@ class DistributionSettingsAndPathRewriterTest {
     }
 
     @Test
+    void shouldResolveBackgroundTestsAndRejectTypos() {
+        String property = "citrus.test.distribution.backgroundTests";
+        assertThat(DistributionSettings.isBackgroundTests(key -> null)).isFalse();
+        assertThat(DistributionSettings.isBackgroundTests(Map.of(property, " ")::get)).isFalse();
+        assertThat(DistributionSettings.isBackgroundTests(Map.of(property, "false")::get)).isFalse();
+        assertThat(DistributionSettings.isBackgroundTests(Map.of(property, " TRUE ")::get)).isTrue();
+        assertThatThrownBy(() -> DistributionSettings.isBackgroundTests(Map.of(property, "yes")::get))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining(property);
+    }
+
+    @Test
+    void shouldResolveTheNumberOfBackgroundTestsAndRejectAnythingButAPositiveNumber() {
+        String property = "citrus.test.distribution.backgroundTests.max";
+        assertThat(DistributionSettings.getBackgroundTestsMax(key -> null)).isEqualTo(4);
+        assertThat(DistributionSettings.getBackgroundTestsMax(Map.of(property, " ")::get)).isEqualTo(4);
+        assertThat(DistributionSettings.getBackgroundTestsMax(Map.of(property, " 2 ")::get)).isEqualTo(2);
+        for (String invalid : List.of("0", "-1", "two", "1.5", "99999999999")) {
+            assertThatThrownBy(() -> DistributionSettings.getBackgroundTestsMax(Map.of(property, invalid)::get))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining(property)
+                    .hasMessageContaining(invalid);
+        }
+    }
+
+    @Test
     void shouldResolveCoordinatorAgentPoolRequirement() {
         String property = "citrus.test.distribution.coordinator.requireAgentPool";
         String env = "CITRUS_DIST_COORDINATOR_REQUIRE_AGENT_POOL";

@@ -353,7 +353,7 @@ class BackgroundTestLanesTest {
     }
 
     /** A thread of its own for a call that is expected to wait. */
-    private static final class Caller {
+    static final class Caller {
 
         private final AtomicReference<Throwable> failure = new AtomicReference<>();
         private final Thread thread;
