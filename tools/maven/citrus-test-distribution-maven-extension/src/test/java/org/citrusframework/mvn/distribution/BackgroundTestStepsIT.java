@@ -18,15 +18,9 @@ package org.citrusframework.mvn.distribution;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.List;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import java.util.zip.ZipFile;
-
-import javax.xml.parsers.DocumentBuilderFactory;
 
 import org.citrusframework.distribution.annotations.LocalOnly;
 import org.citrusframework.distribution.config.DistributionSettings;
@@ -39,8 +33,6 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
-import org.w3c.dom.Element;
-import org.w3c.dom.NodeList;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -59,62 +51,7 @@ class BackgroundTestStepsIT {
     @TempDir
     Path directory;
 
-    private record Build(Path project, int exitCode, String log, Reports reports, SessionStatus session) {
-    }
-
-    /** What a build reports, without times: each test, the result of each module, and the failures with the resume hint. */
-    private record Reports(List<TestResult> tests, List<String> modules, List<String> failures) {
-
-        private static final Pattern MODULE_RESULT = Pattern.compile("\\[INFO] (.+?) \\.+ (SUCCESS|FAILURE|SKIPPED).*");
-
-        static Reports of(Path project) throws Exception {
-            List<TestResult> tests = new ArrayList<>();
-            try (Stream<Path> files = Files.walk(project)) {
-                for (Path file : files.filter(f -> f.getFileName().toString().matches("TEST-.*\\.xml")).toList()) {
-                    String module = project.relativize(file).getName(0).toString();
-                    NodeList cases = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(file.toFile())
-                            .getElementsByTagName("testcase");
-                    for (int i = 0; i < cases.getLength(); i++) {
-                        tests.add(TestResult.of(module, (Element) cases.item(i)));
-                    }
-                }
-            }
-            tests.sort(Comparator.comparing(TestResult::toString));
-
-            String log = Files.readString(project.resolveSibling("build.log"));
-            List<String> modules = log.substring(log.indexOf("Reactor Summary")).lines()
-                    .map(MODULE_RESULT::matcher).filter(Matcher::matches)
-                    .map(line -> line.group(1) + " " + line.group(2)).toList();
-            List<String> failures = log.lines()
-                    .filter(line -> line.contains("Failed to execute goal") || line.contains(" -rf :")).toList();
-            return new Reports(tests, modules, failures);
-        }
-
-        List<String> testNames() {
-            return tests.stream().map(TestResult::className).toList();
-        }
-    }
-
-    private record TestResult(String module, String className, String name, String status, String failureType,
-                              String failureMessage, String output) {
-
-        static TestResult of(String module, Element test) {
-            Element problem = null;
-            for (String kind : List.of("failure", "error", "skipped")) {
-                if (test.getElementsByTagName(kind).item(0) instanceof Element element) {
-                    problem = element;
-                }
-            }
-            return new TestResult(module, test.getAttribute("classname"), test.getAttribute("name"),
-                    problem == null ? "passed" : problem.getTagName(),
-                    problem == null ? null : problem.getAttribute("type"),
-                    problem == null ? null : problem.getAttribute("message"),
-                    text(test, "system-out") + text(test, "system-err"));
-        }
-
-        private static String text(Element test, String tag) {
-            return test.getElementsByTagName(tag).item(0) instanceof Element output ? output.getTextContent() : "";
-        }
+    private record Build(Path project, int exitCode, String log, BuildReports reports, SessionStatus session) {
     }
 
     @BeforeAll
@@ -294,7 +231,7 @@ class BackgroundTestStepsIT {
                 Files.createTempDirectory(directory, "build").resolve("project"));
         var result = cluster.maven().run(project, "background-tests",
                 Stream.concat(Stream.of("-D" + DistributionSettings.SKIP_PROPERTY + "=true"), arguments).toList());
-        return new Build(project, result.exitCode(), result.log(), Reports.of(project),
+        return new Build(project, result.exitCode(), result.log(), BuildReports.of(project),
                 cluster.coordinator().store().listSessions(1).stream().findFirst().map(BuildSessionRecord::status)
                         .orElse(null));
     }

@@ -16,6 +16,7 @@
 
 package sample.library;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.CountDownLatch;
@@ -27,16 +28,22 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** The properties {@code sample.handshake} and {@code sample.fail} choose how this test behaves. */
+/**
+ * The properties {@code sample.handshake} and {@code sample.fail} choose how this test behaves. With
+ * {@code sample.runs} it leaves a marker file in that folder.
+ */
 class LibraryTest {
 
     @Test
     void greets() throws Exception {
         System.out.println("The unit test of library runs");
+        leaveMarker();
         switch (System.getProperty("sample.handshake", "")) {
-            case "true" -> awaitFromConsumer("consumer-1.jar");
+            case "true" -> await(consumerTarget("consumer-1.jar"));
             // The integration tests come after the unit tests.
-            case "tests" -> awaitFromConsumer("failsafe-reports/failsafe-summary.xml");
+            case "tests" -> await(consumerTarget("failsafe-reports/failsafe-summary.xml"));
+            // The marker of ConsumerTest, which also a test on a worker can see.
+            case "runs" -> await(Path.of(System.getProperty("sample.runs"), "ConsumerTest"));
             default -> { }
         }
         String fail = System.getProperty("sample.fail", "");
@@ -51,9 +58,21 @@ class LibraryTest {
         assertEquals("Hello, unit test", Library.greet("unit test"));
     }
 
-    /** Maven builds consumer after library, so its files appear only when Maven does not wait for this test. */
-    private static void awaitFromConsumer(String name) throws InterruptedException {
-        Path file = Path.of(System.getProperty("basedir")).resolveSibling("consumer").resolve("target").resolve(name);
+    /** Says where this run happens: the role, which is only set on workers, and the test JVM. */
+    private static void leaveMarker() throws IOException {
+        String runs = System.getProperty("sample.runs");
+        if (runs != null) {
+            Files.writeString(Path.of(runs, "LibraryTest"), System.getProperty("citrus.test.distribution.role", "build")
+                    + "\n" + ProcessHandle.current().pid() + "\n");
+        }
+    }
+
+    private static Path consumerTarget(String name) {
+        return Path.of(System.getProperty("basedir")).resolveSibling("consumer").resolve("target").resolve(name);
+    }
+
+    /** Maven builds consumer after library, so the file appears only when Maven does not wait for this test. */
+    private static void await(Path file) throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
         while (!Files.exists(file) && System.nanoTime() < deadline) {
             Thread.sleep(100);

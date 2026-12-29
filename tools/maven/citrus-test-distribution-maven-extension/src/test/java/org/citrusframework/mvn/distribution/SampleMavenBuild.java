@@ -43,6 +43,16 @@ record SampleMavenBuild(String coordinatorUrl, AuthenticatedTestCluster identity
     record Result(int exitCode, String log) {
     }
 
+    /** A Maven build that may still be running. Closing it ends what is left of it. */
+    record Running(Process process, Path log) implements AutoCloseable {
+
+        @Override
+        public void close() {
+            process.descendants().forEach(ProcessHandle::destroyForcibly);
+            process.destroyForcibly();
+        }
+    }
+
     /** Copies a project from the test resources, for example {@code rerun-project}. */
     static Path copyProject(String name, Path target) throws Exception {
         Path source = Path.of(SampleMavenBuild.class.getResource("/" + name + "/pom.xml").toURI()).getParent();
@@ -58,8 +68,16 @@ record SampleMavenBuild(String coordinatorUrl, AuthenticatedTestCluster identity
         return target;
     }
 
-    /** Empty arguments are left out. */
+    /** Runs a build to its end. Empty arguments are left out. */
     Result run(Path project, String projectKey, List<String> arguments) throws Exception {
+        try (Running build = start(project, projectKey, arguments)) {
+            assertThat(build.process().waitFor(3, TimeUnit.MINUTES)).as("Maven build ended").isTrue();
+            return new Result(build.process().exitValue(), Files.readString(build.log()));
+        }
+    }
+
+    /** Starts a build and returns at once. Empty arguments are left out. */
+    Running start(Path project, String projectKey, List<String> arguments) throws Exception {
         boolean windows = System.getProperty("os.name").startsWith("Windows");
         List<String> command = new ArrayList<>(List.of(
                 Path.of(System.getProperty("ctd.it.maven.home"), "bin", windows ? "mvn.cmd" : "mvn").toString(), "-B", "-ntp",
@@ -82,14 +100,7 @@ record SampleMavenBuild(String coordinatorUrl, AuthenticatedTestCluster identity
         builder.environment().put("JAVA_HOME", System.getProperty("java.home"));
         builder.environment().put("CITRUS_DIST_CI_CLIENT_ID", identity.clientId);
         builder.environment().put("CITRUS_DIST_CI_CLIENT_SECRET", identity.clientSecret);
-        Process process = builder.start();
-        try {
-            assertThat(process.waitFor(3, TimeUnit.MINUTES)).as("Maven build ended").isTrue();
-        } finally {
-            process.descendants().forEach(ProcessHandle::destroyForcibly);
-            process.destroyForcibly();
-        }
-        return new Result(process.exitValue(), Files.readString(log));
+        return new Running(builder.start(), log);
     }
 
     /** The extension as this build compiled it, with the libraries Maven would resolve for it. */

@@ -16,18 +16,35 @@
 
 package sample.consumer;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 
-/** Fails with {@code -Dsample.fail=both}, like the unit test of library. */
+/**
+ * Fails with {@code -Dsample.fail=both}, like the unit test of library. With {@code sample.runs} it leaves a marker
+ * file in that folder.
+ */
 class ConsumerTest {
 
     @Test
-    void greetsTwice() {
+    void greetsTwice() throws IOException {
         System.out.println("The unit test of consumer runs");
+        leaveMarker();
         assertNotEquals("both", System.getProperty("sample.fail"));
         assertEquals("Hello, you! Hello, you!", Consumer.greetTwice("you"));
+    }
+
+    /** Says where this run happens: the role, which is only set on workers, and the test JVM. */
+    private static void leaveMarker() throws IOException {
+        String runs = System.getProperty("sample.runs");
+        if (runs != null) {
+            Files.writeString(Path.of(runs, "ConsumerTest"), System.getProperty("citrus.test.distribution.role", "build")
+                    + "\n" + ProcessHandle.current().pid() + "\n");
+        }
     }
 }
