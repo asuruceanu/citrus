@@ -199,17 +199,18 @@ of them appear under one run group. The Maven builds run on your machine, so thi
 than `-all`. To run the groups on the workers of an on-demand pool instead, add the pool ID: `-shards <pool-id>`.
 `-shards` does not accept `-name`, because each session is named after its group.
 
-Background tests let Maven build the next modules of a group while the tests of finished modules still run. They are off
-by default. To switch them on for local shards:
+All three modes run background tests: Maven builds the next modules while the tests of finished modules still run. Each
+Maven build may run the tests of up to 4 modules at the same time, so your machine needs more memory and processors. To
+change the number, add `-- -Dcitrus.test.distribution.backgroundTests.max=<number>`. To switch them off:
 
 ```sh
-./tools/citrus-test-distribution/docker/run-tests.sh -shards -- -Dcitrus.test.distribution.backgroundTests=true
+./tools/citrus-test-distribution/docker/run-tests.sh -shards -- -Dcitrus.test.distribution.backgroundTests=false
 ```
 
-Each group may then run the tests of up to 4 modules at the same time, so your machine needs more memory and processors.
-To change the number, add `-Dcitrus.test.distribution.backgroundTests.max=<number>`. Read the limits in the
-[manual](../../citrus-test-distribution-manual/src/main/asciidoc/index.adoc#tools-test-distribution-background-tests)
-before you use it.
+Read the limits in the
+[manual](../../citrus-test-distribution-manual/src/main/asciidoc/index.adoc#tools-test-distribution-background-tests).
+The launcher `run-citrus-full-shards-lpt.zsh` also runs background tests. There, `CTD_BACKGROUND_TESTS_MAX` sets the
+number, and `0` switches them off.
 
 To pass Maven options through to the distributed invocation, place them after `--`. For example:
 
@@ -225,16 +226,16 @@ that contain spaces. The script passes the name to Maven as `citrus.test.distrib
 ./tools/citrus-test-distribution/docker/run-tests.sh -module citrus-api -name "Workers UI responsiveness after"
 ```
 
-By default Maven builds one module at a time on the host. The workers share the eligible tests
-from that module. To let two independent modules build and submit tests concurrently, run:
+By default Maven builds one module at a time on the host, while tests of earlier modules run in the background. To let
+Maven build two independent modules at the same time instead, run the following. This switches background tests off:
 
 ```sh
 MAVEN_CONFIG='-T 2' ./tools/citrus-test-distribution/docker/run-tests.sh -all
 ```
 
-Verification attempts downstream modules after a test failure, and a failing unit test no longer skips its module's integration tests (`-Dmaven.test.failure.ignore=true`). The script exits with a failure, listing the test reports, if any test report written during the run shows a failure or error, or if Maven reports a failed build. A missing prerequisite can still prevent a module from building. Individual tests retain their configured skip conditions.
+Verification attempts downstream modules after a test failure, and a failing unit test no longer skips its module's integration tests (`-Dmaven.test.failure.ignore=true`). The script exits with a failure, listing the test reports, if any test report written during the run shows a failure or error, or if Maven reports a failed build. If a module cannot be built, for example because it does not compile, the modules that depend on it are skipped. Individual tests retain their configured skip conditions.
 
-Maven still waits for module dependencies. All six local worker containers share the CPU and
+Maven still builds a module only after the modules it depends on. All six local worker containers share the CPU and
 memory assigned to Rancher Desktop.
 
 The script builds the Maven distribution extension and prerequisites with tests skipped and uses a

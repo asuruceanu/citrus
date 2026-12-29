@@ -194,7 +194,7 @@ if [ "$mode" = -shards ]; then
         -Dmaven.test.failure.ignore=true \
         "-Dcitrus.test.distribution.coordinatorUrl=$coordinator_url" -Dcitrus.test.distribution.fallbackLocal=false \
         -Dcitrus.test.distribution.minRemoteDurationMs=2000 -Dcitrus.test.distribution.minRemoteColdUnits=0 \
-        -Dcitrus.test.distribution.connectTimeoutMs=15000 "$@"
+        -Dcitrus.test.distribution.connectTimeoutMs=15000 -Dcitrus.test.distribution.backgroundTests=true "$@"
     if [ -n "$shard_pool" ]; then
         set -- --launch-managed "$shard_pool" "$@"
     else
@@ -214,16 +214,17 @@ if [ -n "$session_name" ]; then
     set -- "$@" "-Dcitrus.test.distribution.projectName=$session_name"
 fi
 
-# Maven's fail-never mode visits downstream projects, but suppresses its failure exit code.
+# Background tests need --fail-at-end. Options given by the user come last, so that they override these defaults.
 # Preserve both the live console output and the reactor outcome.
 verify_log="$settings_dir/verify.log"
-{ maven "$settings_dir" --fail-never -Dstyle.color=never verify -Dmaven.source.skip=true -Dmaven.javadoc.skip=true \
+{ maven "$settings_dir" --fail-at-end -Dstyle.color=never verify -Dmaven.source.skip=true -Dmaven.javadoc.skip=true \
     -Dmaven.test.failure.ignore=true \
     -Dcitrus.test.distribution.enabled=true \
     "-Dcitrus.test.distribution.coordinatorUrl=$coordinator_url" \
     -Dcitrus.test.distribution.fallbackLocal=false \
     -Dcitrus.test.distribution.minRemoteDurationMs=0 \
-    -Dcitrus.test.distribution.minRemoteColdUnits=0 "$@" || echo failed > "$settings_dir/maven-failed"; } | tee "$verify_log"
+    -Dcitrus.test.distribution.minRemoteColdUnits=0 \
+    -Dcitrus.test.distribution.backgroundTests=true "$@" || echo failed > "$settings_dir/maven-failed"; } | tee "$verify_log"
 report_test_failures || exit 1
 if [ -f "$settings_dir/maven-failed" ] || grep -Fqx '[INFO] Build failures were ignored.' "$verify_log" ||
     grep -Fqx '[INFO] BUILD FAILURE' "$verify_log" || ! grep -Fqx '[INFO] BUILD SUCCESS' "$verify_log"; then
