@@ -100,6 +100,17 @@ import static org.citrusframework.distribution.worker.SuppliedRunner.execute;
 
 class ForkedPartitionRunnerTest {
 
+    @Test
+    void doesNotPassTheWorkersOwnSettingsToTests() {
+        var environment = new java.util.HashMap<>(Map.of("CITRUS_DIST_WORKER_POOL", "pool",
+                "CITRUS_DIST_WORKER_REGISTRATION_KEY", "key", "CITRUS_DIST_WORKER_MAX_SLOTS", "2",
+                "CITRUS_DIST_WORKER_OVERFLOW_DIR", "/worker/overflow-slot", "DOCKER_HOST", "tcp://docker:2375"));
+
+        ForkedPartitionRunner.removeWorkerSettings(environment);
+
+        assertThat(environment).containsOnlyKeys("DOCKER_HOST");
+    }
+
     @TempDir
     Path tempDir;
 
@@ -1636,8 +1647,10 @@ class ForkedPartitionRunnerTest {
             DistributionWorkerConfig config = workerConfig(tempDir.resolve("worker-cache"), coordinator.url());
             BlobCacheDirectory cache = new BlobCacheDirectory(config.cacheDir());
 
+            // Without this, SLF4J warns about its missing provider, and a slow child lives long enough to log that.
             PartitionExecutionResult result = execute(new ForkedPartitionRunner(config),
-                    assignment(cache, Map.of(), List.of(), List.of(), unit(SilentHaltFixture.class, "halts")),
+                    assignment(cache, Map.of("slf4j.internal.verbosity", "ERROR"), List.of(), List.of(),
+                            unit(SilentHaltFixture.class, "halts")),
                     new CancellationSignal(), e -> { });
 
             assertThat(result.success()).isFalse();

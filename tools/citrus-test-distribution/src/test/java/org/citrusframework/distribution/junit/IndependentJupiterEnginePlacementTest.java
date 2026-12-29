@@ -42,7 +42,11 @@ class IndependentJupiterEnginePlacementTest {
                 DistributionSettings.ENABLED_PROPERTY, "true",
                 DistributionSettings.ROLE_PROPERTY, "",
                 DistributionSettings.COORDINATOR_URL_PROPERTY, "http://127.0.0.1:0",
-                DistributionSettings.FALLBACK_LOCAL_PROPERTY, "false");
+                DistributionSettings.FALLBACK_LOCAL_PROPERTY, "false",
+                // Not the session of the build that runs this test.
+                DistributionSettings.SESSION_ID_PROPERTY, "",
+                // The build that runs this test can have client credentials, which plain HTTP refuses.
+                DistributionSettings.ALLOW_INSECURE_HTTP_PROPERTY, "true");
         var previous = new java.util.HashMap<String, String>();
         systemProperties.forEach((key, value) -> previous.put(key, System.setProperty(key, value)));
 

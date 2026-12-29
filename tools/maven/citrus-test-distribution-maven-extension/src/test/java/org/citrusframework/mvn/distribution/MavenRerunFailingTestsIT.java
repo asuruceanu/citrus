@@ -24,6 +24,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
+import org.citrusframework.distribution.annotations.LocalOnly;
 import org.citrusframework.distribution.config.DistributionSettings;
 import org.citrusframework.distribution.coordinator.AuthenticatedTestCluster;
 import org.citrusframework.distribution.coordinator.DistributionCoordinatorServer;
@@ -50,6 +51,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.tuple;
 
 /** Runs real Maven builds with {@code rerunFailingTestsCount} against a coordinator and a worker. */
+@LocalOnly(reason = "Runs the Maven installation of the build host")
 class MavenRerunFailingTestsIT {
 
     private static final String LOCAL_PLACEMENT = "-D" + DistributionSettings.MIN_REMOTE_COLD_UNITS_PROPERTY + "=100";

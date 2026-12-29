@@ -46,6 +46,8 @@ class DistributionPlacementFollowupTest {
         String oldFallback = System.getProperty(DistributionSettings.FALLBACK_LOCAL_PROPERTY);
         System.setProperty(DistributionSettings.COORDINATOR_URL_PROPERTY, "http://127.0.0.1:0");
         System.setProperty(DistributionSettings.FALLBACK_LOCAL_PROPERTY, "false");
+        // The build that runs this test can have client credentials, which plain HTTP refuses.
+        String oldInsecure = System.setProperty(DistributionSettings.ALLOW_INSECURE_HTTP_PROPERTY, "true");
 
         var launcher = new DistributedLauncher(LauncherFactory.create());
         var independent = LauncherDiscoveryRequestBuilder.request()
@@ -79,6 +81,7 @@ class DistributionPlacementFollowupTest {
         } finally {
             restore(DistributionSettings.COORDINATOR_URL_PROPERTY, oldCoordinator);
             restore(DistributionSettings.FALLBACK_LOCAL_PROPERTY, oldFallback);
+            restore(DistributionSettings.ALLOW_INSECURE_HTTP_PROPERTY, oldInsecure);
         }
     }
 

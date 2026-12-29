@@ -96,7 +96,8 @@ const state = {
   // Modals
   selectedPartition: null,
   waterfallExpanded: false,
-  showMavenBuildTime: true,
+  showIdleGaps: true,
+  showOtherShards: false,
   pages: {}, // current page per paginated table
   pageContexts: {}, // session and filters each table's current page belongs to
   selectedTestExecution: null,
@@ -1394,8 +1395,9 @@ function fitWorkerLaneLabel(label) {
   return characters.length <= 16 ? label : `${characters.slice(0, 15).join('')}…`;
 }
 
-// The session records worker activity, so Maven build time is inferred from idle time between modules.
-function mavenBuildGaps(partitions, endOf) {
+// Between two modules, no partition of the session may run on a worker: Maven then builds, runs tests on its own host
+// or waits for a free worker. The session does not record which.
+function idleWorkerGaps(partitions, endOf) {
   const started = partitions.filter(p => p.startedAt > 0).sort((a, b) => a.startedAt - b.startedAt);
   const gaps = [];
   let latest = null;
@@ -1418,7 +1420,7 @@ function toggleWaterfall() {
   document.querySelector('[data-focus-id="waterfall-toggle"]')?.focus();
 }
 
-function renderModuleLegend(modules, filters, hasWait) {
+function renderModuleLegend(modules, filters, hasWait, hasOtherShards) {
   function select(module) {
     filters.module = filters.module === module ? '' : module;
     renderApp();
@@ -1451,6 +1453,7 @@ function renderModuleLegend(modules, filters, hasWait) {
       </div>
       <div class="waterfall-legend">
         ${hasWait ? html`<span class="legend-item"><span class="legend-swatch" style="background:#fbbf24"></span>Waiting for first assignment</span>` : null}
+        ${hasOtherShards ? html`<span class="legend-item"><span class="legend-swatch waterfall-other-shard-swatch"></span>Busy with another group</span>` : null}
         <span class="legend-item legend-outline"><span class="legend-swatch legend-swatch-outline" style="border-color:#ef4444"></span> Failed</span>
         <span class="legend-item legend-outline"><span class="legend-swatch legend-swatch-outline" style="border-color:#3b82f6;border-style:dashed"></span> Running</span>
         <span class="legend-item legend-outline"><span class="legend-swatch legend-swatch-outline" style="border-color:#f59e0b;border-style:dashed"></span> Lost / Requeued</span>
@@ -1478,6 +1481,16 @@ function renderWaterfallSvg(session, partitions, modules, selectedModule, timing
     lanes.get(laneKey).push(p);
   }
 
+  // The other shards of the build use the same workers, which explains slots and gaps that this session leaves empty.
+  const spanEnd = minStart + totalSpan;
+  for (const p of state.showOtherShards ? state.sessionDetail?.otherShardPartitions || [] : []) {
+    const lane = lanes.get(JSON.stringify([p.workerId, p.workerOrigin || null]));
+    const running = p.state === 'RUNNING' || p.state === 'ASSIGNED';
+    const from = Math.max(p.startedAt, minStart);
+    const to = Math.min(p.finishedAt || (running ? spanEnd : 0), spanEnd);
+    if (lane && to > from) lane.push({ ...p, startedAt: from, finishedAt: to, otherShard: true });
+  }
+
   const laneEntries = [];
   for (const parts of lanes.values()) {
     const {workerId, workerOrigin} = parts[0];
@@ -1485,11 +1498,13 @@ function renderWaterfallSvg(session, partitions, modules, selectedModule, timing
       laneEntries.push({ workerId, parts });
       continue;
     }
-    // Session history records the worker and interval, but no physical slot identifier.
+    // Attempts from before the slot was recorded have none, so theirs is inferred from overlapping intervals.
+    const recorded = parts.every(part => part.workerSlot);
     const tracks = [];
-    for (const part of parts.sort((a, b) => startOf(a) - startOf(b)
+    for (const part of parts.sort((a, b) => (recorded ? a.workerSlot - b.workerSlot : 0) || startOf(a) - startOf(b)
         || a.partitionId.localeCompare(b.partitionId) || a.attempt - b.attempt)) {
-      const track = tracks.find(items => endOf(items[items.length - 1]) <= startOf(part));
+      const track = tracks.find(items => endOf(items[items.length - 1]) <= startOf(part)
+        && (!recorded || items[0].workerSlot === part.workerSlot));
       if (track) track.push(part);
       else tracks.push([part]);
     }
@@ -1504,14 +1519,19 @@ function renderWaterfallSvg(session, partitions, modules, selectedModule, timing
     }
     if (preparations.size) laneEntries.push({ workerId, workerOrigin, parts: [], preparations: [...preparations.values()] });
     const liveWorker = session.status === 'RUNNING' && state.workers.find(worker => worker.workerId === workerId);
-    const labelSlots = tracks.length > 1 || liveWorker?.connectedSlots > 1;
-    tracks.forEach((parts, index) => laneEntries.push({ workerId, workerOrigin, parts, slot: labelSlots ? index + 1 : null }));
+    const labelSlots = recorded || tracks.length > 1 || liveWorker?.connectedSlots > 1;
+    tracks.forEach((parts, index) => laneEntries.push({ workerId, workerOrigin, parts, inferred: !recorded,
+      slot: recorded ? parts[0].workerSlot : labelSlots ? index + 1 : null }));
   }
   const notes = [];
   if (!partitions.length) notes.push(selectedModule ? 'No partitions recorded for this module.' : 'No partitions recorded for this session yet.');
   else if (partitions.some(p => !timed(p))) notes.push('Partitions without a recorded interval appear in the breakdown below.');
   if (laneEntries.some(lane => lane.slot)) {
-    notes.push('Slot lanes are inferred from partition times. Bars aligned vertically on the same worker show concurrent work.');
+    notes.push((laneEntries.some(lane => lane.slot && lane.inferred) ? 'Slot lanes are inferred from partition times. ' : '')
+      + 'Bars above each other on the same worker ran at the same time.');
+  }
+  if (laneEntries.some(lane => lane.parts.some(p => p.otherShard))) {
+    notes.push('Grey means the worker was busy with another group of this build. Click a grey bar to open that group.');
   }
   if (laneEntries.some(lane => lane.preparations)) {
     notes.push('The Inputs lane shows shared preparation. An amber underline marks each partition’s wait for those inputs.');
@@ -1520,8 +1540,8 @@ function renderWaterfallSvg(session, partitions, modules, selectedModule, timing
   const chartWidth = 760;
   const svgWidth = labelWidth + chartWidth + 30;
   const rowHeight = 46;
-  const buildGaps = state.showMavenBuildTime ? mavenBuildGaps(partitions.filter(timed), endOf) : [];
-  const phaseY = buildGaps.length > 0 ? 60 : 34;
+  const idleGaps = state.showIdleGaps ? idleWorkerGaps(partitions.filter(timed), endOf) : [];
+  const phaseY = idleGaps.length > 0 ? 60 : 34;
   const headerHeight = phaseY + 25;
   const svgHeight = headerHeight + laneEntries.length * rowHeight + 16;
   const timeToX = time => labelWidth + ((time - minStart) / (totalSpan || 1)) * chartWidth;
@@ -1577,10 +1597,10 @@ function renderWaterfallSvg(session, partitions, modules, selectedModule, timing
             `;
           })}
 
-          ${buildGaps.length > 0 ? html`
-            <text class="waterfall-gap-heading" x="14" y="45">Maven build time (estimated)</text>
+          ${idleGaps.length > 0 ? html`
+            <text class="waterfall-gap-heading" x="14" y="45">No worker job in this session</text>
           ` : null}
-          ${buildGaps.map(gap => {
+          ${idleGaps.map(gap => {
             const x = timeToX(gap.start);
             const endX = timeToX(gap.end);
             const width = endX - x;
@@ -1592,9 +1612,9 @@ function renderWaterfallSvg(session, partitions, modules, selectedModule, timing
             if (showLabel) {
               lastGapLabelEnd = labelX + chipWidth + 6;
             }
-            const tooltip = `Maven build time (estimated) · ${gap.from} → ${gap.to} · ${duration}`;
+            const tooltip = `No worker job in this session · ${gap.from} → ${gap.to} · ${duration}`;
             return html`
-              <g class="waterfall-build-gap" role="img" aria-label=${tooltip}>
+              <g class="waterfall-idle-gap" role="img" aria-label=${tooltip}>
                 <title>${tooltip}</title>
                 <rect class="waterfall-gap-band" x=${x} y="52" width=${width} height=${svgHeight - 60} />
                 <path class="waterfall-gap-edges" d=${`M ${x} ${svgHeight - 8} V 52 H ${endX} V ${svgHeight - 8}`} />
@@ -1632,7 +1652,21 @@ function renderWaterfallSvg(session, partitions, modules, selectedModule, timing
                     <text x=${timeToX(prep.readyAt) + 6} y=${y + 26} font-size="11" fill="currentColor">${duration}</text>
                   </g>`;
                 })}
-                ${laneParts.map(p => {
+                ${laneParts.filter(p => p.otherShard).map(p => {
+                  const x = timeToX(p.startedAt);
+                  const width = timeToX(p.finishedAt) - x;
+                  const shownLabel = fitBarLabel(`Busy: ${p.projectName}`, width);
+                  const tooltip = `Busy with another group: ${p.projectName} · ${p.moduleName || 'default'}\n${laneLabel} · ${p.state}`;
+                  return html`
+                    <g class="waterfall-bar waterfall-other-shard" role="img" aria-label=${tooltip}
+                        onClick=${() => loadSessionDetail(p.sessionId)}>
+                      <title>${tooltip}</title>
+                      <rect x=${x} y=${y + 8} width=${width} height=${rowHeight - 16} rx="6" />
+                      ${shownLabel ? html`<text x=${x + 8} y=${y + 26} font-size="11" pointer-events="none">${shownLabel}</text>` : null}
+                    </g>
+                  `;
+                })}
+                ${laneParts.filter(p => !p.otherShard).map(p => {
                   const pStart = startOf(p);
                   const pEnd = endOf(p);
                   const x = timeToX(pStart);
@@ -1916,6 +1950,8 @@ function renderSessionDetail() {
   }
   const selectedModule = partitionFilters.module;
   const modules = state.detailTab === 'waterfall' ? moduleOrder(session, partitions) : [];
+  const hasOtherShards = (state.sessionDetail?.otherShardPartitions || [])
+    .some(other => partitions.some(p => p.workerId === other.workerId));
   const waterfallPartitions = selectedModule
     ? partitions.filter(p => (p.moduleName || 'default') === selectedModule)
     : partitions;
@@ -2077,15 +2113,23 @@ function renderSessionDetail() {
                 <span>Time to first assignment <strong>${displayTime(timing.wait, timing.waiting)}</strong></span>
                 <span>Partition execution time <strong>${displayTime(timing.execution, timing.running)}</strong></span>
               </div>
-              ${renderModuleLegend(modules, partitionFilters, timing.wait !== null)}
-              <label class="waterfall-build-toggle">
-                <input type="checkbox" data-focus-id="waterfall-build-time" checked=${state.showMavenBuildTime}
+              ${renderModuleLegend(modules, partitionFilters, timing.wait !== null, hasOtherShards && state.showOtherShards)}
+              <label class="waterfall-toggle">
+                <input type="checkbox" data-focus-id="waterfall-idle-gaps" checked=${state.showIdleGaps}
                     onChange=${event => {
-                      state.showMavenBuildTime = event.target.checked;
+                      state.showIdleGaps = event.target.checked;
                       renderApp();
                     }} />
-                Show Maven build time (estimated)
+                Show when this session has no worker job
               </label>
+              ${hasOtherShards ? html`<label class="waterfall-toggle">
+                <input type="checkbox" data-focus-id="waterfall-other-shards" checked=${state.showOtherShards}
+                    onChange=${event => {
+                      state.showOtherShards = event.target.checked;
+                      renderApp();
+                    }} />
+                Show when workers were busy with other groups
+              </label>` : null}
               ${timing.opened > 0 ? renderWaterfallSvg(session, waterfallPartitions, modules, selectedModule, timing) : html`<p>Session opening time unavailable.</p>`}
             </div>
           </div>

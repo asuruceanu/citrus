@@ -78,13 +78,13 @@ the coordinator's status. The `/api/v1/workers` endpoint lists registered worker
 
 ## Workers
 
-Compose registers the four replicas in the **Local Docker** worker pool. A one-time service
+Compose registers the six replicas in the **Local Docker** worker pool. A one-time service
 runs before the workers start and reuses the pool and its active registration key on later
 starts. The key is stored in the project’s `pool-registration` volume, mounted read-only by
 the workers. The Overview summarizes pool capacity, and Workers lists each replica and its slots.
 
-Each worker connects to `https://coordinator:8765` on the Compose network with one execution slot by default.
-In **Worker pools → Manage**, choose **Execution slots per worker → 1** or **2** to set the count for workers in that pool. Drain and restart existing workers to apply it. Choose **Use worker setting** (the default) to use the environment instead, for example `CITRUS_DIST_WORKER_MAX_SLOTS=2 ./start.sh`.
+Each worker connects to `https://coordinator:8765` on the Compose network with two execution slots by default.
+In **Worker pools → Manage**, choose **Execution slots per worker → 1** or **2** to set the count for workers in that pool. Drain and restart existing workers to apply it. Choose **Use worker setting** (the default) to use the environment instead, which `start.sh` sets to two slots. For one slot, run `CITRUS_DIST_WORKER_MAX_SLOTS=1 ./start.sh`.
 The coordinator assigns queued partitions to eligible idle workers first. Once those workers are busy,
 a worker with a standby slot can run a second partition in an independent JVM. Both slots use the same worker ID.
 The standby JVM uses its own cache and working directory under `/var/lib/citrus/overflow-slot`.
@@ -100,7 +100,7 @@ copies and starts its own test JVM. A different input set, such as the Failsafe 
 JARs still use the slot's cache. The waterfall shows one **Inputs** lane per worker and measures each partition's
 wait for shared inputs. **Other startup** estimates the remaining time before its first test.
 
-Compose uses the replica number as the registered ID (`worker-1` through `worker-4` by default). A replacement worker registers under the same ID and starts with a fresh cache. Use `CITRUS_DIST_WORKERS` to resize the pool and
+Compose uses the replica number as the registered ID (`worker-1` through `worker-6` by default). A replacement worker registers under the same ID and starts with a fresh cache. Use `CITRUS_DIST_WORKERS` to resize the pool and
 `CITRUS_DIST_WORKER_EXTRA_CAPABILITIES` to advertise more tags required by your tests. Every worker always keeps `docker=true`, even if an extra tag sets `docker` to another value. A new `Local Docker` pool declares only `docker=true`; a pool that already has capabilities keeps them.
 
 ### Add a worker during a run
@@ -184,6 +184,21 @@ Use `-all` to run `verify` across the reactor.
 ./tools/citrus-test-distribution/docker/run-tests.sh -all
 ```
 
+Use `-shards` to test all modules in groups that run at the same time, one Maven build per group. The tests go to
+the workers that are connected to the coordinator.
+
+```sh
+./tools/citrus-test-distribution/docker/run-tests.sh -shards
+```
+
+The script first installs every module once without tests. The groups then reuse those files and
+the downloads in your `~/.m2/repository`. Test classes that usually take less than 2 seconds run on your machine, and the
+workers run the longer ones. A class without earlier runs goes to a worker. To send everything to the workers, add
+`-- -Dcitrus.test.distribution.minRemoteDurationMs=0`. The groups are the CI shards, such as core, endpoints and tools. Each group is one session in the dashboard, and all
+of them appear under one run group. The Maven builds run on your machine, so this needs more memory and processors there
+than `-all`. To run the groups on the workers of an on-demand pool instead, add the pool ID: `-shards <pool-id>`.
+`-shards` does not accept `-name`, because each session is named after its group.
+
 To pass Maven options through to the distributed invocation, place them after `--`. For example:
 
 ```bash
@@ -207,7 +222,7 @@ MAVEN_CONFIG='-T 2' ./tools/citrus-test-distribution/docker/run-tests.sh -all
 
 Verification attempts downstream modules after a test failure, and a failing unit test no longer skips its module's integration tests (`-Dmaven.test.failure.ignore=true`). The script exits with a failure, listing the test reports, if any test report written during the run shows a failure or error, or if Maven reports a failed build. A missing prerequisite can still prevent a module from building. Individual tests retain their configured skip conditions.
 
-Maven still waits for module dependencies. All four local worker containers share the CPU and
+Maven still waits for module dependencies. All six local worker containers share the CPU and
 memory assigned to Rancher Desktop.
 
 The script builds the Maven distribution extension and prerequisites with tests skipped and uses a
@@ -246,8 +261,8 @@ stop, and cleanup when you select a project name.
 | `CITRUS_DIST_HOST_PORT` | `8765` | Changes the port on the host loopback address. Workers still use the coordinator's internal port. |
 | `CITRUS_DIST_WORKER_HANDSHAKE_TIMEOUT_MS` | `90000` | Time allowed for a forked test JVM to connect to its worker during startup. |
 | `CITRUS_DIST_WORKER_JAVA_OPTS` | Empty | JVM options for the worker JVM, for example `-Xmx2g`. Split on whitespace; quoting is not supported. Applies to both slot JVMs. Only the primary receives command-line JDWP options. Forked test JVMs have separate options. |
-| `CITRUS_DIST_WORKER_MAX_SLOTS` | `1` | Fallback for independently managed pools using **Use worker setting**. Set to `2` to allow a second concurrent partition. |
-| `CITRUS_DIST_WORKERS` | `4` | Sets the number of worker replicas. |
+| `CITRUS_DIST_WORKER_MAX_SLOTS` | `2` | Fallback for independently managed pools using **Use worker setting**. Set to `1` to run one partition at a time on each worker. |
+| `CITRUS_DIST_WORKERS` | `6` | Sets the number of worker replicas. |
 | `CITRUS_DIST_WORKER_DRAIN_TIMEOUT` | `10m` | How long a worker waits for its running batch after `SIGTERM` or a drain. Same duration format as `stop_grace_period` (`90s`, `1.5m`, `1h30m`). Use at least 2 minutes. Also the container stop grace period. |
 | `CITRUS_DIST_JDBC_PASSWORD` | `citrus` | Sets the initial PostgreSQL password and the coordinator's JDBC password. Configure it before creating the database volume. To change it later, update the PostgreSQL role as well. |
 | `CITRUS_DIST_AUDIT_RETENTION_DAYS` | 90 | Days to retain authentication and administration audit events. |
@@ -314,7 +329,8 @@ describes using the images with deployment tooling and connecting a worker to an
 | `-Dcitrus.test.distribution.enabled=true` | Enables distribution for the Maven build. The runner sets it to `false` during its prerequisite build. |
 | `-Dcitrus.test.distribution.coordinatorUrl=https://127.0.0.1:8765` | Targets the coordinator. Use the published port from `start.sh` if you changed it. |
 | `-Dcitrus.test.distribution.fallbackLocal=false` | Disables local fallback. `run-tests.sh` sets this automatically. |
-| `-Dcitrus.test.distribution.minRemoteDurationMs=0` | Disables duration-based local execution. `run-tests.sh` sets this automatically. |
+| `-Dcitrus.test.distribution.minRemoteDurationMs=0` | Disables duration-based local execution. `run-tests.sh` sets this for `-all` and `-module`. With `-shards` it sets `2000`: a test class that usually took less than 2 seconds in earlier runs stays on your machine. |
+| `-Dcitrus.test.distribution.connectTimeoutMs=15000` | Waits up to 15 seconds for an answer from a busy coordinator. The default is 3 seconds. `run-tests.sh -shards` sets this automatically. |
 | `-Dcitrus.test.distribution.minRemoteColdUnits=0` | Disables the local shortcut based on the number of work units when duration history is missing. `run-tests.sh` sets this automatically. |
 | `-Dcitrus.test.distribution.partitionPolicy=LPT` | Selects the adaptive default, which uses one or several duration-balanced partitions. LPT keeps phases with declared workspace outputs in one partition. |
 | `-Dcitrus.test.distribution.maxPartitionSize=1` | With LPT, places at most one work unit in a partition. Leave the size unset for adaptive sizing under LPT. |
@@ -330,10 +346,12 @@ The Dockerfile uses these flags while building the images.
 | `-DincludeScope=runtime` | In the `playwright-cli` stage, copies Playwright and its runtime dependencies. |
 | `-DoutputDirectory=/opt/playwright-cli` | Places them where the worker stage runs the Playwright CLI to install Chromium. They are not copied into the image. |
 
-The runner uses `-Dmaven.repo.local=<directory>` for its checkout-local repository. Its test run does not
+The runner uses `-Dmaven.repo.local=<directory>` for its checkout-local repository. With `-all` and `-module`, its test run does not
 fall back to the host Maven cache, because the build loads the Mockito agent from that repository, so the
 first run downloads the test dependencies into it. Installing the extension's prerequisites still uses
-`-Dmaven.repo.local.tail=<directory>` to reuse dependencies from the host Maven cache. The runner uses
+`-Dmaven.repo.local.tail=<directory>` to reuse dependencies from the host Maven cache. With `-shards` the test run
+uses it too, after the script has copied the Mockito agent into the checkout-local repository, and
+`-Dmaven.compiler.useIncrementalCompilation=false` keeps the groups from compiling the installed modules again. The runner uses
 `-Dexpression=project.version`, `-DforceStdout`, and `-Dstyle.color=never` when reading the checkout's
 Maven version for the temporary extension descriptor.
 

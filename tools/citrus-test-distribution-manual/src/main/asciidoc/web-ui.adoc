@@ -63,7 +63,7 @@ A session page (`#session/<sessionId>/<tab>`) shows five counts: *Passed Tests*,
 
 === Session Waterfall
 
-Open *Waterfall & Partitions* within a session. The axis starts at session opening. The amber band shows the time from first work submission to first partition assignment. Partition execution spans the first assignment through the last finish across workers. Module filters retain the session-wide axis. Live intervals update while the session runs. A dash marks unavailable timing, and partitions without recorded intervals remain accessible in the breakdown. Read a worker lane from left to right to see when a partition ran. Select a module to isolate its work, or use *Show Maven build time (estimated)* to see time between modules. Below the chart, search the partition table by module, worker or work unit.
+Open *Waterfall & Partitions* within a session. The axis starts at session opening. The amber band shows the time from first work submission to first partition assignment. Partition execution spans the first assignment through the last finish across workers. Module filters retain the session-wide axis. Live intervals update while the session runs. A dash marks unavailable timing, and partitions without recorded intervals remain accessible in the breakdown. Read a worker lane from left to right to see when a partition ran. Select a module to isolate its work, or use *Show when this session has no worker job* to see the time between modules. Below the chart, search the partition table by module, worker or work unit.
 
 .The module legend and worker timeline show how work was distributed over time.
 [.ctd-guide-shot]
@@ -73,11 +73,14 @@ Bars are coloured by Maven module. When a worker disconnects or stalls during a 
 
 Reading gaps in the chart:
 
-* With *Show Maven build time (estimated)*, a shaded band marks time between two remote modules in which Maven built
-  or ran tests locally. It can also include time a submission waited for a worker. A blank gap between two partitions
-  of the same module is not labelled.
-* The chart shows one session only. In a run group, a gap often means the workers were busy with partitions of
-  another shard; open that shard's session to see them.
+* With *Show when this session has no worker job*, a shaded band marks the time between two remote modules in which no worker
+  ran a partition of this session. Maven was then building, running tests on its own host or waiting for a free worker.
+  A blank gap between two partitions of the same module is not labelled.
+* Each worker lane shows the execution slot that ran its partitions. For attempts recorded before slots were stored, the
+  chart infers the slots from partitions that overlap, and a note above it says so.
+* In a run group, select *Show when workers were busy with other groups* to add grey bars. A grey bar such as
+  *Busy: core* means that the worker ran a partition of another shard, here `core`.
+  Point at the bar to see its module, or click it to open that shard. Workers that ran nothing for this session have no lane.
 * Amber markers on a lane show *Shared input preparation*: the worker preparing compiled classes and resources for
   one or more partitions.
 * The speedup badge on a session is the *Estimated test speedup*: the total test time divided by the elapsed time. A

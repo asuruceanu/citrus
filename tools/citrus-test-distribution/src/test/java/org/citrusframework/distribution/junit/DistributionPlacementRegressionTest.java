@@ -33,8 +33,10 @@ class DistributionPlacementRegressionTest {
 
     @Test
     void localExecutionAlsoCoversAnExistingExecutorThread() throws Exception {
+        // The test itself can be part of a local execution, when the build keeps it on the Maven host.
+        boolean outer = DistributionLauncherInterceptor.isExecutingLocally();
         try (var executor = Executors.newSingleThreadExecutor()) {
-            assertThat(executor.submit(DistributionLauncherInterceptor::isExecutingLocally).get()).isFalse();
+            assertThat(executor.submit(DistributionLauncherInterceptor::isExecutingLocally).get()).isEqualTo(outer);
 
             DistributionLauncherInterceptor.runLocally(() -> {
                 try {
@@ -47,7 +49,7 @@ class DistributionPlacementRegressionTest {
                 }
             });
 
-            assertThat(executor.submit(DistributionLauncherInterceptor::isExecutingLocally).get()).isFalse();
+            assertThat(executor.submit(DistributionLauncherInterceptor::isExecutingLocally).get()).isEqualTo(outer);
         }
     }
 

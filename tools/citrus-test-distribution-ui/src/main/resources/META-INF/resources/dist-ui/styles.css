@@ -1005,7 +1005,11 @@ tbody tr.clickable-row:hover {
   pointer-events: none;
 }
 
-.waterfall-build-gap:hover .waterfall-gap-band {
+.waterfall-other-shard rect { fill: #94a3b8; fill-opacity: 0.35; }
+.waterfall-other-shard-swatch { background: rgb(148 163 184 / 0.35); }
+.waterfall-other-shard text { fill: currentColor; }
+
+.waterfall-idle-gap:hover .waterfall-gap-band {
   fill-opacity: 0.14;
 }
 
@@ -2160,16 +2164,16 @@ tbody + .shard-group > tr:first-child > td,
 .shard-status-list { display: flex; flex-wrap: wrap; gap: 0.35rem; }
 .shard-child { margin-inline-start: 0.55rem; padding-inline-start: 0.75rem; border-inline-start: 2px solid var(--border-strong); }
 
-.waterfall-build-toggle {
+.waterfall-toggle {
   display: inline-flex;
   align-items: center;
   gap: 0.45rem;
-  margin-bottom: 0.75rem;
+  margin: 0 1.5rem 0.75rem 0;
   color: var(--text-secondary);
   font-size: 0.85rem;
   cursor: pointer;
 }
-.waterfall-build-toggle input { margin: 0; accent-color: var(--blue); }
+.waterfall-toggle input { margin: 0; accent-color: var(--blue); }
 
 /* Account and administration screens use the dashboard palette and controls. */
 a.brand { color: var(--nav-text); text-decoration: none; }

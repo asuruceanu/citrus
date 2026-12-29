@@ -39,8 +39,20 @@ public record PartitionRecord(
         String errorMessage,
         InputPreparation inputPreparation,
         String workerOrigin,
-        PartitionTiming timing
+        PartitionTiming timing,
+        Integer workerSlot
 ) {
+
+    public PartitionRecord(String partitionId, String sessionId, String workerId, PartitionState state, int attempt,
+                           long estimatedDurationMs, long startedAt, long finishedAt,
+                           Map<String, String> requiredCapabilities, List<WorkUnitSpec> workUnits, String moduleName,
+                           boolean forkWorkspace, String workingDirectory, List<String> inputPaths,
+                           List<String> outputPaths, List<String> producedOutputs, String errorMessage,
+                           InputPreparation inputPreparation, String workerOrigin, PartitionTiming timing) {
+        this(partitionId, sessionId, workerId, state, attempt, estimatedDurationMs, startedAt, finishedAt,
+                requiredCapabilities, workUnits, moduleName, forkWorkspace, workingDirectory, inputPaths, outputPaths,
+                producedOutputs, errorMessage, inputPreparation, workerOrigin, timing, null);
+    }
 
     public PartitionRecord(String partitionId, String sessionId, String workerId, PartitionState state, int attempt,
                            long estimatedDurationMs, long startedAt, long finishedAt,

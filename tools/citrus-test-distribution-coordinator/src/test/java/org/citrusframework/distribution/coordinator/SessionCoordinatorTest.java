@@ -1988,6 +1988,52 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void recordsTheSlotThatRanEachPartition() {
+        var first = register("first", "worker", Map.of());
+        var second = new Worker("second");
+        coordinator.registerWorker("second", new WorkerRegisterPayload("worker", "host", null, null, null,
+                Map.of(), null, true), second.received::add);
+        String sessionId = newSession(0);
+        submit(sessionId, "a", List.of(), List.of(), false, unit("a.A"));
+        submit(sessionId, "b", List.of(), List.of(), false, unit("b.B"));
+
+        assertThat(store.listPartitions(sessionId)).extracting(PartitionRecord::partitionId, PartitionRecord::workerSlot)
+                .containsExactlyInAnyOrder(tuple(first.lastAssignment().partitionId(), 1),
+                        tuple(second.lastAssignment().partitionId(), 2));
+
+        second.complete(second.lastAssignment(), 1, List.of());
+        assertThat(store.listPartitions(sessionId)).filteredOn(p -> p.state() == PartitionState.COMPLETED)
+                .singleElement().extracting(PartitionRecord::workerSlot).isEqualTo(2);
+    }
+
+    @Test
+    void sessionDetailListsThePartitionsOfTheOtherShardsOfItsBuild() {
+        register("conn", "worker", Map.of());
+        String own = shard("core", "build-1");
+        String sibling = shard("camel", "build-1");
+        String unrelated = shard("core", "build-2");
+        submit(sibling, "sibling", List.of(), List.of(), false, unit("a.A"));
+        submit(own, "own", List.of(), List.of(), false, unit("b.B"));
+
+        assertThat(coordinator.getSessionDetail(own).orElseThrow().otherShardPartitions()).singleElement().satisfies(other -> {
+            assertThat(other.sessionId()).isEqualTo(sibling);
+            assertThat(other.projectName()).isEqualTo("camel");
+            assertThat(other.workerId()).isEqualTo("worker");
+            assertThat(other.workerSlot()).isEqualTo(1);
+            assertThat(other.startedAt()).isPositive();
+        });
+        // The own partition still waits for the worker, so it occupies no slot.
+        assertThat(coordinator.getSessionDetail(sibling).orElseThrow().otherShardPartitions()).isEmpty();
+        assertThat(coordinator.getSessionDetail(unrelated).orElseThrow().otherShardPartitions()).isEmpty();
+        assertThat(coordinator.getSessionDetail(newSession(0)).orElseThrow().otherShardPartitions()).isEmpty();
+    }
+
+    private String shard(String name, String runGroup) {
+        return coordinator.createSession(new CreateSessionRequest(name, "main", "abc", List.of(), 0, 0, List.of(), null, runGroup))
+                .sessionId();
+    }
+
+    @Test
     void shouldPreferAnotherWorkerForRetry() {
         String sessionId = newSession(2);
         Worker original = register("conn-a1", "worker-a", Map.of());
@@ -4209,6 +4255,22 @@ class SessionCoordinatorTest {
         replacement.send(WorkerWsMessage.TEST_EVENTS, passedBatch(retry, expired, "expired"));
         assertThat(store.hasDelivery(expired)).isFalse();
         assertThat(ledger.requestRelease("r", fixtureClock.get())).isTrue();
+    }
+
+    @Test
+    void aBuildThatSelectsAnIndependentPoolIsToldToLeaveThePoolOut() throws Exception {
+        configureShardPools(1);
+        store.insertAgentPool(new AgentPoolRecord("local", "Local Docker", Map.of(), 1, 1, 1), null, null);
+        startShardCoordinator();
+
+        assertThatThrownBy(() -> shard("core", "group", "local", "launcher", null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Worker pool Local Docker (local) is not an on-demand pool."
+                        + " Start the build without a pool ID to use its connected workers.");
+        for (String[] refused : new String[][]{{"unknown", "launcher"}, {"second", "other"}}) {
+            assertThatThrownBy(() -> shard("core", "group", refused[0], refused[1], null))
+                    .isInstanceOf(org.citrusframework.distribution.store.JdbcBrowserSessionStore.Forbidden.class);
+        }
     }
 
     private String shard(String name, String group, String pool, String principal, String secret) {

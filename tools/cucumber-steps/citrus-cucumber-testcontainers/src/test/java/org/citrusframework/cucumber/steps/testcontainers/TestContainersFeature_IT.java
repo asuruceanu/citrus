@@ -16,6 +16,7 @@
 
 package org.citrusframework.cucumber.steps.testcontainers;
 
+import org.citrusframework.distribution.annotations.LocalOnly;
 import org.junit.platform.suite.api.ConfigurationParameter;
 import org.junit.platform.suite.api.IncludeEngines;
 import org.junit.platform.suite.api.SelectPackages;
@@ -24,6 +25,7 @@ import org.junit.platform.suite.api.Suite;
 import static io.cucumber.junit.platform.engine.Constants.GLUE_PROPERTY_NAME;
 import static io.cucumber.junit.platform.engine.Constants.PLUGIN_PROPERTY_NAME;
 
+@LocalOnly(reason = "Reaches the containers on localhost")
 @Suite
 @IncludeEngines("cucumber")
 @SelectPackages("org.citrusframework.cucumber.steps.testcontainers")

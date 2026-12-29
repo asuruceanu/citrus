@@ -23,6 +23,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 
+import org.citrusframework.distribution.annotations.LocalOnly;
 import org.citrusframework.lint.catalog.CatalogBundle;
 import org.citrusframework.lint.catalog.CatalogLoader;
 import org.citrusframework.lint.model.ActionNode;
@@ -45,6 +46,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+@LocalOnly(reason = "Reads test resources of other modules")
 class SchemaChecksTest {
     private static CatalogBundle assets;
     private final List<Diagnostic> issues = new ArrayList<>();

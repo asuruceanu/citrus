@@ -68,6 +68,7 @@ import org.citrusframework.distribution.model.PartitionRecord;
 import org.citrusframework.distribution.model.PartitionState;
 import org.citrusframework.distribution.model.RegistrationKeyRecord;
 import org.citrusframework.distribution.model.SessionStatus;
+import org.citrusframework.distribution.model.ShardPartition;
 import org.citrusframework.distribution.model.SessionSummary;
 import org.citrusframework.distribution.model.SubmitWorkRequest;
 import org.citrusframework.distribution.model.SubmitWorkResponse;
@@ -224,7 +225,8 @@ public class JdbcDistributionStore implements DistributionStore {
                         col("working_directory", "VARCHAR(1024)"), col("inputs_json", longText),
                         col("outputs_json", longText), col("produced_outputs_json", longText),
                         col("error_message", "VARCHAR(4096)"), col("input_preparation_json", longText),
-                        UpsertStatement.Column.keepIfNull("worker_origin", "VARCHAR(128)"), col("timing_json", longText)));
+                        UpsertStatement.Column.keepIfNull("worker_origin", "VARCHAR(128)"), col("timing_json", longText),
+                        UpsertStatement.Column.keepIfNull("worker_slot", "INT")));
         this.upsertWorkSubmissionSql = UpsertStatement.sql(dialect, "dist_work_submissions",
                 List.of(col("session_id", "VARCHAR(64)"), col("submission_id", "VARCHAR(128)")),
                 List.of(col("response_json", longText), col("recorded_at", "BIGINT")));
@@ -1475,6 +1477,7 @@ public class JdbcDistributionStore implements DistributionStore {
             ps.setString(18, preparation);
             ps.setString(19, p.workerOrigin());
             ps.setString(20, p.timing() == null ? null : DistributionJson.toJson(p.timing()));
+            ps.setObject(21, p.workerSlot(), Types.INTEGER);
             ps.executeUpdate();
         }
     }
@@ -1601,7 +1604,7 @@ public class JdbcDistributionStore implements DistributionStore {
     public List<PartitionRecord> listPartitions(String sessionId) {
         String sql = "SELECT partition_id, session_id, worker_id, state, attempt, estimated_duration_ms, " +
                 "started_at, finished_at, required_caps_json, work_units_json, module_name, fork_workspace, " +
-                "working_directory, inputs_json, outputs_json, produced_outputs_json, error_message, input_preparation_json, worker_origin, timing_json " +
+                "working_directory, inputs_json, outputs_json, produced_outputs_json, error_message, input_preparation_json, worker_origin, timing_json, worker_slot " +
                 "FROM dist_partitions WHERE session_id=? " +
                 "ORDER BY CASE WHEN started_at > 0 THEN 0 ELSE 1 END ASC, started_at ASC, partition_id ASC, attempt ASC";
         List<PartitionRecord> partitions = new ArrayList<>();
@@ -1636,13 +1639,42 @@ public class JdbcDistributionStore implements DistributionStore {
                             rs.getString("input_preparation_json") == null ? null : DistributionJson.fromJson(
                                     rs.getString("input_preparation_json"), InputPreparation.class), rs.getString("worker_origin"),
                             rs.getString("timing_json") == null ? null : DistributionJson.fromJson(
-                                    rs.getString("timing_json"), PartitionTiming.class)
+                                    rs.getString("timing_json"), PartitionTiming.class),
+                            rs.getObject("worker_slot", Integer.class)
                     ));
                 }
             }
             return partitions;
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to list partitions for " + sessionId, e);
+        }
+    }
+
+    @Override
+    public List<ShardPartition> listOtherShardPartitions(String runGroup, String sessionId) {
+        String sql = """
+                SELECT s.session_id, s.project_name, p.module_name, p.partition_id, p.attempt, p.worker_id, p.worker_origin,
+                       p.worker_slot, p.state, p.started_at, p.finished_at
+                FROM dist_sessions s JOIN dist_partitions p ON p.session_id = s.session_id
+                WHERE s.run_group = ? AND s.session_id <> ? AND p.worker_id IS NOT NULL AND p.started_at > 0
+                ORDER BY p.started_at, p.partition_id, p.attempt
+                """;
+        List<ShardPartition> partitions = new ArrayList<>();
+        try (Connection conn = connection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, runGroup);
+            ps.setString(2, sessionId);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    partitions.add(new ShardPartition(rs.getString("session_id"), rs.getString("project_name"),
+                            rs.getString("module_name"), rs.getString("partition_id"), rs.getInt("attempt"),
+                            rs.getString("worker_id"), rs.getString("worker_origin"),
+                            rs.getObject("worker_slot", Integer.class), PartitionState.valueOf(rs.getString("state")),
+                            rs.getLong("started_at"), rs.getLong("finished_at")));
+                }
+            }
+            return partitions;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to list the partitions of the other shards of " + sessionId, e);
         }
     }
 

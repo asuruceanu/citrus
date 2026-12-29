@@ -793,11 +793,14 @@ class DistributedLauncherTest {
 
     @Test
     void placesWarmClassesIndependentlyInOneForkedModuleSubmission() throws Exception {
+        String mavenClasspath = System.getProperty("surefire.real.class.path");
         try (Cluster cluster = Cluster.start(tempDir)) {
             System.setProperty(DistributionSettings.PROJECT_NAME_PROPERTY, "citrus");
             System.setProperty(DistributionSettings.COORDINATOR_URL_PROPERTY, cluster.coordinator.baseUrl());
             System.setProperty(DistributionSettings.MIN_REMOTE_DURATION_MS_PROPERTY, "5000");
             System.setProperty(DistributionSettings.FORK_PROPERTY, "true");
+            // Only Maven's test JVM has this property. A worker that runs this test does not.
+            System.setProperty("surefire.real.class.path", System.getProperty("java.class.path"));
             String prior = cluster.createSession();
             seedDuration(cluster.client, prior, RemoteSampleFixture.class, 4999);
             seedDuration(cluster.client, prior, AtThresholdFixture.class, 5000);
@@ -815,6 +818,11 @@ class DistributedLauncherTest {
         } finally {
             System.clearProperty(DistributionSettings.PROJECT_NAME_PROPERTY);
             System.clearProperty(DistributionSettings.FORK_PROPERTY);
+            if (mavenClasspath == null) {
+                System.clearProperty("surefire.real.class.path");
+            } else {
+                System.setProperty("surefire.real.class.path", mavenClasspath);
+            }
         }
     }
 
