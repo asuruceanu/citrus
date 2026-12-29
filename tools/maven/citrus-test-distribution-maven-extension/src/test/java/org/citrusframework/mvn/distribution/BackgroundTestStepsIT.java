@@ -62,8 +62,8 @@ class BackgroundTestStepsIT {
     private record Build(Path project, int exitCode, String log, Reports reports, SessionStatus session) {
     }
 
-    /** What a build reports, without times: each test, and the result of each module. */
-    private record Reports(List<TestResult> tests, List<String> modules) {
+    /** What a build reports, without times: each test, the result of each module, and the failures with the resume hint. */
+    private record Reports(List<TestResult> tests, List<String> modules, List<String> failures) {
 
         private static final Pattern MODULE_RESULT = Pattern.compile("\\[INFO] (.+?) \\.+ (SUCCESS|FAILURE|SKIPPED).*");
 
@@ -85,7 +85,9 @@ class BackgroundTestStepsIT {
             List<String> modules = log.substring(log.indexOf("Reactor Summary")).lines()
                     .map(MODULE_RESULT::matcher).filter(Matcher::matches)
                     .map(line -> line.group(1) + " " + line.group(2)).toList();
-            return new Reports(tests, modules);
+            List<String> failures = log.lines()
+                    .filter(line -> line.contains("Failed to execute goal") || line.contains(" -rf :")).toList();
+            return new Reports(tests, modules, failures);
         }
 
         List<String> testNames() {
@@ -163,6 +165,35 @@ class BackgroundTestStepsIT {
         assertThat(on.exitCode()).as(on.log()).isEqualTo(off.exitCode());
         assertThat(on.reports()).isEqualTo(off.reports());
         assertThat(on.session()).isEqualTo(off.session());
+    }
+
+    @Test
+    void failedTestsAreListedBeforeALaterCompileError() throws Exception {
+        String[] arguments = {"-Dsample.fail=unit", "-Dsample.consumer.release=1"};
+
+        Build off = verify(OFF, arguments);
+        Build on = verify(ON, arguments);
+
+        assertFailuresOfLibraryAndConsumer(off);
+        assertThat(on.log()).contains("Tests of library continue in the background");
+        assertThat(on.reports()).isEqualTo(off.reports());
+    }
+
+    @Test
+    void failedTestsAreListedInModuleOrderWhenTheLaterModuleFailsFirst() throws Exception {
+        Build off = verify(OFF, "-Dsample.fail=both");
+        Build on = verify(ON, "-Dsample.fail=both", "-Dsample.handshake=tests");
+
+        assertFailuresOfLibraryAndConsumer(off);
+        assertThat(on.log()).containsSubsequence("Deferring test failure in consumer", "Deferring test failure in library");
+        assertThat(on.reports()).isEqualTo(off.reports());
+    }
+
+    private static void assertFailuresOfLibraryAndConsumer(Build build) {
+        assertThat(build.reports().failures()).as(build.log()).satisfiesExactly(
+                first -> assertThat(first).contains("on project library: "),
+                second -> assertThat(second).contains("on project consumer: "),
+                hint -> assertThat(hint).endsWith(" -rf :library"));
     }
 
     @Test

@@ -19,12 +19,15 @@ package sample.consumer;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 
+/** Fails with {@code -Dsample.fail=both}, like the unit test of library. */
 class ConsumerTest {
 
     @Test
     void greetsTwice() {
         System.out.println("The unit test of consumer runs");
+        assertNotEquals("both", System.getProperty("sample.fail"));
         assertEquals("Hello, you! Hello, you!", Consumer.greetTwice("you"));
     }
 }

@@ -33,8 +33,11 @@ class LibraryTest {
     @Test
     void greets() throws Exception {
         System.out.println("The unit test of library runs");
-        if (Boolean.getBoolean("sample.handshake")) {
-            awaitTheJarOfConsumer();
+        switch (System.getProperty("sample.handshake", "")) {
+            case "true" -> awaitFromConsumer("consumer-1.jar");
+            // The integration tests come after the unit tests.
+            case "tests" -> awaitFromConsumer("failsafe-reports/failsafe-summary.xml");
+            default -> { }
         }
         String fail = System.getProperty("sample.fail", "");
         if (fail.equals("crash")) {
@@ -44,16 +47,17 @@ class LibraryTest {
             new CountDownLatch(1).await();
         }
         assertNotEquals("unit", fail);
+        assertNotEquals("both", fail);
         assertEquals("Hello, unit test", Library.greet("unit test"));
     }
 
-    /** Maven builds that jar after library, so it appears only when Maven does not wait for this test. */
-    private static void awaitTheJarOfConsumer() throws InterruptedException {
-        Path jar = Path.of(System.getProperty("basedir")).resolveSibling("consumer").resolve("target/consumer-1.jar");
+    /** Maven builds consumer after library, so its files appear only when Maven does not wait for this test. */
+    private static void awaitFromConsumer(String name) throws InterruptedException {
+        Path file = Path.of(System.getProperty("basedir")).resolveSibling("consumer").resolve("target").resolve(name);
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
-        while (!Files.exists(jar) && System.nanoTime() < deadline) {
+        while (!Files.exists(file) && System.nanoTime() < deadline) {
             Thread.sleep(100);
         }
-        assertTrue(Files.exists(jar), "Maven built consumer while this test ran");
+        assertTrue(Files.exists(file), "Maven built consumer while this test ran");
     }
 }

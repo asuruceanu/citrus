@@ -16,6 +16,7 @@
 
 package org.citrusframework.mvn.distribution;
 
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
@@ -230,6 +231,7 @@ final class BackgroundTests {
         try {
             MavenExecutionResult result = session.getResult();
             awaitOutcomes(result).forEach(outcome -> record(outcome, result));
+            result.getExceptions().sort(Comparator.comparingInt(failure -> position(failure, session.getProjects())));
             BackgroundTestLanes.Statistics statistics = lanes.statistics();
             LOG.info("Background tests: {} modules in the background, {} in the usual order, at most {} at once and {} "
                             + "waiting. Maven waited {} s for a free place and {} s before modules in the usual order.",
@@ -275,6 +277,15 @@ final class BackgroundTests {
         } else if (foreground instanceof BuildSuccess) {
             result.addBuildSummary(new BuildSuccess(module, time));
         }
+    }
+
+    /**
+     * Maven lists the failures in this order and names the module of the first one in its hint to resume the build.
+     * So they are listed as without background tests: by module, and those without a module last.
+     */
+    private static int position(Throwable failure, List<MavenProject> modules) {
+        int position = failure instanceof LifecycleExecutionException ofModule ? modules.indexOf(ofModule.getProject()) : -1;
+        return position < 0 ? modules.size() : position;
     }
 
     private void removeShutdownHook() {

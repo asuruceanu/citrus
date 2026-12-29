@@ -387,6 +387,28 @@ class BackgroundTestsTest {
     }
 
     @Test
+    void failuresAreListedInModuleOrder() throws Exception {
+        BackgroundTests.enable(session, 1);
+        LifecycleExecutionException crash = failureOf(library, "The test JVM crashed");
+        inBackground(copy -> {
+            throw crash;
+        });
+        build(library);
+        RuntimeException withoutModule = new RuntimeException("not of a module");
+        LifecycleExecutionException firstOfConsumer = failureOf(consumer, "first");
+        LifecycleExecutionException secondOfConsumer = failureOf(consumer, "second");
+        LifecycleExecutionException testsOfLibrary = failureOf(library, "There are test failures");
+        for (Throwable failure : List.of(withoutModule, firstOfConsumer, secondOfConsumer, testsOfLibrary)) {
+            session.getResult().addException(failure);
+        }
+
+        finish();
+
+        assertThat(session.getResult().getExceptions())
+                .containsExactly(testsOfLibrary, crash, firstOfConsumer, secondOfConsumer, withoutModule);
+    }
+
+    @Test
     void failedForegroundHandsNothingOver() throws Exception {
         BackgroundTests.enable(session, 1);
         LifecycleExecutionException compileError = new LifecycleExecutionException("does not compile", library);
@@ -722,6 +744,10 @@ class BackgroundTestsTest {
             element.setAttribute("default-value", defaultValue);
         }
         return element;
+    }
+
+    private static LifecycleExecutionException failureOf(MavenProject module, String message) {
+        return new LifecycleExecutionException(step("1"), module, new MojoExecutionException(message));
     }
 
     private static MavenProject module(String artifactId) {
