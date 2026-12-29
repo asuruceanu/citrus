@@ -425,6 +425,14 @@ TIP: Projects that do not use the Maven extension can add `org.citrusframework:c
 |`citrus.test.distribution.coverage.required` / `CITRUS_DIST_COVERAGE_REQUIRED`
 |When `true`, a build that measures code coverage with JaCoCo fails if coverage from workers is missing, instead of logging a warning. Any value other than `true` or `false` is an error. See <<tools-test-distribution-coverage>>.
 |`false`
+
+|`citrus.test.distribution.backgroundTests`
+|When `true`, Maven builds the next modules while the tests of finished modules still run. Any value other than `true` or `false` is an error. See <<tools-test-distribution-background-tests>>.
+|`false`
+
+|`citrus.test.distribution.backgroundTests.max`
+|How many modules of one Maven build may run their tests in the background at the same time. It must be a positive whole number. See <<tools-test-distribution-background-tests>>.
+|`4`
 |===
 
 Duration placement respects class and enclosing placement pins and capability requirements. Method, partial-class and test factory selections retain their original placement. Modules with private workspace inputs or outputs, external build directories, Quarkus bootstrap models or additional worker classpaths keep worker placement. A module that only sets `citrus.test.distribution.fork=true` can still place short classes locally inside a Surefire or Failsafe fork. The build host runs the discovered tests directly and reports the results to an existing Maven reactor session, when present. Scheduling and the duration-based bypass use timing history scoped to the Maven root group ID and artifact ID. Set `citrus.test.distribution.projectKey` to distinguish builds that share coordinates. Older sessions without a project key retain their recorded timing history under their project name.
@@ -515,6 +523,82 @@ The build ends with `BUILD FAILURE` and exit code 1 as usual.
 Compilation errors, dependency resolution errors and failures of other plugins still stop the dependent modules. Other
 goals, including `clean verify` and `install`, keep Maven's normal behaviour, so run `clean` as a separate command when
 you need it.
+
+[[tools-test-distribution-background-tests]]
+=== Background tests
+
+Maven normally builds one module at a time and waits for its tests before it starts the next module. With background
+tests, Maven builds the next modules while the tests of finished modules still run. So a module's JAR can be built before
+its tests have ended.
+
+[source,shell]
+----
+./mvnw verify --fail-at-end -Dcitrus.test.distribution.enabled=true -Dcitrus.test.distribution.backgroundTests=true
+----
+
+Give the two background test settings with `-D` or in `.mvn/maven.config`. A property in a POM has no effect, and there
+is no environment variable for them.
+
+Maven waits for all tests before it prints the module list and the final result. The result, the reports, the module
+list and the order of the failures are the same as without the setting. The log lines of modules that run at the same
+time are mixed.
+
+==== When it is on
+
+Background tests are on when all of these are true:
+
+* Distribution is on (`citrus.test.distribution.enabled=true`).
+* The build uses `--fail-at-end`, and `verify` is the only goal. With `clean verify`, they are off.
+* Maven is version 3.9.8, 3.9.9 or 3.9.16.
+* Maven builds one module after the other, so without `-T`.
+
+The log then says `Background tests are on, up to 4 at a time`. Otherwise it says
+`Background tests are off for this build:` with the reason, and the build runs as usual.
+
+==== Modules that keep the usual order
+
+Some modules cannot run beside others. Maven first waits until all background tests have ended. It then builds such a
+module alone, with its tests. The log names the module and the reason, after the words `runs in the usual order:`.
+
+A module keeps the usual order if one of its build steps, also in a module without tests:
+
+* is not marked thread-safe, which means that its plugin does not say it can run beside other steps,
+* works on several modules at once, or
+* starts other build steps of its own.
+
+A module with tests also keeps the usual order if:
+
+* A step that runs during or after its tests is not one that CTD has checked. In a module with unit tests, this also
+  applies to the packaging steps, which then run before the tests. The checked steps are those of
+  `maven-surefire-plugin` 3.5.6, `maven-failsafe-plugin` 3.5.6, `maven-jar-plugin` 3.5.1 (`jar`),
+  `maven-source-plugin` 3.4.0 (`jar-no-fork`) and `maven-javadoc-plugin` 3.12.0 (`jar`), each at its usual point in the
+  build. A JaCoCo report step (`jacoco:report`) after the tests is not one of them.
+* Surefire or Failsafe use a `forkCount` other than `1`.
+* The tests declare output files (`citrus.test.distribution.outputs`).
+* The JAR step has its own `classesDirectory` or `manifestFile`.
+
+Other modules without tests are built as usual beside the background tests.
+
+==== Choosing the maximum
+
+`citrus.test.distribution.backgroundTests.max` is the number of modules that may run their tests at the same time. The
+default is 4. Each of these modules uses one test JVM on the build host: the separate Java process that runs its tests,
+or waits for the workers that run them. The maximum applies to each Maven build, so six shards with 4 can start 24 test
+JVMs.
+
+When all places are busy, as many modules again can wait for a place. After that, Maven waits too. At the end of the
+build, a log line that starts with `Background tests:` shows how many modules ran at once and how long Maven waited.
+Lower the maximum if the build host runs short of memory or processors. Raise it only if the host has room and Maven
+waited long for a free place.
+
+==== Limits
+
+* Do not use background tests if a module reads a file that *the tests of another module* write. Maven's build plan does
+  not show this link, so the reading module can start before the file is there.
+* Tests that stay on the build host must use free ports, not fixed ones, because tests of several modules can run there
+  at the same time.
+* If a test JVM crashes in the background, Maven does not skip the modules that depend on that module. They may already
+  be built, and the others are built too. The build still fails.
 
 [[tools-test-distribution-ci]]
 === Running shards in CI

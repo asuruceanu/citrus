@@ -1,10 +1,20 @@
 #!/bin/zsh
 # Run all CI shards from incubator/test-distribution on pool j30krvq1 from macOS.
 # Use --list-modules to preview the selection without submitting a build.
+# Set CTD_BACKGROUND_TESTS_MAX to a positive whole number to run tests in the background, up to that many per shard.
 set -eu
 set -o pipefail
 run_root=${TMPDIR:-/private/tmp}
 branch=incubator/test-distribution
+background_args=()
+if [[ -n ${CTD_BACKGROUND_TESTS_MAX:-} ]]; then
+  if [[ ! $CTD_BACKGROUND_TESTS_MAX =~ '^[1-9][0-9]*$' ]]; then
+    print -u2 "CTD_BACKGROUND_TESTS_MAX must be a positive whole number"
+    exit 2
+  fi
+  background_args=(-Dcitrus.test.distribution.backgroundTests=true
+    "-Dcitrus.test.distribution.backgroundTests.max=$CTD_BACKGROUND_TESTS_MAX")
+fi
 case ${1:-} in
   --list-modules)
     run_dir=$(mktemp -d "$run_root/ctd-list.XXXXXXXX")
@@ -114,7 +124,7 @@ run_shard() (
     profile=(-Pplaywright-runtimes)
   fi
   ./mvnw "${base_args[@]}" "-Dmaven.repo.local=$work/m2" --fail-at-end -Dmaven.test.failure.ignore=true \
-    -pl "$projects" "${profile[@]}" -Dcitrus.test.distribution.enabled=true \
+    -pl "$projects" "${profile[@]}" "${background_args[@]}" -Dcitrus.test.distribution.enabled=true \
     -Dcitrus.test.distribution.partitionPolicy=LPT -Dcitrus.test.distribution.poolId=j30krvq1 \
     "-Dcitrus.test.distribution.projectName=$shard" -Dcitrus.test.distribution.minRemoteDurationMs=5000 \
     "-Dcitrus.test.distribution.runGroup=$run_group" verify || maven_status=$?

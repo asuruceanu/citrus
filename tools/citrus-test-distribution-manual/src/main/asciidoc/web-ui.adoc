@@ -75,7 +75,8 @@ Reading gaps in the chart:
 
 * With *Show when this session has no worker job*, a shaded band marks the time between two remote modules in which no worker
   ran a partition of this session. Maven was then building, running tests on its own host or waiting for a free worker.
-  A blank gap between two partitions of the same module is not labelled.
+  A blank gap between two partitions of the same module is not labelled. With background tests, modules whose tests
+  overlap show no "no worker job" band.
 * Each worker lane shows the execution slot that ran its partitions. For attempts recorded before slots were stored, the
   chart infers the slots from partitions that overlap, and a note above it says so.
 * In a run group, select *Show when workers were busy with other groups* to add grey bars. A grey bar such as

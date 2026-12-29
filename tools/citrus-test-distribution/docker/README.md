@@ -199,6 +199,18 @@ of them appear under one run group. The Maven builds run on your machine, so thi
 than `-all`. To run the groups on the workers of an on-demand pool instead, add the pool ID: `-shards <pool-id>`.
 `-shards` does not accept `-name`, because each session is named after its group.
 
+Background tests let Maven build the next modules of a group while the tests of finished modules still run. They are off
+by default. To switch them on for local shards:
+
+```sh
+./tools/citrus-test-distribution/docker/run-tests.sh -shards -- -Dcitrus.test.distribution.backgroundTests=true
+```
+
+Each group may then run the tests of up to 4 modules at the same time, so your machine needs more memory and processors.
+To change the number, add `-Dcitrus.test.distribution.backgroundTests.max=<number>`. Read the limits in the
+[manual](../../citrus-test-distribution-manual/src/main/asciidoc/index.adoc#tools-test-distribution-background-tests)
+before you use it.
+
 To pass Maven options through to the distributed invocation, place them after `--`. For example:
 
 ```bash
