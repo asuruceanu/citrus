@@ -34,7 +34,7 @@ import org.citrusframework.distribution.coordinator.AuthenticatedTestCluster;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Runs Maven, in its own process, on a copy of the sample project.
+ * Runs Maven, in its own process, on a copy of a sample project.
  *
  * @param extension the class path of the Maven extension that the build uses
  */
@@ -43,8 +43,9 @@ record SampleMavenBuild(String coordinatorUrl, AuthenticatedTestCluster identity
     record Result(int exitCode, String log) {
     }
 
-    static Path copyProject(Path target) throws Exception {
-        Path source = Path.of(SampleMavenBuild.class.getResource("/rerun-project/pom.xml").toURI()).getParent();
+    /** Copies a project from the test resources, for example {@code rerun-project}. */
+    static Path copyProject(String name, Path target) throws Exception {
+        Path source = Path.of(SampleMavenBuild.class.getResource("/" + name + "/pom.xml").toURI()).getParent();
         try (Stream<Path> files = Files.walk(source)) {
             for (Path file : files.filter(Files::isRegularFile).toList()) {
                 Path copy = target.resolve(source.relativize(file).toString());

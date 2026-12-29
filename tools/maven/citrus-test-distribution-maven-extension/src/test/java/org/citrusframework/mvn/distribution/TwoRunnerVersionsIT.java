@@ -98,7 +98,7 @@ class TwoRunnerVersionsIT {
         identity = AuthenticatedTestCluster.start(coordinator);
         proxy = new RecordingProxy(coordinator.port());
         trustStore = SampleMavenBuild.trustCoordinatorAndPublicCas(directory.resolve("trust.p12"));
-        project = SampleMavenBuild.copyProject(directory.resolve("project"));
+        project = SampleMavenBuild.copyProject("rerun-project", directory.resolve("project"));
         startPackagedWorker();
     }
 

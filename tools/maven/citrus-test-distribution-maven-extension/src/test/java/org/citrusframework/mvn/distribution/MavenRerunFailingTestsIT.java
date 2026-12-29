@@ -20,22 +20,16 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
-import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import org.citrusframework.distribution.annotations.LocalOnly;
 import org.citrusframework.distribution.config.DistributionSettings;
-import org.citrusframework.distribution.coordinator.AuthenticatedTestCluster;
-import org.citrusframework.distribution.coordinator.DistributionCoordinatorServer;
 import org.citrusframework.distribution.model.BuildSessionRecord;
 import org.citrusframework.distribution.model.SessionStatus;
 import org.citrusframework.distribution.model.TestExecutionRecord;
 import org.citrusframework.distribution.model.TestHistorySummary;
 import org.citrusframework.distribution.model.TestOutcomeStatus;
-import org.citrusframework.distribution.worker.DistributionWorkerClient;
-import org.citrusframework.distribution.worker.DistributionWorkerConfig;
-import org.citrusframework.distribution.testsupport.PostgresTestDatabase;
 import org.jacoco.core.data.ExecutionData;
 import org.jacoco.core.tools.ExecFileLoader;
 import org.junit.jupiter.api.AfterAll;
@@ -57,11 +51,8 @@ class MavenRerunFailingTestsIT {
     private static final String LOCAL_PLACEMENT = "-D" + DistributionSettings.MIN_REMOTE_COLD_UNITS_PROPERTY + "=100";
 
     @TempDir
-    static Path cluster;
-    private static DistributionCoordinatorServer coordinator;
-    private static AuthenticatedTestCluster identity;
-    private static DistributionWorkerClient worker;
-    private static Path trustStore;
+    static Path clusterDirectory;
+    private static SampleCluster cluster;
 
     @TempDir
     Path directory;
@@ -78,45 +69,19 @@ class MavenRerunFailingTestsIT {
 
     @BeforeAll
     static void startCluster() throws Exception {
-        AuthenticatedTestCluster.trustTestCoordinator();
-        coordinator = new DistributionCoordinatorServer(AuthenticatedTestCluster.configuration().port(0)
-                .cacheDir(cluster.resolve("coordinator-cache"))
-                .jdbcUrl(PostgresTestDatabase.newDatabaseUrl())
-                .jdbcUsername(PostgresTestDatabase.username())
-                .jdbcPassword(PostgresTestDatabase.password())
-                .build());
-        identity = AuthenticatedTestCluster.start(coordinator);
-        var pool = AuthenticatedTestCluster.pool(coordinator);
-        worker = new DistributionWorkerClient(DistributionWorkerConfig.builder()
-                .workerId("rerun-worker")
-                .coordinatorUrl(coordinator.baseUrl())
-                .poolId(pool.pool().poolId())
-                .registrationKeyId(pool.generatedKey().metadata().keyId())
-                .registrationKey(pool.generatedKey().secretKey())
-                .cacheDir(cluster.resolve("worker-cache"))
-                .build());
-        worker.start();
-        assertThat(worker.awaitRegistration(10, TimeUnit.SECONDS)).isTrue();
-        trustStore = SampleMavenBuild.trustCoordinatorAndPublicCas(cluster.resolve("trust.p12"));
+        cluster = SampleCluster.start(clusterDirectory, "rerun-worker");
     }
 
     @AfterAll
     static void stopCluster() {
-        try {
-            if (worker != null) {
-                worker.close();
-            }
-            if (coordinator != null) {
-                coordinator.close();
-            }
-        } finally {
-            AuthenticatedTestCluster.restoreTrust();
+        if (cluster != null) {
+            cluster.close();
         }
     }
 
     @BeforeEach
     void copyProject() throws Exception {
-        project = SampleMavenBuild.copyProject(directory.resolve("project"));
+        project = SampleMavenBuild.copyProject("rerun-project", directory.resolve("project"));
         runs = Files.createDirectory(directory.resolve("runs"));
     }
 
@@ -290,8 +255,9 @@ class MavenRerunFailingTestsIT {
 
     private Build build(String... arguments) throws Exception {
         String projectKey = directory.getFileName().toString();
-        var result = new SampleMavenBuild(coordinator.baseUrl(), identity, trustStore, SampleMavenBuild.extensionClasspath())
-                .run(project, projectKey, Stream.concat(Stream.of("-Dsample.runs=" + runs), Stream.of(arguments)).toList());
+        var result = cluster.maven().run(project, projectKey,
+                Stream.concat(Stream.of("-Dsample.runs=" + runs), Stream.of(arguments)).toList());
+        var coordinator = cluster.coordinator();
         var session = coordinator.store().listSessions(1).getFirst();
         return new Build(result.exitCode(), result.log(), session, coordinator.store().listTestExecutions(session.sessionId()),
                 coordinator.store().listTestHistory(1000).stream()
