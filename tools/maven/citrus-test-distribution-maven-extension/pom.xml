@@ -125,12 +125,14 @@
         <filtering>true</filtering>
         <includes>
           <include>rerun-project/pom.xml</include>
+          <include>background-project/pom.xml</include>
         </includes>
       </testResource>
       <testResource>
         <directory>src/test/resources</directory>
         <excludes>
           <exclude>rerun-project/pom.xml</exclude>
+          <exclude>background-project/pom.xml</exclude>
         </excludes>
       </testResource>
     </testResources>
