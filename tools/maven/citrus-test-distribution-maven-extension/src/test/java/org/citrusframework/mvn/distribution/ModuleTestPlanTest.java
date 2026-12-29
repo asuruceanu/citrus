@@ -16,7 +16,9 @@
 
 package org.citrusframework.mvn.distribution;
 
+import java.io.IOException;
 import java.io.InputStream;
+import java.io.StringReader;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -28,6 +30,8 @@ import org.apache.maven.model.io.xpp3.MavenXpp3Reader;
 import org.apache.maven.plugin.MojoExecution;
 import org.apache.maven.plugin.descriptor.MojoDescriptor;
 import org.apache.maven.plugin.descriptor.PluginDescriptor;
+import org.codehaus.plexus.util.xml.Xpp3DomBuilder;
+import org.codehaus.plexus.util.xml.pull.XmlPullParserException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -43,6 +47,18 @@ class ModuleTestPlanTest {
 
     private static final String APACHE = "org.apache.maven.plugins";
     static final String OUTPUT_DIRECTORY = "/module/target/classes";
+    private static final String LAUNCHER = """
+            <manifestclasspath property='launcher.classpath' jarfile='/module/target/app.jar'>
+              <classpath>
+                <pathelement location='/module/target/lib/app.jar'/>
+                <fileset dir='/module/target/lib' includes='*.jar' excludes='app.jar'/>
+              </classpath>
+            </manifestclasspath>
+            <jar destfile='/module/target/app.jar' whenmanifestonly='create'>
+              <manifest>
+                <attribute name='Class-Path' value='${launcher.classpath}'/>
+              </manifest>
+            </jar>""";
     private static final String OUTPUTS = "maven-surefire-plugin:systemPropertyVariables/citrus.test.distribution.outputs";
 
     @Test
@@ -152,6 +168,50 @@ class ModuleTestPlanTest {
     }
 
     @Test
+    void launcherJarIsBuiltBeforeTheTestsEnd() {
+        MojoExecution emptyFolder = script("prepare-package", "<delete dir='/module/target/lib'/>");
+        MojoExecution launcher = script("package", LAUNCHER);
+
+        ModuleTestPlan plan = plan(List.of(surefire(), emptyFolder, jar(), copyDependencies(), launcher), Map.of());
+
+        assertThat(plan.reason()).isNull();
+        assertThat(plan.mode()).isEqualTo(SPLIT);
+        assertThat(plan.foreground()).hasSize(4).endsWith(launcher);
+        assertThat(goals(plan.background())).containsExactly("test");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "",
+            "<copy todir='/module/target/lib'/>",
+            "<delete dir='/module/target'/>",
+            "<delete dir='/module/target/surefire-reports'/>",
+            "<delete dir='/module/target/lib/../surefire-reports'/>",
+            "<delete dir='target/lib'/>",
+            "<jar destfile='/module/target/a.jar' basedir='/module/target/surefire-reports'/>",
+            "<jar destfile='/other/a.jar'/>",
+            "<jar destfile='/module/target/a.jar'><fileset dir='/module/target'/></jar>",
+            "<jar destfile='/module/target/a.jar'><zipfileset src='/module/target/lib/b.jar'/></jar>",
+            "<jar destfile='/module/target/a.jar'/><exec executable='report'/>"})
+    void otherScriptsMayNeedTestResults(String tasks) {
+        ModuleTestPlan plan = plan(List.of(surefire(), copyDependencies(), script("package", tasks)), Map.of());
+
+        assertThat(plan.mode()).isEqualTo(USUAL_ORDER);
+        assertThat(plan.reason()).isEqualTo("maven-antrun-plugin:3.2.0:run in package may need test results");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"/module/target", "/module/target/classes", "/other/lib"})
+    void librariesNeedAFolderOfTheirOwn(String folder) {
+        ModuleTestPlan plan = plan(List.of(surefire(), copyDependencies()),
+                Map.of("maven-dependency-plugin:outputDirectory", folder));
+
+        assertThat(plan.mode()).isEqualTo(USUAL_ORDER);
+        assertThat(plan.reason()).isEqualTo("maven-dependency-plugin:3.11.0:copy-dependencies "
+                + "does not copy to a folder of its own in the build directory");
+    }
+
+    @Test
     void ourOwnPluginVersionsAreVerified() throws Exception {
         Model model;
         try (InputStream pom = getClass().getResourceAsStream("/background-project/pom.xml")) {
@@ -162,10 +222,10 @@ class ModuleTestPlanTest {
             versions.put(plugin.getArtifactId(), plugin.getVersion());
         }
 
-        Stream.of(jar(), source(), javadoc(), surefire(), integrationTest(), verify()).forEach(verified -> {
+        Stream.of(jar(), source(), javadoc(), copyDependencies(), surefire(), integrationTest(), verify()).forEach(verified -> {
             MojoExecution ours = step(verified.getArtifactId(), versions.get(verified.getArtifactId()),
                     verified.getGoal(), verified.getLifecyclePhase());
-            assertThat(VerifiedSteps.problemWith(ours, OUTPUT_DIRECTORY, parameters(Map.of())))
+            assertThat(VerifiedSteps.problemWith(ours, List.of(ours), OUTPUT_DIRECTORY, parameters(Map.of())))
                     .as("Run BackgroundTestStepsIT with the new version, then add it to VerifiedSteps")
                     .isEmpty();
         });
@@ -179,6 +239,7 @@ class ModuleTestPlanTest {
     private static ModuleTestPlan.Parameters parameters(Map<String, String> changed) {
         Map<String, String> values = new HashMap<>(Map.of(
                 "maven-jar-plugin:classesDirectory", OUTPUT_DIRECTORY,
+                "maven-dependency-plugin:outputDirectory", "/module/target/lib",
                 "maven-surefire-plugin:forkCount", "1",
                 "maven-failsafe-plugin:forkCount", "1"));
         values.putAll(changed);
@@ -215,6 +276,21 @@ class ModuleTestPlanTest {
 
     private static MojoExecution javadoc() {
         return step("maven-javadoc-plugin", "3.12.0", "jar", "package");
+    }
+
+    private static MojoExecution copyDependencies() {
+        return step("maven-dependency-plugin", "3.11.0", "copy-dependencies", "package");
+    }
+
+    private static MojoExecution script(String phase, String tasks) {
+        MojoExecution step = antrun(phase);
+        try {
+            step.setConfiguration(Xpp3DomBuilder.build(
+                    new StringReader("<configuration><target>" + tasks + "</target></configuration>")));
+        } catch (XmlPullParserException | IOException e) {
+            throw new IllegalArgumentException(tasks, e);
+        }
+        return step;
     }
 
     private static MojoExecution integrationTest() {

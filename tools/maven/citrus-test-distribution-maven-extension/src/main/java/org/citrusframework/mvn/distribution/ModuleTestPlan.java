@@ -69,7 +69,7 @@ record ModuleTestPlan(Mode mode, List<MojoExecution> foreground, List<MojoExecut
             // so they are checked too.
             if (inBackground || VerifiedSteps.isTestStep(step)
                     || hasSurefire && VerifiedSteps.isPackagingStep(step)) {
-                Optional<String> unverified = VerifiedSteps.problemWith(step, outputDirectory, parameters);
+                Optional<String> unverified = VerifiedSteps.problemWith(step, steps, outputDirectory, parameters);
                 if (unverified.isPresent()) {
                     return usualOrder(steps, unverified.get());
                 }

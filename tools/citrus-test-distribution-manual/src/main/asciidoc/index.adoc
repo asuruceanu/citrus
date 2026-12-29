@@ -578,8 +578,10 @@ A module with tests also keeps the usual order if:
   phase, and all steps from the preparation of the integration tests (for example starting a server) up to `verify`. In
   a module with a Surefire step, this also applies to the packaging steps, which then run before the tests. The checked
   steps are those of `maven-surefire-plugin` 3.5.6, `maven-failsafe-plugin` 3.5.6, `maven-jar-plugin` 3.5.1 (`jar`),
-  `maven-source-plugin` 3.4.0 (`jar-no-fork`) and `maven-javadoc-plugin` 3.12.0 (`jar`), each at its usual point in the
-  build. So a module with a JaCoCo report step (`jacoco:report`) after its tests keeps the usual order.
+  `maven-source-plugin` 3.4.0 (`jar-no-fork`), `maven-javadoc-plugin` 3.12.0 (`jar`) and `maven-dependency-plugin` 3.11.0
+  (`copy-dependencies` into a folder of its own directly in the build directory), each at its usual point in the build. An
+  Ant script of `maven-antrun-plugin` 3.2.0 also counts as checked if it only empties that folder or builds a JAR that
+  lists the libraries in it. So a module with a JaCoCo report step (`jacoco:report`) after its tests keeps the usual order.
 * Surefire or Failsafe have a `forkCount` other than `1`. This setting says how many test JVMs run at the same time for
   the module. `0` runs the tests inside Maven's own JVM.
 * The tests declare output files (`citrus.test.distribution.outputs`): files that the tests write on a worker and that
