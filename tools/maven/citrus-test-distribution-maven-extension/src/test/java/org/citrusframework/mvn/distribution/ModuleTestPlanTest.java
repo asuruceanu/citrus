@@ -139,7 +139,9 @@ class ModuleTestPlanTest {
                 Arguments.of(List.of(surefire()), Map.of(OUTPUTS, "target/out"),
                         "maven-surefire-plugin:3.5.6:test declares worker outputs"),
                 Arguments.of(List.of(integrationTest()), Map.of("maven-failsafe-plugin:forkCount", "2"),
-                        "maven-failsafe-plugin:3.5.6:integration-test uses forkCount 2")
+                        "maven-failsafe-plugin:3.5.6:integration-test uses forkCount 2"),
+                Arguments.of(List.of(step("maven-failsafe-plugin", "3.5.6", "integration-test", "test")), Map.of(),
+                        "maven-failsafe-plugin:3.5.6:integration-test in test may change files other modules use")
         ), forkCounts);
     }
 

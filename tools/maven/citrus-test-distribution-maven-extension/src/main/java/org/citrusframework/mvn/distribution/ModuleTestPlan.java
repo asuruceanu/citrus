@@ -65,8 +65,10 @@ record ModuleTestPlan(Mode mode, List<MojoExecution> foreground, List<MojoExecut
             surefireSeen |= VerifiedSteps.isSurefireTest(step);
             boolean inBackground = isInBackground(step, surefireSeen);
             (inBackground ? background : foreground).add(step);
-            // With Surefire, the packaging steps move ahead of the tests, so they are checked too.
-            if (inBackground || hasSurefire && VerifiedSteps.isPackagingStep(step)) {
+            // A test step is checked wherever it runs. With Surefire, the packaging steps move ahead of the tests,
+            // so they are checked too.
+            if (inBackground || VerifiedSteps.isTestStep(step)
+                    || hasSurefire && VerifiedSteps.isPackagingStep(step)) {
                 Optional<String> unverified = VerifiedSteps.problemWith(step, outputDirectory, parameters);
                 if (unverified.isPresent()) {
                     return usualOrder(steps, unverified.get());
