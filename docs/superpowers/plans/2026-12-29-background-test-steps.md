@@ -59,6 +59,11 @@ package `org.citrusframework.mvn.distribution`.
 | `DeferredTestFailures.java` (change) | Asks `BackgroundTests` first. Handling of failed tests stays as it is |
 | `TestDistributionLifecycleParticipant.java` (change) | Reads the settings and switches the feature on |
 
+> **Decision of 29 December 2026, after Tasks 1 to 5:** all scripts that run tests on workers switch background tests on:
+> `run-tests.sh` in every mode and `run-citrus-full-shards-lpt.zsh`. This replaces the launcher default in Task 5 and the
+> 15% condition in Task 6. The Maven setting itself stays off by default. `run-tests.sh -all` and `-module` now use
+> `--fail-at-end` instead of `--fail-never`, and `CTD_BACKGROUND_TESTS_MAX=0` switches the feature off in the launcher.
+
 ## Review Focus
 
 1. Two modules' test JVMs send work to the same build session at the same time: every result arrives once, under the right

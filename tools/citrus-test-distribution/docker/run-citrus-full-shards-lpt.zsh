@@ -1,19 +1,22 @@
 #!/bin/zsh
 # Run all CI shards from incubator/test-distribution on pool j30krvq1 from macOS.
 # Use --list-modules to preview the selection without submitting a build.
-# Set CTD_BACKGROUND_TESTS_MAX to a positive whole number to run tests in the background, up to that many per shard.
+# Tests of several modules run in the background. CTD_BACKGROUND_TESTS_MAX sets how many per shard; 0 switches this off.
 set -eu
 set -o pipefail
 run_root=${TMPDIR:-/private/tmp}
 branch=incubator/test-distribution
-background_args=()
+background_args=(-Dcitrus.test.distribution.backgroundTests=true)
 if [[ -n ${CTD_BACKGROUND_TESTS_MAX:-} ]]; then
-  if [[ ! $CTD_BACKGROUND_TESTS_MAX =~ '^[1-9][0-9]*$' ]]; then
-    print -u2 "CTD_BACKGROUND_TESTS_MAX must be a positive whole number"
+  if [[ ! $CTD_BACKGROUND_TESTS_MAX =~ '^(0|[1-9][0-9]*)$' ]]; then
+    print -u2 "CTD_BACKGROUND_TESTS_MAX must be a whole number, 0 or higher"
     exit 2
   fi
-  background_args=(-Dcitrus.test.distribution.backgroundTests=true
-    "-Dcitrus.test.distribution.backgroundTests.max=$CTD_BACKGROUND_TESTS_MAX")
+  if [[ $CTD_BACKGROUND_TESTS_MAX == 0 ]]; then
+    background_args=(-Dcitrus.test.distribution.backgroundTests=false)
+  else
+    background_args+=("-Dcitrus.test.distribution.backgroundTests.max=$CTD_BACKGROUND_TESTS_MAX")
+  fi
 fi
 case ${1:-} in
   --list-modules)
