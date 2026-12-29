@@ -790,7 +790,7 @@ class BackgroundTestsTest {
         session.getSystemProperties().setProperty("maven.version", "3.9.16");
         Properties settings = session.getUserProperties();
         settings.setProperty(DistributionSettings.ENABLED_PROPERTY, "true");
-        settings.setProperty(DistributionSettings.COORDINATOR_URL_PROPERTY, "http://127.0.0.1:1");
+        settings.setProperty(DistributionSettings.COORDINATOR_URL_PROPERTY, "https://127.0.0.1:1");
         settings.setProperty(DistributionSettings.FALLBACK_LOCAL_PROPERTY, "true");
     }
 
