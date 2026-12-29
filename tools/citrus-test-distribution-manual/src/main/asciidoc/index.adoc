@@ -540,8 +540,9 @@ Give the two background test settings with `-D` or in `.mvn/maven.config`. A pro
 is no environment variable for them.
 
 Maven waits for all tests before it prints the module list and the final result. The result, the reports, the module
-list and the order of the failures are the same as without the setting. The log lines of modules that run at the same
-time are mixed.
+list and the order of the failures are the same as without the setting. One exception: after a test JVM crash, the
+modules that depend on the crashed one can show a different result in the module list (see the limits below). The log
+lines of modules that run at the same time are mixed.
 
 ==== When it is on
 
@@ -560,7 +561,11 @@ The log then says `Background tests are on, up to 4 at a time`. Otherwise it say
 Some modules cannot run beside others. Maven first waits until all background tests have ended. It then builds such a
 module alone, with its tests. The log names the module and the reason, after the words `runs in the usual order:`.
 
-A module keeps the usual order if one of its build steps, also in a module without tests:
+A test step is a build step of Surefire or Failsafe that runs tests or checks their results. A JAR module has one even
+if it has no test classes, so it counts as a module with tests here. A module without test steps is, for example, one
+with `pom` packaging.
+
+A module keeps the usual order if one of its build steps, also in a module without test steps:
 
 * is not marked thread-safe, which means that its plugin does not say it can run beside other steps,
 * works on several modules at once, or
@@ -568,23 +573,27 @@ A module keeps the usual order if one of its build steps, also in a module witho
 
 A module with tests also keeps the usual order if:
 
-* A step that runs during or after its tests is not one that CTD has checked. In a module with unit tests, this also
-  applies to the packaging steps, which then run before the tests. The checked steps are those of
-  `maven-surefire-plugin` 3.5.6, `maven-failsafe-plugin` 3.5.6, `maven-jar-plugin` 3.5.1 (`jar`),
+* One of the following steps is not one that CTD has checked: the unit test step and the steps after it in the same
+  phase, and all steps from the preparation of the integration tests (for example starting a server) up to `verify`. In
+  a module with a Surefire step, this also applies to the packaging steps, which then run before the tests. The checked
+  steps are those of `maven-surefire-plugin` 3.5.6, `maven-failsafe-plugin` 3.5.6, `maven-jar-plugin` 3.5.1 (`jar`),
   `maven-source-plugin` 3.4.0 (`jar-no-fork`) and `maven-javadoc-plugin` 3.12.0 (`jar`), each at its usual point in the
-  build. A JaCoCo report step (`jacoco:report`) after the tests is not one of them.
-* Surefire or Failsafe use a `forkCount` other than `1`.
-* The tests declare output files (`citrus.test.distribution.outputs`).
-* The JAR step has its own `classesDirectory` or `manifestFile`.
+  build. So a module with a JaCoCo report step (`jacoco:report`) after its tests keeps the usual order.
+* Surefire or Failsafe have a `forkCount` other than `1`. This setting says how many test JVMs run at the same time for
+  the module. `0` runs the tests inside Maven's own JVM.
+* The tests declare output files (`citrus.test.distribution.outputs`): files that the tests write on a worker and that
+  CTD brings back to the build host.
+* The JAR step is told to pack another folder than the module's compiled classes (`classesDirectory`), or to use your own
+  file as the JAR's manifest, the list of facts about the JAR (`manifestFile`).
 
-Other modules without tests are built as usual beside the background tests.
+A module without test steps is otherwise built as usual beside the background tests.
 
 ==== Choosing the maximum
 
 `citrus.test.distribution.backgroundTests.max` is the number of modules that may run their tests at the same time. The
-default is 4. Each of these modules uses one test JVM on the build host: the separate Java process that runs its tests,
-or waits for the workers that run them. The maximum applies to each Maven build, so six shards with 4 can start 24 test
-JVMs.
+default is 4. Each of these modules uses at most one test JVM on the build host: the separate Java process that runs its
+tests, or waits for the workers that run them. A JAR module without test classes also takes a place, but starts no test
+JVM. The maximum applies to each Maven build, so six shards with 4 can run up to 24 test JVMs at once.
 
 When all places are busy, as many modules again can wait for a place. After that, Maven waits too. At the end of the
 build, a log line that starts with `Background tests:` shows how many modules ran at once and how long Maven waited.
