@@ -82,6 +82,7 @@ class BackgroundTestStepsIT {
                 .isLessThan(build.log().indexOf("Reactor Summary"));
         assertThat(build.reports().testNames()).contains("sample.library.LibraryTest", "sample.library.LibraryIT",
                 "sample.consumer.ConsumerTest", "sample.consumer.ConsumerIT");
+        assertThat(build.project().resolve("library/target/library-1-javadoc.jar")).isRegularFile();
     }
 
     @ParameterizedTest
