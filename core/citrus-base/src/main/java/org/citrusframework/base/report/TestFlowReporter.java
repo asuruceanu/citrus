@@ -1233,14 +1233,22 @@ public class TestFlowReporter extends AbstractTestReporter implements TestListen
     }
 
     /**
-     * Finds the flow reporter that listens to the test with the given context.
+     * Finds all flow reporters that listen to the test with the given context.
      */
-    static Optional<TestFlowReporter> of(TestContext context) {
-        return context.getTestActionListeners() == null ? Optional.empty()
+    static List<TestFlowReporter> of(TestContext context) {
+        return context.getTestActionListeners() == null ? List.of()
                 : context.getTestActionListeners().getTestActionListeners().stream()
-                        .filter(TestFlowReporter.class::isInstance)
-                        .map(TestFlowReporter.class::cast)
-                        .findFirst();
+                        .map(TestFlowReporter::reporterOf)
+                        .filter(Objects::nonNull)
+                        .distinct()
+                        .toList();
+    }
+
+    private static TestFlowReporter reporterOf(TestActionListener listener) {
+        if (listener instanceof TestFlowReporter reporter) {
+            return reporter;
+        }
+        return listener instanceof TestFlowReporterProvider provider ? provider.getTestFlowReporter() : null;
     }
 
     private static boolean isIndex(String variable, TestAction action) {

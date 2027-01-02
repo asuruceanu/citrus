@@ -23,11 +23,15 @@ import org.citrusframework.TestCase;
 import org.citrusframework.api.container.IteratingActionContainer;
 import org.citrusframework.api.container.TestActionContainer;
 import org.citrusframework.base.report.TestFlowReporter;
+import org.citrusframework.base.report.TestFlowReporterProvider;
 import org.citrusframework.context.TestContext;
 import org.citrusframework.report.OutputStreamReporter;
+import org.citrusframework.report.TestContextAwareListener;
 import org.citrusframework.report.TestResults;
+import org.citrusframework.report.TestVariableListener;
 
-public class AgentTestListener extends OutputStreamReporter {
+public class AgentTestListener extends OutputStreamReporter implements TestContextAwareListener, TestVariableListener,
+        TestFlowReporterProvider {
 
     /** Overall collected test results */
     private final TestResults overall = new TestResults();
@@ -220,6 +224,17 @@ public class AgentTestListener extends OutputStreamReporter {
     }
 
     @Override
+    public void onTestStart(TestCase test, TestContext context) {
+        // the log already has the start of the test from the callback without context
+        testFlowReporter.onTestStart(test, context);
+    }
+
+    @Override
+    public void onVariableSet(String name, Object value, TestContext context) {
+        testFlowReporter.onVariableSet(name, value, context);
+    }
+
+    @Override
     public void onTestSuccess(TestCase test) {
         pending.addResult(test.getTestResult());
         testFlowReporter.onTestSuccess(test);
@@ -270,6 +285,7 @@ public class AgentTestListener extends OutputStreamReporter {
         return testFlowReporter.getYamlReport();
     }
 
+    @Override
     public TestFlowReporter getTestFlowReporter() {
         return testFlowReporter;
     }

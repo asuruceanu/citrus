@@ -19,7 +19,6 @@ package org.citrusframework.base.report;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
@@ -70,11 +69,12 @@ public final class TestActionDetails {
         }
 
         String testId = TestUtils.getTestId(context);
-        Optional<TestFlowReporter> reporter = TestFlowReporter.of(context);
-        Set<String> secrets = reporter.map(it -> it.secretsOf(testId)).orElseGet(Set::of);
+        List<TestFlowReporter> reporters = TestFlowReporter.of(context);
+        // all reporters receive the same events, so each of them knows the same secrets
+        Set<String> secrets = reporters.isEmpty() ? Set.of() : reporters.get(0).secretsOf(testId);
         Recording started = new Recording(TestFlowReporterSettings.isMaskEnabled()
                 ? new ReportMasker(context.getLogModifier(), secrets) : ReportMasker.NONE,
-                variable -> reporter.ifPresent(it -> it.maskVariable(testId, variable)));
+                variable -> reporters.forEach(it -> it.maskVariable(testId, variable)));
         recording.set(started);
         return started;
     }

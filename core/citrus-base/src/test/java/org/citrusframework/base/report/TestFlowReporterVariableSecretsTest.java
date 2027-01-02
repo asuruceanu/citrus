@@ -136,6 +136,24 @@ class TestFlowReporterVariableSecretsTest {
     }
 
     @Test
+    void masksVariableThatActionMarksInEachReporter() {
+        TestFlowReporter other = new TestFlowReporter();
+        FlowReportFixture fixture = new FlowReportFixture("marked-twice",
+                new RecordingAction((recording, context) -> {
+                    context.setVariable("session", "cookie-1");
+                    recording.maskVariable("session");
+                }),
+                echo("Session ${session}")).listener(other);
+        fixture.context.getTestListeners().addTestListener(other);
+
+        fixture.execute();
+
+        assertNotInReport(fixture, "cookie-1");
+        assertThat(List.of(other.getJsonReport(), other.getYamlReport())).allSatisfy(report ->
+                assertThat(report).contains("variables.session", "Session ****").doesNotContain("cookie-1"));
+    }
+
+    @Test
     void acceptsMarkOutsideOfTest() {
         RecordingAction action = new RecordingAction((recording, context) -> recording.maskVariable("session"));
 
