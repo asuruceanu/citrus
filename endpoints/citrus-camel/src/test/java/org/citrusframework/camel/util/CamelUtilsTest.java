@@ -236,6 +236,20 @@ public class CamelUtilsTest extends UnitTestSupport {
         }
     }
 
+    @Test
+    void shouldPreferCitrusBeansWhenFindingBeansByTypeWithName() throws Exception {
+        SimpleReferenceResolver resolver = new SimpleReferenceResolver();
+        resolver.bind("shared", "citrus");
+
+        try (CamelContext sharedContext = new DefaultCamelContext()) {
+            Registry registry = sharedContext.getRegistry();
+            CamelUtils.attachCitrusBeanRepository(sharedContext, resolver);
+            registry.bind("shared", String.class, (Supplier<Object>) () -> "supplier");
+
+            assertEquals("citrus", registry.findByTypeWithName(String.class).get("shared"));
+        }
+    }
+
     /**
      * Attaches the Citrus beans from a second thread in the middle of a registry lookup.
      */

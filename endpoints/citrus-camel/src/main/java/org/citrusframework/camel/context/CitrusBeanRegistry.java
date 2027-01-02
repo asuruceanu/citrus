@@ -64,7 +64,7 @@ public class CitrusBeanRegistry implements Registry, Closeable {
     @Override
     public <T> Map<String, T> findByTypeWithName(Class<T> type) {
         Map<String, T> beans = new LinkedHashMap<>(citrusBeans.findByTypeWithName(type));
-        beans.putAll(delegate.findByTypeWithName(type));
+        delegate.findByTypeWithName(type).forEach(beans::putIfAbsent);
         return beans;
     }
 
