@@ -19,6 +19,8 @@ package org.citrusframework.base.report;
 /**
  * A test action listener that passes its events on to a flow reporter of its own. Test actions find the reporter with this
  * interface, for example to mask a test variable whose name does not tell that it is a secret.
+ *
+ * @since 5.4
  */
 public interface TestFlowReporterProvider {
 
