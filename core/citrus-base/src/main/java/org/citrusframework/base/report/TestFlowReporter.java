@@ -454,7 +454,8 @@ public class TestFlowReporter extends AbstractTestReporter implements TestListen
             }
         });
 
-        if (isEnabled() && !flowReport.getEntries().isEmpty()
+        List<ReportEntry> entries = isEnabled() ? flowReport.getEntries() : List.of();
+        if (!entries.isEmpty()
                 && (TestFlowReporterSettings.isJsonReport() || TestFlowReporterSettings.isYamlReport())) {
             File targetDirectory = new File(getReportDirectory());
             if (!targetDirectory.exists()) {
@@ -463,12 +464,16 @@ public class TestFlowReporter extends AbstractTestReporter implements TestListen
                 }
             }
 
+            synchronized (reportNames) {
+                entries.forEach(reportEntry -> reportEntry.assignReportName(reportNames));
+            }
+
             String reportFileSuffix = TestFlowReporterSettings.isHistoryEnabled()
-                    ? createReportFileSuffix(targetDirectory, flowReport.getEntries().stream()
+                    ? createReportFileSuffix(targetDirectory, entries.stream()
                             .map(ReportEntry::reportName).toList(), Instant.now().getEpochSecond())
                     : "";
 
-            flowReport.getEntries()
+            entries
                 .forEach(reportEntry -> {
                     String reportName = reportEntry.reportName();
                     writeResourceOutput(reportEntry, targetDirectory);
@@ -516,15 +521,18 @@ public class TestFlowReporter extends AbstractTestReporter implements TestListen
 
         // test results have no equals method, and the order of the tests is kept
         Map<TestResult, ReportEntry> reported = new LinkedHashMap<>();
+        Set<ReportEntry> matched = Collections.newSetFromMap(new IdentityHashMap<>());
         for (TestResult result : testResults.asList()) {
             ReportEntry reportEntry = completed.get(result);
             List<ReportEntry> sameName = byName.getOrDefault(result.getTestName(), List.of());
-            if (reportEntry == null && !result.isSkipped() && sameName.size() == 1 && sameName.get(0).getResult() == null) {
+            if (reportEntry == null && !result.isSkipped() && sameName.size() == 1
+                    && sameName.get(0).getResult() == null && matched.add(sameName.get(0))) {
                 reportEntry = sameName.get(0);
                 reportEntry.testResult = result;
             }
             if (reportEntry != null) {
                 reported.put(result, reportEntry);
+                matched.add(reportEntry);
             }
         }
         return reported;
@@ -540,10 +548,13 @@ public class TestFlowReporter extends AbstractTestReporter implements TestListen
     /**
      * Absolute paths of the files that the flow report of the given test is written to, one per enabled output format,
      * json before yaml. The paths are known from the start of the test until its end. Never throws.
-     * @return the paths, empty when the test is not running or has no flow report
+     * @return the paths, empty when the test is null, is not running or has no flow report
      * @since 5.4
      */
     public List<String> getReportPaths(TestCase test) {
+        if (test == null) {
+            return List.of();
+        }
         TestRun run = getRun(test);
         return run == null ? List.of() : reportPaths(run.reportEntry);
     }
@@ -1589,6 +1600,12 @@ public class TestFlowReporter extends AbstractTestReporter implements TestListen
 
         String reportName() {
             return reportName != null ? reportName : TestFlowReportLocation.toSafeReportName(name);
+        }
+
+        void assignReportName(FlowReportNames reportNames) {
+            if (reportName == null) {
+                reportName = reportNames.assign(name);
+            }
         }
 
         public TestResult getResult() {

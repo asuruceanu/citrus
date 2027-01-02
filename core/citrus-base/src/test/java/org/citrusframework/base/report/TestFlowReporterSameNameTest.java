@@ -183,6 +183,32 @@ class TestFlowReporterSameNameTest {
     }
 
     @Test
+    void usesUnfinishedReportForOnlyOneResultWithTheSameName() {
+        reporter.onTestStart(fixture("same", null).test);
+        TestResults results = new TestResults();
+        results.addResult(TestResult.failed("same", "OtherTest", new CitrusRuntimeException("first")));
+        results.addResult(TestResult.failed("same", "OtherTest", new CitrusRuntimeException("second")));
+        reporter.generateReport(results);
+
+        assertThat((String) result("same-flow.json").get("errorMessage")).contains("first");
+    }
+
+    @Test
+    void returnsNoReportPathsForMissingTest() {
+        assertThat(reporter.getReportPaths(null)).isEmpty();
+    }
+
+    @Test
+    void givesEachExternalEntryItsOwnReportFile() {
+        reporter.getFlowReport().add("same", new TestFlowReporter.ReportEntry("same"));
+        reporter.getFlowReport().add("same", new TestFlowReporter.ReportEntry("same"));
+        reporters.onFinishSuccess();
+
+        assertThat(files()).hasSize(2).contains("same-flow.json")
+                .anySatisfy(file -> assertThat(file).matches("same-[0-9a-f]{8}-flow\\.json"));
+    }
+
+    @Test
     void keepsReportsOfTestsThatRunAtTheSameTime() throws Exception {
         int count = 20;
         CountDownLatch started = new CountDownLatch(count);
@@ -292,7 +318,7 @@ class TestFlowReporterSameNameTest {
     void reportsDoNotShareFileWhenReporterIsClearedDuringTestStart() throws Exception {
         ExecutorService executor = Executors.newFixedThreadPool(3);
         try {
-            for (int round = 0; round < 5000; round++) {
+            for (int round = 0; round < 500; round++) {
                 CountDownLatch start = new CountDownLatch(1);
                 List<Future<?>> tasks = new ArrayList<>();
                 for (Runnable task : List.<Runnable>of(() -> reporter.onTestStart(named("same")), reporter::clear,

@@ -403,8 +403,9 @@ find a certain test, and `startTime` in `result` to find the last attempt. Names
 
 NOTE: Tests only know the other tests of the same Citrus instance. Tests with the same name can still overwrite each other's
 reports when they run in separate JVMs, for example with several Surefire forks. A Quarkus test that Surefire runs again
-also overwrites the reports of its first run. The copies with a timestamp are kept. When the tests use several Spring
-application contexts, only the reports of one of them are written.
+also overwrites the reports of its first run. Quarkus does not provide the test method to Citrus, so the methods of one
+Quarkus test class are distinguished only by their run order. The copies with a timestamp are kept. When the tests use
+several Spring application contexts, only the reports of one of them are written.
 
 When a test fails, the console prints one line per enabled output format that names the report file:
 
@@ -415,6 +416,8 @@ Flow report: /path/to/target/citrus-reports/MyTest-flow.json
 
 The same line is attached to the failure that reaches JUnit or TestNG as a suppressed exception, so the path also appears
 in the stack trace of the failed test. When both output formats are enabled, the suppressed exception names the JSON report.
+To obtain the report paths of a test programmatically, call `TestFlowReporter.getReportPaths(TestCase)`. It returns an
+empty list when the test has no flow report or when the given test is `null`.
 
 The report of a test has the following properties.
 

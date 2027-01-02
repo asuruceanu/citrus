@@ -18,6 +18,9 @@ package org.citrusframework.agent.listener;
 
 import java.io.StringWriter;
 
+import org.citrusframework.Citrus;
+import org.citrusframework.CitrusContext;
+import org.citrusframework.CitrusInstanceManager;
 import org.citrusframework.TestAction;
 import org.citrusframework.TestCase;
 import org.citrusframework.api.container.IteratingActionContainer;
@@ -249,8 +252,39 @@ public class AgentTestListener extends OutputStreamReporter {
     public void reset() {
         overall.clear();
         latest.clear();
-        clearLogs();
+        clearRun(true);
+    }
+
+    /**
+     * Clears the state of the previous run when reset is enabled.
+     */
+    public void clearRun(boolean reset) {
+        if (reset) {
+            clearLogs();
+            clearFlowReports();
+        }
+    }
+
+    /**
+     * Clears all flow reporters of this listener and the current Citrus context.
+     */
+    public void clearFlowReports() {
+        clearFlowReports(CitrusInstanceManager.get()
+                .map(Citrus::getCitrusContext)
+                .orElse(null));
+    }
+
+    /**
+     * Clears all flow reporters of this listener and the given Citrus context.
+     */
+    public void clearFlowReports(CitrusContext context) {
         testFlowReporter.clear();
+        if (context != null) {
+            context.getTestListeners().getTestListeners().stream()
+                    .filter(TestFlowReporter.class::isInstance)
+                    .map(TestFlowReporter.class::cast)
+                    .forEach(TestFlowReporter::clear);
+        }
     }
 
     public String getLogs() {

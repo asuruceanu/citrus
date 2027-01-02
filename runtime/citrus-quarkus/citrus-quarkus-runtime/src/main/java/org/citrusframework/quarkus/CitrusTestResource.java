@@ -135,6 +135,8 @@ public class CitrusTestResource implements QuarkusTestResourceConfigurableLifecy
                 .forEach(entry -> context.setVariable(entry.getKey(), entry.getValue()));
 
         runner = TestCaseRunnerFactory.createRunner(context);
+        // Quarkus injects only the test instance, not the test method, so all methods of a
+        // Quarkus test share the same Citrus test name.
         runner.testClass(testInstance.getClass());
         runner.packageName(testInstance.getClass().getPackageName());
         runner.name(testInstance.getClass().getSimpleName());

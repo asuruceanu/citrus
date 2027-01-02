@@ -33,6 +33,8 @@ public class FlowReportPerInvocationTest {
 
     private static final String REPORT_DIRECTORY_PROPERTY = "citrus.report.directory";
 
+    private static final Object REPORT_LOCK = new Object();
+
     @Test
     public void shouldWriteReportOfEachRowToPrintedFile() throws IOException {
         run(FlowReportPerInvocationSamples.RowsSample.class);
@@ -57,19 +59,21 @@ public class FlowReportPerInvocationTest {
     }
 
     private static void run(Class<?> sample) throws IOException {
-        FlowReportPerInvocationSamples.PRINTED.clear();
-        Path reportDirectory = Files.createTempDirectory(Files.createDirectories(Path.of("target", "flow-report-per-invocation")), sample.getSimpleName());
-        String previous = System.getProperty(REPORT_DIRECTORY_PROPERTY);
-        System.setProperty(REPORT_DIRECTORY_PROPERTY, reportDirectory.toString());
-        try {
-            TestNG testNG = new TestNG(false);
-            testNG.setTestClasses(new Class<?>[] {sample});
-            testNG.run();
-        } finally {
-            if (previous == null) {
-                System.clearProperty(REPORT_DIRECTORY_PROPERTY);
-            } else {
-                System.setProperty(REPORT_DIRECTORY_PROPERTY, previous);
+        synchronized (REPORT_LOCK) {
+            FlowReportPerInvocationSamples.PRINTED.clear();
+            Path reportDirectory = Files.createTempDirectory(Files.createDirectories(Path.of("target", "flow-report-per-invocation")), sample.getSimpleName());
+            String previous = System.getProperty(REPORT_DIRECTORY_PROPERTY);
+            System.setProperty(REPORT_DIRECTORY_PROPERTY, reportDirectory.toString());
+            try {
+                TestNG testNG = new TestNG(false);
+                testNG.setTestClasses(new Class<?>[] {sample});
+                testNG.run();
+            } finally {
+                if (previous == null) {
+                    System.clearProperty(REPORT_DIRECTORY_PROPERTY);
+                } else {
+                    System.setProperty(REPORT_DIRECTORY_PROPERTY, previous);
+                }
             }
         }
     }

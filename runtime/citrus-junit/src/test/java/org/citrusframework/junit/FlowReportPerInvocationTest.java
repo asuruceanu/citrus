@@ -30,7 +30,7 @@ import org.citrusframework.base.report.TestFlowReportLocation;
 import org.citrusframework.context.TestContext;
 import org.citrusframework.junit.spring.JUnit4CitrusSpringSupport;
 import org.citrusframework.report.AbstractTestListener;
-import org.citrusframework.report.TestReporters;
+import org.citrusframework.report.TestListeners;
 import org.citrusframework.spring.config.CitrusSpringConfig;
 import org.junit.Rule;
 import org.junit.Test;
@@ -64,7 +64,7 @@ public class FlowReportPerInvocationTest {
 
     private static int runs;
 
-    private static TestReporters reporters;
+    private static TestListeners sharedListeners;
 
     @Rule
     public final TemporaryFolder reportDirectory = new TemporaryFolder();
@@ -73,14 +73,18 @@ public class FlowReportPerInvocationTest {
     public void shouldWriteReportOfEachRunToPrintedFile() throws IOException {
         runs = 0;
         PRINTED.clear();
+        sharedListeners = null;
         String previous = System.getProperty(REPORT_DIRECTORY_PROPERTY);
         System.setProperty(REPORT_DIRECTORY_PROPERTY, reportDirectory.getRoot().getPath());
         try {
             JUnitCore.runClasses(FailingSample.class);
             JUnitCore.runClasses(FailingSample.class);
-            // JUnit 4 has no event for the end of all tests, the reports are written when the JVM ends
-            reporters.onFinishSuccess();
+            // JUnit 4 has no event for the end of all tests, the reports are written at suite end
+            TestSuiteState.afterSuite("citrus-junit4-suite");
         } finally {
+            if (sharedListeners != null) {
+                sharedListeners.getTestListeners().remove(RECORDER);
+            }
             if (previous == null) {
                 System.clearProperty(REPORT_DIRECTORY_PROPERTY);
             } else {
@@ -100,13 +104,10 @@ public class FlowReportPerInvocationTest {
     public static class FailingSample extends JUnit4CitrusSpringSupport {
         @Override
         protected TestContext prepareTestContext(TestContext testContext) {
-            if (!testContext.getTestListeners().getTestListeners().contains(RECORDER)) {
-                testContext.getTestListeners().addTestListener(RECORDER);
+            sharedListeners = testContext.getTestListeners();
+            if (!sharedListeners.getTestListeners().contains(RECORDER)) {
+                sharedListeners.addTestListener(RECORDER);
             }
-            reporters = testContext.getTestListeners().getTestListeners().stream()
-                    .filter(TestReporters.class::isInstance)
-                    .map(TestReporters.class::cast)
-                    .findFirst().orElseThrow();
             return testContext;
         }
 

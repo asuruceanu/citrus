@@ -90,6 +90,25 @@ final class FlowReportNames {
         return suffixed;
     }
 
+    /**
+     * Gets a new name for the report files of an entry that was added without a test run.
+     */
+    synchronized String assign(String testName) {
+        String name = TestFlowReportLocation.toSafeReportName(testName);
+        if (use(name)) {
+            return name;
+        }
+
+        String hash = "-" + TestFlowReportLocation.fingerprint(Objects.toString(testName, ""), HASH_BYTES);
+        String suffixed = withSuffix(name, hash);
+        int run = 1;
+        while (!use(suffixed)) {
+            run++;
+            suffixed = withSuffix(name, hash + "-" + run);
+        }
+        return suffixed;
+    }
+
     synchronized void clear() {
         used.clear();
         runs.clear();

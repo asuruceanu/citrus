@@ -57,6 +57,8 @@ public class FlowReportPerMethodTest {
     @Test
     @Order(2)
     void secondMethodGetsAnotherFile() {
+        // Quarkus does not provide the test method, so this method is a repeated run of
+        // the same Citrus test and gets the numeric suffix.
         assertTrue(reportFile().matches("FlowReportPerMethodTest-[0-9a-f]{8}-2-flow\\.json"), reportFile());
     }
 

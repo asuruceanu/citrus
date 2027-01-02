@@ -22,8 +22,12 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.stream.Stream;
 
+import org.citrusframework.CitrusInstanceManager;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.platform.engine.discovery.DiscoverySelectors;
 import org.junit.platform.launcher.EngineFilter;
 import org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder;
@@ -37,6 +41,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * Scenarios with the same name in two feature files keep their own flow reports.
  */
+@Isolated("Changes JVM-wide system properties and the Citrus instance")
 class FlowReportPerScenarioTest {
 
     private static final String REPORT_DIRECTORY_PROPERTY = "citrus.report.directory";
@@ -45,32 +50,57 @@ class FlowReportPerScenarioTest {
     @TempDir
     private Path reportDirectory;
 
-    @Test
-    void shouldWriteReportOfEachScenario() throws IOException {
-        String previousDirectory = System.getProperty(REPORT_DIRECTORY_PROPERTY);
-        String previousHistory = System.getProperty(REPORT_HISTORY_PROPERTY);
+    private String previousDirectory;
+    private String previousHistory;
+
+    @BeforeEach
+    void setUp() {
+        CitrusInstanceManager.reset();
+        previousDirectory = System.getProperty(REPORT_DIRECTORY_PROPERTY);
+        previousHistory = System.getProperty(REPORT_HISTORY_PROPERTY);
         System.setProperty(REPORT_DIRECTORY_PROPERTY, reportDirectory.toString());
         System.setProperty(REPORT_HISTORY_PROPERTY, "false");
+    }
+
+    @AfterEach
+    void tearDown() {
         try {
-            LauncherFactory.create().execute(LauncherDiscoveryRequestBuilder.request()
-                    .selectors(DiscoverySelectors.selectPackage("org.citrusframework.cucumber.samename"))
-                    .filters(EngineFilter.includeEngines("cucumber"))
-                    .configurationParameter(GLUE_PROPERTY_NAME, "org.citrusframework.cucumber.samename")
-                    .configurationParameter(PLUGIN_PROPERTY_NAME, "org.citrusframework.cucumber.CitrusReporter")
-                    .build());
+            CitrusInstanceManager.reset();
         } finally {
             restore(REPORT_DIRECTORY_PROPERTY, previousDirectory);
             restore(REPORT_HISTORY_PROPERTY, previousHistory);
         }
+    }
+
+    @Test
+    void shouldWriteReportOfEachScenario() throws IOException {
+        LauncherFactory.create().execute(LauncherDiscoveryRequestBuilder.request()
+                .selectors(DiscoverySelectors.selectPackage("org.citrusframework.cucumber.samename"))
+                .filters(EngineFilter.includeEngines("cucumber"))
+                .configurationParameter(GLUE_PROPERTY_NAME, "org.citrusframework.cucumber.samename")
+                .configurationParameter(PLUGIN_PROPERTY_NAME, "org.citrusframework.cucumber.CitrusReporter")
+                .build());
 
         List<Path> reports;
         try (Stream<Path> files = Files.list(reportDirectory)) {
-            reports = files.filter(file -> file.getFileName().toString().startsWith("Same_name-")).toList();
+            reports = files.filter(file -> file.getFileName().toString().startsWith("Same_name-"))
+                    .sorted()
+                    .toList();
         }
         assertEquals(2, reports.size(), reports.toString());
-        String texts = Files.readString(reports.get(0)) + Files.readString(reports.get(1));
-        assertTrue(texts.contains("text of the first feature"), texts);
-        assertTrue(texts.contains("text of the second feature"), texts);
+        List<String> texts = reports.stream().map(FlowReportPerScenarioTest::read).toList();
+        assertTrue(texts.stream().anyMatch(text -> text.contains("text of the first feature")
+                && !text.contains("text of the second feature")), texts.toString());
+        assertTrue(texts.stream().anyMatch(text -> text.contains("text of the second feature")
+                && !text.contains("text of the first feature")), texts.toString());
+    }
+
+    private static String read(Path file) {
+        try {
+            return Files.readString(file);
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed to read flow report " + file, e);
+        }
     }
 
     private static void restore(String property, String value) {

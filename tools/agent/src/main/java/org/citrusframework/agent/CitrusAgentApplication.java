@@ -378,15 +378,13 @@ public class CitrusAgentApplication extends AbstractVerticle implements CitrusIn
 
     private void runTests(TestRunConfiguration runConfiguration, HttpServerResponse response) {
         try {
-            if (configuration.isReset()) {
-                agentTestListener.clearLogs();
+            TestResults results;
+            synchronized (agentTestListener) {
+                agentTestListener.clearRun(runConfiguration.isReset());
+                runService.run(runConfiguration);
+                results = agentTestListener.getLatestResults();
             }
-            if (runConfiguration.isReset()) {
-                agentTestListener.getTestFlowReporter().clear();
-            }
-
-            runService.run(runConfiguration);
-            response.end(JsonSupport.render(agentTestListener.getLatestResults().asList()));
+            response.end(JsonSupport.render(results.asList()));
         } catch (Exception error) {
             logger.error(error.getMessage());
             StringWriter stackTrace = new StringWriter();
