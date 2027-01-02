@@ -63,7 +63,7 @@ class TestFlowReporterIdentityTest {
         fixture.execute();
 
         for (Map<String, Object> report : reports()) {
-            assertThat(report.keySet()).containsExactly("name", "test", "result", "actions");
+            assertThat(report.keySet()).containsExactly("formatVersion", "name", "test", "result", "actions");
             assertThat(test(report)).containsExactly(
                     entry("engine", "junit-jupiter"),
                     entry("className", "org.sample.OrderIT"),
@@ -89,7 +89,7 @@ class TestFlowReporterIdentityTest {
         fixture.execute();
 
         for (Map<String, Object> report : reports()) {
-            assertThat(report.keySet()).containsExactly("name", "result", "actions");
+            assertThat(report.keySet()).containsExactly("formatVersion", "name", "result", "actions");
         }
     }
 

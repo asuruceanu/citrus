@@ -132,6 +132,7 @@ public class TestFlowReporterTest {
         assertThat(withoutTimes(reporter.getJsonReport())).isEqualToNormalizingNewlines("""
         [
           {
+            "formatVersion": 1,
             "name": "fooTest",
             "result": {
               "name": "fooTest",
@@ -199,6 +200,7 @@ public class TestFlowReporterTest {
         assertThat(withoutTimes(reporter.getJsonReport())).isEqualToNormalizingNewlines("""
         [
           {
+            "formatVersion": 1,
             "name": "fooTest",
             "result": {
               "name": "fooTest",
@@ -271,6 +273,7 @@ public class TestFlowReporterTest {
         assertThat(withoutTimes(reporter.getJsonReport())).isEqualToNormalizingNewlines("""
         [
           {
+            "formatVersion": 1,
             "name": "fooTest",
             "result": {
               "name": "fooTest",
@@ -353,6 +356,7 @@ public class TestFlowReporterTest {
         assertThat(withoutTimes(reporter.getJsonReport())).isEqualToNormalizingNewlines("""
         [
           {
+            "formatVersion": 1,
             "name": "fooTest",
             "result": {
               "name": "fooTest",
@@ -438,6 +442,7 @@ public class TestFlowReporterTest {
         assertThat(withoutTimes(reporter.getJsonReport())).isEqualToNormalizingNewlines("""
         [
           {
+            "formatVersion": 1,
             "name": "fooTest",
             "result": {
               "name": "fooTest",
@@ -502,6 +507,7 @@ public class TestFlowReporterTest {
         assertThat(withoutTimes(reporter.getJsonReport())).isEqualToNormalizingNewlines("""
         [
           {
+            "formatVersion": 1,
             "name": "fooTest",
             "result": {
               "name": "fooTest",
@@ -624,6 +630,7 @@ public class TestFlowReporterTest {
         assertThat(withoutTimes(reporter.getJsonReport())).isEqualToNormalizingNewlines("""
         [
           {
+            "formatVersion": 1,
             "name": "fooTest",
             "result": {
               "name": "fooTest",
@@ -699,6 +706,7 @@ public class TestFlowReporterTest {
         assertThat(withoutTimes(reporter.getJsonReport())).isEqualToNormalizingNewlines("""
         [
           {
+            "formatVersion": 1,
             "name": "fooTest",
             "result": {
               "name": "fooTest",
@@ -773,7 +781,8 @@ public class TestFlowReporterTest {
 
         reporter.generate(results);
         Assertions.assertEquals("""
-        - name: "fooTest"
+        - formatVersion: 1
+          name: "fooTest"
           result:
             name: "fooTest"
             className: "FooTest"
@@ -832,6 +841,7 @@ public class TestFlowReporterTest {
         assertThat(withoutTimes(reporter.getJsonReport())).isEqualToNormalizingNewlines("""
         [
           {
+            "formatVersion": 1,
             "name": "fooTest",
             "result": {
               "name": "fooTest",
@@ -927,6 +937,7 @@ public class TestFlowReporterTest {
         assertThat(withoutTimes(reporter.getJsonReport())).isEqualToNormalizingNewlines("""
         [
           {
+            "formatVersion": 1,
             "name": "fooTest",
             "result": {
               "name": "fooTest",
@@ -1027,7 +1038,8 @@ public class TestFlowReporterTest {
 
         reporter.generate(results);
         Assertions.assertEquals("""
-        - name: "fooTest"
+        - formatVersion: 1
+          name: "fooTest"
           result:
             name: "fooTest"
             className: "FooTest"
@@ -1082,7 +1094,8 @@ public class TestFlowReporterTest {
 
         reporter.generate(results);
         Assertions.assertEquals("""
-        - name: "fooTest"
+        - formatVersion: 1
+          name: "fooTest"
           result:
             name: "fooTest"
             className: "FooTest"
@@ -1140,7 +1153,8 @@ public class TestFlowReporterTest {
 
         reporter.generate(results);
         Assertions.assertEquals("""
-        - name: "fooTest"
+        - formatVersion: 1
+          name: "fooTest"
           result:
             name: "fooTest"
             className: "FooTest"
@@ -1210,7 +1224,8 @@ public class TestFlowReporterTest {
 
         reporter.generate(results);
         Assertions.assertEquals("""
-        - name: "fooTest"
+        - formatVersion: 1
+          name: "fooTest"
           result:
             name: "fooTest"
             className: "FooTest"
@@ -1271,7 +1286,8 @@ public class TestFlowReporterTest {
 
         reporter.generate(results);
         Assertions.assertEquals("""
-        - name: "fooTest"
+        - formatVersion: 1
+          name: "fooTest"
           result:
             name: "fooTest"
             className: "FooTest"
@@ -1323,7 +1339,8 @@ public class TestFlowReporterTest {
 
         reporter.generate(results);
         Assertions.assertEquals("""
-        - name: "fooTest"
+        - formatVersion: 1
+          name: "fooTest"
           result:
             name: "fooTest"
             className: "FooTest"
@@ -1387,7 +1404,8 @@ public class TestFlowReporterTest {
 
         reporter.generate(results);
         Assertions.assertEquals("""
-        - name: "fooTest"
+        - formatVersion: 1
+          name: "fooTest"
           result:
             name: "fooTest"
             className: "FooTest"
@@ -1454,7 +1472,8 @@ public class TestFlowReporterTest {
 
         reporter.generate(results);
         Assertions.assertEquals("""
-        - name: "fooTest"
+        - formatVersion: 1
+          name: "fooTest"
           result:
             name: "fooTest"
             className: "FooTest"

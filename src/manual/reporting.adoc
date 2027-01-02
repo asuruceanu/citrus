@@ -392,6 +392,7 @@ in the stack trace of the failed test. When both output formats are enabled, the
 
 The report holds one entry per test with the following properties.
 
+* `formatVersion` - the version of the report format, see <<test-flow-report-format-version>>.
 * `name` - the name of the test.
 * `test` - the test in the test engine that belongs to this report. Present only when the test engine is known.
 * `result` - the test result. A failed test adds `failedAction` with the `name` and the `path` of the first test action on the actual failure path. A nested failure absorbed by a container that ultimately succeeds is not selected.
@@ -405,6 +406,7 @@ Secrets in `failureStack` and `parameters` are masked in the same way as in the 
 [source,json]
 ----
 {
+  "formatVersion": 1,
   "name": "flowReportAcceptanceTest",
   "result": {
     "name": "flowReportAcceptanceTest",
@@ -872,4 +874,18 @@ Compose discovery includes non-exposed services when the Testcontainers internal
 runtime forbids that reflective access, discovery falls back without failing compose up/down to services configured
 with exposed ports.
 
-The YAML report mirrors the JSON report and uses the same properties.
+The YAML report mirrors the JSON report and uses the same properties. Only the payload of a message is written differently: it
+is Base64 encoded in the JSON report and plain text in the YAML report.
+
+[[test-flow-report-format-version]]
+==== Format version and JSON schema
+
+Tools that read the flow report can use the property `formatVersion` to check if they support the report. It describes the
+format of the report and is independent of the Citrus version. The current version is `1`. Reports of Citrus 5.3.0 and earlier
+have no `formatVersion`.
+
+The version stays the same when a new property or a new entry in `details` is added, so a tool should ignore what it does not
+know. It goes up when a change can break tools, for example when a property is renamed or removed.
+
+The JSON schema of the JSON report is part of the `citrus-base` library:
+`org/citrusframework/schema/report/citrus-flow-report.json`.

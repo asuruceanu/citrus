@@ -99,6 +99,12 @@ import org.citrusframework.util.yaml.YamlStringBuilder;
 public class TestFlowReporter extends AbstractTestReporter implements TestListener, TestContextAwareListener, TestActionListener, TestActionContainerListener,
         TestVariableListener, ShutdownPhase {
 
+    /**
+     * Version of the report format, described by the JSON schema {@code org/citrusframework/schema/report/citrus-flow-report.json}.
+     * Raise it only when a change breaks tools that read the report, not for a new property.
+     */
+    private static final int FORMAT_VERSION = 1;
+
     /** Longer details are cut off */
     private static final int MAX_DETAIL_LENGTH = 2048;
 
@@ -1659,6 +1665,7 @@ public class TestFlowReporter extends AbstractTestReporter implements TestListen
             List<TestResourceResult> containers = List.copyOf(this.containers);
             var builder = new JsonStringBuilder()
                 .withObject()
+                    .withProperty("formatVersion", FORMAT_VERSION)
                     .withPropertyEscaped("name", masker.text(name));
 
             Map<String, String> test = testProperties();
@@ -1722,6 +1729,7 @@ public class TestFlowReporter extends AbstractTestReporter implements TestListen
             List<TestResourceResult> integrations = List.copyOf(this.integrations);
             List<TestResourceResult> containers = List.copyOf(this.containers);
             var builder = new YamlStringBuilder()
+                .withProperty("formatVersion", FORMAT_VERSION)
                 .withPropertyEscaped("name", masker.text(name));
 
             Map<String, String> test = testProperties();
